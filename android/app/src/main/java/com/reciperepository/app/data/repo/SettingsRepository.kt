@@ -5,6 +5,7 @@ import com.reciperepository.app.domain.ReasoningEffort
 import com.reciperepository.app.domain.stamp
 import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 
 /** The units generated recipes are written in. */
@@ -13,6 +14,19 @@ enum class MeasurementSystem(val db: String) {
     Imperial("imperial"),
     Source("source"),
 }
+
+/** Whether the app follows the system's light/dark setting or overrides it. */
+enum class ThemeMode(val db: String) {
+    System("system"),
+    Light("light"),
+    Dark("dark"),
+}
+
+/** The Display settings, read together so the theme applies both at once. */
+data class DisplaySettings(
+    val themeMode: ThemeMode = ThemeMode.System,
+    val dynamicColour: Boolean = true,
+)
 
 /** Provider ids that are not an ai_endpoints row. */
 const val AI_PROVIDER_CODEX: String = "pi"
@@ -33,6 +47,8 @@ const val DEFAULT_CLAUDE_MODEL: String = "claude-sonnet-5-5"
  *   active provider / its model.
  * - `measurement_system` — [MeasurementSystem], absent or unknown is source.
  * - `recipe_chat` — the Ask drawer, on unless "off".
+ * - `display_theme` / `display_dynamic_colour` — [DisplaySettings], absent is
+ *   system theme with dynamic colour.
  *
  * `ai_source` (group AI logins) and `search_engine` (the embedding sidecar) are
  * dropped with groups and embeddings; the library view and drawer-open keys
@@ -110,8 +126,27 @@ class SettingsRepository(private val db: AppDatabase) {
         set(KEY_RECIPE_CHAT, if (enabled) ON else OFF)
     }
 
+    suspend fun displaySettings(): DisplaySettings = DisplaySettings(
+        themeMode = themeMode(value(KEY_DISPLAY_THEME)),
+        dynamicColour = value(KEY_DISPLAY_DYNAMIC_COLOUR) != OFF,
+    )
+
+    /** The live Display settings, so MainActivity can restyle the whole app as they are saved. */
+    fun observeDisplaySettings(): Flow<DisplaySettings> =
+        combine(observe(KEY_DISPLAY_THEME), observe(KEY_DISPLAY_DYNAMIC_COLOUR)) { theme, colour ->
+            DisplaySettings(themeMode(theme), colour != OFF)
+        }
+
+    suspend fun setDisplaySettings(display: DisplaySettings) {
+        set(KEY_DISPLAY_THEME, display.themeMode.db)
+        set(KEY_DISPLAY_DYNAMIC_COLOUR, if (display.dynamicColour) ON else OFF)
+    }
+
     private suspend fun nonBlank(key: String): String? =
         value(key)?.takeIf { it.isNotBlank() }
+
+    private fun themeMode(stored: String?): ThemeMode =
+        ThemeMode.entries.firstOrNull { it.db == stored } ?: ThemeMode.System
 
     private companion object {
         const val KEY_AI_PROVIDER = "ai_provider"
@@ -122,6 +157,8 @@ class SettingsRepository(private val db: AppDatabase) {
         const val KEY_MEDIA_CLEANER_MODEL = "media_cleaner_model"
         const val KEY_MEASUREMENT_SYSTEM = "measurement_system"
         const val KEY_RECIPE_CHAT = "recipe_chat"
+        const val KEY_DISPLAY_THEME = "display_theme"
+        const val KEY_DISPLAY_DYNAMIC_COLOUR = "display_dynamic_colour"
         const val ON = "on"
         const val OFF = "off"
     }

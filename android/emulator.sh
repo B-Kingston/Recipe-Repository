@@ -45,8 +45,8 @@ case "${1:-}" in
     ;;
   test)
     "$HERE/build.sh" assembleDebug assembleDebugAndroidTest
-    "$ADB" install -r "$APK" >/dev/null
-    "$ADB" install -r "$TEST_APK" >/dev/null
+    "$ADB" install -r -t "$APK"
+    "$ADB" install -r -t "$TEST_APK"
     "$ADB" shell am instrument -w -r "$APP_ID.test/androidx.test.runner.AndroidJUnitRunner"
     ;;
   shot)

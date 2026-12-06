@@ -20,15 +20,15 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import androidx.window.core.layout.WindowSizeClass
 import com.reciperepository.app.ui.add.AddRecipeScreen
-import com.reciperepository.app.ui.chat.ChatScreen
 import com.reciperepository.app.ui.draft.DraftScreen
 import com.reciperepository.app.ui.edit.EditRecipeScreen
 import com.reciperepository.app.ui.importrun.ImportRunScreen
 import com.reciperepository.app.ui.library.LibraryListDetailRoute
+import com.reciperepository.app.ui.rememberOpenUrl
 import com.reciperepository.app.ui.library.LibraryRoute
 import com.reciperepository.app.ui.notes.NotesScreen
 import com.reciperepository.app.ui.recipe.RecipeScreen
-import com.reciperepository.app.ui.settings.SettingsScreen
+import com.reciperepository.app.ui.settings.SettingsRoute
 import com.reciperepository.app.ui.versions.VersionsScreen
 
 @OptIn(
@@ -42,6 +42,7 @@ fun AppNavHost(
     onSharedTextHandled: () -> Unit = {},
 ) {
     val navController = rememberNavController()
+    val openUrl = rememberOpenUrl()
     val listDetail = currentWindowAdaptiveInfoV2().windowSizeClass
         .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
     val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
@@ -99,14 +100,17 @@ fun AppNavHost(
                 composable<Recipe> { entry ->
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Recipe>()
-                        RecipeScreen(
-                            recipeId = route.id,
-                            onBack = { navController.popBackStack() },
-                            onEdit = { navController.navigate(EditRecipe(route.id)) },
-                            onVersions = { navController.navigate(Versions(route.id)) },
-                            onNotes = { navController.navigate(Notes(route.id)) },
-                            onDeleted = { navController.popBackStack() },
-                        )
+                        RecipeWithChat(route.id, onOpenSettings = { navController.navigate(Settings) }) { ask ->
+                            RecipeScreen(
+                                recipeId = route.id,
+                                onBack = { navController.popBackStack() },
+                                onEdit = { navController.navigate(EditRecipe(route.id)) },
+                                onVersions = { navController.navigate(Versions(route.id)) },
+                                onNotes = { navController.navigate(Notes(route.id)) },
+                                onAsk = ask,
+                                onDeleted = { navController.popBackStack() },
+                            )
+                        }
                     }
                 }
                 composable<EditRecipe> { entry ->
@@ -125,12 +129,6 @@ fun AppNavHost(
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Notes>()
                         NotesScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
-                    }
-                }
-                composable<Chat> { entry ->
-                    NavAnimatedDestination(this) {
-                        val route = entry.toRoute<Chat>()
-                        ChatScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
                     }
                 }
                 composable<AddRecipe> { entry ->
@@ -156,7 +154,10 @@ fun AppNavHost(
                 }
                 composable<Settings> {
                     NavAnimatedDestination(this) {
-                        SettingsScreen(onBack = { navController.popBackStack() })
+                        SettingsRoute(
+                            onBack = { navController.popBackStack() },
+                            onOpenUrl = openUrl,
+                        )
                     }
                 }
             }

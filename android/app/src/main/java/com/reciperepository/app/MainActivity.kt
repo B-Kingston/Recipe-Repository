@@ -5,9 +5,13 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.reciperepository.app.data.repo.DisplaySettings
+import com.reciperepository.app.data.repo.ThemeMode
 import com.reciperepository.app.ui.nav.AppNavHost
 import com.reciperepository.app.ui.theme.RecipeTheme
 
@@ -19,8 +23,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIntent(intent)
+        val container = (application as RecipeApp).container
         setContent {
-            RecipeTheme {
+            val display by container.settings.observeDisplaySettings()
+                .collectAsStateWithLifecycle(initialValue = DisplaySettings())
+            val darkTheme = when (display.themeMode) {
+                ThemeMode.System -> isSystemInDarkTheme()
+                ThemeMode.Light -> false
+                ThemeMode.Dark -> true
+            }
+            RecipeTheme(darkTheme = darkTheme, dynamicColor = display.dynamicColour) {
                 AppNavHost(
                     sharedText = sharedText,
                     onSharedTextHandled = { sharedText = null },
