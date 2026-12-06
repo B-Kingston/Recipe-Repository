@@ -8,6 +8,7 @@ import androidx.room.TypeConverters
  * The single local database. Version 1 mirrors the server's final schema
  * (migrations 0001-0028) minus accounts, sessions, groups, invites, tokens,
  * web-search keys, embeddings, and moments; photos are files, not blobs.
+ * `import_runs` is Android-only: the server keeps a video import in memory.
  */
 @Database(
     entities = [
@@ -26,6 +27,7 @@ import androidx.room.TypeConverters
         EndpointEntity::class,
         LoginHealthEntity::class,
         AiJobEntity::class,
+        ImportRunEntity::class,
     ],
     version = 1,
     exportSchema = true,
@@ -45,6 +47,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun endpointDao(): EndpointDao
     abstract fun loginHealthDao(): LoginHealthDao
     abstract fun aiJobDao(): AiJobDao
+    abstract fun importRunDao(): ImportRunDao
 
     companion object {
         const val NAME = "recipes.db"

@@ -24,7 +24,18 @@ import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.media.engine.MediaWorkDir
+import com.reciperepository.app.media.engine.audio.AudioDecoder
+import com.reciperepository.app.media.engine.download.VideoDownloader
+import com.reciperepository.app.media.engine.download.YoutubeDlpRunner
+import com.reciperepository.app.media.engine.page.PageMetadataFetcher
 import com.reciperepository.app.media.engine.stt.SttModelManager
+import com.reciperepository.app.media.importer.FramePhotoLane
+import com.reciperepository.app.media.importer.ImportLanes
+import com.reciperepository.app.media.importer.ImportWorker
+import com.reciperepository.app.media.importer.MlKitOnScreenTextLane
+import com.reciperepository.app.media.importer.SherpaSpeechLane
+import com.reciperepository.app.media.importer.VideoImporter
+import com.reciperepository.app.media.importer.YtDlpCaptionSource
 import com.reciperepository.app.search.LibrarySearch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -90,12 +101,34 @@ class AppContainer(context: Context) {
 
     val sttModels by lazy { SttModelManager(appContext.filesDir, http) }
 
-    /** Startup housekeeping the server does at boot: fail answers and generations a restart orphaned, prune drafts and stale media work. */
+    /** Video imports: a persisted run the import page observes, run by [ImportWorker]. */
+    val videoImporter by lazy {
+        VideoImporter(
+            db = db,
+            cacheDir = appContext.cacheDir,
+            lanes = ImportLanes(
+                caption = YtDlpCaptionSource(
+                    VideoDownloader(YoutubeDlpRunner(appContext)),
+                    PageMetadataFetcher(),
+                ),
+                speech = SherpaSpeechLane(AudioDecoder(), sttModels),
+                onScreenText = MlKitOnScreenTextLane(),
+                photos = FramePhotoLane(),
+            ),
+            cleaner = mediaCleaner,
+            generator = recipeGenerator,
+            drafts = drafts,
+            schedule = { runId -> ImportWorker.enqueue(appContext, runId) },
+        )
+    }
+
+    /** Startup housekeeping the server does at boot: fail answers, generations and imports a restart orphaned, prune drafts and stale media work. */
     fun startUp() {
         appScope.launch {
             chats.failInterrupted()
             generationJobs.failPending()
             drafts.deleteExpired()
+            videoImporter.startUp()
             MediaWorkDir.sweepStale(appContext.cacheDir)
         }
     }
