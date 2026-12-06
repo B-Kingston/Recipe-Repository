@@ -30,10 +30,10 @@ enamel-red accents. Material 3 Expressive supplies components and motion.
 | `surfaceContainer*` | trays and dishes, never a whole screen |
 | `outline` / `outlineVariant` | card rims and dividers |
 
-Dynamic colour is on for Android 12+ through `RecipeTheme(dynamicColor = true)`;
-fallback schemes are Enamelware. The plate chip (`PlateChip`) and speckle stay
-fixed. A later Settings switch may pass `dynamicColor = false`; screens never
-read it themselves.
+The Enamelware schemes are the default. Wallpaper dynamic colour (Android 12+) is
+off unless the cook turns it on in Settings → Display, which passes
+`RecipeTheme(dynamicColor = true)`. The plate chip (`PlateChip`) and speckle stay
+fixed. Screens never read the setting themselves.
 ### The plate
 `PlateGlyph` is the brand mark: a cobalt rim, pale radial well, one dark chip
 knocked out of the lower-left rim, and the dish's `plateName` (or the title's
