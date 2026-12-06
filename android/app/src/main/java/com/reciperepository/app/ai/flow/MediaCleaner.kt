@@ -49,14 +49,7 @@ class MediaCleaner internal constructor(
 
     /** Rewrites [evidence]'s cleaned text; everything else in it stays as extracted. */
     suspend fun clean(evidence: MediaEvidence): MediaEvidence {
-        val provider = settings.mediaCleanerProvider() ?: settings.aiProvider()
-        val backend = try {
-            backends.resolve(provider, settings.mediaCleanerModel())
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: AppError.AiNotConfigured) {
-            throw AppError.MediaCleanerNotConfigured()
-        }
+        val backend = backend()
         val prompt = cleanerPrompt(evidence)
         val cleaned = calls.run(backend, notConfigured = AppError.MediaCleanerNotConfigured()) { _ ->
             val completion = calls.complete(
@@ -74,12 +67,19 @@ class MediaCleaner internal constructor(
 
     /** Whether a video import can run its cleaning pass (src/ai.rs::media_cleaner_configured). */
     suspend fun configured(): Boolean = try {
-        backends.resolve(settings.mediaCleanerProvider() ?: settings.aiProvider(), settings.mediaCleanerModel())
+        backend()
         true
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
         false
+    }
+
+    /** The cleaner's own provider and model, or the active one (src/ai.rs::media_cleaner_setup). */
+    private suspend fun backend(): Backend = try {
+        backends.resolve(settings.mediaCleanerProvider() ?: settings.aiProvider(), settings.mediaCleanerModel())
+    } catch (_: AppError.AiNotConfigured) {
+        throw AppError.MediaCleanerNotConfigured()
     }
 
     private fun acceptCleaned(text: String): String {

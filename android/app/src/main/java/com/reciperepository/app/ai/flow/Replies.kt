@@ -79,6 +79,6 @@ internal fun parseChatReply(text: String): ChatReply {
     }
     val plain = withoutCiteTags(reply)
     if (plain.isEmpty()) throw AiFailure.Output("The model returned an empty chat answer.")
-    val label = (fields?.get("label") as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+    val label = (fields?.get("label") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trimUnicode().orEmpty()
     return ChatReply(plain, label)
 }

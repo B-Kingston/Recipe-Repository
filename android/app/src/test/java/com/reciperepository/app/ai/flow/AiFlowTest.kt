@@ -31,6 +31,7 @@ import com.reciperepository.app.domain.AppError
 import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.ChartRecipe
 import com.reciperepository.app.domain.GeneratedRecipe
+import com.reciperepository.app.domain.SearchMode
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.retryGuidance
@@ -201,7 +202,7 @@ class AiFlowTest {
         val first = messages(bodyOf(server)).last().string("content").orEmpty()
         val second = messages(bodyOf(server)).last().string("content").orEmpty()
         assertEquals("Shakshuka for four", first)
-        assertEquals("Shakshuka for four" + retryGuidance(evidence = false, searchMode = com.reciperepository.app.domain.SearchMode.Off), second)
+        assertEquals("Shakshuka for four" + retryGuidance(evidence = false, searchMode = SearchMode.Off), second)
     }
 
     @Test
