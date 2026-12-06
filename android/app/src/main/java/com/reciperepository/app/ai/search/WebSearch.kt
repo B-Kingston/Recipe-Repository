@@ -51,7 +51,7 @@ class WebSearch(
         } catch (e: AiFailure.Worker) {
             // A refused search key is not a refused model login, so only a
             // transport failure reaches here.
-            val reason = e.cause?.message?.let { redact(it, config.apiKey) } ?: "API request timed out."
+            val reason = e.cause?.message?.let { redact(it, config.apiKey) } ?: "timed out"
             throw AiFailure.Worker("${provider.label} could not be reached ($reason).", cause = e)
         }
         response.use {
