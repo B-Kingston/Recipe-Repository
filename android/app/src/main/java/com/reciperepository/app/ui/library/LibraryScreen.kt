@@ -82,20 +82,27 @@ fun LibraryRoute(
     BackHandler(enabled = state.inFolder) { viewModel.closeFolder() }
     LibraryScreen(
         state = state,
-        actions = LibraryActions(
-            addRecipe = onAddRecipe,
-            openSettings = onOpenSettings,
-            openRecipe = onOpenRecipe,
-            setQuery = viewModel::setQuery,
-            clearQuery = viewModel::clearQuery,
-            setShelf = viewModel::setShelf,
-            openFolder = viewModel::openFolder,
-            closeFolder = viewModel::closeFolder,
-            retry = viewModel::retry,
-        ),
+        actions = viewModel.actions(onAddRecipe, onOpenSettings, onOpenRecipe),
         photoFor = viewModel::photo,
     )
 }
+
+/** The library's actions: the ViewModel's own, plus the navigation the host supplies. */
+internal fun LibraryViewModel.actions(
+    addRecipe: () -> Unit,
+    openSettings: () -> Unit,
+    openRecipe: (String) -> Unit,
+): LibraryActions = LibraryActions(
+    addRecipe = addRecipe,
+    openSettings = openSettings,
+    openRecipe = openRecipe,
+    setQuery = ::setQuery,
+    clearQuery = ::clearQuery,
+    setShelf = ::setShelf,
+    openFolder = ::openFolder,
+    closeFolder = ::closeFolder,
+    retry = ::retry,
+)
 
 /** The library page: live search, the saved shelf, and the pages it selects. */
 @OptIn(ExperimentalMaterial3Api::class)

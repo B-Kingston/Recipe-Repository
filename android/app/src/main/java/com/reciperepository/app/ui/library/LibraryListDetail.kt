@@ -56,18 +56,12 @@ fun LibraryListDetailRoute(
         listPane = {
             LibraryScreen(
                 state = state,
-                actions = LibraryActions(
+                actions = viewModel.actions(
                     addRecipe = onAddRecipe,
                     openSettings = onOpenSettings,
                     openRecipe = { id ->
                         scope.launch { navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, id) }
                     },
-                    setQuery = viewModel::setQuery,
-                    clearQuery = viewModel::clearQuery,
-                    setShelf = viewModel::setShelf,
-                    openFolder = viewModel::openFolder,
-                    closeFolder = viewModel::closeFolder,
-                    retry = viewModel::retry,
                 ),
                 photoFor = viewModel::photo,
             )
