@@ -39,6 +39,7 @@ import com.reciperepository.app.domain.stamp
 import com.reciperepository.app.media.evidence.MediaEvidence
 import com.reciperepository.app.media.evidence.OcrSnippet
 import com.reciperepository.app.media.evidence.TranscriptSegment
+import io.kotest.common.ExperimentalKotest
 import io.kotest.property.Arb
 import io.kotest.property.PropTestConfig
 import io.kotest.property.arbitrary.string
@@ -363,6 +364,7 @@ class AiFlowTest {
         assertEquals(LoginCheck.Failed, logins.check("pi"))
     }
 
+    @OptIn(ExperimentalKotest::class)
     @Test
     fun arbitraryModelRepliesBecomeFailedJobsAndFailedAnswersWithUserMessages(): Unit = runBlocking {
         val recipeId = recipes.createRecipe(generatedRecipe())
