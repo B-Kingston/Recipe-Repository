@@ -27,6 +27,8 @@ import com.reciperepository.app.data.repo.RecipeDetails
 import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.data.repo.SettingsRepository
+import com.reciperepository.app.data.repo.ThumbCandidate
+import com.reciperepository.app.data.fakeJpeg
 import com.reciperepository.app.data.generatedRecipe
 import com.reciperepository.app.data.testDatabase
 import com.reciperepository.app.domain.AppError
@@ -164,6 +166,7 @@ class AiFlowTest {
         assertEquals("Shakshuka", draft.recipe.title)
         assertEquals(listOf(Source("Dal reel", "https://www.instagram.com/reel/abc")), draft.sources)
         assertTrue(draft.evidenceJson.contains("\"source_url\""))
+        drafts.storeThumbnails(draftId, listOf(ThumbCandidate(3, fakeJpeg(7))))
 
         val body = bodyOf(server)
         assertEquals("mock-model", body.string("model"))
@@ -188,6 +191,9 @@ class AiFlowTest {
         assertEquals("Green shakshuka", altered.recipe.title)
         assertEquals(draft.sources, altered.sources)
         assertEquals(draft.evidenceJson, altered.evidenceJson)
+        val copiedThumbnails = drafts.thumbnails(alteredId)
+        assertEquals(listOf(3L), copiedThumbnails.map { it.seconds })
+        assertEquals(fakeJpeg(7).toList(), ImageStore(context).read(copiedThumbnails.single().imagePath)?.toList())
         val alterRequest = bodyOf(server)
         assertTrue(messages(alterRequest).first().string("content").orEmpty().contains("imported social-video evidence"))
         assertEquals(
