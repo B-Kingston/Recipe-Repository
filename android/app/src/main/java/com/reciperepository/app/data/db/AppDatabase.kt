@@ -26,6 +26,7 @@ import androidx.room.TypeConverters
         EndpointEntity::class,
         LoginHealthEntity::class,
         RecipeSearchEntity::class,
+        AiJobEntity::class,
     ],
     version = 1,
     exportSchema = true,
@@ -45,6 +46,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun settingsDao(): SettingsDao
     abstract fun endpointDao(): EndpointDao
     abstract fun loginHealthDao(): LoginHealthDao
+    abstract fun aiJobDao(): AiJobDao
 
     companion object {
         const val NAME = "recipes.db"
