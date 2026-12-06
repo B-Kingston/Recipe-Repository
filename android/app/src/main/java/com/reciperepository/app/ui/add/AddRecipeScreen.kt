@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.reciperepository.app.R
 import com.reciperepository.app.domain.PromptRoute
+import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.media.importer.ImportOptions
 import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.LoadingState
@@ -417,7 +418,7 @@ private fun CardActions(
         Spacer(modifier = Modifier.weight(1f))
         Button(
             onClick = onSubmit,
-            enabled = enabled && state.prompt.isNotBlank(),
+            enabled = enabled && state.prompt.trimUnicode().isNotEmpty(),
         ) {
             Text(stringResource(state.submitLabel))
         }

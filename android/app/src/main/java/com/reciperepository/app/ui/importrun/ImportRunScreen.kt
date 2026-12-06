@@ -1,9 +1,6 @@
 package com.reciperepository.app.ui.importrun
 
-import android.content.ActivityNotFoundException
 import android.content.res.Configuration
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -44,7 +41,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
@@ -68,6 +64,7 @@ import com.reciperepository.app.ui.components.AppTopBar
 import com.reciperepository.app.ui.components.LoadingState
 import com.reciperepository.app.ui.components.SectionHeader
 import com.reciperepository.app.ui.components.speckleBackground
+import com.reciperepository.app.ui.rememberOpenUrl
 import com.reciperepository.app.ui.theme.RecipeTheme
 
 /** The import page's user actions, passed down from the route. */
@@ -115,7 +112,7 @@ internal fun ImportRunRoute(
             viewModel.noticeShown()
         }
     }
-    val context = LocalContext.current
+    val openUrl = rememberOpenUrl()
     ImportRunContent(
         state = state,
         actions = ImportRunActions(
@@ -124,13 +121,7 @@ internal fun ImportRunRoute(
             onOpenSettings = onOpenSettings,
             onReviewDraft = onReviewDraft,
             onImportAnother = onImportAnother,
-            onOpenSource = { url ->
-                try {
-                    CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
-                } catch (_: ActivityNotFoundException) {
-                    // No browser handles the link; the URL stays readable as text.
-                }
-            },
+            onOpenSource = openUrl,
             onRunInBackground = onRunInBackground,
         ),
         snackbarHostState = snackbar,

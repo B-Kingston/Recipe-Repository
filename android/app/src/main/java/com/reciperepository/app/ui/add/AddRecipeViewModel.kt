@@ -15,6 +15,7 @@ import com.reciperepository.app.domain.GENERIC_FAILURE
 import com.reciperepository.app.domain.PromptRoute
 import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.domain.routePrompt
+import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.media.importer.ImportOptions
 import com.reciperepository.app.media.importer.VideoImporter
 import com.reciperepository.app.ui.userMessage
@@ -105,7 +106,8 @@ internal class AddRecipeViewModel(
 
     fun submit() {
         val current = _state.value
-        if (current.work != AddWork.Idle || current.destination != null || current.prompt.isBlank()) return
+        if (current.work != AddWork.Idle || current.destination != null) return
+        if (current.prompt.trimUnicode().isEmpty()) return
         when (val route = routePrompt(current.prompt)) {
             PromptRoute.Research -> research(current.prompt)
             is PromptRoute.Video -> import(route)
@@ -130,15 +132,14 @@ internal class AddRecipeViewModel(
     private suspend fun awaitJob(jobId: String) {
         // A missing row can never finish; a pending one is waited out.
         val job = jobs.observe(jobId).first { it == null || it.status != AiJobStatus.Pending }
+        savedState.remove<String>(JOB_KEY)
         if (job == null) {
-            savedState.remove<String>(JOB_KEY)
             fail(AddError.Service(GENERIC_FAILURE, needsSettings = false))
             return
         }
         when (job.status) {
             AiJobStatus.Done -> {
                 val draftId = job.draftId
-                savedState.remove<String>(JOB_KEY)
                 if (draftId == null) {
                     fail(AddError.Service(GENERIC_FAILURE, needsSettings = false))
                 } else {
@@ -146,15 +147,12 @@ internal class AddRecipeViewModel(
                 }
             }
 
-            AiJobStatus.Failed, AiJobStatus.NeedsSettings -> {
-                savedState.remove<String>(JOB_KEY)
-                fail(
-                    AddError.Service(
-                        message = job.error.ifEmpty { GENERIC_FAILURE },
-                        needsSettings = job.status == AiJobStatus.NeedsSettings,
-                    ),
-                )
-            }
+            AiJobStatus.Failed, AiJobStatus.NeedsSettings -> fail(
+                AddError.Service(
+                    message = job.error.ifEmpty { GENERIC_FAILURE },
+                    needsSettings = job.status == AiJobStatus.NeedsSettings,
+                ),
+            )
 
             AiJobStatus.Pending -> Unit
         }
