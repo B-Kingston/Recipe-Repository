@@ -6,6 +6,7 @@ import com.reciperepository.app.ai.provider.CompletionRequest
 import com.reciperepository.app.data.db.EndpointDao
 import com.reciperepository.app.data.db.LoginHealthDao
 import com.reciperepository.app.data.repo.DataError
+import com.reciperepository.app.data.repo.toAppError
 import com.reciperepository.app.domain.AppError
 import com.reciperepository.app.domain.stamp
 import kotlinx.coroutines.CancellationException
@@ -98,11 +99,4 @@ internal class AiCalls(
             is AiLogin.Endpoint -> endpoints.markAuthFailed(login.id, failedAt)
         }
     }
-}
-
-/** The server's wording for a repository refusal the UI shows. */
-internal fun DataError.toAppError(): AppError = when (this) {
-    DataError.NotFound -> AppError.NotFound()
-    DataError.Stale -> AppError.BadRequest(message.orEmpty())
-    is DataError.Invalid -> AppError.BadRequest(message.orEmpty())
 }

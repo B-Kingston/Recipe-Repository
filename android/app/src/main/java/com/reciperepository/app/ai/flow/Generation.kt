@@ -5,6 +5,7 @@ import com.reciperepository.app.ai.provider.Completion
 import com.reciperepository.app.ai.provider.CompletionRequest
 import com.reciperepository.app.ai.provider.ModelMessage
 import com.reciperepository.app.data.repo.DataError
+import com.reciperepository.app.data.repo.toAppError
 import com.reciperepository.app.data.repo.DraftRepository
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.domain.AppError

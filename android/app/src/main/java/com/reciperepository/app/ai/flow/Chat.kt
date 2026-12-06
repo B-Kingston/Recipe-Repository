@@ -11,6 +11,7 @@ import com.reciperepository.app.data.repo.ChatMessage
 import com.reciperepository.app.data.repo.ChatNote
 import com.reciperepository.app.data.repo.ChatRepository
 import com.reciperepository.app.data.repo.DataError
+import com.reciperepository.app.data.repo.toAppError
 import com.reciperepository.app.data.repo.MAX_NOTE_CHARS
 import com.reciperepository.app.data.repo.NoteRepository
 import com.reciperepository.app.data.repo.RecipeRepository

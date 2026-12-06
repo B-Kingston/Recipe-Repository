@@ -4,14 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.reciperepository.app.data.repo.ImageStore
 import com.reciperepository.app.data.repo.LibraryCard
-import com.reciperepository.app.domain.AppError
-import com.reciperepository.app.domain.GENERIC_FAILURE
 import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.search.FolderRef
 import com.reciperepository.app.search.LibraryResult
 import com.reciperepository.app.search.LibrarySearch
 import com.reciperepository.app.search.QUERY_LIMIT
 import com.reciperepository.app.search.Shelf
+import com.reciperepository.app.ui.userMessage
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
@@ -134,7 +133,7 @@ class LibraryViewModel(
     fun photo(card: LibraryCard): File? = card.thumbnailPath?.let(images::file)
 
     private fun failed(error: Throwable): LibraryContent =
-        LibraryContent.Failed((error as? AppError)?.userMessage ?: GENERIC_FAILURE)
+        LibraryContent.Failed(error.userMessage())
 }
 
 /** The server debounces its live search 350 ms; on a phone 250 ms still feels immediate. */
