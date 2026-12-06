@@ -12,14 +12,21 @@ import kotlinx.serialization.json.Json
 /**
  * The one Json configuration for stored and model JSON: unknown keys ignored (models
  * add fields), defaults written, nulls omitted (a null `plateName` is left out, as
- * serde's `skip_serializing_if` does; a missing nullable field reads as null).
+ * serde's `skip_serializing_if` does; a missing nullable field reads as null). An explicit
+ * null for a non-null field fails, as it does in serde, so such a reply is retried.
  */
 val AppJson: Json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
     explicitNulls = false
-    coerceInputValues = true
 }
+
+/*
+ * Index fields (`IngredientUse.ingredient`, `GeneratedStep.inputSteps`, `ProposedIngredient.from`,
+ * `ProposedStep.from`) are Rust `usize`s, which can never be negative. Here they are Ints that
+ * decode negative values from model output, so every consumer must range-check them
+ * (`index !in list.indices`) before indexing.
+ */
 
 /** A web page a recipe or chat answer relied on (main.rs `Source`). */
 @Serializable
