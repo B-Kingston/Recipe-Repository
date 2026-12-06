@@ -1,28 +1,51 @@
 package com.reciperepository.app.ui.nav
 
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.unit.IntOffset
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import androidx.window.core.layout.WindowSizeClass
 import com.reciperepository.app.ui.add.AddRecipeScreen
 import com.reciperepository.app.ui.chat.ChatScreen
 import com.reciperepository.app.ui.draft.DraftScreen
 import com.reciperepository.app.ui.edit.EditRecipeScreen
 import com.reciperepository.app.ui.importrun.ImportRunScreen
-import com.reciperepository.app.ui.library.LibraryScreen
+import com.reciperepository.app.ui.library.LibraryListDetailRoute
+import com.reciperepository.app.ui.library.LibraryRoute
 import com.reciperepository.app.ui.notes.NotesScreen
 import com.reciperepository.app.ui.recipe.RecipeScreen
 import com.reciperepository.app.ui.settings.SettingsScreen
 import com.reciperepository.app.ui.versions.VersionsScreen
 
+@OptIn(
+    ExperimentalSharedTransitionApi::class,
+    ExperimentalMaterial3ExpressiveApi::class,
+    ExperimentalMaterial3AdaptiveApi::class,
+)
 @Composable
 fun AppNavHost(
     sharedText: String? = null,
     onSharedTextHandled: () -> Unit = {},
 ) {
     val navController = rememberNavController()
+    val listDetail = currentWindowAdaptiveInfoV2().windowSizeClass
+        .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
+    val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    val effects = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
 
     LaunchedEffect(sharedText) {
         val text = sharedText ?: return@LaunchedEffect
@@ -32,50 +55,110 @@ fun AppNavHost(
         onSharedTextHandled()
     }
 
-    NavHost(navController = navController, startDestination = Library) {
-        composable<Library> {
-            LibraryScreen(
-                onAddRecipe = { navController.navigate(AddRecipe()) },
-                onOpenSettings = { navController.navigate(Settings) },
-            )
-        }
-        composable<Recipe> { entry ->
-            val route = entry.toRoute<Recipe>()
-            RecipeScreen(recipeId = route.id, onBack = { navController.popBackStack() })
-        }
-        composable<EditRecipe> { entry ->
-            val route = entry.toRoute<EditRecipe>()
-            EditRecipeScreen(recipeId = route.id, onBack = { navController.popBackStack() })
-        }
-        composable<Versions> { entry ->
-            val route = entry.toRoute<Versions>()
-            VersionsScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
-        }
-        composable<Notes> { entry ->
-            val route = entry.toRoute<Notes>()
-            NotesScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
-        }
-        composable<Chat> { entry ->
-            val route = entry.toRoute<Chat>()
-            ChatScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
-        }
-        composable<AddRecipe> { entry ->
-            val route = entry.toRoute<AddRecipe>()
-            AddRecipeScreen(
-                sharedText = route.sharedText,
-                onBack = { navController.popBackStack() },
-            )
-        }
-        composable<Draft> { entry ->
-            val route = entry.toRoute<Draft>()
-            DraftScreen(draftId = route.id, onBack = { navController.popBackStack() })
-        }
-        composable<ImportRun> { entry ->
-            val route = entry.toRoute<ImportRun>()
-            ImportRunScreen(runId = route.id, onBack = { navController.popBackStack() })
-        }
-        composable<Settings> {
-            SettingsScreen(onBack = { navController.popBackStack() })
+    SharedTransitionLayout {
+        CompositionLocalProvider(LocalSharedTransitionScope provides this) {
+            NavHost(
+                navController = navController,
+                startDestination = Library,
+                enterTransition = {
+                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, spatial) +
+                        fadeIn(effects)
+                },
+                exitTransition = {
+                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, spatial) +
+                        fadeOut(effects)
+                },
+                popEnterTransition = {
+                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, spatial) +
+                        fadeIn(effects)
+                },
+                popExitTransition = {
+                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, spatial) +
+                        fadeOut(effects)
+                },
+            ) {
+                composable<Library> {
+                    if (listDetail) {
+                        LibraryListDetailRoute(
+                            onAddRecipe = { navController.navigate(AddRecipe()) },
+                            onOpenSettings = { navController.navigate(Settings) },
+                        )
+                    } else {
+                        NavAnimatedDestination(this) {
+                            LibraryRoute(
+                                onAddRecipe = { navController.navigate(AddRecipe()) },
+                                onOpenSettings = { navController.navigate(Settings) },
+                                onOpenRecipe = { id -> navController.navigate(Recipe(id)) },
+                            )
+                        }
+                    }
+                }
+                composable<Recipe> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<Recipe>()
+                        RecipeScreen(recipeId = route.id, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<EditRecipe> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<EditRecipe>()
+                        EditRecipeScreen(recipeId = route.id, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<Versions> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<Versions>()
+                        VersionsScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<Notes> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<Notes>()
+                        NotesScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<Chat> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<Chat>()
+                        ChatScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<AddRecipe> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<AddRecipe>()
+                        AddRecipeScreen(
+                            sharedText = route.sharedText,
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
+                }
+                composable<Draft> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<Draft>()
+                        DraftScreen(draftId = route.id, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<ImportRun> { entry ->
+                    NavAnimatedDestination(this) {
+                        val route = entry.toRoute<ImportRun>()
+                        ImportRunScreen(runId = route.id, onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<Settings> {
+                    NavAnimatedDestination(this) {
+                        SettingsScreen(onBack = { navController.popBackStack() })
+                    }
+                }
+            }
         }
     }
+}
+
+/** Gives a destination the animated scope `Modifier.sharedPlate` flies inside. */
+@Composable
+private fun NavAnimatedDestination(
+    scope: AnimatedVisibilityScope,
+    content: @Composable () -> Unit,
+) {
+    CompositionLocalProvider(LocalNavAnimatedScope provides scope, content = content)
 }
