@@ -1,16 +1,24 @@
 package com.reciperepository.app.media.engine.download
 
 import android.content.Context
+import com.reciperepository.app.media.engine.await
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.security.MessageDigest
 import java.util.UUID
 import kotlin.concurrent.thread
 import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 /**
  * The bundled yt-dlp behind [YtDlpRunner]. It is deliberately the only file
@@ -18,59 +26,156 @@ import kotlinx.coroutines.withContext
  * its own launcher without touching [VideoDownloader]. No ffmpeg is used: the
  * downloader asks for streams played back as downloaded.
  */
-class YoutubeDlpRunner(context: Context) : YtDlpRunner {
+class YoutubeDlpRunner(
+    context: Context,
+    private val client: OkHttpClient = OkHttpClient(),
+) : YtDlpRunner {
 
     private val appContext = context.applicationContext
+    private val preferences = appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
     @Volatile private var initialized = false
 
     override suspend fun run(
         args: List<String>,
         workDir: File,
         onLine: (String) -> Unit,
-    ): YtDlpResult = suspendCancellableCoroutine { continuation ->
+    ): YtDlpResult {
         if (!workDir.isDirectory) {
-            continuation.resume(YtDlpResult(-1, "", "the work directory does not exist"))
-            return@suspendCancellableCoroutine
+            return YtDlpResult(-1, "", "the work directory does not exist")
         }
-        try {
-            ensureInitialized()
-        } catch (error: Exception) {
-            continuation.resumeWithException(error)
-            return@suspendCancellableCoroutine
-        }
-        val processId = UUID.randomUUID().toString()
-        thread(name = "yt-dlp-$processId", isDaemon = true) {
+        val initError = withContext(Dispatchers.IO) {
             try {
-                val request = YoutubeDLRequest(emptyList()).addCommands(args)
-                val response = YoutubeDL.getInstance().execute(request, processId) { _, _, line ->
-                    onLine(line)
-                }
-                if (continuation.isActive) {
-                    continuation.resume(YtDlpResult(response.exitCode, response.out, response.err))
-                }
-            } catch (_: YoutubeDL.CanceledException) {
-                // The caller cancelled; its continuation is already done.
+                ensureInitialized()
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
-                if (continuation.isActive) {
-                    continuation.resume(
-                        YtDlpResult(
-                            exitCode = EXIT_FAILURE,
-                            stdout = "",
-                            stderr = error.message ?: error.javaClass.simpleName,
-                        ),
-                    )
-                }
+                error
             }
         }
-        continuation.invokeOnCancellation {
-            YoutubeDL.getInstance().destroyProcessById(processId)
+        if (initError != null) {
+            return YtDlpResult(-1, "", initError.message ?: initError.javaClass.simpleName)
+        }
+        return suspendCancellableCoroutine { continuation ->
+            val processId = UUID.randomUUID().toString()
+            thread(name = "yt-dlp-$processId", isDaemon = true) {
+                try {
+                    val request = YoutubeDLRequest(emptyList()).addCommands(args)
+                    val response = YoutubeDL.getInstance().execute(request, processId) { _, _, line ->
+                        onLine(line)
+                    }
+                    if (continuation.isActive) {
+                        continuation.resume(YtDlpResult(response.exitCode, response.out, response.err))
+                    }
+                } catch (_: YoutubeDL.CanceledException) {
+                    // The caller cancelled; its continuation is already done.
+                } catch (error: Exception) {
+                    if (continuation.isActive) {
+                        continuation.resume(
+                            YtDlpResult(
+                                exitCode = EXIT_FAILURE,
+                                stdout = "",
+                                stderr = error.message ?: error.javaClass.simpleName,
+                            ),
+                        )
+                    }
+                }
+            }
+            continuation.invokeOnCancellation {
+                YoutubeDL.getInstance().destroyProcessById(processId)
+            }
         }
     }
 
-    override suspend fun update() = withContext(Dispatchers.IO) {
-        ensureInitialized()
-        YoutubeDL.getInstance().updateYoutubeDL(appContext)
-        Unit
+    override suspend fun ensurePinned(release: YtDlpRelease): String? = withContext(Dispatchers.IO) {
+        try {
+            ensureInitialized()
+            val target = ytDlpFile()
+            val recorded = preferences.getString(KEY_INSTALLED_VERSION, null)
+            if (recorded == release.version && target.isFile) {
+                return@withContext null
+            }
+            if (recorded == null && readVersion() == release.version) {
+                preferences.edit().putString(KEY_INSTALLED_VERSION, release.version).apply()
+                return@withContext null
+            }
+            install(release, target)
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            YT_DLP_UPDATE_WARNING
+        }
+    }
+
+    /**
+     * youtubedl-android's `init` only copies its bundled binary when the file
+     * is missing, so replacing it here survives process starts.
+     */
+    private fun ytDlpFile(): File {
+        val base = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
+        return File(File(base, YoutubeDL.ytdlpDirName), YoutubeDL.ytdlpBin)
+    }
+
+    private suspend fun readVersion(): String? {
+        val result = run(listOf("--ignore-config", "--no-warnings", "--version"), appContext.cacheDir)
+        if (!result.succeeded) return null
+        return result.stdout.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+    }
+
+    private suspend fun install(release: YtDlpRelease, target: File) {
+        val directory = target.parentFile ?: throw IOException("the yt-dlp directory is unavailable")
+        if (!directory.isDirectory && !directory.mkdirs()) {
+            throw IOException("the yt-dlp directory could not be created")
+        }
+        val temporary = File.createTempFile("yt-dlp-", ".part", directory)
+        try {
+            download(release, temporary)
+            if (!temporary.setExecutable(true, false)) {
+                throw IOException("the downloaded yt-dlp is not executable")
+            }
+            if (!temporary.renameTo(target)) {
+                throw IOException("the downloaded yt-dlp could not be installed")
+            }
+            preferences.edit().putString(KEY_INSTALLED_VERSION, release.version).apply()
+        } finally {
+            temporary.delete()
+        }
+    }
+
+    private suspend fun download(release: YtDlpRelease, target: File) {
+        val request = Request.Builder()
+            .url(release.url)
+            // The zipapp's digest is over the bytes as uploaded; gzip would change them.
+            .header("Accept-Encoding", "identity")
+            .build()
+        val response = client.newCall(request).await()
+        response.use {
+            if (!it.isSuccessful) throw IOException("the yt-dlp download failed (HTTP ${it.code})")
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileOutputStream(target).use { output ->
+                it.body.byteStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > MAX_RELEASE_BYTES) throw IOException("the yt-dlp download is too large")
+                        digest.update(buffer, 0, read)
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            if (digest.digest().toHex() != release.sha256) {
+                throw IOException("the yt-dlp download did not match its pinned digest")
+            }
+        }
+    }
+
+    private fun ByteArray.toHex(): String = joinToString("") {
+        (it.toInt() and 0xFF).toString(16).padStart(2, '0')
     }
 
     private fun ensureInitialized() {
@@ -84,6 +189,9 @@ class YoutubeDlpRunner(context: Context) : YtDlpRunner {
     }
 
     private companion object {
+        const val PREFERENCES = "yt-dlp"
+        const val KEY_INSTALLED_VERSION = "installed-version"
         const val EXIT_FAILURE = -1
+        const val MAX_RELEASE_BYTES = 32L * 1024 * 1024
     }
 }

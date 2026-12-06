@@ -1,10 +1,15 @@
 package com.reciperepository.app.media.engine.download
 
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import com.reciperepository.app.media.evidence.MAX_DOWNLOAD_BYTES
 import com.reciperepository.app.media.evidence.MAX_DOWNLOAD_DIR_BYTES
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.doubleOrNull
@@ -15,62 +20,105 @@ import kotlinx.serialization.json.jsonPrimitive
  * Downloads a social video and its metadata through yt-dlp.
  *
  * yt-dlp is never asked to merge or remux: the server's `bv*+ba` selection
- * needs ffmpeg, which the base app does not ship. A progressive stream is
- * tried first because it is one file for both speech and frames; when a post
- * only offers separate streams, the video stream and the best audio stream
- * are fetched separately. Every failure is a warning with the server's
- * wording, so a caption-only import can still proceed.
+ * needs ffmpeg, which the base app does not ship. One extraction tries a
+ * progressive stream first and then separate streams. When only a video
+ * stream arrived, a second run loads its recorded `info.json` to fetch the
+ * best audio, so no URL is extracted twice. Every failure is a warning with
+ * the server's wording, so a caption-only import can still proceed.
  */
-class VideoDownloader(private val runner: YtDlpRunner) {
+class VideoDownloader(
+    private val runner: YtDlpRunner,
+    private val audioTrackProbe: (File) -> Boolean = ::hasAudioTrack,
+) {
 
-    suspend fun updateYtDlp() {
-        runner.update()
-    }
-
+    /**
+     * Fetches [url] into [workDir]. [needsVideo] false makes only the cheap
+     * metadata call, as the server does for a caption-only import.
+     * [deadlineNanos] is a `System.nanoTime()` deadline; every yt-dlp run is
+     * capped by the time left and by its own download or metadata limit.
+     */
     suspend fun fetch(
         url: String,
         workDir: File,
         warnings: MutableList<String> = mutableListOf(),
+        needsVideo: Boolean = true,
+        deadlineNanos: Long? = null,
     ): DownloadedVideo {
-        val progressive = runner.run(
-            downloadArgs(PROGRESSIVE_FORMAT, "video", withMetadata = true, url, workDir),
-            workDir,
-        )
-        var metadata = parseJsonOutput(progressive.stdout).getOrNull()
-        var video = findFile(workDir, "video", VideoExtensions)
-        var downloadError = if (progressive.succeeded) null else describeFailure(progressive)
+        runner.ensurePinned(PinnedYtDlp)?.let { warnings += it }
 
-        if (video == null) {
-            val separate = runner.run(
-                downloadArgs(VIDEO_ONLY_FORMAT, "video", withMetadata = true, url, workDir),
+        var metadata: JsonObject? = null
+        var video: File? = null
+        var audio: File? = null
+        var firstDownloadError: String? = null
+        var infoFile: File? = null
+
+        if (needsVideo) {
+            val download = runWithTimeout(
+                downloadArgs(DOWNLOAD_FORMAT, "video", withMetadata = true, url, workDir),
                 workDir,
+                DOWNLOAD_TIMEOUT_MILLIS,
+                deadlineNanos,
             )
-            if (metadata == null) metadata = parseJsonOutput(separate.stdout).getOrNull()
-            if (!separate.succeeded) downloadError = describeFailure(separate)
+            if (!download.succeeded) firstDownloadError = describeFailure(download)
+            metadata = parseJsonOutput(download.stdout).getOrNull()?.also {
+                infoFile = writeInfoJson(workDir, it)
+            }
             video = findFile(workDir, "video", VideoExtensions)
+            val videoFile = video
+            val videoHasAudio = if (videoFile != null && infoFile != null) {
+                withContext(Dispatchers.IO) { audioTrackProbe(videoFile) }
+            } else {
+                true
+            }
+            val info = infoFile
+            if (videoFile != null && info != null && !videoHasAudio) {
+                val audioResult = runWithTimeout(
+                    audioArgs(info, workDir),
+                    workDir,
+                    DOWNLOAD_TIMEOUT_MILLIS,
+                    deadlineNanos,
+                )
+                if (!audioResult.succeeded && firstDownloadError == null) {
+                    firstDownloadError = describeFailure(audioResult)
+                }
+                audio = findFile(workDir, "audio", AudioExtensions)
+            }
         }
 
-        // A progressive file already contains its audio track; a separate
-        // video stream does not, so fetch the best audio when needed.
-        val audio = if (progressive.succeeded && video != null) {
-            null
-        } else {
-            val result = runner.run(
-                downloadArgs(AUDIO_ONLY_FORMAT, "audio", withMetadata = false, url, workDir),
+        // No JSON means the extraction failed; ask once more for metadata only,
+        // never for another format.
+        if (metadata == null) {
+            val lookup = runWithTimeout(
+                metadataArgs(url),
                 workDir,
+                METADATA_TIMEOUT_MILLIS,
+                deadlineNanos,
             )
-            if (!result.succeeded) downloadError = describeFailure(result)
-            findFile(workDir, "audio", AudioExtensions)
+            if (!lookup.succeeded) {
+                warnings += "Video metadata lookup failed: ${describeFailure(lookup)}"
+            } else {
+                metadata = parseJsonOutput(lookup.stdout).getOrElse { error ->
+                    warnings += "Video metadata was not readable: ${error.message ?: "invalid JSON"}"
+                    null
+                }
+            }
         }
 
-        if (metadata == null) metadata = fetchMetadata(url, workDir, warnings)
-        if (video == null) warnings += "The downloader returned no usable video file."
-        if (video == null && audio == null && metadata == null) {
+        if (needsVideo && video == null) warnings += "The downloader returned no usable video file."
+        if (needsVideo && video == null && audio == null && metadata == null) {
             warnings += "Video download failed; continuing with available text: " +
-                (downloadError ?: "the downloader returned no usable media file")
+                (firstDownloadError ?: "the downloader returned no usable media file")
         }
 
         val duration = metadata?.let(::metadataDuration)
+        if (!needsVideo) {
+            return DownloadedVideo(
+                video = null,
+                audio = null,
+                metadataJson = metadata?.toString(),
+                durationSeconds = duration,
+            )
+        }
         if (!withinBudget(workDir, MAX_DOWNLOAD_DIR_BYTES, "the downloaded video", warnings)) {
             return DownloadedVideo(
                 video = null,
@@ -82,9 +130,12 @@ class VideoDownloader(private val runner: YtDlpRunner) {
         val videoWithinLimit = video?.takeIf {
             withinBudget(it, MAX_DOWNLOAD_BYTES, "the downloaded video", warnings)
         }
+        val audioWithinLimit = audio?.takeIf {
+            withinBudget(it, MAX_DOWNLOAD_BYTES, "the downloaded audio", warnings)
+        }
         return DownloadedVideo(
             video = videoWithinLimit,
-            audio = audio,
+            audio = audioWithinLimit,
             metadataJson = metadata?.toString(),
             durationSeconds = duration,
         )
@@ -97,17 +148,8 @@ class VideoDownloader(private val runner: YtDlpRunner) {
         url: String,
         workDir: File,
     ): List<String> {
-        val args = mutableListOf(
-            "--ignore-config",
-            "--no-warnings",
-            "--no-cache-dir",
-            "--no-playlist",
-            "--socket-timeout",
-            "20",
-            "--retries",
-            "2",
-            "--max-filesize",
-            "${MAX_DOWNLOAD_BYTES / (1024 * 1024)}M",
+        val args = safetyArgs().toMutableList()
+        args += listOf(
             "-f",
             format,
             "-o",
@@ -121,28 +163,73 @@ class VideoDownloader(private val runner: YtDlpRunner) {
         return args
     }
 
-    private suspend fun fetchMetadata(url: String, workDir: File, warnings: MutableList<String>): JsonObject? {
-        val args = listOf(
-            "--ignore-config",
-            "--no-warnings",
-            "--no-cache-dir",
-            "--no-playlist",
-            "--skip-download",
-            "--dump-single-json",
-            "--socket-timeout",
-            "20",
-            url,
+    /** The separate audio run reads the first run's info JSON; no URL is extracted again. */
+    private fun audioArgs(infoFile: File, workDir: File): List<String> {
+        val args = safetyArgs().toMutableList()
+        args += listOf(
+            "--load-info-json",
+            infoFile.absolutePath,
+            "-f",
+            AUDIO_ONLY_FORMAT,
+            "-o",
+            File(workDir, "audio.%(ext)s").absolutePath,
         )
-        val result = runner.run(args, workDir)
-        if (!result.succeeded) {
-            warnings += "Video metadata lookup failed: ${describeFailure(result)}"
-            return null
-        }
-        return parseJsonOutput(result.stdout).getOrElse { error ->
-            warnings += "Video metadata was not readable: ${error.message ?: "invalid JSON"}"
-            null
-        }
+        return args
     }
+
+    private fun metadataArgs(url: String): List<String> = listOf(
+        "--ignore-config",
+        "--no-warnings",
+        "--no-cache-dir",
+        "--no-playlist",
+        "--skip-download",
+        "--dump-single-json",
+        "--socket-timeout",
+        "20",
+        url,
+    )
+
+    private fun safetyArgs(): List<String> = listOf(
+        "--ignore-config",
+        "--no-warnings",
+        "--no-cache-dir",
+        "--no-playlist",
+        "--socket-timeout",
+        "20",
+        "--retries",
+        "2",
+        "--max-filesize",
+        "${MAX_DOWNLOAD_BYTES / (1024 * 1024)}M",
+    )
+
+    private suspend fun runWithTimeout(
+        args: List<String>,
+        workDir: File,
+        capMillis: Long,
+        deadlineNanos: Long?,
+    ): YtDlpResult {
+        val remaining = deadlineNanos
+            ?.let { (it - System.nanoTime()) / 1_000_000 }
+            ?: Long.MAX_VALUE
+        if (remaining <= 0) {
+            return YtDlpResult(
+                TIMEOUT_EXIT_CODE,
+                "",
+                "the local media analysis deadline was reached",
+            )
+        }
+        val timeout = minOf(capMillis, remaining)
+        return withTimeoutOrNull(timeout) {
+            runner.run(args, workDir)
+        } ?: YtDlpResult(
+            TIMEOUT_EXIT_CODE,
+            "",
+            "yt-dlp timed out after ${(timeout + 999) / 1_000} seconds",
+        )
+    }
+
+    private fun writeInfoJson(workDir: File, metadata: JsonObject): File =
+        File(workDir, INFO_FILE).apply { writeText(metadata.toString()) }
 
     private fun metadataDuration(metadata: JsonObject): Long? {
         val seconds = metadata["duration"]?.jsonPrimitive?.doubleOrNull ?: return null
@@ -193,10 +280,28 @@ class VideoDownloader(private val runner: YtDlpRunner) {
     }
 
     private companion object {
-        const val PROGRESSIVE_FORMAT = "b[height<=720][ext=mp4]/b[height<=720]/b"
-        const val VIDEO_ONLY_FORMAT = "bv*[height<=720][ext=mp4]/bv*[height<=720]/bv*/b"
-        const val AUDIO_ONLY_FORMAT = "ba[ext=m4a]/ba/b"
+        const val DOWNLOAD_FORMAT =
+            "b[height<=720][ext=mp4]/b[height<=720]/bv*[height<=720][ext=mp4]/bv*[height<=720]/b/bv*"
+        const val AUDIO_ONLY_FORMAT = "ba[ext=m4a]/ba"
+        const val INFO_FILE = "info.json"
+        const val DOWNLOAD_TIMEOUT_MILLIS = 180_000L
+        const val METADATA_TIMEOUT_MILLIS = 45_000L
+        const val TIMEOUT_EXIT_CODE = -1
         val VideoExtensions = setOf("mp4", "mkv", "webm", "mov", "m4v")
         val AudioExtensions = setOf("m4a", "mp4", "webm", "ogg", "opus", "mp3", "aac")
     }
 }
+
+/** Whether [file] carries an audio track; MediaExtractor cannot read it, so assume it does. */
+private fun hasAudioTrack(file: File): Boolean = runCatching {
+    val extractor = MediaExtractor()
+    try {
+        extractor.setDataSource(file.absolutePath)
+        (0 until extractor.trackCount).any { index ->
+            extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                ?.startsWith("audio/") == true
+        }
+    } finally {
+        extractor.release()
+    }
+}.getOrDefault(true)
