@@ -25,7 +25,6 @@ import androidx.room.TypeConverters
         SettingEntity::class,
         EndpointEntity::class,
         LoginHealthEntity::class,
-        RecipeSearchEntity::class,
         AiJobEntity::class,
     ],
     version = 1,
@@ -39,7 +38,6 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun sourceDao(): SourceDao
     abstract fun versionDao(): VersionDao
     abstract fun thumbnailDao(): ThumbnailDao
-    abstract fun searchDao(): SearchDao
     abstract fun draftDao(): DraftDao
     abstract fun chatDao(): ChatDao
     abstract fun noteDao(): NoteDao

@@ -319,7 +319,6 @@ class ChatRepository(
             )
             chats.markApplied(answerId, recipeId)
             recipes.recordVersion(recipeId, "Chat: $label")
-            recipes.syncSearch(recipeId)
             applied = true
         }
         return applied

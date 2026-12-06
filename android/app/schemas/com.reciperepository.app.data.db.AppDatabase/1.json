@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "437cf689be85fc80ea94fbda00e21f30",
+    "identityHash": "940a5681e505b39d66572545059c40e6",
     "entities": [
       {
         "tableName": "recipes",
@@ -909,77 +909,11 @@
             "provider"
           ]
         }
-      },
-      {
-        "tableName": "recipe_search",
-        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`recipe_id` TEXT NOT NULL, `title` TEXT NOT NULL, `plate_name` TEXT NOT NULL, `description` TEXT NOT NULL, `ingredients` TEXT NOT NULL, `steps` TEXT NOT NULL, `cuisine` TEXT NOT NULL, tokenize=unicode61, notindexed=`recipe_id`)",
-        "fields": [
-          {
-            "fieldPath": "recipeId",
-            "columnName": "recipe_id",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "title",
-            "columnName": "title",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "plateName",
-            "columnName": "plate_name",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "description",
-            "columnName": "description",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "ingredients",
-            "columnName": "ingredients",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "steps",
-            "columnName": "steps",
-            "affinity": "TEXT",
-            "notNull": true
-          },
-          {
-            "fieldPath": "cuisine",
-            "columnName": "cuisine",
-            "affinity": "TEXT",
-            "notNull": true
-          }
-        ],
-        "primaryKey": {
-          "autoGenerate": false,
-          "columnNames": []
-        },
-        "ftsVersion": "FTS4",
-        "ftsOptions": {
-          "tokenizer": "unicode61",
-          "tokenizerArgs": [],
-          "contentTable": "",
-          "languageIdColumnName": "",
-          "matchInfo": "FTS4",
-          "notIndexedColumns": [
-            "recipe_id"
-          ],
-          "prefixSizes": [],
-          "preferredOrder": "ASC"
-        },
-        "contentSyncTriggers": []
       }
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '437cf689be85fc80ea94fbda00e21f30')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '940a5681e505b39d66572545059c40e6')"
     ]
   }
 }

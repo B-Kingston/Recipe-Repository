@@ -20,7 +20,7 @@ social video host during a link import. Material 3 Expressive UI in Jetpack Comp
 | AI: Codex (ChatGPT) and Claude subscription sign-in, OpenAI / Anthropic / OpenAI-compatible API keys, web search keys | Ported. The Node worker (`pi/`) is replaced by Kotlin HTTP clients called in-process. |
 | Video import (yt-dlp, ffmpeg, Whisper, OCR) | Ported on-device: `youtubedl-android` download, `MediaExtractor`/`MediaCodec` decode, **sherpa-onnx** STT (Moonshine base int8 by default; Whisper small int8 or Parakeet TDT 0.6B v3 int8 as options; downloaded on first use), ML Kit on-device text recognition for OCR. |
 | Video import pack | Opt-in, deletable in-app download (Settings → Video import): the python zip + yt-dlp, ONNX Runtime + sherpa-onnx native libraries, the chosen STT model and Silero VAD, each from its official upstream release pinned by SHA-256. The APK keeps only tiny launchers. No ffmpeg anywhere. Without the pack everything else works and a video link offers the download. |
-| EmbeddingGemma sidecar (search, folders, moments, photo ranking) | **Dropped.** Search uses SQLite FTS4 (`unicode61` tokenizer, `recipe_id` not indexed) ranked by BM25 computed in Kotlin from `matchinfo('pcnalx')`. (The server's fallback is its own Rust BM25, `search.rs`; FTS replaces it.) Folders: pinned folders and cuisines only. Moments: none. Dish photos: the heuristic order. |
+| EmbeddingGemma sidecar (search, folders, moments, photo ranking) | **Dropped.** Search is the server's keyword path (`search.rs` `keyword_rank`: its tokenizer, stemmer and BM25) ported to Kotlin and run in memory over the library. Folders: pinned folders and cuisines only. Folders: pinned folders and cuisines only. Moments: none. Dish photos: the heuristic order. |
 | Media debugger, e-ink display mode, Kindle/htmx front end | **Dropped.** |
 
 ## Open decisions
@@ -61,14 +61,14 @@ app/src/main/java/com/reciperepository/app/
   RecipeApp.kt, AppContainer.kt, MainActivity.kt
   domain/        pure Kotlin, no Android imports: models, scale, chart, validation,
                  route prompt, prompts, snapshot/diff  (unit tested on the JVM)
-  data/db/       Room entities, DAOs, AppDatabase, FTS table
+  data/db/       Room entities, DAOs, AppDatabase
   data/repo/     repositories: RecipeRepository, DraftRepository, ChatRepository,
                  NoteRepository, SettingsRepository, SecretStore
   ai/            provider clients (openai, anthropic, compatible), oauth (codex, claude),
                  websearch, generation pipeline, chat pipeline, model catalogue
   media/         link import: download, audio decode, stt (sherpa-onnx), frames,
                  ocr (ML Kit), ocr cleaning, dish photo candidates
-  search/        FTS query building, ranking, folders and cuisines
+  search/        keyword ranking (BM25), folders and cuisines
   ui/theme/      M3 Expressive theme, typography (Bricolage Grotesque + Geist), shapes, motion
   ui/nav/        routes and NavHost
   ui/<screen>/   one package per screen: library, recipe, edit, add, draft, chat, notes,
