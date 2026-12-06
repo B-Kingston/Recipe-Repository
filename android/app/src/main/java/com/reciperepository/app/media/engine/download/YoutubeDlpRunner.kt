@@ -90,28 +90,29 @@ class YoutubeDlpRunner(
     }
 
     override suspend fun ensurePinned(release: YtDlpRelease): String? = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+        val installed = withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
             try {
                 ensureInitialized()
                 val target = ytDlpFile()
                 val recorded = preferences.getString(KEY_INSTALLED_VERSION, null)
                 if (recorded == release.version && target.isFile) {
-                    return@withTimeoutOrNull null
+                    return@withTimeoutOrNull true
                 }
                 if (recorded == null && readVersion() == release.version) {
                     preferences.edit().putString(KEY_INSTALLED_VERSION, release.version).apply()
-                    return@withTimeoutOrNull null
+                    return@withTimeoutOrNull true
                 }
                 install(release, target)
-                null
+                true
             } catch (cancelled: CancellationException) {
                 // A real cancellation must reach withTimeoutOrNull; an install
                 // failure is just the warning.
                 throw cancelled
             } catch (_: Exception) {
-                YT_DLP_UPDATE_WARNING
+                false
             }
-        } ?: YT_DLP_UPDATE_WARNING
+        }
+        if (installed == true) null else YT_DLP_UPDATE_WARNING
     }
 
     /**
@@ -156,7 +157,8 @@ class YoutubeDlpRunner(
             // The pin is only recorded once the zipapp starts on the bundled
             // Python, so a bad pin is retried next import instead of breaking
             // every download from now on.
-            if (readVersion() != release.version) {
+            val installed = readVersion()
+            if (installed != release.version) {
                 throw IOException("the pinned yt-dlp did not start")
             }
             previous.delete()
