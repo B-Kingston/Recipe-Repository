@@ -5,7 +5,6 @@ import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.db.BlockEntity
 import com.reciperepository.app.data.db.BlockWithIngredients
 import com.reciperepository.app.data.db.RecipeEntity
-import com.reciperepository.app.data.db.RecipeSearchEntity
 import com.reciperepository.app.data.db.RecipeWithBlocks
 import com.reciperepository.app.data.db.RecipeWithContent
 import com.reciperepository.app.data.db.SourceEntity
@@ -104,6 +103,9 @@ class ThumbCandidate(val seconds: Long, val jpeg: ByteArray)
 /** A stored dish-photo candidate for a saved recipe; [imagePath] is a bare file name. */
 data class ThumbnailCandidate(val index: Int, val seconds: Long, val imagePath: String)
 
+/** One recipe as library search reads it: its ticket and every block. */
+data class RecipeSource(val card: LibraryCard, val blocks: List<Block>)
+
 data class VersionSummary(val version: Long, val label: String, val createdAt: String) {
     val createdDisplay: String get() = displayTimestamp(createdAt)
 }
@@ -118,8 +120,7 @@ data class VersionDetail(
 /**
  * Recipes, blocks, versions, and dish photos. Ports src/recipes.rs minus
  * owner scoping: every write bumps updated_at, records a version where the
- * server does, invalidates the AI chart on a manual block edit, and refreshes
- * the FTS row in the same transaction.
+ * server does, and invalidates the AI chart on a manual block edit.
  */
 class RecipeRepository(
     private val db: AppDatabase,
@@ -130,13 +131,18 @@ class RecipeRepository(
     private val sourceDao = db.sourceDao()
     private val versionDao = db.versionDao()
     private val thumbnailDao = db.thumbnailDao()
-    private val searchDao = db.searchDao()
     private val noteDao = db.noteDao()
 
     /** The library, filed A to Z, with added dates and ingredient lines. */
     fun observeLibrary(): Flow<List<LibraryCard>> =
         recipeDao.observeWithBlocks().map { rows ->
             stampAdded(fileAToZ(rows.map { it.toCard() }))
+        }
+
+    /** Every recipe with all its blocks, for the in-memory library search. */
+    fun observeSearchSources(): Flow<List<RecipeSource>> =
+        recipeDao.observeWithBlocks().map { rows ->
+            rows.map { RecipeSource(it.toCard(), it.blocks.map { block -> block.toBlock() }) }
         }
 
     fun observeRecipe(id: String): Flow<RecipeDetail?> =
@@ -211,7 +217,6 @@ class RecipeRepository(
                 updatedAt = stamp(),
             )
             recordVersion(id, "Details edited")
-            syncSearch(id)
             changed = true
         }
         return changed
@@ -239,7 +244,6 @@ class RecipeRepository(
             )
             if (section == Section.Step) replaceStepUses(blockId, edit.stepIngredients)
             finishBlockChange(recipeId, blockLabel(section, "added"))
-            syncSearch(recipeId)
         }
         return blockId
     }
@@ -252,7 +256,6 @@ class RecipeRepository(
             val block = blockDao.find(recipeId, blockId) ?: throw DataError.NotFound
             if (!blockEditDiffers(block, text, edit)) return@withTransaction
             saveBlockEdit(recipeId, block, text, edit)
-            syncSearch(recipeId)
             changed = true
         }
         return changed
@@ -290,7 +293,6 @@ class RecipeRepository(
                     changed = true
                 }
             }
-            if (changed) syncSearch(recipeId)
         }
         return changed
     }
@@ -302,7 +304,6 @@ class RecipeRepository(
             blockDao.delete(blockId)
             renumberSection(recipeId, block.section)
             finishBlockChange(recipeId, blockLabel(block.section, "deleted"))
-            syncSearch(recipeId)
         }
     }
 
@@ -316,7 +317,6 @@ class RecipeRepository(
                 candidates.map { it.imagePath } +
                 noteDao.photoPaths(id)
             thumbnailDao.deleteForRecipe(id)
-            searchDao.delete(id)
             recipeDao.delete(id)
         }
         images.delete(files)
@@ -329,7 +329,6 @@ class RecipeRepository(
     suspend fun setRecipePin(id: String, folder: String, cuisine: String) {
         db.withTransaction {
             if (recipeDao.updatePin(id, folder, cuisine) == 0) throw DataError.NotFound
-            syncSearch(id)
         }
     }
 
@@ -376,7 +375,6 @@ class RecipeRepository(
             insertBlocks(id, restored.ingredients, restored.steps)
             recipeDao.invalidateChart(id)
             recordVersion(id, "Restored version ${detail.version}")
-            syncSearch(id)
             changed = true
         }
         return changed
@@ -551,7 +549,6 @@ class RecipeRepository(
             )
         }
         recordVersion(recipeId, "Recipe created with AI")
-        syncSearch(recipeId)
     }
 
     /** Records a version of the recipe's current content in the caller's transaction. */
@@ -609,43 +606,6 @@ class RecipeRepository(
             normalized.mapIndexed { position, text ->
                 StepIngredientEntity(newId(), stepId, position.toLong(), text)
             },
-        )
-    }
-
-    /** Rewrites a section's search row inside the caller's transaction. */
-    internal suspend fun syncSearch(recipeId: String) {
-        searchDao.delete(recipeId)
-        val recipe = recipeDao.find(recipeId) ?: return
-        searchDao.insert(searchEntity(recipe, blockDao.blocks(recipeId)))
-    }
-
-    /** The FTS row the current recipe and blocks produce. */
-    internal fun searchEntity(recipe: RecipeEntity, blocks: List<BlockEntity>): RecipeSearchEntity {
-        val ingredientLines = blocks
-            .filter { it.section == Section.Ingredient }
-            .sortedBy { it.position }
-            .mapNotNull { block ->
-                val line = squash("${block.quantity} ${block.unit} ${block.text}")
-                when {
-                    line.isEmpty() -> null
-                    block.optional -> "$line (optional)"
-                    else -> line
-                }
-            }
-        val stepLines = blocks
-            .filter { it.section == Section.Step }
-            .sortedBy { it.position }
-            .map { squash(it.text) }
-            .filter { it.isNotEmpty() }
-            .mapIndexed { index, text -> "${index + 1}. $text" }
-        return RecipeSearchEntity(
-            recipeId = recipe.id,
-            title = recipe.title,
-            plateName = recipe.plateName,
-            description = squash(recipe.description),
-            ingredients = ingredientLines.joinToString("; "),
-            steps = stepLines.joinToString(" "),
-            cuisine = recipe.cuisine,
         )
     }
 
@@ -815,13 +775,13 @@ class RecipeRepository(
         ingredients = blocks
             .filter { it.section == Section.Ingredient }
             .sortedBy { it.position }
-            .map {
-                Block(it.id, it.section, it.position, it.text, it.quantity, it.unit, it.optional)
-            },
+            .map { it.toBlock() },
     )
 
-    private fun BlockWithIngredients.toBlock(): Block =
-        Block(block.id, block.section, block.position, block.text, block.quantity, block.unit, block.optional)
+    private fun BlockEntity.toBlock(): Block =
+        Block(id, section, position, text, quantity, unit, optional)
+
+    private fun BlockWithIngredients.toBlock(): Block = block.toBlock()
 
     private fun VersionSummaryRow.toSummary(): VersionSummary =
         VersionSummary(version, label, createdAt)
@@ -838,25 +798,4 @@ class RecipeRepository(
     }
 
     private class StoredCandidate(val index: Int, val seconds: Long, val path: String)
-
-    /**
-     * Collapses whitespace runs to single spaces and drops web addresses (a
-     * Markdown link keeps its label): a citation's URL slug once outweighed
-     * the dish's own name in search.
-     * TODO(merge): search.squash.
-     */
-    private fun squash(text: String): String =
-        text.split(Regex("\\s+"))
-            .mapNotNull { word ->
-                val start = listOf(word.indexOf("http://"), word.indexOf("https://"))
-                    .filter { it >= 0 }
-                    .minOrNull()
-                val kept = if (start == null) {
-                    word
-                } else {
-                    word.substring(0, start).trimEnd('(', '[', ']', '<').trimStart('(', '[')
-                }
-                kept.takeIf { it.isNotEmpty() }
-            }
-            .joinToString(" ")
 }

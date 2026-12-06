@@ -90,7 +90,6 @@ class DraftRepositoryTest {
         assertEquals("https://www.instagram.com/reel/AbCdEf123/", recipe.sources.single().url)
         assertTrue(recipe.chartJson.isNotEmpty())
         assertEquals(listOf("Recipe created with AI"), recipes.versions(recipeId).map { it.label })
-        assertTrue(db.searchDao().search("tomatoes").any { it.recipeId == recipeId })
         assertTrue(
             runCatching { drafts.applyDraft(id) }.exceptionOrNull() is DataError.NotFound,
         )
