@@ -17,9 +17,6 @@ import kotlinx.serialization.json.put
  * rows the proposal leaves in place. Port of pi/recipe-edits.ts.
  */
 
-/** One model-callable tool: its name, its description, and its JSON-schema parameters. */
-data class ToolDefinition(val name: String, val description: String, val parameters: JsonObject)
-
 /** Characters of a step's text the edit results repeat back. */
 private const val STEP_PREVIEW_CHARS = 90
 

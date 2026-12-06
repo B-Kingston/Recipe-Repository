@@ -38,3 +38,21 @@ internal fun String.trimUnicode(): String = trim { it.isUnicodeSpace() }
 
 /** The number of characters (not UTF-16 units), as Rust's `chars().count()`. */
 internal fun String.charCount(): Int = codePointCount(0, length)
+
+/** The number of bytes in UTF-8, as Rust's `str::len()`. */
+internal fun String.byteCount(): Int = toByteArray(Charsets.UTF_8).size
+
+// Port of src/chat.rs::clip
+/** [text] cut to at most [max] characters; a cut text ends in "…". */
+internal fun clip(text: String, max: Int): String {
+    if (text.charCount() <= max) {
+        return text
+    }
+    var index = 0
+    var taken = 0
+    while (index < text.length && taken < max - 1) {
+        index += Character.charCount(text.codePointAt(index))
+        taken++
+    }
+    return text.substring(0, index) + "…"
+}

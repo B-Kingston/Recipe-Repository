@@ -96,6 +96,8 @@ class ProposalDiffTest {
         val ok = same.copy(servings = 8)
         assertTrue(validProposal(before, ok))
         assertFalse(validProposal(before, ok.copy(ingredients = ok.ingredients.map { it.copy(from = 5) })))
+        assertFalse(validProposal(before, ok.copy(ingredients = ok.ingredients.map { it.copy(from = -1) })))
+        assertFalse(validProposal(before, ok.copy(steps = ok.steps.map { it.copy(from = -1) })))
         assertFalse(
             validProposal(before, ok.copy(ingredients = ok.ingredients + ok.ingredients[0])),
         )
@@ -190,6 +192,14 @@ class ProposalDiffTest {
         }
         val uses = proposalView(ChatProposal(repeated, dropped), stale = false).steps.single().uses
         assertTrue(uses.any { it.kind == DiffKind.Delete })
+
+        // A negative or out-of-range origin from model output is shown as an addition,
+        // never indexed.
+        val malformed = proposalOver(before).let {
+            it.copy(ingredients = listOf(ProposedIngredient(-1, "salt")))
+        }
+        val malformedView = proposalView(ChatProposal(before, malformed), stale = false)
+        assertEquals(1, malformedView.ingredients.count { it.kind == ItemKind.Added })
     }
 
     @Test

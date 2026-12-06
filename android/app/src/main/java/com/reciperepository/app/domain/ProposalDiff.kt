@@ -68,7 +68,7 @@ fun sourcesJson(sources: List<Source>): String {
     for (source in sources) {
         val url = source.url.trimUnicode()
         val web = url.startsWith("https://") || url.startsWith("http://")
-        if (!web || url.length > MAX_SOURCE_URL_CHARS || kept.any { it.url == url }) {
+        if (!web || url.byteCount() > MAX_SOURCE_URL_CHARS || kept.any { it.url == url }) {
             continue
         }
         val title = clip(source.title.trimUnicode(), MAX_SOURCE_TITLE_CHARS)
@@ -296,7 +296,10 @@ private fun <T> sectionChanges(
     text: (T) -> String,
     uses: (T, T) -> List<Segment>,
 ): List<ItemChange> {
-    val froms = after.map { it.first }
+    // A model-supplied origin can be negative or past the recipe (Models.kt); show such
+    // an item as added rather than indexing out of bounds.
+    val items = after.map { (from, item) -> from?.takeIf { it in before.indices } to item }
+    val froms = items.map { it.first }
     val ordered = inOrder(froms)
     val kept = froms.filterNotNull().toSet()
     fun place(number: Int): String = numbered?.let { "$it $number" } ?: ""
@@ -304,7 +307,7 @@ private fun <T> sectionChanges(
     val removed = (before.indices).filter { it !in kept }
     var removedIndex = 0
     val changes = ArrayList<ItemChange>()
-    for ((at, pair) in after.withIndex()) {
+    for ((at, pair) in items.withIndex()) {
         val (from, item) = pair
         // Removed items that sat before this one's origin go first; only items still
         // in order say where that is.
@@ -420,18 +423,3 @@ fun proposalView(proposal: ChatProposal, stale: Boolean): ProposalView {
 
 /** "1 step", "3 steps". */
 private fun plural(count: Int, one: String, many: String): String = "$count ${if (count == 1) one else many}"
-
-// Port of src/chat.rs::clip
-/** [text] cut to at most [max] characters; a cut text ends in "…". */
-fun clip(text: String, max: Int): String {
-    if (text.charCount() <= max) {
-        return text
-    }
-    var index = 0
-    var taken = 0
-    while (index < text.length && taken < max - 1) {
-        index += Character.charCount(text.codePointAt(index))
-        taken++
-    }
-    return text.substring(0, index) + "…"
-}

@@ -84,7 +84,7 @@ fun inferStepIngredients(step: String, ingredients: List<BlockLine>): List<Strin
             return@filter false
         }
         val unit = ingredient.unit.lowercase()
-        val keyword = ingredient.text.lowercase().split(NON_ALPHANUMERIC).lastOrNull { it.length > 2 } ?: ""
+        val keyword = ingredient.text.lowercase().split(NON_ALPHANUMERIC).lastOrNull { it.byteCount() > 2 } ?: ""
         lower.contains(ingredient.quantity.lowercase()) && unit in words && keyword in words
     }.map(::ingredientLine)
 }

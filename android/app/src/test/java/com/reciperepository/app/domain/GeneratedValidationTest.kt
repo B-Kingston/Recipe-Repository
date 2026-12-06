@@ -110,7 +110,11 @@ class GeneratedValidationTest {
         assertEquals("5535b8db5cdfe07cd8dad61f5d123771f8d3b57c11d3599b00bb3cb7eda2c50e", sha256(GROUNDED_RECIPE_PROMPT))
         assertEquals("2052eaca914ef6aceb12b3a79c9a8d4eeb7028f7839719e085a59c54bfe7a74d", sha256(EVIDENCE_RECIPE_PROMPT))
         assertEquals("9aa8e2906af951647776edd9ac033d6f7fe32d80c4c54d4a8cde486a3307c0b9", sha256(EVIDENCE_OFFLINE_RECIPE_PROMPT))
-        assertEquals("0ab297322414d756548eec684d8f7b52ffc0f32bca9df28109b08e2e8eef5ea8", sha256(recipeSchema().toString()))
+        assertEquals("f5d7da894f19015753c4b11f5a6f73fa3fe6b1f5694f820896d7b78babd8d80a", sha256(recipeSchemaJson()))
+        assertEquals(
+            "e504383481de21ddbd4a0fe4796eff56f57409c86643e11f7d3f96b09c5adc3f",
+            sha256(generationSystemPrompt(evidence = false, SearchMode.Grounded, measurement = "metric")),
+        )
     }
 
     @Test
@@ -128,27 +132,21 @@ class GeneratedValidationTest {
         runBlocking {
             checkAll(
                 Arb.string(),
+                Arb.int(2..8),
                 Arb.list(Arb.string(), 0..5),
-                Arb.list(Arb.int(-2..8), 0..8),
+                Arb.list(Arb.int(-3..10), 0..8),
                 Arb.long(-10, 1_000_000),
-            ) { title, names, references, timer ->
+            ) { title, stepCount, names, references, timer ->
                 val ingredients = names.map { Ingredient(it, "", "", false) }
-                val uses = references.map { IngredientUse(it, title) }
-                val steps = listOf(
+                val steps = (0 until stepCount).map { index ->
                     GeneratedStep(
                         text = title,
                         chartLabel = title,
                         timerSeconds = timer,
-                        ingredientUses = uses,
-                    ),
-                    GeneratedStep(
-                        text = title,
-                        chartLabel = title,
-                        timerSeconds = timer,
-                        ingredientUses = uses,
-                        inputSteps = references,
-                    ),
-                )
+                        ingredientUses = references.map { IngredientUse(it, title) },
+                        inputSteps = references + index,
+                    )
+                }
                 val recipe = GeneratedRecipe(title, "", title, timer, timer, timer, ingredients, steps)
                 validateGenerated(recipe)
                 normalizeGenerated(recipe)

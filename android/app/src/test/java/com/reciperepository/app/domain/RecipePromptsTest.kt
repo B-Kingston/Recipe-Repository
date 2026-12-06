@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -41,8 +42,8 @@ class RecipePromptsTest {
         assertTrue(retryGuidance(evidence = false, SearchMode.Grounded).contains("cite only web_search result URLs"))
         assertFalse(SearchMode.GapFill.requiresSources)
         assertTrue(SearchMode.Grounded.requiresSources)
-        assertEquals("gapfill", SearchMode.GapFill.asStr())
-        assertEquals("off", SearchMode.Off.asStr())
+        assertEquals("gapfill", SearchMode.GapFill.wire)
+        assertEquals("off", SearchMode.Off.wire)
 
         for (prompt in listOf(RECIPE_PROMPT, GROUNDED_RECIPE_PROMPT, EVIDENCE_RECIPE_PROMPT, EVIDENCE_OFFLINE_RECIPE_PROMPT)) {
             assertTrue(prompt.contains("Return one complete recipe, not a patch."))
@@ -54,6 +55,11 @@ class RecipePromptsTest {
         assertEquals(SearchMode.Off, endpointSearchMode("openai", "https://proxy.example/v1", SearchMode.Grounded))
         assertEquals(SearchMode.GapFill, endpointSearchMode("anthropic", "https://api.anthropic.com", SearchMode.GapFill))
         assertEquals(SearchMode.Off, endpointSearchMode("openai-compatible", "https://api.openai.com/v1", SearchMode.Grounded))
+
+        assertTrue(measurementRule("metric")!!.contains("°C"))
+        assertTrue(measurementRule("imperial")!!.contains("°F"))
+        assertNull(measurementRule("source"))
+        assertTrue(generationSystemPrompt(evidence = true, SearchMode.Off, "imperial").contains("\n- Units: write every ingredient"))
 
         assertTrue(CHAT_SYSTEM_PROMPT.contains("You are the cooking assistant inside a recipe app."))
         assertTrue(CHAT_SYSTEM_PROMPT.contains("call the answer tool once, last"))

@@ -1,12 +1,11 @@
 package com.reciperepository.app.domain
 
-import java.net.URI
-import java.net.URISyntaxException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /*
  * Prompt and reply text of the AI worker: the generation request wrapper, the
@@ -15,31 +14,17 @@ import kotlinx.serialization.json.JsonPrimitive
  * prompts are copied verbatim; they are tuned, not prose.
  */
 
-/** Reasoning effort a provider request may ask for. */
-enum class ReasoningEffort(val wire: String) {
-    Low("low"),
-    Medium("medium"),
-    High("high"),
-    XHigh("xhigh"),
-    Max("max"),
-    ;
-
-    companion object {
-        fun of(value: String): ReasoningEffort? = entries.firstOrNull { it.wire == value }
-    }
-}
-
 // Port of pi/recipe-worker.ts::normalizeEffort
 /** A request's effort: missing or blank means "low"; an unknown value is refused loudly. */
 fun normalizeEffort(value: String?): ReasoningEffort {
     if (value == null) {
         return ReasoningEffort.Low
     }
-    val effort = value.trimUnicode().lowercase()
+    val effort = value.trimUnicode()
     if (effort.isEmpty()) {
         return ReasoningEffort.Low
     }
-    return ReasoningEffort.of(effort) ?: throw AppError.BadRequest("Invalid reasoningEffort: $value")
+    return ReasoningEffort.fromWire(effort) ?: throw AppError.BadRequest("Invalid reasoningEffort: $value")
 }
 
 private const val RECIPE_JSON_INSTRUCTION: String = """Return only one JSON object with this shape:
@@ -232,40 +217,28 @@ fun verifiedSources(claimed: JsonElement?, citations: Map<String, String>, accep
     }
     val verified = claims
         .filter { citations.containsKey(it.url) }
-        .map { Source(title = it.title.ifEmpty { citations[it.url] ?: it.url }, url = it.url) }
+        .map {
+            val cited = citations[it.url]?.takeIf { title -> title.isNotEmpty() } ?: it.url
+            Source(title = it.title.ifEmpty { cited }, url = it.url)
+        }
     if (verified.isNotEmpty() || citations.isNotEmpty() || !acceptUnverifiable) {
         return verified
     }
     return claims.map { Source(title = it.title.ifEmpty { it.url }, url = it.url) }
 }
 
-/** Canonicalizes URLs before citation matching: no fragment, no trailing slash. */
+/** Canonicalizes URLs before citation matching: no fragment, no trailing slash, WHATWG-normalized. */
 private fun normalizeSourceUrl(value: String?): String? {
     val raw = value?.trimUnicode().orEmpty()
     if (raw.isEmpty()) {
         return null
     }
-    val url = try {
-        URI(raw)
-    } catch (_: URISyntaxException) {
-        return null
-    }
-    val scheme = url.scheme?.lowercase() ?: return null
-    if (scheme != "http" && scheme != "https") {
-        return null
-    }
-    val host = url.host ?: return null
-    var path = url.rawPath.orEmpty()
+    val url = raw.toHttpUrlOrNull() ?: return null
+    var path = url.encodedPath
     if (path.length > 1) {
         path = path.trimEnd('/')
     }
-    if (path.isEmpty()) {
-        path = "/"
-    }
-    val user = url.rawUserInfo?.let { "$it@" } ?: ""
-    val port = if (url.port == -1) "" else ":${url.port}"
-    val query = url.rawQuery?.let { "?$it" } ?: ""
-    return "$scheme://$user${host.lowercase()}$port$path$query"
+    return url.newBuilder().fragment(null).encodedPath(path).build().toString()
 }
 
 /** How the provider's own web search is asked one question. */

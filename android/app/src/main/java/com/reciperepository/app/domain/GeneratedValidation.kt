@@ -1,39 +1,18 @@
 package com.reciperepository.app.domain
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
 /*
  * Generated-recipe validation and the tuned generation prompts, ported from
- * src/ai.rs. The prompt strings are copied verbatim: they encode measured
- * model behaviour, not prose to improve.
+ * src/ai.rs and src/settings.rs. The prompt strings are copied verbatim: they
+ * encode measured model behaviour, not prose to improve.
  */
 
-/** Web-search posture for one generation call. */
-enum class SearchMode {
-    /** No web_search tool; the model answers from knowledge alone. */
-    Off,
-
-    /** Research first; the response must cite web-search sources. */
-    Grounded,
-
-    /**
-     * Imported social-video evidence can be incomplete or garbled: the web_search tool is
-     * attached to fill gaps, but an unsourced answer stays valid because the social post
-     * itself is the attribution.
-     */
-    GapFill,
-    ;
-
-    fun asStr(): String = when (this) {
-        Off -> "off"
-        Grounded -> "grounded"
-        GapFill -> "gapfill"
-    }
-
-    /** Only grounded generation hard-requires cited sources. */
-    val requiresSources: Boolean get() = this == Grounded
-}
+/** Only grounded generation hard-requires cited sources. */
+val SearchMode.requiresSources: Boolean get() = this == SearchMode.Grounded
 
 // Port of src/ai.rs::generation_search_mode
 /** The search posture a generation asks for, from whether search is enabled and whether evidence is imported. */
@@ -47,11 +26,6 @@ fun generationSearchMode(searchEnabled: Boolean, evidence: Boolean): SearchMode 
 /** The search posture an endpoint can honour; only the providers' own APIs serve their search tool. */
 fun endpointSearchMode(spec: String, baseUrl: String, searchMode: SearchMode): SearchMode =
     if (NATIVE_SEARCH_BASE_URLS[spec] == baseUrl.trimEnd('/')) searchMode else SearchMode.Off
-
-private val NATIVE_SEARCH_BASE_URLS = mapOf(
-    "openai" to "https://api.openai.com/v1",
-    "anthropic" to "https://api.anthropic.com",
-)
 
 // The recipe system prompts share their rules through these constants, as the
 // server's macros do: a rule changed here changes in every prompt.
@@ -121,11 +95,52 @@ fun retryGuidance(evidence: Boolean, searchMode: SearchMode): String = when {
 
 private const val RECIPE_SCHEMA_JSON: String = """{"type":"object","additionalProperties":false,"required":["title","plateName","description","prepMinutes","cookMinutes","servings","ingredients","steps"],"properties":{"title":{"type":"string"},"plateName":{"type":"string"},"description":{"type":"string"},"prepMinutes":{"type":"integer"},"cookMinutes":{"type":"integer"},"servings":{"type":"integer"},"ingredients":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","quantity","unit","optional"],"properties":{"name":{"type":"string"},"quantity":{"type":"string"},"unit":{"type":"string"},"optional":{"type":"boolean"}}}},"steps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","chartLabel","timerSeconds","ingredientUses","inputSteps"],"properties":{"text":{"type":"string"},"chartLabel":{"type":"string"},"timerSeconds":{"type":"integer","minimum":0},"ingredientUses":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["ingredient","amount"],"properties":{"ingredient":{"type":"integer","minimum":0},"amount":{"type":"string"}}}},"inputSteps":{"type":"array","items":{"type":"integer","minimum":0}}}}}}}"""
 
-private val recipeSchemaValue: JsonObject by lazy { AppJson.parseToJsonElement(RECIPE_SCHEMA_JSON).jsonObject }
+private val recipeSchemaValue: JsonObject by lazy { sortedJson(AppJson.parseToJsonElement(RECIPE_SCHEMA_JSON)) as JsonObject }
 
 // Port of src/ai.rs::recipe_schema
 /** The JSON schema a generation must return. */
 fun recipeSchema(): JsonObject = recipeSchemaValue
+
+/**
+ * The schema as serde_json prints it: compact, with object keys sorted recursively (the
+ * server's Map is a BTreeMap). This exact text rides in the generation prompt.
+ */
+fun recipeSchemaJson(): String = recipeSchemaValue.toString()
+
+private fun sortedJson(element: JsonElement): JsonElement = when (element) {
+    is JsonObject -> JsonObject(
+        element.entries.sortedBy { it.key }.associateTo(LinkedHashMap()) { it.key to sortedJson(it.value) },
+    )
+    is JsonArray -> JsonArray(element.map(::sortedJson))
+    else -> element
+}
+
+// Port of src/ai.rs::RECIPE_FIELD_RULES
+/** Field formats shared by every generation prompt; the recipe card renders `quantity unit name`. */
+private const val RECIPE_FIELD_RULES: String = """Field formats:
+- Ingredient unit: only the measure (g, ml, tsp, tbsp, cup, clove, head, can, pinch), or empty for counted items. Put size and preparation in the name. Never repeat the name in the unit. Examples: quantity "6", unit "", name "medium tomatoes"; quantity "1", unit "head", name "garlic, cloves separated and peeled"; quantity "1", unit "", name "medium onion, diced".
+- Ingredient quantity: a number, fraction, or range ("2", "1 1/2", "2-3"), or empty when unmeasured (then say "to taste" or similar in the name). The app scales these numbers when the cook changes the servings.
+- ingredientUses amount: the quantity and unit only, never the ingredient name (e.g. "3" or "1 tbsp"), starting with the number so it scales too.
+- Step text: do not restate amounts already given in ingredientUses; the app shows them beside the step, scaled to the servings.
+- Description: one or two sentences about the dish for the cook. Do not describe your edits, the user's request, or your reasoning.
+- Every text field is plain text: no Markdown, links, URLs, or citation markers. Put cited pages only in sources."""
+
+// Port of src/settings.rs::measurement_rule
+/** The prompt line that holds generated recipes to the cook's units, or null to leave units to the recipe. */
+fun measurementRule(system: String): String? = when (system) {
+    "metric" ->
+        "Units: write every ingredient quantity, ingredientUses amount, temperature, and size in metric units (g, kg, ml, l, °C, cm). Weigh dry ingredients in grams where a cook would; keep tsp and tbsp for small amounts and counted items as counts. Convert any other units from the source or request, rounding to practical amounts."
+    "imperial" ->
+        "Units: write every ingredient quantity, ingredientUses amount, temperature, and size in US customary units (cups, tbsp, tsp, oz, lb, fl oz, °F, inches), using fractions such as 1/2 or 1 1/4 rather than decimals. Keep counted items as counts. Convert any metric units from the source or request, rounding to practical amounts."
+    else -> null
+}
+
+// Port of src/ai.rs::pi_recipe's system prompt assembly
+/** The full generation system prompt: the search posture's rules, field formats, units, and schema. */
+fun generationSystemPrompt(evidence: Boolean, searchMode: SearchMode, measurement: String): String {
+    val units = measurementRule(measurement)?.let { "\n- $it" } ?: ""
+    return "${systemRecipePrompt(evidence, searchMode)}\n\n$RECIPE_FIELD_RULES$units\n\nRecipe JSON schema:\n${recipeSchemaJson()}"
+}
 
 // Port of src/recipes.rs::clean_plate_name
 /** A plate name as stored: whitespace collapsed, at most two words and 16 characters, else empty. */

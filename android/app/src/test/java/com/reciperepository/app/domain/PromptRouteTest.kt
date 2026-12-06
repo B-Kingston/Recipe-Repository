@@ -4,7 +4,7 @@ import io.kotest.property.Arb
 import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
 import kotlinx.coroutines.runBlocking
-import java.net.URI
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,6 +34,11 @@ class PromptRouteTest {
         assertEquals(
             PromptRoute.Video("https://www.instagram.com/reel/AbC123/", "and again"),
             routePrompt("https://www.instagram.com/reel/AbC123/ and again https://www.instagram.com/reel/AbC123/"),
+        )
+        // Rust's lines() does not split at a lone carriage return; it is word spacing.
+        assertEquals(
+            PromptRoute.Video("https://www.instagram.com/reel/AbC123/", "a b"),
+            routePrompt("a\rb https://www.instagram.com/reel/AbC123/"),
         )
 
         assertEquals(PromptRoute.Research, routePrompt("spicy miso mushroom pasta"))
@@ -79,9 +84,33 @@ class PromptRouteTest {
             "https://www.facebook.com/watch/",
             canonicalSocialUrl("https://www.facebook.com/watch/?v=../secret").getOrThrow(),
         )
+        // WHATWG parsing, as the url crate does it: the default port disappears, dot
+        // segments resolve before the path check, non-ASCII is percent-encoded, and a
+        // trailing-dot host stays.
+        assertEquals(
+            "https://www.instagram.com/p/ABC/",
+            canonicalSocialUrl("https://www.instagram.com:443/p/ABC/").getOrThrow(),
+        )
+        assertEquals(
+            "https://www.instagram.com/p/ABC/",
+            canonicalSocialUrl("https://www.instagram.com/reel/../p/ABC/").getOrThrow(),
+        )
+        assertEquals(
+            "https://www.instagram.com/p/%C3%BC/",
+            canonicalSocialUrl("https://www.instagram.com/p/ü/").getOrThrow(),
+        )
+        assertEquals(
+            "https://www.instagram.com./p/ABC/",
+            canonicalSocialUrl("https://www.instagram.com./p/ABC/").getOrThrow(),
+        )
+        assertEquals(
+            "https://www.facebook.com/watch/?v=Abc",
+            canonicalSocialUrl("https://www.facebook.com/watch/?v=%41bc").getOrThrow(),
+        )
         assertTrue(canonicalSocialUrl("https://user:pass@www.instagram.com/p/ABC/").isFailure)
         assertTrue(canonicalSocialUrl("https://www.instagram.com:8443/p/ABC/").isFailure)
         assertTrue(canonicalSocialUrl("https://fb.watch/").isFailure)
+        assertTrue(canonicalSocialUrl("ftp://www.instagram.com/p/ABC/").isFailure)
     }
 
     @Test
@@ -93,9 +122,9 @@ class PromptRouteTest {
                 result.fold(
                     onSuccess = { url ->
                         assertTrue(url, url.startsWith("https://"))
-                        val parsed = URI(url)
-                        assertEquals("https", parsed.scheme)
-                        assertTrue(url, isSafeSocialUrl(parsed))
+                        val parsed = url.toHttpUrlOrNull()
+                        assertTrue(url, parsed != null && parsed.scheme == "https")
+                        assertTrue(url, parsed != null && isSafeSocialUrl(parsed))
                     },
                     onFailure = {},
                 )
