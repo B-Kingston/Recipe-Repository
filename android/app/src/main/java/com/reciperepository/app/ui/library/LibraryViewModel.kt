@@ -11,6 +11,8 @@ import com.reciperepository.app.search.LibrarySearch
 import com.reciperepository.app.search.QUERY_LIMIT
 import com.reciperepository.app.search.Shelf
 import com.reciperepository.app.ui.userMessage
+import com.reciperepository.app.work.ActiveItem
+import com.reciperepository.app.work.ActiveWork
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
@@ -43,6 +45,8 @@ data class LibraryUiState(
     /** What the cook typed, before the search debounce. */
     val query: String = "",
     val content: LibraryContent = LibraryContent.Loading,
+    /** Running and unopened background work shown above the list. */
+    val active: List<ActiveItem> = emptyList(),
 )
 
 /** Whether the page shows one opened folder rather than a shelf or a search. */
@@ -60,6 +64,7 @@ val LibraryUiState.inFolder: Boolean
 class LibraryViewModel(
     private val search: LibrarySearch,
     private val images: ImageStore,
+    private val activeWork: ActiveWork,
 ) : ViewModel() {
 
     private val typed = MutableStateFlow("")
@@ -87,14 +92,17 @@ class LibraryViewModel(
             }
 
     val state: StateFlow<LibraryUiState> =
-        combine(typed, search.observeShelf(), browse, openedFolder, folderPage) {
-            query, shelf, page, folder, folderResult ->
-            LibraryUiState(
-                shelf = shelf,
-                query = query,
-                content = if (folder == null) page else folderResult ?: LibraryContent.Loading,
-            )
-        }.stateIn(
+        combine(
+            combine(typed, search.observeShelf(), browse, openedFolder, folderPage) {
+                query, shelf, page, folder, folderResult ->
+                LibraryUiState(
+                    shelf = shelf,
+                    query = query,
+                    content = if (folder == null) page else folderResult ?: LibraryContent.Loading,
+                )
+            },
+            activeWork.observe().catch { emit(emptyList()) },
+        ) { page, active -> page.copy(active = active) }.stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = LibraryUiState(),
@@ -127,6 +135,11 @@ class LibraryViewModel(
 
     fun retry() {
         refresh.value += 1
+    }
+
+    /** Opening or dismissing finished work settles it and drops its notification. */
+    fun settle(item: ActiveItem) {
+        viewModelScope.launch { activeWork.markSeen(item) }
     }
 
     /** The dish photo on a ticket, resolved from the bare file name Room stores. */

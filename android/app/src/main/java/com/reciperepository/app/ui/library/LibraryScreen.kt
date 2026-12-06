@@ -53,6 +53,8 @@ import com.reciperepository.app.ui.components.AppTopBar
 import com.reciperepository.app.ui.components.ExpressiveFab
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.theme.RecipeTheme
+import com.reciperepository.app.work.ActiveItem
+import com.reciperepository.app.work.WorkDestination
 import java.io.File
 
 /** The library's user actions, passed down from the navigation host. */
@@ -66,6 +68,8 @@ class LibraryActions(
     val openFolder: (FolderRef) -> Unit = {},
     val closeFolder: () -> Unit = {},
     val retry: () -> Unit = {},
+    val openWork: (ActiveItem) -> Unit = {},
+    val dismissWork: (ActiveItem) -> Unit = {},
 )
 
 /** The compact library route: cards push the Recipe route; back closes an open folder. */
@@ -74,15 +78,16 @@ fun LibraryRoute(
     onAddRecipe: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenRecipe: (String) -> Unit,
+    onOpenWork: (WorkDestination) -> Unit,
 ) {
     val viewModel = appViewModel { container, _ ->
-        LibraryViewModel(container.librarySearch, container.images)
+        LibraryViewModel(container.librarySearch, container.images, container.activeWork)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
     BackHandler(enabled = state.inFolder) { viewModel.closeFolder() }
     LibraryScreen(
         state = state,
-        actions = viewModel.actions(onAddRecipe, onOpenSettings, onOpenRecipe),
+        actions = viewModel.actions(onAddRecipe, onOpenSettings, onOpenRecipe, onOpenWork),
         photoFor = viewModel::photo,
     )
 }
@@ -92,6 +97,7 @@ internal fun LibraryViewModel.actions(
     addRecipe: () -> Unit,
     openSettings: () -> Unit,
     openRecipe: (String) -> Unit,
+    openWork: (WorkDestination) -> Unit,
 ): LibraryActions = LibraryActions(
     addRecipe = addRecipe,
     openSettings = openSettings,
@@ -102,6 +108,11 @@ internal fun LibraryViewModel.actions(
     openFolder = ::openFolder,
     closeFolder = ::closeFolder,
     retry = ::retry,
+    openWork = { item ->
+        settle(item)
+        openWork(item.destination)
+    },
+    dismissWork = ::settle,
 )
 
 /** The library page: live search, the saved shelf, and the pages it selects. */
@@ -167,6 +178,14 @@ fun LibraryScreen(
                     ShelfPicker(
                         selected = state.shelf,
                         onSelect = actions.setShelf,
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
+                }
+                if (state.active.isNotEmpty()) {
+                    ActiveWorkStrip(
+                        items = state.active,
+                        onOpen = actions.openWork,
+                        onDismiss = actions.dismissWork,
                         modifier = Modifier.padding(bottom = 12.dp),
                     )
                 }

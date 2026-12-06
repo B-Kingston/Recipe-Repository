@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.unit.IntOffset
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -30,6 +31,7 @@ import com.reciperepository.app.ui.notes.NotesScreen
 import com.reciperepository.app.ui.recipe.RecipeScreen
 import com.reciperepository.app.ui.settings.SettingsRoute
 import com.reciperepository.app.ui.versions.VersionsScreen
+import com.reciperepository.app.work.WorkDestination
 
 @OptIn(
     ExperimentalSharedTransitionApi::class,
@@ -40,6 +42,9 @@ import com.reciperepository.app.ui.versions.VersionsScreen
 fun AppNavHost(
     sharedText: String? = null,
     onSharedTextHandled: () -> Unit = {},
+    destination: WorkDestination? = null,
+    onDestinationHandled: () -> Unit = {},
+    onDraftOpened: (String) -> Unit = {},
 ) {
     val navController = rememberNavController()
     val openUrl = rememberOpenUrl()
@@ -54,6 +59,12 @@ fun AppNavHost(
             launchSingleTop = true
         }
         onSharedTextHandled()
+    }
+
+    LaunchedEffect(destination) {
+        val target = destination ?: return@LaunchedEffect
+        navController.openWork(target)
+        onDestinationHandled()
     }
 
     SharedTransitionLayout {
@@ -79,6 +90,7 @@ fun AppNavHost(
                 },
             ) {
                 composable<Library> {
+                    val openWork: (WorkDestination) -> Unit = { target -> navController.openWork(target) }
                     if (listDetail) {
                         LibraryListDetailRoute(
                             onAddRecipe = { navController.navigate(AddRecipe()) },
@@ -86,6 +98,7 @@ fun AppNavHost(
                             onEditRecipe = { id -> navController.navigate(EditRecipe(id)) },
                             onOpenVersions = { id -> navController.navigate(Versions(id)) },
                             onOpenNotes = { id -> navController.navigate(Notes(id)) },
+                            onOpenWork = openWork,
                         )
                     } else {
                         NavAnimatedDestination(this) {
@@ -93,6 +106,7 @@ fun AppNavHost(
                                 onAddRecipe = { navController.navigate(AddRecipe()) },
                                 onOpenSettings = { navController.navigate(Settings) },
                                 onOpenRecipe = { id -> navController.navigate(Recipe(id)) },
+                                onOpenWork = openWork,
                             )
                         }
                     }
@@ -143,6 +157,7 @@ fun AppNavHost(
                 composable<Draft> { entry ->
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Draft>()
+                        LaunchedEffect(route.id) { onDraftOpened(route.id) }
                         DraftScreen(draftId = route.id, onBack = { navController.popBackStack() })
                     }
                 }
@@ -172,4 +187,17 @@ private fun NavAnimatedDestination(
     content: @Composable () -> Unit,
 ) {
     CompositionLocalProvider(LocalNavAnimatedScope provides scope, content = content)
+}
+
+/**
+ * A notification or strip item opens its screen on top of the library, so
+ * Back always returns there. The Add route does not carry a job id yet, so
+ * a generation opens the plain Add screen.
+ */
+private fun NavHostController.openWork(destination: WorkDestination) {
+    when (destination) {
+        is WorkDestination.ImportRun -> navigate(ImportRun(destination.runId)) { launchSingleTop = true }
+        is WorkDestination.Draft -> navigate(Draft(destination.draftId)) { launchSingleTop = true }
+        is WorkDestination.AddRecipe -> navigate(AddRecipe()) { launchSingleTop = true }
+    }
 }

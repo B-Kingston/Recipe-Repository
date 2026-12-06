@@ -38,6 +38,13 @@ import com.reciperepository.app.media.importer.SherpaSpeechLane
 import com.reciperepository.app.media.importer.VideoImporter
 import com.reciperepository.app.media.importer.YtDlpCaptionSource
 import com.reciperepository.app.search.LibrarySearch
+import com.reciperepository.app.work.ActiveWork
+import com.reciperepository.app.work.WorkAcknowledgements
+import com.reciperepository.app.work.WorkNotifications
+import com.reciperepository.app.work.generationWorkName
+import com.reciperepository.app.work.importWorkName
+import com.reciperepository.app.work.isWorkScheduled
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -105,6 +112,14 @@ class AppContainer(context: Context) {
 
     val sttModels by lazy { SttModelManager(appContext.filesDir, http) }
 
+    /** Progress and finished notifications for generation and video import. */
+    val workNotifications by lazy { WorkNotifications(appContext) }
+
+    /** Running work and unopened results, for the library's active-work strip. */
+    val activeWork by lazy {
+        ActiveWork(db, WorkAcknowledgements(appContext), workNotifications)
+    }
+
     /** Video imports: a persisted run the import page observes, run by [ImportWorker]. */
     val videoImporter by lazy {
         VideoImporter(
@@ -126,14 +141,27 @@ class AppContainer(context: Context) {
         )
     }
 
-    /** Startup housekeeping the server does at boot: fail answers, generations and imports a restart orphaned, prune drafts and stale media work. */
+    private val startUpDone = CompletableDeferred<Unit>()
+
+    /** Startup housekeeping the server does at boot: fail answers, resume or fail work a restart orphaned, prune drafts and stale media work. */
     fun startUp() {
         appScope.launch {
+            try {
+                generationJobs.startUp { jobId -> isWorkScheduled(appContext, generationWorkName(jobId)) }
+                videoImporter.startUp { runId -> isWorkScheduled(appContext, importWorkName(runId)) }
+            } finally {
+                startUpDone.complete(Unit)
+            }
             chats.failInterrupted()
-            generationJobs.failPending()
             drafts.deleteExpired()
-            videoImporter.startUp()
             MediaWorkDir.sweepStale(appContext.cacheDir)
         }
     }
+
+    /**
+     * Workers wait for startup reconciliation before touching their row:
+     * WorkManager may start a worker in this same process while [startUp] is
+     * still deciding whether the job or run it owns is orphaned.
+     */
+    internal suspend fun awaitStartUp() = startUpDone.await()
 }

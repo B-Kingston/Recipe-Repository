@@ -265,7 +265,7 @@ class AiFlowTest {
         assertEquals(AppError.AiNotConfigured().userMessage, job.error)
 
         val interrupted = jobs.start("Still pending?")
-        jobs.failPending()
+        jobs.startUp { false }
         assertEquals(AiJobStatus.Failed, jobs.observe(interrupted).first()?.status)
         assertTrue(requireNotNull(jobs.observe(interrupted).first()).error.isNotEmpty())
     }

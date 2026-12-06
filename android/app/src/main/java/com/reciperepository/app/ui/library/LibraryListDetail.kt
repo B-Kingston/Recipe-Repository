@@ -24,6 +24,7 @@ import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.EmptyState
 import com.reciperepository.app.ui.nav.RecipeWithChat
 import com.reciperepository.app.ui.recipe.RecipeScreen
+import com.reciperepository.app.work.WorkDestination
 import kotlinx.coroutines.launch
 
 /**
@@ -39,9 +40,10 @@ fun LibraryListDetailRoute(
     onEditRecipe: (String) -> Unit,
     onOpenVersions: (String) -> Unit,
     onOpenNotes: (String) -> Unit,
+    onOpenWork: (WorkDestination) -> Unit,
 ) {
     val viewModel = appViewModel { container, _ ->
-        LibraryViewModel(container.librarySearch, container.images)
+        LibraryViewModel(container.librarySearch, container.images, container.activeWork)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val navigator = rememberListDetailPaneScaffoldNavigator<String>()
@@ -66,6 +68,7 @@ fun LibraryListDetailRoute(
                     openRecipe = { id ->
                         scope.launch { navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, id) }
                     },
+                    openWork = onOpenWork,
                 ),
                 photoFor = viewModel::photo,
             )

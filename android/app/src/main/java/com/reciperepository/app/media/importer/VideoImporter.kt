@@ -14,6 +14,7 @@ import com.reciperepository.app.domain.stamp
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * The video import's one entry point: stores a run, schedules its worker, and
@@ -40,6 +41,9 @@ class VideoImporter internal constructor(
         drafts,
         analysisTimeoutMillis,
     )
+
+    /** The run that holds the one local-analysis permit, for a queued run's notification. */
+    internal val activeAnalysis: StateFlow<String?> = pipeline.activeAnalysis
 
     /**
      * Validates what the Add card sends and starts a run. The cleaner and the
@@ -94,6 +98,9 @@ class VideoImporter internal constructor(
 
     fun observe(runId: String): Flow<ImportRun?> = store.observe(runId)
 
+    /** The stored run, for the worker's notifications and its final state. */
+    internal suspend fun find(runId: String): ImportRun? = store.find(runId)
+
     /** Starts a failed run over again from its stored URL, notes and options. */
     suspend fun retry(runId: String) {
         val run = store.find(runId) ?: throw AppError.NotFound()
@@ -112,10 +119,13 @@ class VideoImporter internal constructor(
     /** The worker's body; a failure is recorded on the run, never thrown. */
     internal suspend fun run(runId: String) = pipeline.run(runId)
 
-    /** Startup housekeeping: expired runs go, and runs a process death orphaned are failed. */
-    internal suspend fun startUp() {
+    /**
+     * Startup housekeeping: expired runs go, and a run a process death left
+     * running either restarts (WorkManager still holds it) or fails.
+     */
+    internal suspend fun startUp(isScheduled: suspend (runId: String) -> Boolean) {
         store.prune()
-        store.failInterrupted(INTERRUPTED_MESSAGE)
+        store.resumeOrFail(isScheduled, INTERRUPTED_MESSAGE)
     }
 
     private suspend fun failToSchedule(runId: String) {

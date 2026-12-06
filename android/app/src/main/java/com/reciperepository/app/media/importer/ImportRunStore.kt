@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.importer
 
+import androidx.room.withTransaction
 import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.db.ImportRunEntity
 import com.reciperepository.app.data.repo.DRAFT_HOURS
@@ -15,7 +16,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 
 /** Stores import runs as plain rows; the pipeline owns every state transition. */
-internal class ImportRunStore(db: AppDatabase) {
+internal class ImportRunStore(private val db: AppDatabase) {
 
     private val runs = db.importRunDao()
 
@@ -38,17 +39,50 @@ internal class ImportRunStore(db: AppDatabase) {
         runs.deleteOlderThan(stamp(now.minus(Duration.ofHours(DRAFT_HOURS))))
     }
 
-    /** Fails runs a process death orphaned, settling channels that never reported. */
-    suspend fun failInterrupted(message: String) {
-        val failedAt = stamp()
+    /**
+     * A process death leaves runs "running". WorkManager may have started this
+     * process to run one, so only runs nothing will finish are failed; a run it
+     * will rerun goes back to extraction with its channels waiting. The check
+     * and the reset share a transaction, so a worker that already finished in
+     * this process is never dragged back to running.
+     */
+    suspend fun resumeOrFail(stillScheduled: suspend (runId: String) -> Boolean, interrupted: String) {
         for (entity in runs.running()) {
+            if (stillScheduled(entity.id)) restart(entity.id) else fail(entity.id, interrupted)
+        }
+    }
+
+    private suspend fun restart(id: String) {
+        db.withTransaction {
+            val current = runs.find(id) ?: return@withTransaction
+            if (current.status != ImportStatus.Running.db) return@withTransaction
+            val run = current.toRun()
             runs.update(
-                entity.toRun()
-                    .settleUnread()
-                    .copy(status = ImportStatus.Failed, errorMessage = message, updatedAt = failedAt)
-                    .toEntity(),
+                run.copy(
+                    stage = ImportStage.Extract,
+                    caption = initialChannel(run.options.caption, CAPTION_WAITING),
+                    speech = initialChannel(run.options.speech, SPEECH_WAITING),
+                    onScreenText = initialChannel(run.options.onScreenText, OCR_WAITING),
+                    errorMessage = "",
+                    needsSettings = false,
+                    warnings = emptyList(),
+                    details = ImportDetails(),
+                    draftId = null,
+                    updatedAt = stamp(),
+                ).toEntity(),
             )
         }
+    }
+
+    private suspend fun fail(id: String, message: String) {
+        val entity = runs.find(id) ?: return
+        if (entity.status != ImportStatus.Running.db) return
+        runs.update(
+            entity.toRun()
+                .settleUnread()
+                .copy(status = ImportStatus.Failed, errorMessage = message, updatedAt = stamp())
+                .toEntity(),
+        )
     }
 }
 
@@ -74,7 +108,7 @@ private fun ImportRun.toEntity() = ImportRunEntity(
     updatedAt = updatedAt,
 )
 
-private fun ImportRunEntity.toRun() = ImportRun(
+internal fun ImportRunEntity.toRun() = ImportRun(
     id = id,
     sourceUrl = sourceUrl,
     notes = notes,
