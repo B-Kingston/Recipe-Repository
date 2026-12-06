@@ -25,8 +25,10 @@ class ModelCatalog(http: OkHttpClient) {
     private val api = ApiHttp(http)
 
     suspend fun listEndpointModels(spec: String, baseUrl: String = "", apiKey: String = ""): List<String> {
+        val preset = ProviderPresets.bySpec(spec)
+            ?: throw AiFailure.Configuration("Unsupported AI provider: $spec")
         val key = apiKey.trim()
-        val base = baseUrl.trim().trimEnd('/').ifBlank { ProviderPresets.bySpec(spec)?.baseUrl.orEmpty() }
+        val base = baseUrl.trim().trimEnd('/').ifBlank { preset.baseUrl }
         // A custom server may be keyless (a local Ollama or llama.cpp).
         if (base.isEmpty() || key.isEmpty() && spec != OPENAI_COMPATIBLE_SPEC) {
             throw AiFailure.Configuration("Missing apiBaseUrl or apiKey for model discovery.")

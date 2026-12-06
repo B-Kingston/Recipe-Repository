@@ -50,12 +50,13 @@ internal fun parseResponsesOutput(body: JsonElement): ParsedReply {
             "function_call" -> responsesToolCall(item)?.let(toolCalls::add)
         }
     }
+    val search = collector.state()
     return ParsedReply(
         text = texts.toString(),
         toolCalls = toolCalls,
-        searched = collector.invoked,
+        searched = search.invoked,
         refused = refused,
-        citations = collector.citations(),
+        citations = search.sources,
         usage = usageOf(root, "input_tokens", "output_tokens"),
     )
 }
@@ -73,12 +74,13 @@ internal fun parseAnthropicOutput(body: JsonElement): ParsedReply {
             "tool_use" -> anthropicToolCall(block)?.let(toolCalls::add)
         }
     }
+    val search = collector.state()
     return ParsedReply(
         text = texts.toString(),
         toolCalls = toolCalls,
-        searched = collector.invoked,
+        searched = search.invoked,
         refused = root.string("stop_reason") == "refusal",
-        citations = collector.citations(),
+        citations = search.sources,
         usage = usageOf(root, "input_tokens", "output_tokens"),
     )
 }

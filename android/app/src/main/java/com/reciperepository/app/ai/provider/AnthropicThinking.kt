@@ -1,6 +1,6 @@
 package com.reciperepository.app.ai.provider
 
-import com.reciperepository.app.ai.ReasoningEffort
+import com.reciperepository.app.domain.ReasoningEffort
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put

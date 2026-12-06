@@ -2,6 +2,7 @@ package com.reciperepository.app.ai.oauth
 
 import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.string
+import com.reciperepository.app.ai.transientStatus
 import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.domain.AppJson
 import java.net.URLDecoder
@@ -13,6 +14,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -72,12 +75,12 @@ class ClaudeAuth(
     suspend fun exchangeCode(input: String?, verifier: String): ExchangeResult {
         if (verifier.isEmpty()) throw AiFailure.Configuration("Missing verifier")
         val parsed = parseAuthorizationInput(input)
-        val code = parsed.code
+        val code = parsed.code?.takeIf { it.isNotEmpty() }
             ?: return ExchangeResult.Failed("Paste the code Anthropic shows after you sign in.")
         val expected = flowState(verifier)
         // A bare code has no state to check. PKCE binds the code to this flow's
         // verifier, so a code from another sign-in is refused by the endpoint.
-        if (parsed.state != null && parsed.state != expected) {
+        if (!parsed.state.isNullOrEmpty() && parsed.state != expected) {
             return ExchangeResult.Failed("The code belongs to another sign-in. Start again.")
         }
         val response = http.oauthPost(
@@ -118,18 +121,18 @@ class ClaudeAuth(
     }
 
     /** The token of a usable credential, refreshing it first when expired. */
-    suspend fun validCredential(): ClaudeCredential {
+    suspend fun validCredential(): ClaudeCredential = refreshLock.withLock {
         val storedJson = secrets.claudeCredential() ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
         val stored = runCatching { AppJson.decodeFromString<ClaudeCredential>(storedJson) }.getOrNull()
             ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
-        if (stored.expires > now()) return stored
+        if (stored.expires > now()) return@withLock stored
         val refreshed = refresh(stored)
         // The server writes a refreshed token back only over the credential the
         // run started from; a login replaced meanwhile must win.
         if (secrets.claudeCredential() == storedJson) {
             secrets.putClaudeCredential(AppJson.encodeToString(refreshed))
         }
-        return refreshed
+        refreshed
     }
 
     suspend fun validAccessToken(): String = validCredential().access
@@ -150,7 +153,7 @@ class ClaudeAuth(
             throw if (response.status in 400..499) {
                 AiFailure.Auth(message)
             } else {
-                AiFailure.Worker(message, retryable = response.status == 408 || response.status == 429 || response.status >= 500)
+                AiFailure.Worker(message, retryable = transientStatus(response.status))
             }
         }
         val token = response.json.objectOrNull()
@@ -182,6 +185,10 @@ class ClaudeAuth(
 
         /** pi-ai subtracts five minutes so a token is refreshed before it lapses. */
         const val EXPIRY_MARGIN_MS = 5 * 60 * 1000
+
+        /** One refresh at a time: two parallel runs must not spend the same
+         *  rotating refresh token, or the provider revokes the login. */
+        val refreshLock = Mutex()
 
         val secureRandom = SecureRandom()
     }

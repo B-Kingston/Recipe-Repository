@@ -76,9 +76,9 @@ fun webSearchCompleted(item: JsonObject): Boolean {
 fun actionSources(item: JsonObject): List<JsonObject> =
     (item["action"] as? JsonObject)?.array("sources")?.filterIsInstance<JsonObject>().orEmpty()
 
-private fun webSearchTool(contextSize: String): JsonObject = buildJsonObject {
+internal fun webSearchTool(contextSize: String?): JsonObject = buildJsonObject {
     put("type", "web_search")
-    put("search_context_size", contextSize)
+    if (contextSize != null) put("search_context_size", contextSize)
 }
 
 private fun toolsOf(payload: JsonObject): List<JsonElement> =
@@ -102,7 +102,8 @@ internal class SourceCollector {
 
     fun add(url: String?, title: String?) {
         val normalized = normalizeSourceUrl(url) ?: return
-        if (!sources.containsKey(normalized) || sources[normalized].isNullOrEmpty() && !title.isNullOrEmpty()) {
+        val hasTitle = !sources[normalized].isNullOrEmpty()
+        if (!sources.containsKey(normalized) || (!hasTitle && !title.isNullOrEmpty())) {
             sources[normalized] = title.orEmpty()
         }
     }

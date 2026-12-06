@@ -2,9 +2,11 @@ package com.reciperepository.app.ai.provider
 
 import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.ApiHttp
-import com.reciperepository.app.ai.SearchMode
 import com.reciperepository.app.ai.obj
+import com.reciperepository.app.ai.search.webSearchTool
 import com.reciperepository.app.ai.string
+import com.reciperepository.app.domain.SearchMode
+import com.reciperepository.app.domain.ToolDefinition
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +23,9 @@ sealed interface ResponsesAuth {
     data class Codex(val accessToken: String, val accountId: String) : ResponsesAuth
 }
 
+/** The Codex backend's base URL; the client appends `/codex/responses`. */
+const val CODEX_BASE_URL = "https://chatgpt.com/backend-api"
+
 /**
  * The Responses API: a plain API key at [baseUrl], or a ChatGPT subscription
  * through the Codex backend. The Codex path mirrors pi-ai's
@@ -30,19 +35,22 @@ sealed interface ResponsesAuth {
 class OpenAiResponsesClient(
     http: OkHttpClient,
     private val baseUrl: String,
-    private val auth: ResponsesAuth,
+    private val auth: suspend () -> ResponsesAuth,
     private val model: String,
 ) : ModelClient {
 
     private val api = ApiHttp(http)
 
     override suspend fun complete(request: CompletionRequest): Completion {
-        val codex = auth as? ResponsesAuth.Codex
-        val label = if (codex == null) "OpenAI" else "Codex"
-        val reply = if (codex == null) {
-            completeWithKey(request, (auth as ResponsesAuth.ApiKey).key)
-        } else {
-            completeViaCodex(request, codex, label)
+        requireEndpoint(baseUrl, model)
+        val current = auth()
+        if (current is ResponsesAuth.ApiKey && current.key.isBlank()) {
+            throw AiFailure.Configuration("Missing API key for this AI provider.")
+        }
+        val label = if (current is ResponsesAuth.Codex) "Codex" else "OpenAI"
+        val reply = when (current) {
+            is ResponsesAuth.ApiKey -> completeWithKey(request, current.key)
+            is ResponsesAuth.Codex -> completeViaCodex(request, current, label)
         }
         if (reply.refused) throw AiFailure.Worker("$label refused the request.")
         return reply.toCompletion(label)
@@ -75,7 +83,11 @@ class OpenAiResponsesClient(
 
     private fun requestBody(request: CompletionRequest, codex: Boolean): JsonObject {
         val tools = request.tools.map(::functionTool).toMutableList()
-        var toolChoice: JsonElement? = if (tools.isEmpty()) null else JsonPrimitive("auto")
+        var toolChoice: JsonElement? = when {
+            codex -> JsonPrimitive("auto")
+            tools.isEmpty() -> null
+            else -> JsonPrimitive("auto")
+        }
         when {
             request.searchMode != SearchMode.Off -> {
                 tools += webSearchTool(if (codex) "high" else null)
@@ -158,16 +170,11 @@ class OpenAiResponsesClient(
         }
     }
 
-    private fun functionTool(tool: ToolSpec): JsonObject = buildJsonObject {
+    private fun functionTool(tool: ToolDefinition): JsonObject = buildJsonObject {
         put("type", "function")
         put("name", tool.name)
         put("description", tool.description)
         put("parameters", tool.parameters)
-    }
-
-    private fun webSearchTool(contextSize: String?): JsonObject = buildJsonObject {
-        put("type", "web_search")
-        if (contextSize != null) put("search_context_size", contextSize)
     }
 
     private fun jsonHeaders(key: String): Map<String, String> = mapOf(

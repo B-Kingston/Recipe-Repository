@@ -1,5 +1,6 @@
 package com.reciperepository.app.ai.search
 
+import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.long
 import com.reciperepository.app.ai.obj
@@ -99,8 +100,7 @@ class WebSearchTest {
             try {
                 search.search(WebSearchConfig("exa", "exa-key"), "q")
                 fail("a rejected key was accepted")
-            } catch (e: WebSearchError) {
-                assertTrue(e.auth)
+            } catch (e: AiFailure.Auth) {
                 assertTrue(e.message.orEmpty().contains("Exa rejected the search API key."))
             }
 
@@ -108,16 +108,15 @@ class WebSearchTest {
             try {
                 search.search(WebSearchConfig("tavily", "tvly-key"), "q")
                 fail("a failed search was accepted")
-            } catch (e: WebSearchError) {
-                assertFalse(e.auth)
+            } catch (e: AiFailure.Worker) {
+                assertFalse(e.message.orEmpty().contains("Exa rejected"))
                 assertTrue(e.message.orEmpty().contains("HTTP 500"))
             }
 
             try {
                 search.search(WebSearchConfig("brave", "key with spaces"), "q")
                 fail("an impossible key was sent")
-            } catch (e: WebSearchError) {
-                assertTrue(e.auth)
+            } catch (e: AiFailure.Auth) {
                 assertTrue(e.message.orEmpty().contains("cannot use the saved search key"))
             }
             assertEquals(2, server.requestCount)
@@ -126,7 +125,7 @@ class WebSearchTest {
             try {
                 search.search(WebSearchConfig("brave", "key-SECRET"), "q")
                 fail("HTML was read as results")
-            } catch (e: WebSearchError) {
+            } catch (e: AiFailure.Output) {
                 assertTrue(e.message.orEmpty().contains("not JSON"))
                 assertFalse(e.message.orEmpty().contains("SECRET"))
             }
@@ -151,7 +150,7 @@ class WebSearchTest {
             try {
                 search.search(WebSearchConfig("brave", "k"), "q")
                 fail("an unreachable provider was accepted")
-            } catch (e: WebSearchError) {
+            } catch (e: AiFailure.Worker) {
                 assertTrue(e.message.orEmpty().contains("Brave Search could not be reached"))
             }
         }
@@ -186,6 +185,7 @@ class WebSearchTest {
             val hasKey = key.trim().isNotEmpty()
             assertEquals(known && hasKey, config != null)
         }
+        Unit
     }
 
     @Test

@@ -13,6 +13,7 @@ object TestSecrets {
 
     const val PREFS_NAME = "secret-store-test"
 
+    @Suppress("DEPRECATION")
     fun create(context: Context): SecretStore {
         AeadConfig.register()
         val aead: Aead = KeysetHandle.generateNew(AeadKeyTemplates.AES256_GCM)

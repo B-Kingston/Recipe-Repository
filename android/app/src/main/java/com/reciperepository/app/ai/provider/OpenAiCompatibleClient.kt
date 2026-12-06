@@ -28,6 +28,7 @@ class OpenAiCompatibleClient(
     private val api = ApiHttp(http)
 
     override suspend fun complete(request: CompletionRequest): Completion {
+        requireEndpoint(baseUrl, model)
         val data = api.postJson(
             "${baseUrl.trimEnd('/')}/chat/completions",
             headers(),
@@ -38,6 +39,9 @@ class OpenAiCompatibleClient(
         val finish = ((root.array("choices")?.firstOrNull() as? JsonObject)?.string("finish_reason"))
         if (finish == "length") throw AiFailure.Worker("$label response was truncated by its output limit.")
         if (finish == "content_filter") throw AiFailure.Worker("$label refused the request.")
+        if (finish != null && finish !in setOf("stop", "tool_calls", "function_call")) {
+            throw AiFailure.Worker("$label response stopped: $finish")
+        }
         val reply = parseChatCompletion(root)
         if (reply.refused) throw AiFailure.Worker("$label refused the request.")
         return reply.toCompletion(label)

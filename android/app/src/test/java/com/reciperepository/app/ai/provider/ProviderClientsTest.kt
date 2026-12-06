@@ -1,20 +1,24 @@
 package com.reciperepository.app.ai.provider
 
 import com.reciperepository.app.ai.AiFailure
-import com.reciperepository.app.ai.ReasoningEffort
-import com.reciperepository.app.ai.SearchMode
+import com.reciperepository.app.ai.ApiHttp
+import com.reciperepository.app.ai.ProviderPresets
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.boolean
 import com.reciperepository.app.ai.long
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.parseJsonBody
 import com.reciperepository.app.ai.string
+import com.reciperepository.app.domain.ReasoningEffort
+import com.reciperepository.app.domain.SearchMode
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.ToolDefinition
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -23,6 +27,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -39,7 +44,7 @@ class ProviderClientsTest {
             val client = OpenAiResponsesClient(
                 OkHttpClient(),
                 server.url("/v1").toString().trimEnd('/'),
-                ResponsesAuth.ApiKey("sk-openai-key"),
+                auth = { ResponsesAuth.ApiKey("sk-openai-key") },
                 "gpt-5.6-luna",
             )
             val schema = buildJsonObject { put("type", "object") }
@@ -104,7 +109,7 @@ class ProviderClientsTest {
                         """{"type":"response.web_search_call.completed"}""",
                         """{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"hello ","annotations":[]},{"type":"output_text","text":"world","annotations":[{"type":"url_citation","url":"https://example.com/x/","title":"X"}]}]}}""",
                         """{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_9","name":"lookup","arguments":"{\"q\":\"y\"}"}}""",
-                        """{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":7,"output_tokens":2}}}""",
+                        """{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hello ","annotations":[]},{"type":"output_text","text":"world","annotations":[{"type":"url_citation","url":"https://example.com/x/","title":"X"}]}]},{"type":"function_call","call_id":"call_9","name":"lookup","arguments":"{\"q\":\"y\"}"}],"usage":{"input_tokens":7,"output_tokens":2}}}""",
                     ),
                 ),
             )
@@ -112,7 +117,7 @@ class ProviderClientsTest {
             val client = OpenAiResponsesClient(
                 OkHttpClient(),
                 server.url("/backend-api").toString().trimEnd('/'),
-                ResponsesAuth.Codex("codex-token", "acct-1"),
+                auth = { ResponsesAuth.Codex("codex-token", "acct-1") },
                 "gpt-6-luna",
             )
             val completion = client.complete(
@@ -137,7 +142,7 @@ class ProviderClientsTest {
             assertEquals("pi", request.getHeader("originator"))
             assertEquals("text/event-stream", request.getHeader("accept"))
             val body = bodyOf(request)
-            assertEquals(true, body.boolean("store"))
+            assertEquals(false, body.boolean("store"))
             assertEquals(true, body.boolean("stream"))
             assertEquals("sys", body.string("instructions"))
             assertEquals(1, body.array("input")?.size)
@@ -156,7 +161,7 @@ class ProviderClientsTest {
             val client = AnthropicMessagesClient(
                 OkHttpClient(),
                 server.url("/anthropic").toString().trimEnd('/'),
-                AnthropicAuth.ApiKey("sk-ant-key"),
+                auth = { AnthropicAuth.ApiKey("sk-ant-key") },
                 "claude-sonnet-5-5",
             )
             val first = client.complete(
@@ -217,7 +222,7 @@ class ProviderClientsTest {
             val client = AnthropicMessagesClient(
                 OkHttpClient(),
                 server.url("/").toString().trimEnd('/'),
-                AnthropicAuth.OAuth("sk-ant-oat-token"),
+                auth = { AnthropicAuth.OAuth("sk-ant-oat-token") },
                 "claude-opus-4-5",
             )
             assertEquals(
@@ -245,6 +250,11 @@ class ProviderClientsTest {
             assertEquals("enabled", body.obj("thinking")?.string("type"))
             assertEquals(4096L, body.obj("thinking")?.long("budget_tokens"))
             assertEquals(4096L + 8192L, body.long("max_tokens"))
+
+            assertEquals("max", anthropicThinking("claude-sonnet-4-6", ReasoningEffort.XHigh).outputConfig?.string("effort"))
+            assertEquals("xhigh", anthropicThinking("claude-opus-5-5", ReasoningEffort.XHigh).outputConfig?.string("effort"))
+            assertEquals(1024L, anthropicThinking("claude-haiku-4-5", ReasoningEffort.Low).thinking.long("budget_tokens"))
+            assertNull(claudeGeneration("my-proxy-alias"))
         }
     }
 
@@ -261,7 +271,7 @@ class ProviderClientsTest {
             val client = AnthropicMessagesClient(
                 OkHttpClient(),
                 server.url("/").toString().trimEnd('/'),
-                AnthropicAuth.ApiKey("k"),
+                auth = { AnthropicAuth.ApiKey("k") },
                 "claude-sonnet-5-5",
             )
             val completion = client.complete(
@@ -340,8 +350,8 @@ class ProviderClientsTest {
         MockWebServer().use { server ->
             server.start()
             val clients = listOf(
-                OpenAiResponsesClient(OkHttpClient(), server.url("/openai").toString().trimEnd('/'), ResponsesAuth.ApiKey(key), "m") to "/openai/responses",
-                AnthropicMessagesClient(OkHttpClient(), server.url("/anthropic").toString().trimEnd('/'), AnthropicAuth.ApiKey(key), "m") to "/anthropic/v1/messages",
+                OpenAiResponsesClient(OkHttpClient(), server.url("/openai").toString().trimEnd('/'), { ResponsesAuth.ApiKey(key) }, "m") to "/openai/responses",
+                AnthropicMessagesClient(OkHttpClient(), server.url("/anthropic").toString().trimEnd('/'), { AnthropicAuth.ApiKey(key) }, "m") to "/anthropic/v1/messages",
                 OpenAiCompatibleClient(OkHttpClient(), server.url("/compat").toString().trimEnd('/'), key, "m") to "/compat/chat/completions",
             )
             for ((client, path) in clients) {
@@ -403,6 +413,12 @@ class ProviderClientsTest {
                 listOf("gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"),
                 catalog.subscriptionModels("openai-codex"),
             )
+
+            assertTrue(ProviderPresets.endpointHasWebSearch("openai", "https://api.openai.com/v1/"))
+            assertTrue(ProviderPresets.endpointHasWebSearch("anthropic", "https://api.anthropic.com"))
+            assertFalse(ProviderPresets.endpointHasWebSearch("openai", "https://proxy.example.com/v1"))
+            assertFalse(ProviderPresets.endpointHasWebSearch("google", "https://generativelanguage.googleapis.com/v1beta/openai"))
+            assertFalse(ProviderPresets.endpointHasWebSearch("openai-compatible", "https://api.openai.com/v1"))
         }
     }
 
@@ -426,7 +442,11 @@ class ProviderClientsTest {
 
     @Test
     fun responseParsersFailOnlyAsOutput() = runBlocking {
-        val parsers = listOf(::parseResponsesOutput, ::parseAnthropicOutput, ::parseChatCompletion)
+        val parsers: List<(JsonElement) -> Unit> = listOf(
+            { parseResponsesOutput(it) },
+            { parseAnthropicOutput(it) },
+            { parseChatCompletion(it) },
+        )
         for (weird in listOf("null", "[]", "42", "\"text\"")) {
             val element = Json.parseToJsonElement(weird)
             for (parser in parsers) {
@@ -463,6 +483,7 @@ class ProviderClientsTest {
                 fail("parseResponsesSse threw ${e::class.simpleName} for $text")
             }
         }
+        Unit
     }
 
     private fun bodyOf(server: MockWebServer): JsonObject = bodyOf(server.takeRequest())
@@ -482,7 +503,7 @@ class ProviderClientsTest {
 
     private fun sse(vararg events: String): String = events.joinToString("") { "data: $it\n\n" }
 
-    private val lookupTool = ToolSpec(
+    private val lookupTool = ToolDefinition(
         name = "lookup",
         description = "Look something up.",
         parameters = buildJsonObject {

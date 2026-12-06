@@ -1,6 +1,7 @@
 package com.reciperepository.app.ai
 
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -26,7 +27,14 @@ internal const val SHORT_TIMEOUT_MS = 30_000L
  * 403 mean the login or key was refused, transient statuses are retryable
  * worker failures, and no message ever quotes [secret].
  */
-internal class ApiHttp(private val client: OkHttpClient) {
+internal class ApiHttp(client: OkHttpClient) {
+
+    // An injected client's defaults (OkHttp's 10 s read timeout) are far below
+    // a high-effort generation; the caller's withTimeout owns the deadline.
+    private val client = client.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
 
     suspend fun postJson(
         url: String,
@@ -81,6 +89,9 @@ internal class ApiHttp(private val client: OkHttpClient) {
  */
 internal suspend fun OkHttpClient.await(request: Request, timeoutMs: Long, secret: String): Response {
     val call = newCall(request)
+    // OkHttp enforces this across the whole exchange, the body read included,
+    // which withTimeout alone cannot interrupt.
+    call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
     return try {
         withTimeout(timeoutMs) {
             suspendCancellableCoroutine { continuation ->
@@ -116,11 +127,14 @@ internal fun httpFailure(status: Int, detail: String, secret: String): AiFailure
     val message = "API returned HTTP $status" + if (text.isEmpty()) "" else ": $text"
     return when {
         status == 401 || status == 403 -> AiFailure.Auth(message)
-        status == 408 || status == 409 || status == 425 || status == 429 || status >= 500 ->
-            AiFailure.Worker(message, retryable = true)
+        transientStatus(status) -> AiFailure.Worker(message, retryable = true)
         else -> AiFailure.Worker(message)
     }
 }
+
+/** A status the worker retries once (a rate limit, a conflict, a server fault). */
+internal fun transientStatus(status: Int): Boolean =
+    status == 408 || status == 409 || status == 425 || status == 429 || status >= 500
 
 internal fun parseJsonBody(text: String): JsonElement =
     try {

@@ -3,6 +3,7 @@ package com.reciperepository.app.ai.oauth
 import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.string
+import com.reciperepository.app.ai.transientStatus
 import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.domain.AppJson
 import kotlinx.serialization.Serializable
@@ -11,6 +12,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 
 /** The device code a started Codex flow polls with. */
@@ -69,7 +72,7 @@ class CodexAuth(
         if (!response.ok) {
             throw AiFailure.Worker(
                 "Device code request failed with status ${response.status}",
-                retryable = transient(response.status),
+                retryable = transientStatus(response.status),
             )
         }
         val json = response.json.objectOrNull()
@@ -125,18 +128,18 @@ class CodexAuth(
     }
 
     /** The token and account id of a usable credential, refreshing it first when it is near expiry. */
-    suspend fun validCredential(): CodexCredential {
+    suspend fun validCredential(): CodexCredential = refreshLock.withLock {
         val storedJson = secrets.codexCredential() ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
         val stored = runCatching { AppJson.decodeFromString<CodexCredential>(storedJson) }.getOrNull()
             ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
-        if (stored.expires - REFRESH_MARGIN_MS > now()) return stored
+        if (stored.expires - REFRESH_MARGIN_MS > now()) return@withLock stored
         val refreshed = refresh(stored)
         // The server writes a refreshed token back only over the credential the
         // run started from; a login replaced meanwhile must win.
         if (secrets.codexCredential() == storedJson) {
             secrets.putCodexCredential(AppJson.encodeToString(refreshed))
         }
-        return refreshed
+        refreshed
     }
 
     suspend fun validAccessToken(): String = validCredential().access
@@ -157,7 +160,7 @@ class CodexAuth(
             throw AiFailure.Worker(
                 "Token exchange failed with status ${response.status}" +
                     if (response.text.isEmpty()) "" else ": ${response.text.take(ERROR_BODY_CHARS)}",
-                retryable = transient(response.status),
+                retryable = transientStatus(response.status),
             )
         }
         val token = response.json.objectOrNull()
@@ -193,7 +196,7 @@ class CodexAuth(
             throw if (response.status in 400..499) {
                 AiFailure.Auth(message)
             } else {
-                AiFailure.Worker(message, retryable = transient(response.status))
+                AiFailure.Worker(message, retryable = transientStatus(response.status))
             }
         }
         val token = response.json.objectOrNull()
@@ -206,19 +209,6 @@ class CodexAuth(
                 "OAuth refresh failed for $CODEX_PI_PROVIDER: the token response was incomplete.",
             )
         }
-        return CodexCredential(
-            access = access,
-            refresh = refresh,
-            expires = now() + expiresIn * 1000,
-            accountId = accountId,
-        )
-    }
-
-    private fun credentialOf(token: JsonObject?): CodexCredential? {
-        val access = token?.string("access_token") ?: return null
-        val refresh = token.string("refresh_token") ?: return null
-        val expiresIn = token.seconds("expires_in") ?: return null
-        val accountId = accountId(access) ?: return null
         return CodexCredential(
             access = access,
             refresh = refresh,
@@ -241,6 +231,10 @@ class CodexAuth(
 
         /** Refresh a token before it lapses in the middle of a long generation. */
         const val REFRESH_MARGIN_MS = 5 * 60 * 1000
+
+        /** One refresh at a time: two parallel runs must not spend the same
+         *  rotating refresh token, or the provider revokes the login. */
+        val refreshLock = Mutex()
     }
 }
 
@@ -278,6 +272,3 @@ private fun accountId(accessToken: String): String? {
     val accountId = claims.obj(ACCOUNT_CLAIM_PATH)?.string("chatgpt_account_id")
     return accountId?.takeIf { it.isNotEmpty() }
 }
-
-private fun transient(status: Int): Boolean =
-    status == 408 || status == 409 || status == 425 || status == 429 || status >= 500

@@ -1,5 +1,6 @@
 package com.reciperepository.app.ai.search
 
+import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.redact
@@ -9,6 +10,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -25,9 +27,6 @@ data class WebSearchConfig(val provider: String, val apiKey: String)
 /** One search result, the same for every provider. */
 data class SearchResult(val title: String, val url: String, val snippet: String)
 
-/** A search API failure, worded for the model. [auth] marks a rejected key. */
-class WebSearchError(message: String, val auth: Boolean = false) : Exception(message)
-
 /**
  * Web search through the account's search API, for models with no web search
  * of their own (pi/web-search.ts). Each provider is one adapter that turns a
@@ -40,35 +39,40 @@ class WebSearch(
 
     suspend fun search(config: WebSearchConfig, query: String): List<SearchResult> {
         val provider = PROVIDERS[config.provider]
-            ?: throw WebSearchError("Unknown search provider ${config.provider}.")
+            ?: throw AiFailure.Configuration("Unknown search provider ${config.provider}.")
         // A key travels in a header: anything but printable ASCII is not a key.
         if (config.apiKey.isEmpty() || config.apiKey.any { it !in '!'..'~' }) {
-            throw WebSearchError(
+            throw AiFailure.Auth(
                 "${provider.label} cannot use the saved search key: it has spaces or characters a key never has.",
-                auth = true,
             )
         }
         val baseUrl = baseUrls[config.provider]
-            ?: throw WebSearchError("Unknown search provider ${config.provider}.")
+            ?: throw AiFailure.Configuration("Unknown search provider ${config.provider}.")
         val request = provider.request(baseUrl, query, config.apiKey, RESULT_COUNT).toHttpRequest()
         val response = try {
             execute(request)
         } catch (e: IOException) {
-            throw WebSearchError(
+            throw AiFailure.Worker(
                 "${provider.label} could not be reached (${redact(e.message ?: "unknown error", config.apiKey)}).",
+                cause = e,
             )
         }
         response.use {
             if (it.code == 401 || it.code == 403) {
-                throw WebSearchError("${provider.label} rejected the search API key.", auth = true)
+                throw AiFailure.Auth("${provider.label} rejected the search API key.")
             }
             if (!it.isSuccessful) {
-                throw WebSearchError("${provider.label} search failed with HTTP ${it.code}.")
+                throw AiFailure.Worker("${provider.label} search failed with HTTP ${it.code}.")
             }
             val body = runCatching { it.body.string() }.getOrNull()
-                ?: throw WebSearchError("${provider.label} returned a response that is not JSON.")
+                ?: throw AiFailure.Output("${provider.label} returned a response that is not JSON.")
             val json = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(body) }.getOrNull()
-                ?: throw WebSearchError("${provider.label} returned a response that is not JSON.")
+                ?: throw AiFailure.Output("${provider.label} returned a response that is not JSON.")
+            // kotlinx's element parser accepts a bare unquoted word, which an
+            // HTML error page is; no search API answers with a scalar.
+            if (json is JsonPrimitive && json !is JsonNull) {
+                throw AiFailure.Output("${provider.label} returned a response that is not JSON.")
+            }
             return provider.results(json)
                 .filter { it.url.startsWith("https://") || it.url.startsWith("http://") }
                 .take(RESULT_COUNT)

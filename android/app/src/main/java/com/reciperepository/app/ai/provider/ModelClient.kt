@@ -1,12 +1,11 @@
 package com.reciperepository.app.ai.provider
 
-import com.reciperepository.app.ai.ReasoningEffort
-import com.reciperepository.app.ai.SearchMode
+import com.reciperepository.app.ai.AiFailure
+import com.reciperepository.app.domain.ReasoningEffort
+import com.reciperepository.app.domain.SearchMode
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.ToolDefinition
 import kotlinx.serialization.json.JsonObject
-
-/** One function the model may call. */
-data class ToolSpec(val name: String, val description: String, val parameters: JsonObject)
 
 /** A function call the model asked for. */
 data class ToolCall(val id: String, val name: String, val arguments: JsonObject)
@@ -27,7 +26,7 @@ sealed interface ModelMessage {
 data class CompletionRequest(
     val systemPrompt: String,
     val messages: List<ModelMessage>,
-    val tools: List<ToolSpec> = emptyList(),
+    val tools: List<ToolDefinition> = emptyList(),
     val jsonSchema: JsonObject? = null,
     val reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
     val searchMode: SearchMode = SearchMode.Off,
@@ -50,4 +49,10 @@ data class Completion(
 
 interface ModelClient {
     suspend fun complete(request: CompletionRequest): Completion
+}
+
+/** The configuration a client cannot run without (endpointAccess's checks). */
+internal fun requireEndpoint(baseUrl: String, model: String) {
+    if (baseUrl.isBlank()) throw AiFailure.Configuration("Missing the server URL for this AI provider.")
+    if (model.isBlank()) throw AiFailure.Configuration("Choose a model for this AI provider in Settings.")
 }

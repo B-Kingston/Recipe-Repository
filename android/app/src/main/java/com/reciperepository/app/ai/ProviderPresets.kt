@@ -1,5 +1,7 @@
 package com.reciperepository.app.ai
 
+import com.reciperepository.app.domain.NATIVE_SEARCH_BASE_URLS
+
 /** The provider value stored for the Codex (ChatGPT) subscription. */
 const val PROVIDER_CODEX = "pi"
 
@@ -37,8 +39,20 @@ data class WebSearchProvider(val key: String, val label: String)
 object ProviderPresets {
 
     val all: List<ProviderPreset> = listOf(
-        ProviderPreset(OPENAI_SPEC, "OpenAI", OPENAI_SPEC, "https://api.openai.com/v1", "gpt-5.6-luna"),
-        ProviderPreset(ANTHROPIC_SPEC, "Anthropic", ANTHROPIC_SPEC, "https://api.anthropic.com", "claude-sonnet-5-5"),
+        ProviderPreset(
+            OPENAI_SPEC,
+            "OpenAI",
+            OPENAI_SPEC,
+            NATIVE_SEARCH_BASE_URLS.getValue(OPENAI_SPEC),
+            "gpt-5.6-luna",
+        ),
+        ProviderPreset(
+            ANTHROPIC_SPEC,
+            "Anthropic",
+            ANTHROPIC_SPEC,
+            NATIVE_SEARCH_BASE_URLS.getValue(ANTHROPIC_SPEC),
+            "claude-sonnet-5-5",
+        ),
         preset("google", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash"),
         preset("mistral", "Mistral", "https://api.mistral.ai/v1", "mistral-large-latest"),
         preset("xai", "xAI (Grok)", "https://api.x.ai/v1", "grok-4.7"),
@@ -86,10 +100,8 @@ object ProviderPresets {
      * and Anthropic paths attach the provider's search tool, and only at the
      * provider's own API (main.rs endpoint_has_web_search).
      */
-    fun endpointHasWebSearch(spec: String, baseUrl: String): Boolean {
-        if (spec != OPENAI_SPEC && spec != ANTHROPIC_SPEC) return false
-        return bySpec(spec)?.baseUrl == baseUrl.trimEnd('/')
-    }
+    fun endpointHasWebSearch(spec: String, baseUrl: String): Boolean =
+        NATIVE_SEARCH_BASE_URLS[spec] == baseUrl.trimEnd('/')
 
     private fun preset(key: String, label: String, baseUrl: String, defaultModel: String) =
         ProviderPreset(key, label, key, baseUrl, defaultModel)

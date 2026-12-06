@@ -3,10 +3,11 @@ package com.reciperepository.app.ai.provider
 import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.ApiHttp
 import com.reciperepository.app.ai.MODEL_TIMEOUT_MS
-import com.reciperepository.app.ai.SearchMode
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.string
+import com.reciperepository.app.domain.SearchMode
+import com.reciperepository.app.domain.ToolDefinition
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -29,29 +30,35 @@ sealed interface AnthropicAuth {
 class AnthropicMessagesClient(
     http: OkHttpClient,
     private val baseUrl: String,
-    private val auth: AnthropicAuth,
+    private val auth: suspend () -> AnthropicAuth,
     private val model: String,
 ) : ModelClient {
 
     private val api = ApiHttp(http)
 
     override suspend fun complete(request: CompletionRequest): Completion {
-        val label = if (auth is AnthropicAuth.OAuth) "Claude" else "Anthropic"
+        requireEndpoint(baseUrl, model)
         val thinking = anthropicThinking(model, request.reasoningEffort)
         val messages = request.messages.map(::messageOf).toMutableList()
         val turnContent = mutableListOf<JsonObject>()
         val deadline = System.currentTimeMillis() + MODEL_TIMEOUT_MS
+        var label = "Anthropic"
         var continuations = 0
         while (true) {
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0) {
                 throw AiFailure.Worker("Anthropic web search did not finish its turn in time.")
             }
+            val current = auth()
+            label = if (current is AnthropicAuth.OAuth) "Claude" else "Anthropic"
+            if (current is AnthropicAuth.ApiKey && current.key.isBlank()) {
+                throw AiFailure.Configuration("Missing API key for this AI provider.")
+            }
             val data = api.postJson(
                 anthropicUrl(baseUrl),
-                headers(thinking),
-                requestBody(request, thinking, JsonArray(messages)),
-                secret = secret(),
+                headers(current, thinking),
+                requestBody(request, current, thinking, JsonArray(messages)),
+                secret = secret(current),
                 timeoutMs = remaining,
             )
             val root = data as? JsonObject ?: throw AiFailure.Output("The AI provider returned an invalid response.")
@@ -81,6 +88,7 @@ class AnthropicMessagesClient(
 
     private fun requestBody(
         request: CompletionRequest,
+        auth: AnthropicAuth,
         thinking: AnthropicThinking,
         messages: JsonArray,
     ): JsonObject = buildJsonObject {
@@ -88,7 +96,7 @@ class AnthropicMessagesClient(
         put("max_tokens", request.maxTokens ?: thinking.maxTokens)
         put("thinking", thinking.thinking)
         thinking.outputConfig?.let { put("output_config", it) }
-        val system = systemBlocks(request.systemPrompt)
+        val system = systemBlocks(auth, request.systemPrompt)
         if (system.isNotEmpty()) put("system", buildJsonArray { system.forEach(::add) })
         put("messages", messages)
         val tools = request.tools.map(::toolOf).toMutableList()
@@ -103,7 +111,7 @@ class AnthropicMessagesClient(
         // schema, as it does for the server's native and subscription paths.
     }
 
-    private fun systemBlocks(prompt: String): List<JsonObject> {
+    private fun systemBlocks(auth: AnthropicAuth, prompt: String): List<JsonObject> {
         val blocks = mutableListOf<JsonObject>()
         if (auth is AnthropicAuth.OAuth) blocks += textBlock(CLAUDE_CODE_IDENTITY)
         if (prompt.isNotEmpty()) blocks += textBlock(prompt)
@@ -153,7 +161,7 @@ class AnthropicMessagesClient(
         }
     }
 
-    private fun toolOf(tool: ToolSpec): JsonObject = buildJsonObject {
+    private fun toolOf(tool: ToolDefinition): JsonObject = buildJsonObject {
         put("name", tool.name)
         put("description", tool.description)
         put("input_schema", tool.parameters)
@@ -179,7 +187,7 @@ class AnthropicMessagesClient(
         }
     }
 
-    private fun headers(thinking: AnthropicThinking): Map<String, String> = when (val auth = auth) {
+    private fun headers(auth: AnthropicAuth, thinking: AnthropicThinking): Map<String, String> = when (auth) {
         is AnthropicAuth.ApiKey -> mapOf(
             "x-api-key" to auth.key,
             "anthropic-version" to ANTHROPIC_VERSION,
@@ -204,7 +212,7 @@ class AnthropicMessagesClient(
         }
     }
 
-    private fun secret(): String = when (val auth = auth) {
+    private fun secret(auth: AnthropicAuth): String = when (auth) {
         is AnthropicAuth.ApiKey -> auth.key
         is AnthropicAuth.OAuth -> auth.accessToken
     }

@@ -12,6 +12,9 @@ import io.kotest.property.checkAll
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Base64
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -46,11 +49,13 @@ class OAuthTest {
     fun codexDeviceFlowStoresItsCredentialAndRefreshesItNearExpiry() = runBlocking {
         MockWebServer().use { server ->
             server.start()
+            val firstAccess = accountJwt("acct-42")
+            val secondAccess = accountJwt("acct-42")
             server.enqueue(json("""{"device_auth_id":"d1","user_code":"CODE-1","interval":5}"""))
             server.enqueue(json("""{"error":"deviceauth_authorization_pending"}""", 403))
             server.enqueue(json("""{"authorization_code":"ac1","code_verifier":"v1"}"""))
-            server.enqueue(json(tokenJson(accountJwt("acct-42"), "refresh-1", 3600)))
-            server.enqueue(json(tokenJson(accountJwt("acct-42"), "refresh-2", 7200)))
+            server.enqueue(json(tokenJson(firstAccess, "refresh-1", 3600)))
+            server.enqueue(json(tokenJson(secondAccess, "refresh-2", 7200)))
 
             val auth = codexAuth(server)
             val flow = auth.startDeviceFlow()
@@ -66,7 +71,7 @@ class OAuthTest {
             val credential = (complete as PollResult.Complete).credential
             assertEquals("acct-42", credential.accountId)
             assertEquals("refresh-1", credential.refresh)
-            assertEquals("access-1", storeCredential().access)
+            assertEquals(firstAccess, storeCredential().access)
 
             val start = server.takeRequest()
             assertEquals("/usercode", start.path)
@@ -79,13 +84,13 @@ class OAuthTest {
             assertEquals("https://auth.openai.com/deviceauth/callback", exchangeForm["redirect_uri"])
             assertEquals("v1", exchangeForm["code_verifier"])
 
-            assertEquals("access-1", auth.validAccessToken())
+            assertEquals(firstAccess, auth.validAccessToken())
             assertEquals(4, server.requestCount)
 
             now = credential.expires + 1
-            assertEquals("access-2", auth.validAccessToken())
+            assertEquals(secondAccess, auth.validAccessToken())
             val stored = storeCredential()
-            assertEquals("access-2", stored.access)
+            assertEquals(secondAccess, stored.access)
             assertEquals("refresh-2", stored.refresh)
             assertEquals("refresh_token", form(server.takeRequest().body.readUtf8())["grant_type"])
         }
@@ -98,27 +103,59 @@ class OAuthTest {
                 CodexCredential(access = "old", refresh = "old-refresh", expires = now - 1, accountId = "acct-old"),
             ),
         )
+        val refreshedAccess = accountJwt("acct-old")
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    store.putCodexCredential(
-                        AppJson.encodeToString(
-                            CodexCredential(
-                                access = "newer",
-                                refresh = "newer-refresh",
-                                expires = now + 999_999,
-                                accountId = "acct-new",
+                    runBlocking {
+                        store.putCodexCredential(
+                            AppJson.encodeToString(
+                                CodexCredential(
+                                    access = "newer",
+                                    refresh = "newer-refresh",
+                                    expires = now + 999_999,
+                                    accountId = "acct-new",
+                                ),
                             ),
-                        ),
-                    )
-                    return json(tokenJson(accountJwt("acct-old"), "refreshed", 3600))
+                        )
+                    }
+                    return json(tokenJson(refreshedAccess, "refreshed", 3600))
                 }
             }
             server.start()
-            assertEquals("refreshed-access", codexAuth(server).validAccessToken())
+            assertEquals(refreshedAccess, codexAuth(server).validAccessToken())
             val stored = checkNotNull(store.codexCredential())
             assertTrue(stored.contains("newer"))
             assertFalse(stored.contains("\"refreshed\""))
+        }
+    }
+
+    @Test
+    fun codexConcurrentRefreshesSpendTheRefreshTokenOnce() = runBlocking {
+        store.putCodexCredential(
+            AppJson.encodeToString(
+                CodexCredential(access = "old", refresh = "old-refresh", expires = now - 1, accountId = "acct-old"),
+            ),
+        )
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    // Hold the first refresh open so the second caller must wait.
+                    Thread.sleep(300)
+                    return json(tokenJson(accountJwt("acct-old"), "refreshed-1", 3600))
+                }
+            }
+            server.start()
+            val auth = codexAuth(server)
+            val tokens = coroutineScope {
+                listOf(
+                    async { auth.validAccessToken() },
+                    async { auth.validAccessToken() },
+                ).awaitAll()
+            }
+            assertEquals(1, tokens.toSet().size)
+            assertEquals(1, server.requestCount)
+            assertEquals("refreshed-1", storeCredential().refresh)
         }
     }
 
@@ -164,6 +201,20 @@ class OAuthTest {
             val stored = AppJson.decodeFromString<ClaudeCredential>(checkNotNull(store.claudeCredential()))
             assertEquals("sk-ant-oat-2", stored.access)
             assertEquals("refresh-2", stored.refresh)
+
+            // A login replaced while a refresh is in flight must win.
+            val replacement = AppJson.encodeToString(
+                ClaudeCredential(access = "newer", refresh = "newer-refresh", expires = now + 999_999),
+            )
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    runBlocking { store.putClaudeCredential(replacement) }
+                    return json("""{"access_token":"sk-ant-oat-3","refresh_token":"refresh-3","expires_in":3600}""")
+                }
+            }
+            now = stored.expires + 1
+            assertEquals("sk-ant-oat-3", auth.validAccessToken())
+            assertEquals(replacement, store.claudeCredential())
         }
     }
 
@@ -181,6 +232,7 @@ class OAuthTest {
         checkAll(Arb.string(0..300)) { input ->
             parseAuthorizationInput(input)
         }
+        Unit
     }
 
     private fun codexAuth(server: MockWebServer) = CodexAuth(

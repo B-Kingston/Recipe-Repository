@@ -2,6 +2,7 @@ package com.reciperepository.app.ai.oauth
 
 import com.reciperepository.app.ai.SHORT_TIMEOUT_MS
 import com.reciperepository.app.ai.await
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,7 +25,11 @@ internal suspend fun OkHttpClient.oauthPost(
         .post(body.toRequestBody(contentType.toMediaType()))
         .header("Accept", "application/json")
         .build()
-    val response = await(request, SHORT_TIMEOUT_MS, secret = "")
+    val client = newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+    val response = client.await(request, SHORT_TIMEOUT_MS, secret = "")
     return response.use {
         val text = it.body.string()
         OAuthResponse(it.code, text, runCatching { Json.parseToJsonElement(text) }.getOrNull())
