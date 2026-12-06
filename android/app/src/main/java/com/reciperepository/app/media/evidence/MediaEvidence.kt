@@ -1,6 +1,8 @@
 package com.reciperepository.app.media.evidence
 
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.charCount
+import com.reciperepository.app.domain.trimUnicode
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -30,7 +32,7 @@ data class MediaEvidence(
 ) {
     /** The post as a citable source, falling back to a generic title. */
     fun source(): Source = Source(
-        title = title.trimWhitespace().ifEmpty { "Social recipe video" },
+        title = title.trimUnicode().ifEmpty { "Social recipe video" },
         url = sourceUrl,
     )
 
@@ -54,7 +56,7 @@ data class MediaEvidence(
             val boundedDescription = boundedText(description, DESCRIPTION_MAX_CHARS)
             val boundedTitle = boundedText(title, DESCRIPTION_MAX_CHARS).ifEmpty { "Social recipe video" }
             val segments = transcriptSegments.cappedBeforeExceeding(TRANSCRIPT_MAX_CHARS) { it.text }
-            val transcript = boundedText(segments.joinToString(" ") { it.text.trimWhitespace() }, TRANSCRIPT_MAX_CHARS)
+            val transcript = boundedText(segments.joinToString(" ") { it.text.trimUnicode() }, TRANSCRIPT_MAX_CHARS)
             return MediaEvidence(
                 sourceUrl = sourceUrl,
                 title = boundedTitle,
@@ -75,7 +77,7 @@ private fun <T> List<T>.cappedBeforeExceeding(max: Int, text: (T) -> String): Li
     val kept = mutableListOf<T>()
     var characters = 0
     for (item in this) {
-        val length = text(item).codePointCount()
+        val length = text(item).charCount()
         if (characters + length > max) break
         kept += item
         characters += length
@@ -90,7 +92,7 @@ private fun List<OcrSnippet>.cappedLikeCards(max: Int): List<OcrSnippet> {
     for (snippet in this) {
         if (characters >= max) break
         kept += snippet
-        characters += snippet.text.codePointCount()
+        characters += snippet.text.charCount()
     }
     return kept
 }

@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.charCount
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -78,16 +79,16 @@ class MediaPromptsTest {
         assertEquals("Social recipe video", assembled.title)
         assertEquals("Social recipe video", assembled.source().title)
         assertEquals("https://www.instagram.com/p/ABC/", assembled.source().url)
-        assertEquals(DESCRIPTION_MAX_CHARS + 1, assembled.description.codePointCount())
+        assertEquals(DESCRIPTION_MAX_CHARS + 1, assembled.description.charCount())
         assertTrue(assembled.description.endsWith("…"))
         assertEquals(2, assembled.audioSegments.size)
-        assertEquals(19_999, assembled.audioTranscript.codePointCount())
+        assertEquals(19_999, assembled.audioTranscript.charCount())
         // The card that crosses 60,000 is kept, then emission stops: exactly the
         // server's collapse, so the bound is the cap plus one card.
         assertEquals(3, assembled.ocr.size)
-        val ocrCharacters = assembled.ocr.sumOf { it.text.codePointCount() }
+        val ocrCharacters = assembled.ocr.sumOf { it.text.charCount() }
         assertTrue(ocrCharacters > OCR_MAX_CHARS)
-        assertTrue(ocrCharacters <= OCR_MAX_CHARS + assembled.ocr.maxOf { it.text.codePointCount() })
+        assertTrue(ocrCharacters <= OCR_MAX_CHARS + assembled.ocr.maxOf { it.text.charCount() })
         assertEquals(42L, assembled.durationSeconds)
         assertEquals("", assembled.cleanedRecipeText)
         assertEquals(1, assembled.warnings.size)

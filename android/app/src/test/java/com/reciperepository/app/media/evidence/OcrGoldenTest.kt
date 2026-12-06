@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.splitWhitespace
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray

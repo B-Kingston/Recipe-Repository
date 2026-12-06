@@ -1,10 +1,13 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.charCount
+import com.reciperepository.app.domain.splitWhitespace
+import com.reciperepository.app.domain.trimUnicode
+import kotlin.math.roundToLong
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlin.math.roundToLong
 
 /** Separator between the on-screen rows of one card; the cleaner prompt explains it. */
 internal const val OCR_ROW_SEPARATOR: String = " / "
@@ -97,7 +100,7 @@ fun frameRows(frame: OcrFrameResult): List<OcrRow> {
 /** Reads one engine frame result; `null` when it carries no text at all. */
 fun frameCapture(frame: OcrFrameResult): SlotCapture? {
     val rows = frameRows(frame)
-    val raw = rows.map { it.text.trimWhitespace() }
+    val raw = rows.map { it.text.trimUnicode() }
         .filter { it.isNotEmpty() }
         .joinToString(OCR_ROW_SEPARATOR)
     if (raw.isEmpty()) return null
@@ -357,7 +360,7 @@ private fun closeCard(card: CaptionChain?, snippets: MutableList<OcrSnippet>, ca
         kept = settlement.kept
         text = settlement.text
     }
-    return if (settlement.kept) settlement.text.codePointCount() else 0
+    return if (settlement.kept) settlement.text.charCount() else 0
 }
 
 /** Rows of a reading nobody corroborated; rows the engine was unsure of are dropped. */

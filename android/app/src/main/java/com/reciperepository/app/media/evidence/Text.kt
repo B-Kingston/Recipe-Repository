@@ -1,5 +1,8 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.isUnicodeSpace
+import com.reciperepository.app.domain.trimUnicode
+
 /*
  * The server counts and indexes Unicode scalar values (`str::chars`), never
  * UTF-16 units, so every text helper here walks code points: an emoji must
@@ -25,7 +28,7 @@ internal inline fun String.anyCodePoint(predicate: (Int) -> Boolean): Boolean {
     return false
 }
 
-internal fun String.codePointCount(): Int {
+internal fun String.charCount(): Int {
     var count = 0
     forEachCodePoint { count++ }
     return count
@@ -43,7 +46,6 @@ internal fun List<Int>.codePointString(): String {
     return builder.toString()
 }
 
-/** Rust's `char::is_alphabetic`: the Unicode Alphabetic property. */
 /*
  * Rust's character classes come from the Unicode scalar tables. On the JVM these use
  * java.lang.Character's tables; on API 29 the platform's ICU tables are older (Unicode
@@ -74,31 +76,10 @@ internal fun isAlphanumeric(codePoint: Int): Boolean = isAlphabetic(codePoint) |
 internal fun isAsciiAlphabetic(codePoint: Int): Boolean =
     codePoint in 'a'.code..'z'.code || codePoint in 'A'.code..'Z'.code
 
-/** Rust's `char::is_whitespace`: the Unicode White_Space property. */
-internal fun isWhitespace(codePoint: Int): Boolean =
-    Character.isWhitespace(codePoint) || Character.isSpaceChar(codePoint) || codePoint == 0x85
+/** Rust's `char::is_whitespace`: the Unicode White_Space property (every such character is in the BMP). */
+internal fun isWhitespace(codePoint: Int): Boolean = codePoint <= 0xFFFF && codePoint.toChar().isUnicodeSpace()
 
-internal fun String.splitWhitespace(): List<String> {
-    val parts = ArrayList<String>()
-    var start = -1
-    var index = 0
-    while (index < length) {
-        val codePoint = codePointAt(index)
-        if (isWhitespace(codePoint)) {
-            if (start >= 0) {
-                parts += substring(start, index)
-                start = -1
-            }
-        } else if (start < 0) {
-            start = index
-        }
-        index += Character.charCount(codePoint)
-    }
-    if (start >= 0) parts += substring(start)
-    return parts
-}
-
-internal fun String.trimWhitespace(): String {
+internal fun String.trimUnicode(): String {
     var start = 0
     var end = length
     while (start < end) {
@@ -158,7 +139,7 @@ internal fun numericCount(value: String): Int {
 
 /** Trimmed text cut to at most [max] code points, with an ellipsis when cut. */
 internal fun boundedText(value: String, max: Int): String {
-    val text = value.trimWhitespace()
+    val text = value.trimUnicode()
     var index = 0
     var count = 0
     while (index < text.length && count < max) {

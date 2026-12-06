@@ -2,8 +2,10 @@ package com.reciperepository.app.data.repo
 
 import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.db.NoteEntity
+import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -133,8 +135,8 @@ class NoteRepository(
     }
 
     private fun noteBody(raw: String): String {
-        val body = trimUnicode(raw).replace("\r\n", "\n")
-        if (charCount(body) > MAX_NOTE_CHARS) {
+        val body = raw.trimUnicode().replace("\r\n", "\n")
+        if (body.charCount() > MAX_NOTE_CHARS) {
             throw DataError.Invalid("Keep a note under $MAX_NOTE_CHARS characters.")
         }
         return body

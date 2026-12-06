@@ -3,6 +3,7 @@ package com.reciperepository.app.data.repo
 import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.domain.ReasoningEffort
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -56,7 +57,7 @@ class SettingsRepository(private val db: AppDatabase) {
     suspend fun aiProvider(): String = value(KEY_AI_PROVIDER) ?: AI_PROVIDER_CODEX
 
     suspend fun setAiProvider(provider: String) {
-        val id = trimUnicode(provider)
+        val id = provider.trimUnicode()
         if (id.isEmpty()) throw DataError.Invalid("Choose an AI provider.")
         set(KEY_AI_PROVIDER, id)
     }
@@ -64,13 +65,13 @@ class SettingsRepository(private val db: AppDatabase) {
     suspend fun codexModel(): String = value(KEY_MODEL) ?: DEFAULT_CODEX_MODEL
 
     suspend fun setCodexModel(model: String) {
-        set(KEY_MODEL, trimUnicode(model))
+        set(KEY_MODEL, model.trimUnicode())
     }
 
     suspend fun claudeModel(): String = value(KEY_CLAUDE_MODEL) ?: DEFAULT_CLAUDE_MODEL
 
     suspend fun setClaudeModel(model: String) {
-        set(KEY_CLAUDE_MODEL, trimUnicode(model))
+        set(KEY_CLAUDE_MODEL, model.trimUnicode())
     }
 
     suspend fun reasoningEffort(): ReasoningEffort =
@@ -84,14 +85,14 @@ class SettingsRepository(private val db: AppDatabase) {
     suspend fun mediaCleanerProvider(): String? = nonBlank(KEY_MEDIA_CLEANER_PROVIDER)
 
     suspend fun setMediaCleanerProvider(provider: String) {
-        set(KEY_MEDIA_CLEANER_PROVIDER, trimUnicode(provider))
+        set(KEY_MEDIA_CLEANER_PROVIDER, provider.trimUnicode())
     }
 
     /** The video cleaner's own model; null uses its provider's model. */
     suspend fun mediaCleanerModel(): String? = nonBlank(KEY_MEDIA_CLEANER_MODEL)
 
     suspend fun setMediaCleanerModel(model: String) {
-        set(KEY_MEDIA_CLEANER_MODEL, trimUnicode(model))
+        set(KEY_MEDIA_CLEANER_MODEL, model.trimUnicode())
     }
 
     suspend fun measurementSystem(): MeasurementSystem {

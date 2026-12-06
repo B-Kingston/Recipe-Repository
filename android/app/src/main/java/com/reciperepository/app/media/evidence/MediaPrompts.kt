@@ -35,9 +35,9 @@ fun cleanerPrompt(evidence: MediaEvidence): String {
  * the recipe model.
  */
 fun recipePrompt(evidence: MediaEvidence, notes: String): String {
-    val cleaned = evidence.cleanedRecipeText.trimWhitespace()
+    val cleaned = evidence.cleanedRecipeText.trimUnicode()
         .ifEmpty { "[No cleaned recipe evidence was available.]" }
-    val extraNotes = notes.trimWhitespace()
+    val extraNotes = notes.trimUnicode()
         .let { if (it.isEmpty()) "" else "\n\nUSER'S ADDITIONAL CONTEXT:\n$it" }
     return "Extract a complete, practical recipe from this public social-media cooking video. " +
         "The caption, spoken audio, and on-screen text were reduced automatically by a " +
@@ -60,14 +60,14 @@ fun recipePrompt(evidence: MediaEvidence, notes: String): String {
 /** One `[Ns] text` line per spoken segment, or `null` when Whisper produced no usable segment. */
 internal fun timedTranscript(segments: List<TranscriptSegment>): String? {
     val lines = segments.mapNotNull { segment ->
-        val text = segment.text.trimWhitespace()
+        val text = segment.text.trimUnicode()
         if (text.isEmpty()) null else "[${secondsIntoVideo(segment.startSeconds)}s] $text"
     }
     return if (lines.isEmpty()) null else lines.joinToString("\n")
 }
 
 /** Trimmed evidence text, or a placeholder the prompt can state plainly. */
-internal fun orNone(value: String): String = value.trimWhitespace().ifEmpty { "[none]" }
+internal fun orNone(value: String): String = value.trimUnicode().ifEmpty { "[none]" }
 
 /** Rust's `seconds.max(0.0) as u64`: truncate toward zero, and never below zero. */
 private fun secondsIntoVideo(seconds: Double): Long =

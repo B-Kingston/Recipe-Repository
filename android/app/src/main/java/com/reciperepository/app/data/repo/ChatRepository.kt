@@ -12,8 +12,10 @@ import com.reciperepository.app.domain.ChatProposal
 import com.reciperepository.app.domain.RecipeSnapshot
 import com.reciperepository.app.domain.Section
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
@@ -83,9 +85,9 @@ class ChatRepository(
      * the thread is still running, so the thread stays in order.
      */
     suspend fun startTurn(recipeId: String, question: String): String? {
-        val text = trimUnicode(question)
+        val text = question.trimUnicode()
         if (text.isEmpty()) throw DataError.Invalid("Question is required.")
-        if (charCount(text) > MAX_QUESTION_CHARS) {
+        if (text.charCount() > MAX_QUESTION_CHARS) {
             throw DataError.Invalid("Keep the question under $MAX_QUESTION_CHARS characters.")
         }
         recipes.requireRecipe(recipeId)
@@ -215,13 +217,13 @@ class ChatRepository(
             }
             recipes.ensureHistory(recipeId)
             // The chat never names the plate: a new title clears the old name.
-            val title = trimUnicode(proposal.after.title)
+            val title = proposal.after.title.trimUnicode()
             val plateName = if (title == recipe.title) recipe.plateName else ""
             recipeDao.updateDetails(
                 id = recipeId,
                 title = title,
                 plateName = plateName,
-                description = trimUnicode(proposal.after.description),
+                description = proposal.after.description.trimUnicode(),
                 servings = proposal.after.servings,
                 prepMinutes = proposal.after.prepMinutes,
                 cookMinutes = proposal.after.cookMinutes,
@@ -240,9 +242,9 @@ class ChatRepository(
                 if (existing != null) {
                     blockDao.updateFields(
                         blockId = existing.id,
-                        text = trimUnicode(item.name),
-                        quantity = trimUnicode(item.quantity),
-                        unit = trimUnicode(item.unit),
+                        text = item.name.trimUnicode(),
+                        quantity = item.quantity.trimUnicode(),
+                        unit = item.unit.trimUnicode(),
                         optional = item.optional,
                     )
                     blockDao.setPosition(existing.id, position.toLong())
@@ -253,9 +255,9 @@ class ChatRepository(
                             recipeId = recipeId,
                             section = Section.Ingredient,
                             position = position.toLong(),
-                            text = trimUnicode(item.name),
-                            quantity = trimUnicode(item.quantity),
-                            unit = trimUnicode(item.unit),
+                            text = item.name.trimUnicode(),
+                            quantity = item.quantity.trimUnicode(),
+                            unit = item.unit.trimUnicode(),
                             optional = item.optional,
                         ),
                     )
@@ -272,7 +274,7 @@ class ChatRepository(
                     ?.takeIf { placedSteps.add(it) }
                     ?.let { steps.getOrNull(it) }
                 val stepId = if (existing != null) {
-                    blockDao.updateStepText(existing.id, position.toLong(), trimUnicode(item.text))
+                    blockDao.updateStepText(existing.id, position.toLong(), item.text.trimUnicode())
                     existing.id
                 } else {
                     newId().also { id ->
@@ -282,7 +284,7 @@ class ChatRepository(
                                 recipeId = recipeId,
                                 section = Section.Step,
                                 position = position.toLong(),
-                                text = trimUnicode(item.text),
+                                text = item.text.trimUnicode(),
                                 quantity = "",
                                 unit = "",
                                 optional = false,

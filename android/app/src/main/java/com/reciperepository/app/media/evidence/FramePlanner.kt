@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.trimUnicode
 import kotlin.math.floor
 import kotlin.math.min
 
@@ -34,14 +35,14 @@ fun parseFrameSignals(bytes: ByteArray): List<FrameSignal> {
     val signals = mutableListOf<FrameSignal>()
     var pendingSeconds: Double? = null
     for (rawLine in text.lineSequence()) {
-        val line = rawLine.trimWhitespace()
+        val line = rawLine.trimUnicode()
         if (line.startsWith("frame:")) {
             val position = line.indexOf("pts_time:")
             if (position >= 0) {
-                pendingSeconds = line.substring(position + "pts_time:".length).trimWhitespace().toDoubleOrNull()
+                pendingSeconds = line.substring(position + "pts_time:".length).trimUnicode().toDoubleOrNull()
             }
         } else if (line.startsWith("lavfi.signalstats.YDIF=")) {
-            val value = line.removePrefix("lavfi.signalstats.YDIF=").trimWhitespace().toDoubleOrNull()
+            val value = line.removePrefix("lavfi.signalstats.YDIF=").trimUnicode().toDoubleOrNull()
             val seconds = pendingSeconds
             pendingSeconds = null
             if (seconds != null && value != null) signals += FrameSignal(seconds, value)

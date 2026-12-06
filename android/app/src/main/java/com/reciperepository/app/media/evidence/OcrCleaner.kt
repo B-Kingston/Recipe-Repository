@@ -1,5 +1,7 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.splitWhitespace
+
 /** A cleaned row needs at least this many letters or digits to be kept. */
 internal const val OCR_ROW_MIN_ALNUM: Int = 3
 
@@ -183,7 +185,7 @@ internal fun normalizeOcrToken(value: String): String? {
     val token = if (trimmed.anyCodePoint(::isAlphabetic)) trimmed.trim('-') else trimmed
     if (token.isEmpty() || token == "&") return null
     val alphanumeric = alphanumericCount(token)
-    if (alphanumeric == 0 || alphanumeric * 2 < token.codePointCount()) return null
+    if (alphanumeric == 0 || alphanumeric * 2 < token.charCount()) return null
     val alphabetic = alphabeticCount(token)
     val lower = token.asciiLowercase()
     if (alphabetic == 0) {
@@ -304,7 +306,7 @@ private fun hasReadabilityAnchor(text: String): Boolean =
  * word of two-plus letters.
  */
 internal fun readingIsUseful(text: String): Boolean {
-    if (alphabeticCount(text) < 3 || text.codePointCount() < 3) return false
+    if (alphabeticCount(text) < 3 || text.charCount() < 3) return false
     val alphanumeric = alphanumericCount(text)
     val digits = numericCount(text)
     if (alphanumeric > 0 && digits * 2 > alphanumeric) return false
@@ -339,7 +341,7 @@ internal fun cleanOcrRows(rows: List<OcrRow>): OcrReading? {
     for ((row, text) in rows.zip(scrubbed)) {
         val bounded = boundedText(text, budget)
         if (alphanumericCount(bounded) < OCR_ROW_MIN_ALNUM) continue
-        budget = (budget - bounded.codePointCount()).coerceAtLeast(0)
+        budget = (budget - bounded.charCount()).coerceAtLeast(0)
         cleaned += OcrRow(bounded, row.score)
         if (budget == 0) break
     }

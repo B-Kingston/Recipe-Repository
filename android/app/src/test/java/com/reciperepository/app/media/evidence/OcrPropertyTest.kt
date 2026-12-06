@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.evidence
 
+import com.reciperepository.app.domain.charCount
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.double
 import io.kotest.property.arbitrary.int
@@ -62,7 +63,7 @@ class OcrPropertyTest {
     /** Applies cleaning until the text stops changing; `null` when the input is rejected. */
     private fun cleanUntilFixed(rows: List<OcrRow>): OcrReading? {
         var reading = cleanOcrRows(rows) ?: return null
-        repeat(2 * rows.sumOf { it.text.codePointCount() } + 4) {
+        repeat(2 * rows.sumOf { it.text.charCount() } + 4) {
             val next = cleanOcrRows(reading.rows)
                 ?: throw AssertionError("cleaning rejected its own output for $rows")
             if (next.plain() == reading.plain()) return reading

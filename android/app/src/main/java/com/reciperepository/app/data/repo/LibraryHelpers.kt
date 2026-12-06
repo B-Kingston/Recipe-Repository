@@ -116,12 +116,3 @@ private fun utcTime(stored: String): OffsetDateTime? =
         .getOrNull()
         ?.withOffsetSameInstant(ZoneOffset.UTC)
 
-/**
- * Rust's `str::trim()`: Unicode White_Space at both ends.
- * TODO(merge): domain.text.trim.
- */
-internal fun trimUnicode(text: String): String = text.trim { it.isWhitespace() }
-
-/** Character count in Unicode code points, as Rust's `chars().count()`. */
-// TODO(merge): domain.text.charCount.
-internal fun charCount(text: String): Int = text.codePointCount(0, text.length)

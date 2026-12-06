@@ -25,6 +25,7 @@ import com.reciperepository.app.domain.SnapshotStep
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
@@ -181,10 +182,10 @@ class RecipeRepository(
 
     /** Updates the details; an unchanged form records nothing. */
     suspend fun updateRecipe(id: String, details: RecipeDetails): Boolean {
-        val title = trimUnicode(details.title)
+        val title = details.title.trimUnicode()
         if (title.isEmpty()) throw DataError.Invalid("Recipe title is required.")
         val plateName = details.plateName
-        val description = trimUnicode(details.description)
+        val description = details.description.trimUnicode()
         requireValidNumbers(details)
         var changed = false
         db.withTransaction {
@@ -231,8 +232,8 @@ class RecipeRepository(
                     section = section,
                     position = position,
                     text = text,
-                    quantity = if (ingredient) trimUnicode(edit.quantity) else "",
-                    unit = if (ingredient) trimUnicode(edit.unit) else "",
+                    quantity = if (ingredient) edit.quantity.trimUnicode() else "",
+                    unit = if (ingredient) edit.unit.trimUnicode() else "",
                     optional = edit.optional,
                 ),
             )
@@ -271,7 +272,7 @@ class RecipeRepository(
         db.withTransaction {
             val block = blockDao.find(recipeId, blockId) ?: throw DataError.NotFound
             if (edit != null) {
-                val text = trimUnicode(edit.text)
+                val text = edit.text.trimUnicode()
                 if (text.isNotEmpty() && blockEditDiffers(block, text, edit)) {
                     saveBlockEdit(recipeId, block, text, edit)
                     changed = true
@@ -654,7 +655,7 @@ class RecipeRepository(
         recipeDao.find(id) ?: throw DataError.NotFound
 
     private fun requiredBlockText(edit: BlockEdit): String {
-        val text = trimUnicode(edit.text)
+        val text = edit.text.trimUnicode()
         if (text.isEmpty()) throw DataError.Invalid("Block text is required.")
         return text
     }
@@ -674,7 +675,7 @@ class RecipeRepository(
     ): Boolean {
         if (text != block.text || edit.optional != block.optional) return true
         if (block.section == Section.Ingredient) {
-            return trimUnicode(edit.quantity) != block.quantity || trimUnicode(edit.unit) != block.unit
+            return edit.quantity.trimUnicode() != block.quantity || edit.unit.trimUnicode() != block.unit
         }
         return blockDao.stepUses(block.id) != normalizeLines(edit.stepIngredients)
     }
@@ -690,8 +691,8 @@ class RecipeRepository(
         blockDao.updateFields(
             blockId = block.id,
             text = text,
-            quantity = if (ingredient) trimUnicode(edit.quantity) else "",
-            unit = if (ingredient) trimUnicode(edit.unit) else "",
+            quantity = if (ingredient) edit.quantity.trimUnicode() else "",
+            unit = if (ingredient) edit.unit.trimUnicode() else "",
             optional = edit.optional,
         )
         if (block.section == Section.Step) replaceStepUses(block.id, edit.stepIngredients)
@@ -756,7 +757,7 @@ class RecipeRepository(
     private fun normalizeLines(lines: List<String>): List<String> =
         lines.asSequence()
             .flatMap { it.split('\n').asSequence() }
-            .map { trimUnicode(it) }
+            .map { it.trimUnicode() }
             .filter { it.isNotEmpty() }
             .toList()
 
