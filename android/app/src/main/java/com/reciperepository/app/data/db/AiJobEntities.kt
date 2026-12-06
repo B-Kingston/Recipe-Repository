@@ -9,9 +9,9 @@ import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
 /**
- * One background AI job whose state the Add-recipe screen observes. The prompt
- * itself rides in WorkManager's input; a row still pending after a process
- * death was orphaned and is failed at startup.
+ * One background AI job whose state the Add-recipe screen observes. The row
+ * holds its prompt, so a worker resuming after process death has everything it
+ * needs; a row still pending at startup was orphaned and is failed there.
  */
 @Entity(tableName = "ai_jobs")
 data class AiJobEntity(

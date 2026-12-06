@@ -47,6 +47,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -228,6 +229,11 @@ class AiFlowTest {
         val job = requireNotNull(db.aiJobDao().find(jobId))
         assertEquals(AiJobStatus.NeedsSettings.db, job.status)
         assertEquals(AppError.AiNotConfigured().userMessage, job.error)
+
+        val interrupted = jobs.start("Still pending?")
+        jobs.failPending()
+        assertEquals(AiJobStatus.Failed, jobs.observe(interrupted).first()?.status)
+        assertTrue(requireNotNull(jobs.observe(interrupted).first()).error.isNotEmpty())
     }
 
     @Test
