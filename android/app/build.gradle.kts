@@ -90,7 +90,7 @@ android {
     }
 
     packaging {
-        // youtubedl-android loads its Python/ffmpeg payload from extracted
+        // youtubedl-android runs its Python launcher from the extracted
         // native libraries, so the legacy packaging path is required.
         jniLibs {
             useLegacyPackaging = true
@@ -137,8 +137,8 @@ dependencies {
     implementation(libs.androidx.graphics.shapes)
     implementation(libs.mlkit.text.recognition)
 
+    implementation(libs.commons.compress)
     implementation(libs.youtubedl.library)
-    implementation(libs.youtubedl.ffmpeg)
 
     implementation(files(sherpaOnnxAar))
 
