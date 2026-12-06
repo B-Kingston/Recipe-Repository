@@ -15,7 +15,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -134,8 +133,8 @@ private fun CodexDialog(state: SignInState.Codex, actions: SettingsActions) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                DialogError(state.errorRes, state.errorText)
-                if (state.errorRes != null || state.errorText != null) {
+                DialogError(state.error, state.errorText)
+                if (state.error != null || state.errorText != null) {
                     TextButton(onClick = actions.startCodex) {
                         Text(stringResource(R.string.settings_try_again))
                     }
@@ -175,16 +174,14 @@ private fun ClaudeDialog(state: SignInState.Claude, actions: SettingsActions) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedTextField(
+                SecretField(
                     value = state.code,
                     onValueChange = actions.updateClaudeCode,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("settings-claude-code"),
-                    label = { Text(stringResource(R.string.settings_claude_code)) },
-                    singleLine = true,
+                    label = stringResource(R.string.settings_claude_code),
+                    modifier = Modifier.testTag("settings-claude-code"),
+                    onDone = actions.connectClaude,
                 )
-                DialogError(state.errorRes, state.errorText)
+                DialogError(state.error, state.errorText)
             }
         },
         confirmButton = {
@@ -210,8 +207,18 @@ private fun StepHeading(text: String) {
 }
 
 @Composable
-private fun DialogError(errorRes: Int?, errorText: String?) {
-    val text = errorText ?: errorRes?.let { stringResource(it) } ?: return
+private fun DialogError(error: SignInError?, errorText: String?) {
+    val text = errorText ?: error?.let {
+        stringResource(
+            when (it) {
+                SignInError.CodexExpired -> R.string.settings_error_codex_expired
+                SignInError.CodexCheckFailed -> R.string.settings_error_codex_check_failed
+                SignInError.CodexFailed -> R.string.settings_error_codex_failed
+                SignInError.ClaudeCodeMissing -> R.string.settings_error_claude_code_missing
+                SignInError.ClaudeExpired -> R.string.settings_error_claude_expired
+            },
+        )
+    } ?: return
     Text(
         text = text,
         color = MaterialTheme.colorScheme.error,

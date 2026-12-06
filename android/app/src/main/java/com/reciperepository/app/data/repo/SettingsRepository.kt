@@ -25,7 +25,8 @@ enum class ThemeMode(val db: String) {
 /** The Display settings, read together so the theme applies both at once. */
 data class DisplaySettings(
     val themeMode: ThemeMode = ThemeMode.System,
-    val dynamicColour: Boolean = true,
+    /** On only when the cook turns it on; Enamelware is the default look. */
+    val dynamicColour: Boolean = false,
 )
 
 /** Provider ids that are not an ai_endpoints row. */
@@ -48,7 +49,7 @@ const val DEFAULT_CLAUDE_MODEL: String = "claude-sonnet-5-5"
  * - `measurement_system` — [MeasurementSystem], absent or unknown is source.
  * - `recipe_chat` — the Ask drawer, on unless "off".
  * - `display_theme` / `display_dynamic_colour` — [DisplaySettings], absent is
- *   system theme with dynamic colour.
+ *   the system theme with dynamic colour off.
  *
  * `ai_source` (group AI logins) and `search_engine` (the embedding sidecar) are
  * dropped with groups and embeddings; the library view and drawer-open keys
@@ -128,13 +129,13 @@ class SettingsRepository(private val db: AppDatabase) {
 
     suspend fun displaySettings(): DisplaySettings = DisplaySettings(
         themeMode = themeMode(value(KEY_DISPLAY_THEME)),
-        dynamicColour = value(KEY_DISPLAY_DYNAMIC_COLOUR) != OFF,
+        dynamicColour = value(KEY_DISPLAY_DYNAMIC_COLOUR) == ON,
     )
 
     /** The live Display settings, so MainActivity can restyle the whole app as they are saved. */
     fun observeDisplaySettings(): Flow<DisplaySettings> =
         combine(observe(KEY_DISPLAY_THEME), observe(KEY_DISPLAY_DYNAMIC_COLOUR)) { theme, colour ->
-            DisplaySettings(themeMode(theme), colour != OFF)
+            DisplaySettings(themeMode(theme), colour == ON)
         }
 
     suspend fun setDisplaySettings(display: DisplaySettings) {

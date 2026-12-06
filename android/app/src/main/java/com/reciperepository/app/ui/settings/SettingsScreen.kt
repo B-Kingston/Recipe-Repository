@@ -1,5 +1,6 @@
 package com.reciperepository.app.ui.settings
 
+import android.content.Context
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,12 +18,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -31,6 +41,7 @@ import com.reciperepository.app.R
 import com.reciperepository.app.ai.PROVIDER_CODEX
 import com.reciperepository.app.ai.flow.EndpointSetup
 import com.reciperepository.app.ai.flow.ProviderHealth
+import com.reciperepository.app.data.repo.DisplaySettings
 import com.reciperepository.app.data.repo.MeasurementSystem
 import com.reciperepository.app.data.repo.ThemeMode
 import com.reciperepository.app.domain.GENERIC_FAILURE
@@ -41,16 +52,20 @@ import com.reciperepository.app.ui.components.ErrorState
 import com.reciperepository.app.ui.components.LoadingState
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.theme.RecipeTheme
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.filterNotNull
 
 /** The settings' user actions, passed down from the navigation host. */
 class SettingsActions(
     val onBack: () -> Unit = {},
     val onOpenUrl: (String) -> Unit = {},
     val retry: () -> Unit = {},
+    val messageShown: (SettingsMessage) -> Unit = {},
     val selectProvider: (String) -> Unit = {},
-    val selectModel: (String) -> Unit = {},
+    val updateModel: (String) -> Unit = {},
+    val saveModel: () -> Unit = {},
+    val pickModel: (String) -> Unit = {},
     val selectEffort: (ReasoningEffort) -> Unit = {},
-    val saveAi: () -> Unit = {},
     val checkLogin: (String) -> Unit = {},
     val startCodex: () -> Unit = {},
     val startClaude: () -> Unit = {},
@@ -61,26 +76,20 @@ class SettingsActions(
     val askDisconnect: (String) -> Unit = {},
     val confirm: () -> Unit = {},
     val dismissConfirm: () -> Unit = {},
-    val updateNewEndpointPreset: (String) -> Unit = {},
-    val updateNewEndpointBaseUrl: (String) -> Unit = {},
-    val updateNewEndpointModel: (String) -> Unit = {},
-    val updateNewEndpointKey: (String) -> Unit = {},
+    val updateNewEndpoint: (NewEndpoint) -> Unit = {},
     val addEndpoint: () -> Unit = {},
     val selectCleanerProvider: (String) -> Unit = {},
     val updateCleanerModel: (String) -> Unit = {},
+    val saveCleanerModel: (String) -> Unit = {},
     val loadCleanerModels: () -> Unit = {},
-    val saveCleaner: () -> Unit = {},
     val selectWebSearchProvider: (String) -> Unit = {},
     val updateWebSearchKey: (String) -> Unit = {},
     val saveWebSearchKey: () -> Unit = {},
     val removeWebSearchKey: () -> Unit = {},
     val selectMeasurement: (MeasurementSystem) -> Unit = {},
-    val saveUnits: () -> Unit = {},
     val setChatEnabled: (Boolean) -> Unit = {},
-    val saveChat: () -> Unit = {},
     val selectTheme: (ThemeMode) -> Unit = {},
     val setDynamicColour: (Boolean) -> Unit = {},
-    val saveDisplay: () -> Unit = {},
 )
 
 @Composable
@@ -102,10 +111,12 @@ internal fun SettingsViewModel.actions(
     onBack = onBack,
     onOpenUrl = onOpenUrl,
     retry = ::retry,
+    messageShown = ::messageShown,
     selectProvider = ::selectProvider,
-    selectModel = ::selectModel,
+    updateModel = ::updateModel,
+    saveModel = ::saveModel,
+    pickModel = ::pickModel,
     selectEffort = ::selectEffort,
-    saveAi = ::saveAi,
     checkLogin = ::checkLogin,
     startCodex = ::startCodexSignIn,
     startClaude = ::startClaudeSignIn,
@@ -116,29 +127,23 @@ internal fun SettingsViewModel.actions(
     askDisconnect = ::askDisconnect,
     confirm = ::confirm,
     dismissConfirm = ::dismissConfirm,
-    updateNewEndpointPreset = ::updateNewEndpointPreset,
-    updateNewEndpointBaseUrl = ::updateNewEndpointBaseUrl,
-    updateNewEndpointModel = ::updateNewEndpointModel,
-    updateNewEndpointKey = ::updateNewEndpointKey,
+    updateNewEndpoint = ::updateNewEndpoint,
     addEndpoint = ::addEndpoint,
     selectCleanerProvider = ::selectCleanerProvider,
     updateCleanerModel = ::updateCleanerModel,
+    saveCleanerModel = ::saveCleanerModel,
     loadCleanerModels = ::loadCleanerModels,
-    saveCleaner = ::saveCleaner,
     selectWebSearchProvider = ::selectWebSearchProvider,
     updateWebSearchKey = ::updateWebSearchKey,
     saveWebSearchKey = ::saveWebSearchKey,
     removeWebSearchKey = ::removeWebSearchKey,
     selectMeasurement = ::selectMeasurement,
-    saveUnits = ::saveUnits,
     setChatEnabled = ::setChatEnabled,
-    saveChat = ::saveChat,
     selectTheme = ::selectTheme,
     setDynamicColour = ::setDynamicColour,
-    saveDisplay = ::saveDisplay,
 )
 
-/** One scrolling column of settings cards; saves answer in the card that saved. */
+/** One scrolling column of settings cards; results appear once in a snackbar. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -147,6 +152,19 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val snackbars = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val message by rememberUpdatedState(state.message)
+    LaunchedEffect(Unit) {
+        // One collector: a result that arrives while a snackbar shows waits its turn
+        // instead of cancelling the showing one.
+        snapshotFlow { message }
+            .filterNotNull()
+            .collect { shown ->
+                actions.messageShown(shown)
+                snackbars.showSnackbar(settingsMessageText(context, shown))
+            }
+    }
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
@@ -163,6 +181,11 @@ fun SettingsScreen(
                     }
                 },
             )
+        },
+        snackbarHost = {
+            SnackbarHost(snackbars) { data ->
+                Snackbar(data, modifier = Modifier.testTag("settings-snackbar"))
+            }
         },
     ) { innerPadding ->
         BoxWithConstraints(
@@ -192,13 +215,13 @@ fun SettingsScreen(
                         onRetry = actions.retry,
                     )
                     else -> {
-                        AiProviderCard(state.ai, state.message, actions)
-                        CleanerCard(state.cleaner, state.ai.endpoints, state.message, actions)
-                        WebSearchCard(state.webSearch, state.message, actions)
-                        UnitsCard(state.units, state.message, actions)
-                        ChatCard(state.chat, state.message, actions)
+                        AiProviderCard(state.ai, actions)
+                        CleanerCard(state.cleaner, state.ai.endpoints, actions)
+                        WebSearchCard(state.webSearch, actions)
+                        UnitsCard(state.units, actions)
+                        ChatCard(state.chatEnabled, actions)
                         // Settings → Video import: the import pack card belongs here, below Recipe chat.
-                        DisplayCard(state.display, state.message, actions)
+                        DisplayCard(state.display, actions)
                         AboutCard()
                     }
                 }
@@ -209,12 +232,37 @@ fun SettingsScreen(
     state.signIn?.let { SignInDialog(it, actions) }
 }
 
+private fun settingsMessageText(context: Context, message: SettingsMessage): String = when (message) {
+    is SettingsMessage.Notice -> context.getString(message.notice.textRes)
+    is SettingsMessage.Failed -> message.text
+}
+
+private val SettingsNotice.textRes: Int
+    get() = when (this) {
+        SettingsNotice.SettingsSaved -> R.string.notice_settings_saved
+        SettingsNotice.ProviderAdded -> R.string.notice_provider_added
+        SettingsNotice.ProviderRemoved -> R.string.notice_provider_removed
+        SettingsNotice.Disconnected -> R.string.notice_disconnected
+        SettingsNotice.ClaudeConnected -> R.string.notice_claude_connected
+        SettingsNotice.CodexConnected -> R.string.notice_codex_connected
+        SettingsNotice.CodexLoginWorks -> R.string.notice_codex_login_works
+        SettingsNotice.ClaudeLoginWorks -> R.string.notice_claude_login_works
+        SettingsNotice.EndpointKeyWorks -> R.string.notice_endpoint_key_works
+        SettingsNotice.CleanerSaved -> R.string.notice_cleaner_saved
+        SettingsNotice.UnitsSaved -> R.string.notice_units_saved
+        SettingsNotice.ChatSaved -> R.string.notice_chat_saved
+        SettingsNotice.DisplaySaved -> R.string.notice_display_saved
+        SettingsNotice.SearchKeySaved -> R.string.notice_web_search_saved
+        SettingsNotice.SearchKeyRemoved -> R.string.notice_web_search_removed
+        SettingsNotice.LoginRefused -> R.string.settings_error_login_refused
+        SettingsNotice.LoginCheckFailed -> R.string.settings_error_login_check_failed
+    }
+
 private val previewAi = AiCardState(
     provider = PROVIDER_CODEX,
     model = "gpt-6-luna",
     modelOptions = listOf("gpt-6-luna", "gpt-6-sol"),
     effort = ReasoningEffort.Low,
-    activeProvider = PROVIDER_CODEX,
     codex = ProviderHealth(configured = true, refused = false),
     claude = ProviderHealth(configured = false, refused = false),
     codexModel = "gpt-6-luna",
@@ -246,9 +294,9 @@ private val previewState = SettingsUiState(
         savedProvider = "brave",
         savedKeyMasked = "••••5678",
     ),
-    units = UnitsCardState(selected = MeasurementSystem.Metric, saved = MeasurementSystem.Metric),
-    chat = ChatCardState(enabled = true, saved = true),
-    display = DisplayCardState(theme = ThemeMode.System, savedTheme = ThemeMode.System),
+    units = MeasurementSystem.Metric,
+    chatEnabled = true,
+    display = DisplaySettings(themeMode = ThemeMode.System),
 )
 
 @Preview(name = "Settings light", showBackground = true, widthDp = 411, heightDp = 891)

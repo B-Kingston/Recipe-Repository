@@ -30,14 +30,17 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         val container = (application as RecipeApp).container
         setContent {
+            // Compose nothing until the saved display choice arrives: a cook who chose
+            // Dark must never see a light first frame. The window background covers it.
             val display by container.settings.observeDisplaySettings()
-                .collectAsStateWithLifecycle(initialValue = DisplaySettings())
-            val darkTheme = when (display.themeMode) {
+                .collectAsStateWithLifecycle(initialValue = null as DisplaySettings?)
+            val current = display ?: return@setContent
+            val darkTheme = when (current.themeMode) {
                 ThemeMode.System -> isSystemInDarkTheme()
                 ThemeMode.Light -> false
                 ThemeMode.Dark -> true
             }
-            RecipeTheme(darkTheme = darkTheme, dynamicColor = display.dynamicColour) {
+            RecipeTheme(darkTheme = darkTheme, dynamicColor = current.dynamicColour) {
                 AppNavHost(
                     sharedText = sharedText,
                     onSharedTextHandled = { sharedText = null },

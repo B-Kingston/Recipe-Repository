@@ -1,21 +1,16 @@
 package com.reciperepository.app.ui.settings
 
-import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.reciperepository.app.R
 import com.reciperepository.app.ai.PROVIDER_CLAUDE
 import com.reciperepository.app.ai.PROVIDER_CODEX
 import com.reciperepository.app.ai.ProviderPresets
 import com.reciperepository.app.ai.flow.AiSetup
 import com.reciperepository.app.ai.flow.AiSetupSnapshot
 import com.reciperepository.app.ai.flow.ClaudeExchange
-import com.reciperepository.app.ai.flow.ClaudeSignIn
 import com.reciperepository.app.ai.flow.CodexPoll
 import com.reciperepository.app.ai.flow.CodexSignIn
-import com.reciperepository.app.ai.flow.EndpointSetup
 import com.reciperepository.app.ai.flow.LoginCheck
-import com.reciperepository.app.ai.flow.ProviderHealth
 import com.reciperepository.app.data.repo.DisplaySettings
 import com.reciperepository.app.data.repo.MeasurementSystem
 import com.reciperepository.app.data.repo.SettingsRepository
@@ -33,147 +28,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/** The Settings cards, so a save's notice can appear in the card that saved. */
-enum class SettingsCard { Ai, Cleaner, WebSearch, Units, Chat, Display }
-
-/** Confirmation a destructive button asks for first. */
-sealed interface SettingsConfirm {
-    data class RemoveEndpoint(val id: String, val name: String) : SettingsConfirm
-
-    data class Disconnect(val provider: String) : SettingsConfirm
-}
-
 /**
- * One card's in-place result: a fixed notice from the screen's copy, or a
- * failure that already carries the server's wording.
- */
-sealed interface SettingsMessage {
-    val card: SettingsCard
-    val isError: Boolean
-
-    data class Notice(
-        override val card: SettingsCard,
-        @StringRes val textRes: Int,
-        override val isError: Boolean = false,
-    ) : SettingsMessage
-
-    data class Failed(override val card: SettingsCard, val text: String) : SettingsMessage {
-        override val isError: Boolean get() = true
-    }
-}
-
-/** A subscription sign-in being shown, as a dialog over Settings. */
-sealed interface SignInState {
-    data class Starting(val provider: String) : SignInState
-
-    data class Codex(
-        val userCode: String,
-        val verificationUrl: String,
-        @StringRes val errorRes: Int? = null,
-        val errorText: String? = null,
-    ) : SignInState
-
-    data class Claude(
-        val signIn: ClaudeSignIn,
-        val code: String = "",
-        @StringRes val errorRes: Int? = null,
-        val errorText: String? = null,
-    ) : SignInState
-}
-
-/** The "Add a provider with an API key" form. */
-data class NewEndpoint(
-    val presetKey: String = ProviderPresets.all.first().key,
-    val baseUrl: String = "",
-    val model: String = "",
-    val apiKey: String = "",
-)
-
-/** The AI provider card: the draft choice, the saved statuses, and the add form. */
-data class AiCardState(
-    /** The selection being edited; only Save makes it the generation provider. */
-    val provider: String = PROVIDER_CODEX,
-    val model: String = "",
-    val modelOptions: List<String> = emptyList(),
-    val effort: ReasoningEffort = ReasoningEffort.Low,
-    val activeProvider: String = PROVIDER_CODEX,
-    val codex: ProviderHealth = ProviderHealth(configured = false, refused = false),
-    val claude: ProviderHealth = ProviderHealth(configured = false, refused = false),
-    val codexModel: String = "",
-    val claudeModel: String = "",
-    val endpoints: List<EndpointSetup> = emptyList(),
-    val activeRefused: Boolean = false,
-    val newEndpoint: NewEndpoint = NewEndpoint(),
-)
-
-/** The saved model each provider generates with. */
-fun AiCardState.modelFor(provider: String): String = when (provider) {
-    PROVIDER_CODEX -> codexModel
-    PROVIDER_CLAUDE -> claudeModel
-    else -> endpoints.firstOrNull { it.id == provider }?.model.orEmpty()
-}
-
-/** The model a fresh snapshot says [provider] generates with. */
-fun AiSetupSnapshot.modelFor(provider: String): String = when (provider) {
-    PROVIDER_CODEX -> codexModel
-    PROVIDER_CLAUDE -> claudeModel
-    else -> endpoints.firstOrNull { it.id == provider }?.model.orEmpty()
-}
-
-fun AiCardState.healthFor(provider: String): ProviderHealth = when (provider) {
-    PROVIDER_CODEX -> codex
-    PROVIDER_CLAUDE -> claude
-    else -> endpoints.firstOrNull { it.id == provider }
-        ?.let { ProviderHealth(it.configured, it.keyRejected) }
-        ?: ProviderHealth(configured = false, refused = false)
-}
-
-data class CleanerCardState(
-    /** "" follows the active AI provider. */
-    val provider: String = "",
-    val model: String = "",
-    val configured: Boolean = false,
-    val modelOptions: List<String> = emptyList(),
-)
-
-data class WebSearchCardState(
-    /** The picker's draft provider. */
-    val provider: String = ProviderPresets.webSearch.first().key,
-    val savedProvider: String = "",
-    val savedKeyMasked: String = "",
-    val key: String = "",
-)
-
-data class UnitsCardState(
-    val selected: MeasurementSystem = MeasurementSystem.Source,
-    val saved: MeasurementSystem = MeasurementSystem.Source,
-)
-
-data class ChatCardState(val enabled: Boolean = true, val saved: Boolean = true)
-
-data class DisplayCardState(
-    val theme: ThemeMode = ThemeMode.System,
-    val savedTheme: ThemeMode = ThemeMode.System,
-    val dynamicColour: Boolean = true,
-)
-
-data class SettingsUiState(
-    val loading: Boolean = true,
-    val loadError: String? = null,
-    val ai: AiCardState = AiCardState(),
-    val cleaner: CleanerCardState = CleanerCardState(),
-    val webSearch: WebSearchCardState = WebSearchCardState(),
-    val units: UnitsCardState = UnitsCardState(),
-    val chat: ChatCardState = ChatCardState(),
-    val display: DisplayCardState = DisplayCardState(),
-    val message: SettingsMessage? = null,
-    val confirm: SettingsConfirm? = null,
-    val signIn: SignInState? = null,
-)
-
-/**
- * Settings' state and actions. Every save mirrors one of the server's
- * settings handlers and confirms in the card that saved, with its notice.
+ * Settings' state and actions. Choices save as they change and report through
+ * one snackbar; typed forms submit from the card that holds them. Every save
+ * mirrors one of the server's settings handlers.
  */
 class SettingsViewModel(
     private val setup: AiSetup,
@@ -188,73 +46,94 @@ class SettingsViewModel(
     private var signInJob: Job? = null
 
     init {
-        loadAll(resetAi = true)
+        loadAll()
     }
 
     fun retry() {
         _state.update { it.copy(loading = true, loadError = null) }
-        loadAll(resetAi = true)
+        loadAll()
+    }
+
+    fun messageShown(message: SettingsMessage) {
+        _state.update { if (it.message == message) it.copy(message = null) else it }
     }
 
     fun selectProvider(provider: String) {
-        _state.update {
-            it.copy(ai = it.ai.copy(provider = provider, model = it.ai.modelFor(provider)))
-        }
-        loadModels(provider)
+        val ai = _state.value.ai
+        if (provider != ai.provider) persistAi(provider, ai.modelFor(provider), ai.effort)
     }
 
-    fun selectModel(model: String) {
+    /** Records a typed model; the card's Save action commits it. */
+    fun updateModel(model: String) {
         _state.update { it.copy(ai = it.ai.copy(model = model)) }
     }
 
-    fun selectEffort(effort: ReasoningEffort) {
-        _state.update { it.copy(ai = it.ai.copy(effort = effort)) }
-    }
-
-    fun saveAi() = launchAction(SettingsCard.Ai) {
+    /** Saves the current model, for the endpoint fields' Done key and Save icon. */
+    fun saveModel() {
         val ai = _state.value.ai
-        setup.saveAiSettings(ai.provider, ai.model, ai.effort)
-        loadAll(SettingsMessage.Notice(SettingsCard.Ai, R.string.notice_settings_saved))
+        val subscription = ai.provider == PROVIDER_CODEX || ai.provider == PROVIDER_CLAUDE
+        if (subscription || ai.model.isNotBlank()) persistAi(ai.provider, ai.model, ai.effort)
     }
 
-    fun checkLogin(provider: String) = launchAction(SettingsCard.Ai) {
-        val message = when (setup.checkLogin(provider)) {
-            LoginCheck.Works -> SettingsMessage.Notice(SettingsCard.Ai, loginWorksNotice(provider))
-            LoginCheck.Refused -> SettingsMessage.Notice(
-                SettingsCard.Ai,
-                R.string.settings_error_login_refused,
-                isError = true,
-            )
-            LoginCheck.Failed -> SettingsMessage.Notice(
-                SettingsCard.Ai,
-                R.string.settings_error_login_check_failed,
-                isError = true,
+    fun pickModel(model: String) {
+        val ai = _state.value.ai
+        if (model != ai.model) {
+            _state.update { it.copy(ai = it.ai.copy(model = model)) }
+            persistAi(ai.provider, model, ai.effort)
+        }
+    }
+
+    fun selectEffort(effort: ReasoningEffort) {
+        val ai = _state.value.ai
+        if (effort != ai.effort) persistAi(ai.provider, ai.model, effort)
+    }
+
+    /** Saves provider, model, and effort together, as the server's one form does. */
+    private fun persistAi(provider: String, model: String, effort: ReasoningEffort) = launchAction {
+        setup.saveAiSettings(provider, model, effort)
+        val providerChanged = provider != _state.value.ai.provider
+        _state.update { current ->
+            val ai = current.ai
+            current.copy(
+                ai = ai.copy(
+                    provider = provider,
+                    model = model,
+                    effort = effort,
+                    modelOptions = if (providerChanged) emptyList() else ai.modelOptions,
+                    codexModel = if (provider == PROVIDER_CODEX) model else ai.codexModel,
+                    claudeModel = if (provider == PROVIDER_CLAUDE) model else ai.claudeModel,
+                    endpoints = ai.endpoints.map { endpoint ->
+                        if (endpoint.id == provider) endpoint.copy(model = model) else endpoint
+                    },
+                ),
+                message = SettingsMessage.Notice(SettingsNotice.SettingsSaved),
             )
         }
-        reloadAi(message)
+        loadModels(provider)
+        if (providerChanged && _state.value.cleaner.provider.isEmpty()) {
+            val configured = setup.cleanerConfigured()
+            _state.update { it.copy(cleaner = it.cleaner.copy(configured = configured)) }
+        }
     }
 
-    fun updateNewEndpointPreset(presetKey: String) {
-        _state.update { it.copy(ai = it.ai.copy(newEndpoint = it.ai.newEndpoint.copy(presetKey = presetKey))) }
+    fun checkLogin(provider: String) = launchAction {
+        val notice = when (setup.checkLogin(provider)) {
+            LoginCheck.Works -> loginWorksNotice(provider)
+            LoginCheck.Refused -> SettingsNotice.LoginRefused
+            LoginCheck.Failed -> SettingsNotice.LoginCheckFailed
+        }
+        refreshAi(notice, selectSavedProvider = false)
     }
 
-    fun updateNewEndpointBaseUrl(value: String) {
-        _state.update { it.copy(ai = it.ai.copy(newEndpoint = it.ai.newEndpoint.copy(baseUrl = value))) }
+    fun updateNewEndpoint(form: NewEndpoint) {
+        _state.update { it.copy(ai = it.ai.copy(newEndpoint = form)) }
     }
 
-    fun updateNewEndpointModel(value: String) {
-        _state.update { it.copy(ai = it.ai.copy(newEndpoint = it.ai.newEndpoint.copy(model = value))) }
-    }
-
-    fun updateNewEndpointKey(value: String) {
-        _state.update { it.copy(ai = it.ai.copy(newEndpoint = it.ai.newEndpoint.copy(apiKey = value))) }
-    }
-
-    fun addEndpoint() = launchAction(SettingsCard.Ai) {
+    fun addEndpoint() = launchAction {
         val form = _state.value.ai.newEndpoint
         setup.addEndpoint(form.presetKey, form.baseUrl, form.apiKey, form.model)
         _state.update { it.copy(ai = it.ai.copy(newEndpoint = NewEndpoint())) }
-        loadAll(SettingsMessage.Notice(SettingsCard.Ai, R.string.notice_provider_added), resetAi = true)
+        refreshAi(SettingsNotice.ProviderAdded, selectSavedProvider = true)
     }
 
     fun askRemoveEndpoint(id: String) {
@@ -274,8 +153,14 @@ class SettingsViewModel(
         val confirm = _state.value.confirm ?: return
         _state.update { it.copy(confirm = null) }
         when (confirm) {
-            is SettingsConfirm.RemoveEndpoint -> removeEndpoint(confirm.id)
-            is SettingsConfirm.Disconnect -> disconnect(confirm.provider)
+            is SettingsConfirm.RemoveEndpoint -> launchAction {
+                setup.deleteEndpoint(confirm.id)
+                refreshAi(SettingsNotice.ProviderRemoved, selectSavedProvider = true)
+            }
+            is SettingsConfirm.Disconnect -> launchAction {
+                setup.disconnect(confirm.provider)
+                refreshAi(SettingsNotice.Disconnected, selectSavedProvider = true)
+            }
         }
     }
 
@@ -293,7 +178,7 @@ class SettingsViewModel(
                 throw e
             } catch (e: Exception) {
                 _state.update { it.copy(signIn = null) }
-                fail(SettingsCard.Ai, e)
+                fail(e)
             }
         }
     }
@@ -301,32 +186,30 @@ class SettingsViewModel(
     fun startClaudeSignIn() {
         signInJob?.cancel()
         try {
-            _state.update {
-                it.copy(signIn = SignInState.Claude(setup.startClaude()))
-            }
+            _state.update { it.copy(signIn = SignInState.Claude(setup.startClaude())) }
         } catch (e: Exception) {
             _state.update { it.copy(signIn = null) }
-            fail(SettingsCard.Ai, e)
+            fail(e)
         }
     }
 
     fun updateClaudeCode(code: String) {
         _state.update { current ->
             val claude = current.signIn as? SignInState.Claude ?: return@update current
-            current.copy(signIn = claude.copy(code = code, errorRes = null, errorText = null))
+            current.copy(signIn = claude.copy(code = code, error = null, errorText = null))
         }
     }
 
     fun connectClaude() {
         val claude = _state.value.signIn as? SignInState.Claude ?: return
-        launchAction(SettingsCard.Ai) {
+        launchAction {
             when (val result = setup.exchangeClaude(claude.signIn, claude.code)) {
                 ClaudeExchange.Complete -> {
                     _state.update { it.copy(signIn = null) }
-                    reloadAi(SettingsMessage.Notice(SettingsCard.Ai, R.string.notice_claude_connected))
+                    refreshAi(SettingsNotice.ClaudeConnected, selectSavedProvider = false)
                 }
-                ClaudeExchange.MissingCode -> failClaude(R.string.settings_error_claude_code_missing)
-                ClaudeExchange.Expired -> failClaude(R.string.settings_error_claude_expired)
+                ClaudeExchange.MissingCode -> failClaude(SignInError.ClaudeCodeMissing)
+                ClaudeExchange.Expired -> failClaude(SignInError.ClaudeExpired)
                 is ClaudeExchange.Failed -> failClaude(text = result.message)
             }
         }
@@ -339,23 +222,29 @@ class SettingsViewModel(
     }
 
     fun selectCleanerProvider(provider: String) {
-        _state.update {
-            it.copy(cleaner = it.cleaner.copy(provider = provider, model = "", modelOptions = emptyList()))
+        if (provider == _state.value.cleaner.provider) return
+        launchAction {
+            setup.saveCleaner(provider, "")
+            refreshCleaner()
         }
-        loadCleanerModels()
     }
 
     fun updateCleanerModel(model: String) {
         _state.update { it.copy(cleaner = it.cleaner.copy(model = model)) }
     }
 
+    fun saveCleanerModel(model: String) = launchAction {
+        setup.saveCleaner(_state.value.cleaner.provider, model)
+        refreshCleaner()
+    }
+
     fun loadCleanerModels() {
-        val source = _state.value.cleaner.provider.ifEmpty { _state.value.ai.activeProvider }
+        val source = _state.value.cleaner.provider.ifEmpty { _state.value.ai.provider }
         cleanerModelsJob?.cancel()
         cleanerModelsJob = viewModelScope.launch {
             val options = modelsOrEmpty(source)
             _state.update { current ->
-                val stillSource = current.cleaner.provider.ifEmpty { current.ai.activeProvider } == source
+                val stillSource = current.cleaner.provider.ifEmpty { current.ai.provider } == source
                 if (!stillSource) {
                     current
                 } else {
@@ -369,12 +258,6 @@ class SettingsViewModel(
         }
     }
 
-    fun saveCleaner() = launchAction(SettingsCard.Cleaner) {
-        val cleaner = _state.value.cleaner
-        setup.saveCleaner(cleaner.provider, cleaner.model)
-        loadAll(SettingsMessage.Notice(SettingsCard.Cleaner, R.string.notice_cleaner_saved))
-    }
-
     fun selectWebSearchProvider(provider: String) {
         _state.update { it.copy(webSearch = it.webSearch.copy(provider = provider)) }
     }
@@ -383,7 +266,7 @@ class SettingsViewModel(
         _state.update { it.copy(webSearch = it.webSearch.copy(key = key)) }
     }
 
-    fun saveWebSearchKey() = launchAction(SettingsCard.WebSearch) {
+    fun saveWebSearchKey() = launchAction {
         val web = _state.value.webSearch
         setup.addWebSearchKey(web.provider, web.key)
         _state.update {
@@ -393,85 +276,59 @@ class SettingsViewModel(
                     savedKeyMasked = maskKey(web.key.trimUnicode()),
                     key = "",
                 ),
-                message = SettingsMessage.Notice(SettingsCard.WebSearch, R.string.notice_web_search_saved),
+                message = SettingsMessage.Notice(SettingsNotice.SearchKeySaved),
             )
         }
     }
 
-    fun removeWebSearchKey() = launchAction(SettingsCard.WebSearch) {
+    fun removeWebSearchKey() = launchAction {
         setup.removeWebSearchKey()
         _state.update {
             it.copy(
                 webSearch = it.webSearch.copy(savedProvider = "", savedKeyMasked = "", key = ""),
-                message = SettingsMessage.Notice(SettingsCard.WebSearch, R.string.notice_web_search_removed),
+                message = SettingsMessage.Notice(SettingsNotice.SearchKeyRemoved),
             )
         }
     }
 
     fun selectMeasurement(system: MeasurementSystem) {
-        _state.update { it.copy(units = it.units.copy(selected = system)) }
-    }
-
-    fun saveUnits() = launchAction(SettingsCard.Units) {
-        val system = _state.value.units.selected
-        settings.setMeasurementSystem(system)
-        _state.update {
-            it.copy(
-                units = UnitsCardState(selected = system, saved = system),
-                message = SettingsMessage.Notice(SettingsCard.Units, R.string.notice_units_saved),
-            )
+        if (system == _state.value.units) return
+        launchAction {
+            settings.setMeasurementSystem(system)
+            _state.update {
+                it.copy(units = system, message = SettingsMessage.Notice(SettingsNotice.UnitsSaved))
+            }
         }
     }
 
     fun setChatEnabled(enabled: Boolean) {
-        _state.update { it.copy(chat = it.chat.copy(enabled = enabled)) }
-    }
-
-    fun saveChat() = launchAction(SettingsCard.Chat) {
-        val enabled = _state.value.chat.enabled
-        settings.setRecipeChatEnabled(enabled)
-        _state.update {
-            it.copy(
-                chat = ChatCardState(enabled = enabled, saved = enabled),
-                message = SettingsMessage.Notice(SettingsCard.Chat, R.string.notice_chat_saved),
-            )
+        if (enabled == _state.value.chatEnabled) return
+        launchAction {
+            settings.setRecipeChatEnabled(enabled)
+            _state.update {
+                it.copy(chatEnabled = enabled, message = SettingsMessage.Notice(SettingsNotice.ChatSaved))
+            }
         }
     }
 
     fun selectTheme(mode: ThemeMode) {
-        _state.update { it.copy(display = it.display.copy(theme = mode)) }
+        val display = _state.value.display
+        if (mode != display.themeMode) applyDisplay(display.copy(themeMode = mode))
     }
 
     fun setDynamicColour(enabled: Boolean) {
-        _state.update { it.copy(display = it.display.copy(dynamicColour = enabled)) }
+        val display = _state.value.display
+        if (enabled != display.dynamicColour) applyDisplay(display.copy(dynamicColour = enabled))
     }
 
-    fun saveDisplay() = launchAction(SettingsCard.Display) {
-        val draft = _state.value.display
-        settings.setDisplaySettings(DisplaySettings(draft.theme, draft.dynamicColour))
+    private fun applyDisplay(display: DisplaySettings) = launchAction {
+        settings.setDisplaySettings(display)
         _state.update {
-            it.copy(
-                display = DisplayCardState(
-                    theme = draft.theme,
-                    savedTheme = draft.theme,
-                    dynamicColour = draft.dynamicColour,
-                ),
-                message = SettingsMessage.Notice(SettingsCard.Display, R.string.notice_display_saved),
-            )
+            it.copy(display = display, message = SettingsMessage.Notice(SettingsNotice.DisplaySaved))
         }
     }
 
-    private fun removeEndpoint(id: String) = launchAction(SettingsCard.Ai) {
-        setup.deleteEndpoint(id)
-        loadAll(SettingsMessage.Notice(SettingsCard.Ai, R.string.notice_provider_removed), resetAi = true)
-    }
-
-    private fun disconnect(provider: String) = launchAction(SettingsCard.Ai) {
-        setup.disconnect(provider)
-        loadAll(SettingsMessage.Notice(SettingsCard.Ai, R.string.notice_disconnected), resetAi = true)
-    }
-
-    private fun loadAll(message: SettingsMessage? = null, resetAi: Boolean = false) {
+    private fun loadAll() {
         viewModelScope.launch {
             try {
                 val snapshot = setup.snapshot()
@@ -482,24 +339,7 @@ class SettingsViewModel(
                     it.copy(
                         loading = false,
                         loadError = null,
-                        ai = AiCardState(
-                            provider = if (resetAi) snapshot.provider else it.ai.provider,
-                            model = if (resetAi) {
-                                snapshot.modelFor(snapshot.provider)
-                            } else {
-                                it.ai.model
-                            },
-                            effort = if (resetAi) snapshot.effort else it.ai.effort,
-                            modelOptions = if (resetAi) emptyList() else it.ai.modelOptions,
-                            activeProvider = snapshot.provider,
-                            codex = snapshot.codex,
-                            claude = snapshot.claude,
-                            codexModel = snapshot.codexModel,
-                            claudeModel = snapshot.claudeModel,
-                            endpoints = snapshot.endpoints,
-                            activeRefused = snapshot.activeRefused,
-                            newEndpoint = it.ai.newEndpoint,
-                        ),
+                        ai = snapshot.toCardState(),
                         cleaner = CleanerCardState(
                             provider = snapshot.cleanerProvider,
                             model = snapshot.cleanerModel,
@@ -512,14 +352,10 @@ class SettingsViewModel(
                             savedProvider = snapshot.webSearch.provider,
                             savedKeyMasked = snapshot.webSearch.keyMasked,
                         ),
-                        units = UnitsCardState(selected = units, saved = units),
-                        chat = ChatCardState(enabled = chat, saved = chat),
-                        display = DisplayCardState(
-                            theme = display.themeMode,
-                            savedTheme = display.themeMode,
-                            dynamicColour = display.dynamicColour,
-                        ),
-                        message = message,
+                        units = units,
+                        chatEnabled = chat,
+                        display = display,
+                        message = null,
                         confirm = null,
                     )
                 }
@@ -532,26 +368,66 @@ class SettingsViewModel(
         }
     }
 
-    /** Refreshes the providers' health and the endpoints without discarding the draft choice. */
-    private suspend fun reloadAi(message: SettingsMessage) {
+    /** Refreshes the AI card after a login or endpoint change, keeping the form in place. */
+    private suspend fun refreshAi(notice: SettingsNotice, selectSavedProvider: Boolean) {
         val snapshot = setup.snapshot()
-        _state.update {
-            it.copy(
-                ai = it.ai.copy(
-                    activeProvider = snapshot.provider,
-                    codex = snapshot.codex,
-                    claude = snapshot.claude,
-                    codexModel = snapshot.codexModel,
-                    claudeModel = snapshot.claudeModel,
-                    endpoints = snapshot.endpoints,
-                    activeRefused = snapshot.activeRefused,
-                ),
-                message = message,
-                confirm = null,
+        val cleanerSourceChanged = _state.value.cleaner.provider != snapshot.cleanerProvider
+        _state.update { current ->
+            val ai = current.ai
+            current.copy(
+                ai = if (selectSavedProvider) {
+                    snapshot.toCardState(newEndpoint = ai.newEndpoint)
+                } else {
+                    ai.copy(
+                        codex = snapshot.codex,
+                        claude = snapshot.claude,
+                        codexModel = snapshot.codexModel,
+                        claudeModel = snapshot.claudeModel,
+                        endpoints = snapshot.endpoints,
+                    )
+                },
+                cleaner = if (cleanerSourceChanged) {
+                    CleanerCardState(
+                        provider = snapshot.cleanerProvider,
+                        model = snapshot.cleanerModel,
+                        configured = snapshot.cleanerConfigured,
+                    )
+                } else {
+                    current.cleaner.copy(configured = snapshot.cleanerConfigured)
+                },
+                message = SettingsMessage.Notice(notice),
             )
         }
         loadModels(_state.value.ai.provider)
+        if (cleanerSourceChanged) loadCleanerModels()
     }
+
+    private suspend fun refreshCleaner() {
+        val snapshot = setup.snapshot()
+        _state.update {
+            it.copy(
+                cleaner = CleanerCardState(
+                    provider = snapshot.cleanerProvider,
+                    model = snapshot.cleanerModel,
+                    configured = snapshot.cleanerConfigured,
+                ),
+                message = SettingsMessage.Notice(SettingsNotice.CleanerSaved),
+            )
+        }
+        loadCleanerModels()
+    }
+
+    private fun AiSetupSnapshot.toCardState(newEndpoint: NewEndpoint = NewEndpoint()) = AiCardState(
+        provider = provider,
+        model = modelFor(provider),
+        effort = effort,
+        codex = codex,
+        claude = claude,
+        codexModel = codexModel,
+        claudeModel = claudeModel,
+        endpoints = endpoints,
+        newEndpoint = newEndpoint,
+    )
 
     private fun loadModels(provider: String) {
         modelJob?.cancel()
@@ -583,66 +459,65 @@ class SettingsViewModel(
                 CodexPoll.Pending -> unreachable = 0
                 CodexPoll.Complete -> {
                     _state.update { it.copy(signIn = null) }
-                    reloadAi(SettingsMessage.Notice(SettingsCard.Ai, R.string.notice_codex_connected))
+                    refreshAi(SettingsNotice.CodexConnected, selectSavedProvider = false)
                     return
                 }
                 CodexPoll.Expired -> {
-                    failCodex(R.string.settings_error_codex_expired)
+                    failCodex(SignInError.CodexExpired)
                     return
                 }
                 CodexPoll.Unreachable -> {
                     unreachable += 1
                     if (unreachable >= CODEX_POLL_FAILURES) {
-                        failCodex(R.string.settings_error_codex_check_failed)
+                        failCodex(SignInError.CodexCheckFailed)
                         return
                     }
                 }
                 is CodexPoll.Failed -> {
-                    if (result.message.isBlank()) {
-                        failCodex(R.string.settings_error_codex_failed)
-                    } else {
-                        failCodex(text = result.message)
-                    }
+                    failCodex(
+                        if (result.message.isBlank()) SignInError.CodexFailed else null,
+                        result.message.takeIf { it.isNotBlank() },
+                    )
                     return
                 }
             }
         }
     }
 
-    private fun failCodex(@StringRes errorRes: Int? = null, text: String? = null) {
+    private fun failCodex(error: SignInError? = null, text: String? = null) {
         _state.update { current ->
             val codex = current.signIn as? SignInState.Codex ?: return@update current
-            current.copy(signIn = codex.copy(errorRes = errorRes, errorText = text))
+            current.copy(signIn = codex.copy(error = error, errorText = text))
         }
     }
 
-    private fun failClaude(@StringRes errorRes: Int? = null, text: String? = null) {
+    private fun failClaude(error: SignInError? = null, text: String? = null) {
         _state.update { current ->
             val claude = current.signIn as? SignInState.Claude ?: return@update current
-            current.copy(signIn = claude.copy(errorRes = errorRes, errorText = text))
+            current.copy(signIn = claude.copy(error = error, errorText = text))
         }
     }
 
-    private fun launchAction(card: SettingsCard, block: suspend () -> Unit) {
+    private fun launchAction(block: suspend () -> Unit) {
         viewModelScope.launch {
             try {
                 block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                fail(card, e)
+                fail(e)
             }
         }
     }
 
-    private fun fail(card: SettingsCard, error: Throwable) {
-        _state.update { it.copy(message = SettingsMessage.Failed(card, error.userMessage())) }
+    private fun fail(error: Throwable) {
+        _state.update { it.copy(message = SettingsMessage.Failed(error.userMessage())) }
     }
 
-    private fun loginWorksNotice(provider: String): Int = when (provider) {
-        PROVIDER_CODEX -> R.string.notice_codex_login_works
-        PROVIDER_CLAUDE -> R.string.notice_claude_login_works
-        else -> R.string.notice_endpoint_key_works
+    private fun loginWorksNotice(provider: String): SettingsNotice = when (provider) {
+        PROVIDER_CODEX -> SettingsNotice.CodexLoginWorks
+        PROVIDER_CLAUDE -> SettingsNotice.ClaudeLoginWorks
+        else -> SettingsNotice.EndpointKeyWorks
     }
 
     private companion object {
