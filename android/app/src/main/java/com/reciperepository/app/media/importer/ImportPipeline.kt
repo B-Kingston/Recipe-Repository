@@ -20,13 +20,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 
 /**
- * Runs one stored import: extract (caption, speech and on-screen lanes in
- * parallel, then dish photos), clean, generate, and store the photos on the
- * draft. Port of src/ai.rs::run_media_import with src/media.rs's lane rules:
- * a lane that fails contributes a warning, never a failed import.
+ * Runs one stored import: local analysis (caption, speech and on-screen lanes
+ * in parallel, then dish photos) under the media deadline and one process-wide
+ * permit, then the cleaner, the recipe draft, and the photos on it. Port of
+ * src/ai.rs::run_media_import and src/media.rs's lane rules: a lane that fails
+ * contributes a warning, never a failed import.
  */
 internal class ImportPipeline(
     private val store: ImportRunStore,
@@ -35,15 +38,17 @@ internal class ImportPipeline(
     private val cleaner: MediaCleaner,
     private val generator: RecipeGenerator,
     private val drafts: DraftRepository,
+    private val analysisTimeoutMillis: Long = LOCAL_ANALYSIS_TIMEOUT_MILLIS,
 ) {
 
     suspend fun run(runId: String) {
         val stored = store.find(runId) ?: return
         if (stored.status != ImportStatus.Running) return
         try {
-            withTimeout(IMPORT_TIMEOUT_MILLIS) { execute(stored) }
+            execute(stored)
         } catch (e: TimeoutCancellationException) {
-            fail(runId, IMPORT_TOO_LONG_MESSAGE)
+            // Extraction's own deadline is handled in execute; this one is an AI call's limit.
+            fail(runId, GENERIC_FAILURE)
         } catch (e: CancellationException) {
             throw e
         } catch (e: AppError) {
@@ -55,7 +60,12 @@ internal class ImportPipeline(
 
     private suspend fun execute(stored: ImportRun) {
         val state = RunState(store, stored)
-        val extracted = MediaWorkDir.open(cacheDir, stored.id).use { workDir -> extract(state, workDir.dir) }
+        val extracted = try {
+            extractWithinPermit(state)
+        } catch (e: TimeoutCancellationException) {
+            fail(stored.id, LOCAL_ANALYSIS_DEADLINE)
+            return
+        }
 
         state.update { it.copy(stage = ImportStage.Clean) }
         val cleaned = cleaner.clean(extracted.evidence)
@@ -68,112 +78,78 @@ internal class ImportPipeline(
         state.update { it.copy(status = ImportStatus.Done) }
     }
 
+    /**
+     * One local analysis at a time, as src/media.rs's MEDIA_JOB_LIMIT=1 slot
+     * does: decoding, speech and OCR are memory-heavy on a phone. A waiting
+     * run keeps the server's waiting picture (extract stage, channels
+     * waiting). The work directory is removed before the permit is released,
+     * so a queued run never inherits another's scratch space.
+     */
+    private suspend fun extractWithinPermit(state: RunState): Extracted =
+        MEDIA_PERMIT.withPermit {
+            withTimeout(analysisTimeoutMillis) {
+                MediaWorkDir.open(cacheDir, state.current.id).use { workDir -> extract(state, workDir.dir) }
+            }
+        }
+
     /** Extraction and dish photos stay inside the work directory and the media deadline. */
     private suspend fun extract(state: RunState, workDir: File): Extracted {
         val options = state.current.options
         val warnings = mutableListOf<String>()
         val post = lanes.caption.fetch(state.current.sourceUrl, options.caption, workDir, warnings)
+        val caption = captionChannel(options, post.title, post.description)
         state.update {
-            it.copy(
-                caption = captionChannel(options, post.title, post.description),
-                details = details(post, transcript = "", OnScreenTextReading()),
-            )
+            it.copy(caption = caption, details = details(post, transcript = "", OnScreenTextReading()))
         }
         if (post.durationSeconds != null && post.durationSeconds > MAX_MEDIA_SECONDS) {
             warnings += "The video is ${post.durationSeconds} seconds long; local analysis is limited " +
                 "to the first $MAX_MEDIA_SECONDS seconds."
         }
 
-        val speechWarnings = mutableListOf<String>()
-        val ocrWarnings = mutableListOf<String>()
         val speechAvailable = options.speech && lanes.speech.isAvailable()
-        if (options.speech && !speechAvailable) speechWarnings += NO_SPEECH_MODEL
-        var speech = LaneOutcome(emptyList<TranscriptSegment>(), crashed = false)
-        var onScreen = LaneOutcome(OnScreenTextReading(), crashed = false)
+        val analysis = runLanes(lanes, post, options, speechAvailable)
+        warnings += analysis.warnings
+        val reading = analysis.onScreen.value
+        val transcript = transcriptText(analysis.speech.value)
         val video = post.video
-        if (video != null) {
-            coroutineScope {
-                val speechJob = if (options.speech && speechAvailable) {
-                    async {
-                        lane("audio", speechWarnings, emptyList()) {
-                            lanes.speech.transcribe(post.audioSource ?: video, speechWarnings)
-                        }
-                    }
-                } else {
-                    null
-                }
-                val ocrJob = if (options.onScreenText) {
-                    async {
-                        lane("on-screen text", ocrWarnings, OnScreenTextReading()) {
-                            lanes.onScreenText.read(video, ocrWarnings)
-                        }
-                    }
-                } else {
-                    null
-                }
-                speech = speechJob?.await() ?: LaneOutcome(emptyList(), crashed = false)
-                onScreen = ocrJob?.await() ?: LaneOutcome(OnScreenTextReading(), crashed = false)
-            }
-        }
-        // Lane order makes the evidence deterministic whichever lane finished first.
-        warnings += speechWarnings
-        warnings += ocrWarnings
-
-        val transcriptText = transcriptText(speech.value)
-        if (post.description.trimUnicode().isEmpty() &&
-            transcriptText.trimUnicode().isEmpty() &&
-            onScreen.value.snippets.isEmpty()
-        ) {
-            val message = if (warnings.isEmpty()) NO_EVIDENCE else NO_EVIDENCE + TOOL_HINT
-            val channels = channels(
+        val channels = ImportChannels(
+            caption = caption,
+            speech = speechChannel(
                 options,
-                post,
-                transcriptText,
                 speechAvailable,
                 video != null,
-                speech.crashed,
-                onScreen.value,
-                onScreen.crashed,
-            )
+                transcript,
+                analysis.speech.crashed,
+            ),
+            onScreenText = ocrChannel(options, video != null, reading, analysis.onScreen.crashed),
+        )
+        if (post.description.trimUnicode().isEmpty() &&
+            transcript.trimUnicode().isEmpty() &&
+            reading.snippets.isEmpty()
+        ) {
             state.update {
-                it.copy(
-                    caption = channels.caption,
-                    speech = channels.speech,
-                    onScreenText = channels.onScreenText,
-                    details = details(post, transcriptText, onScreen.value),
+                it.withChannels(channels).copy(
+                    details = details(post, transcript, reading),
                     warnings = warnings.toList(),
                 )
             }
-            throw AppError.BadRequest(message)
+            throw AppError.BadRequest(if (warnings.isEmpty()) NO_EVIDENCE else NO_EVIDENCE + TOOL_HINT)
         }
-        if (options.speech && speechAvailable && transcriptText.trimUnicode().isEmpty()) warnings += NO_AUDIO
-        if (options.onScreenText && onScreen.value.snippets.isEmpty()) warnings += NO_OCR
+        if (options.speech && speechAvailable && transcript.trimUnicode().isEmpty()) warnings += NO_AUDIO
+        if (options.onScreenText && reading.snippets.isEmpty()) warnings += NO_OCR
 
         val evidence = MediaEvidence.assemble(
             sourceUrl = state.current.sourceUrl,
             title = post.title,
             description = post.description,
             durationSeconds = post.durationSeconds,
-            transcriptSegments = speech.value,
-            ocr = onScreen.value.snippets,
+            transcriptSegments = analysis.speech.value,
+            ocr = reading.snippets,
             warnings = warnings.toList(),
         )
-        val channels = channels(
-            options,
-            post,
-            evidence.audioTranscript,
-            speechAvailable,
-            video != null,
-            speech.crashed,
-            onScreen.value,
-            onScreen.crashed,
-        )
         state.update {
-            it.copy(
-                caption = channels.caption,
-                speech = channels.speech,
-                onScreenText = channels.onScreenText,
-                details = details(post, evidence.audioTranscript, onScreen.value),
+            it.withChannels(channels).copy(
+                details = details(post, evidence.audioTranscript, reading),
                 warnings = warnings.toList(),
             )
         }
@@ -236,9 +212,66 @@ internal class ImportPipeline(
     }
 }
 
+/**
+ * The local-analysis permit (src/media.rs::MEDIA_JOB_LIMIT): one import decodes,
+ * transcribes and reads frames at a time, however many runs were started.
+ */
+private val MEDIA_PERMIT = Semaphore(1)
+
 private class LaneOutcome<T>(val value: T, val crashed: Boolean)
 
-/** A lane that stops unexpectedly contributes no evidence, only a warning (src/media.rs::lane_crashed). */
+/**
+ * Starts the audio and on-screen lanes side by side. An unticked or
+ * unavailable channel never starts; a lane that stops unexpectedly contributes
+ * a warning, not a failure (src/media.rs::lane_crashed).
+ */
+private suspend fun runLanes(
+    lanes: ImportLanes,
+    post: ImportedPost,
+    options: ImportOptions,
+    speechAvailable: Boolean,
+): LaneAnalysis {
+    val speechWarnings = mutableListOf<String>()
+    val ocrWarnings = mutableListOf<String>()
+    if (options.speech && !speechAvailable) speechWarnings += NO_SPEECH_MODEL
+    val video = post.video
+    val (speech, onScreen) = if (video == null) {
+        LaneOutcome(emptyList<TranscriptSegment>(), crashed = false) to
+            LaneOutcome(OnScreenTextReading(), crashed = false)
+    } else {
+        coroutineScope {
+            val speechJob = if (options.speech && speechAvailable) {
+                async {
+                    lane("audio", speechWarnings, emptyList()) {
+                        lanes.speech.transcribe(post.audioSource ?: video, speechWarnings)
+                    }
+                }
+            } else {
+                null
+            }
+            val ocrJob = if (options.onScreenText) {
+                async {
+                    lane("on-screen text", ocrWarnings, OnScreenTextReading()) {
+                        lanes.onScreenText.read(video, ocrWarnings)
+                    }
+                }
+            } else {
+                null
+            }
+            (speechJob?.await() ?: LaneOutcome(emptyList(), crashed = false)) to
+                (ocrJob?.await() ?: LaneOutcome(OnScreenTextReading(), crashed = false))
+        }
+    }
+    // Lane order makes the evidence deterministic whichever lane finished first.
+    return LaneAnalysis(speech, onScreen, speechWarnings + ocrWarnings)
+}
+
+private class LaneAnalysis(
+    val speech: LaneOutcome<List<TranscriptSegment>>,
+    val onScreen: LaneOutcome<OnScreenTextReading>,
+    val warnings: List<String>,
+)
+
 private suspend fun <T> lane(
     name: String,
     warnings: MutableList<String>,
@@ -253,25 +286,17 @@ private suspend fun <T> lane(
     LaneOutcome(fallback, crashed = true)
 }
 
-private data class ImportChannels(
+/** The three channel results, applied to the run in one update. */
+private class ImportChannels(
     val caption: ImportChannel,
     val speech: ImportChannel,
     val onScreenText: ImportChannel,
 )
 
-private fun channels(
-    options: ImportOptions,
-    post: ImportedPost,
-    transcript: String,
-    speechAvailable: Boolean,
-    hasVideo: Boolean,
-    speechCrashed: Boolean,
-    reading: OnScreenTextReading,
-    ocrCrashed: Boolean,
-): ImportChannels = ImportChannels(
-    caption = captionChannel(options, post.title, post.description),
-    speech = speechChannel(options, speechAvailable, hasVideo, transcript, speechCrashed),
-    onScreenText = ocrChannel(options, hasVideo, reading, ocrCrashed),
+private fun ImportRun.withChannels(channels: ImportChannels): ImportRun = copy(
+    caption = channels.caption,
+    speech = channels.speech,
+    onScreenText = channels.onScreenText,
 )
 
 private fun captionChannel(options: ImportOptions, title: String, description: String): ImportChannel {
@@ -347,8 +372,8 @@ private val AppError.needsSettings: Boolean
         this is AppError.MediaCleanerNotConfigured ||
         this is AppError.AiLoginRefused
 
-private const val IMPORT_TIMEOUT_MILLIS = MAX_MEDIA_JOB_SECONDS * 1_000
-private const val IMPORT_TOO_LONG_MESSAGE = "The video import took too long. Try again."
+internal const val LOCAL_ANALYSIS_TIMEOUT_MILLIS: Long = MAX_MEDIA_JOB_SECONDS * 1_000
+private const val LOCAL_ANALYSIS_DEADLINE = "The local media analysis deadline was reached."
 private const val NO_EVIDENCE = "No recipe description, audio, or readable video text was found."
 private const val TOOL_HINT = " Check the local media-tool configuration."
 private const val NO_AUDIO = "No local audio transcript was available; the draft uses the description and OCR."
