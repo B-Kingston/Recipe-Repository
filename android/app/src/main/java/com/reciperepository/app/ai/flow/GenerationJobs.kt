@@ -25,7 +25,6 @@ import com.reciperepository.app.work.generationWorkName
 import com.reciperepository.app.work.trySetForeground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 /** What a generation job came to (the ai_jobs.status column). */
@@ -83,10 +82,10 @@ class GenerationJobs internal constructor(
 
     fun observe(jobId: String): Flow<AiJob?> = jobs.observe(jobId).map { it?.toJob() }
 
-    /** The worker's body: runs the job and records its outcome. */
-    internal suspend fun run(jobId: String) {
-        val job = jobs.find(jobId) ?: return
-        if (job.status != AiJobStatus.Pending.db) return
+    /** Runs the job and records its outcome; null when another run already settled it. */
+    internal suspend fun run(jobId: String): AiJob? {
+        val job = jobs.find(jobId) ?: return null
+        if (job.status != AiJobStatus.Pending.db) return null
         try {
             val completed = when (job.kind) {
                 KIND_ALTER -> generator.alter(job.sourceDraftId.orEmpty(), job.prompt)
@@ -102,6 +101,7 @@ class GenerationJobs internal constructor(
         } catch (_: Exception) {
             finish(jobId, AiJobStatus.Failed, error = GENERIC_FAILURE)
         }
+        return jobs.find(jobId)?.toJob()
     }
 
     /**
@@ -165,11 +165,8 @@ class GenerationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         trySetForeground(notifications.generationProgress(jobId))
         container.awaitStartUp()
         val jobs = container.generationJobs
-        jobs.run(jobId)
-        jobs.observe(jobId).first()?.let { job ->
-            val title = job.draftId?.let { draftTitle(container.drafts, it) }
-            notifications.generationFinished(job, title)
-        }
+        val finished = jobs.run(jobId) ?: return Result.success()
+        notifications.generationFinished(finished, finished.draftId?.let { draftTitle(container.drafts, it) })
         return Result.success()
     }
 

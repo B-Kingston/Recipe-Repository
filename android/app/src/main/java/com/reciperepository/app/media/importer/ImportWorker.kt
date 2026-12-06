@@ -34,6 +34,7 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         trySetForeground(notifications.importProgress(runId, null, waiting = false))
         // Startup may still be reconciling this run; a worker must not race it.
         container.awaitStartUp()
+        val started = importer.find(runId)?.status == ImportStatus.Running
         return coroutineScope {
             val progress = launch {
                 combine(importer.observe(runId), importer.activeAnalysis) { run, active -> run to active }
@@ -53,8 +54,9 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             } finally {
                 progress.cancel()
             }
-            importer.find(runId)?.let { run ->
-                notifications.importFinished(run, run.draftId?.let { draftTitle(container.drafts, it) })
+            val finished = importer.find(runId)
+            if (started && finished != null) {
+                notifications.importFinished(finished, finished.draftId?.let { draftTitle(container.drafts, it) })
             }
             Result.success()
         }
