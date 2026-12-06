@@ -137,6 +137,7 @@ dependencies {
     implementation(libs.androidx.graphics.shapes)
     implementation(libs.mlkit.text.recognition)
 
+    implementation(libs.commons.compress)
     implementation(libs.youtubedl.library)
 
     implementation(files(sherpaOnnxAar))
