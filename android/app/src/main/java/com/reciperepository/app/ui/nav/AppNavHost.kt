@@ -13,7 +13,10 @@ import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.net.toUri
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -27,7 +30,7 @@ import com.reciperepository.app.ui.library.LibraryListDetailRoute
 import com.reciperepository.app.ui.library.LibraryRoute
 import com.reciperepository.app.ui.notes.NotesScreen
 import com.reciperepository.app.ui.recipe.RecipeScreen
-import com.reciperepository.app.ui.settings.SettingsScreen
+import com.reciperepository.app.ui.settings.SettingsRoute
 import com.reciperepository.app.ui.versions.VersionsScreen
 
 @OptIn(
@@ -41,6 +44,7 @@ fun AppNavHost(
     onSharedTextHandled: () -> Unit = {},
 ) {
     val navController = rememberNavController()
+    val context = LocalContext.current
     val listDetail = currentWindowAdaptiveInfoV2().windowSizeClass
         .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
     val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
@@ -152,7 +156,14 @@ fun AppNavHost(
                 }
                 composable<Settings> {
                     NavAnimatedDestination(this) {
-                        SettingsScreen(onBack = { navController.popBackStack() })
+                        SettingsRoute(
+                            onBack = { navController.popBackStack() },
+                            onOpenUrl = { url ->
+                                CustomTabsIntent.Builder()
+                                    .build()
+                                    .launchUrl(context, url.toUri())
+                            },
+                        )
                     }
                 }
             }
