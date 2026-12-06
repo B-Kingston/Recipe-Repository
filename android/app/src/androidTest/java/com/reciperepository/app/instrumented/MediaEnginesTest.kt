@@ -58,4 +58,39 @@ class MediaEnginesTest {
         assertTrue("no dish-photo candidate: $warnings", candidates.isNotEmpty())
         assertTrue(candidates.all { it.jpeg.size > 2 && it.jpeg[0] == 0xFF.toByte() && it.jpeg[1] == 0xD8.toByte() })
     }
+
+    /**
+     * A six-minute 48 kHz stereo AAC tone, audio only, made from android/ with:
+     * docker run --rm -v "$PWD":/w -w /w --entrypoint ffmpeg jrottenberg/ffmpeg:4.4-alpine -y -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=360" -ac 2 -ar 48000 -c:a aac -b:a 24k app/src/androidTest/assets/media/engine/cap-360s.m4a
+     *
+     * The decoder must stop at 300 s (4,800,000 samples at 16 kHz) even
+     * without a usable PTS on every segment, drop the AAC priming, and keep
+     * the retained heap near the 19.2 MB result rather than the 6-minute
+     * source.
+     */
+    @Test
+    fun decodingStopsAtTheFiveMinuteCapWithinBoundedMemory() = runBlocking {
+        val audio = copyAsset(
+            "media/engine/cap-360s.m4a",
+            File(appContext.cacheDir, "media/engine/cap-360s.m4a"),
+        )
+        val runtime = Runtime.getRuntime()
+        runtime.gc()
+        val before = runtime.totalMemory() - runtime.freeMemory()
+        val warnings = mutableListOf<String>()
+
+        val samples = AudioDecoder().decode(audio, warnings)
+
+        runtime.gc()
+        val retained = runtime.totalMemory() - runtime.freeMemory() - before
+        assertTrue(
+            "decoded ${samples.size} samples (${samples.size / 16_000} s): $warnings",
+            abs(samples.size - 4_800_000) <= 800,
+        )
+        assertTrue(
+            "retained ${retained / (1024 * 1024)} MB after decoding",
+            retained < 32L * 1024 * 1024,
+        )
+        assertTrue("unexpected warnings: $warnings", warnings.isEmpty())
+    }
 }

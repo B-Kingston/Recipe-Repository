@@ -103,11 +103,18 @@ class VideoDownloaderTest {
             assertNull(result.video)
             assertNull(result.audio)
             assertEquals(2, runner.calls.size)
-            assertTrue(warnings.any { it.startsWith("Video metadata lookup failed: second") })
-            val combined = warnings.firstOrNull { it.startsWith("Video download failed;") }
-                ?: error("the combined download warning should be present")
-            assertTrue(combined.contains("first: login required"))
-            assertFalse(combined.contains("second"))
+            val downloadIndex = warnings.indexOfFirst { it.startsWith("Video download failed;") }
+            val metadataIndex = warnings.indexOfFirst {
+                it == "Video metadata lookup failed: second: metadata refused"
+            }
+            assertTrue("missing metadata warning: $warnings", metadataIndex >= 0)
+            assertTrue(
+                "the download warning should come before the metadata warning: $warnings",
+                downloadIndex in 0 until metadataIndex,
+            )
+            val download = warnings[downloadIndex]
+            assertTrue(download.contains("first: login required"))
+            assertFalse(download.contains("second"))
         } finally {
             work.deleteRecursively()
         }
@@ -131,15 +138,23 @@ class VideoDownloaderTest {
             assertNull(result.video)
             assertNull(result.audio)
             assertEquals(8L, result.durationSeconds)
-            assertEquals(listOf("The downloader returned no usable video file."), warnings)
+            assertEquals(
+                listOf("Video download failed; continuing with available text: blocked"),
+                warnings,
+            )
 
-            // Without any metadata the server's combined warning is used.
+            // The metadata failure is reported after the download's own failure.
             val empty = FakeRunner { _, _ -> YtDlpResult(1, "", "blocked") }
             val emptyWarnings = mutableListOf<String>()
             VideoDownloader(empty) { true }
                 .fetch("https://www.instagram.com/p/x/", work, emptyWarnings)
-            assertTrue(emptyWarnings.any { it.startsWith("Video download failed; continuing with available text:") })
-            assertTrue(emptyWarnings.any { it.startsWith("Video metadata lookup failed:") })
+            assertEquals(
+                listOf(
+                    "Video download failed; continuing with available text: blocked",
+                    "Video metadata lookup failed: blocked",
+                ),
+                emptyWarnings,
+            )
         } finally {
             work.deleteRecursively()
         }
@@ -267,6 +282,35 @@ class VideoDownloaderTest {
             val combined = warnings.firstOrNull { it.startsWith("Video download failed;") }
                 ?: error("the combined download warning should be present")
             assertTrue(combined.contains("timed out after 180 seconds"))
+        } finally {
+            work.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aDeadlineThatHasAlreadyPassedSkipsEveryRun() = runTest {
+        val work = tempDir()
+        try {
+            val runner = FakeRunner { _, _ ->
+                error("no run should start after the deadline")
+            }
+            val warnings = mutableListOf<String>()
+            VideoDownloader(runner) { true }
+                .fetch(
+                    "https://www.instagram.com/p/x/",
+                    work,
+                    warnings,
+                    deadlineNanos = System.nanoTime() - 1,
+                )
+
+            assertEquals(0, runner.calls.size)
+            assertEquals(
+                listOf(
+                    "The local media analysis deadline was reached during download.",
+                    "The local media analysis deadline was reached before the metadata lookup.",
+                ),
+                warnings,
+            )
         } finally {
             work.deleteRecursively()
         }

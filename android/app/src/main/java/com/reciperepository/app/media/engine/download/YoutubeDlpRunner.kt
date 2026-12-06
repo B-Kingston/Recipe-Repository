@@ -13,10 +13,12 @@ import kotlin.concurrent.thread
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -88,24 +90,28 @@ class YoutubeDlpRunner(
     }
 
     override suspend fun ensurePinned(release: YtDlpRelease): String? = withContext(Dispatchers.IO) {
-        try {
-            ensureInitialized()
-            val target = ytDlpFile()
-            val recorded = preferences.getString(KEY_INSTALLED_VERSION, null)
-            if (recorded == release.version && target.isFile) {
-                return@withContext null
+        withTimeoutOrNull(INSTALL_TIMEOUT_MS) {
+            try {
+                ensureInitialized()
+                val target = ytDlpFile()
+                val recorded = preferences.getString(KEY_INSTALLED_VERSION, null)
+                if (recorded == release.version && target.isFile) {
+                    return@withTimeoutOrNull null
+                }
+                if (recorded == null && readVersion() == release.version) {
+                    preferences.edit().putString(KEY_INSTALLED_VERSION, release.version).apply()
+                    return@withTimeoutOrNull null
+                }
+                install(release, target)
+                null
+            } catch (cancelled: CancellationException) {
+                // A real cancellation must reach withTimeoutOrNull; an install
+                // failure is just the warning.
+                throw cancelled
+            } catch (_: Exception) {
+                YT_DLP_UPDATE_WARNING
             }
-            if (recorded == null && readVersion() == release.version) {
-                preferences.edit().putString(KEY_INSTALLED_VERSION, release.version).apply()
-                return@withContext null
-            }
-            install(release, target)
-            null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            YT_DLP_UPDATE_WARNING
-        }
+        } ?: YT_DLP_UPDATE_WARNING
     }
 
     /**
@@ -129,17 +135,41 @@ class YoutubeDlpRunner(
             throw IOException("the yt-dlp directory could not be created")
         }
         val temporary = File.createTempFile("yt-dlp-", ".part", directory)
+        val previous = File(directory, PREVIOUS_NAME)
+        var needsRestore = false
         try {
             download(release, temporary)
             if (!temporary.setExecutable(true, false)) {
                 throw IOException("the downloaded yt-dlp is not executable")
             }
+            previous.delete()
+            if (target.exists()) {
+                if (!target.renameTo(previous)) {
+                    throw IOException("the installed yt-dlp could not be moved aside")
+                }
+                needsRestore = true
+            }
             if (!temporary.renameTo(target)) {
                 throw IOException("the downloaded yt-dlp could not be installed")
             }
+            needsRestore = true
+            // The pin is only recorded once the zipapp starts on the bundled
+            // Python, so a bad pin is retried next import instead of breaking
+            // every download from now on.
+            if (readVersion() != release.version) {
+                throw IOException("the pinned yt-dlp did not start")
+            }
+            previous.delete()
+            needsRestore = false
             preferences.edit().putString(KEY_INSTALLED_VERSION, release.version).apply()
         } finally {
-            temporary.delete()
+            withContext(NonCancellable) {
+                temporary.delete()
+                if (needsRestore) {
+                    target.delete()
+                    if (previous.exists()) previous.renameTo(target)
+                }
+            }
         }
     }
 
@@ -191,6 +221,8 @@ class YoutubeDlpRunner(
     private companion object {
         const val PREFERENCES = "yt-dlp"
         const val KEY_INSTALLED_VERSION = "installed-version"
+        const val PREVIOUS_NAME = "yt-dlp.previous"
+        const val INSTALL_TIMEOUT_MS = 90_000L
         const val EXIT_FAILURE = -1
         const val MAX_RELEASE_BYTES = 32L * 1024 * 1024
     }
