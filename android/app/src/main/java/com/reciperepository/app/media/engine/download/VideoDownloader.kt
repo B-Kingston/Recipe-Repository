@@ -49,7 +49,6 @@ class VideoDownloader(
         var metadata: JsonObject? = null
         var video: File? = null
         var audio: File? = null
-        var firstDownloadError: String? = null
         var infoFile: File? = null
 
         if (needsVideo) {
@@ -59,11 +58,19 @@ class VideoDownloader(
                 DOWNLOAD_TIMEOUT_MILLIS,
                 deadlineNanos,
             )
-            if (!download.succeeded) firstDownloadError = describeFailure(download)
             metadata = parseJsonOutput(download.stdout).getOrNull()?.also {
                 infoFile = writeInfoJson(workDir, it)
             }
             video = findFile(workDir, "video", VideoExtensions)
+            // Report the download run's own outcome before the probe, as the
+            // server does; a metadata success must not hide a failed download.
+            if (download.exitCode == DEADLINE_EXIT_CODE) {
+                warnings += "The local media analysis deadline was reached during download."
+            } else if (!download.succeeded) {
+                warnings += "Video download failed; continuing with available text: " + describeFailure(download)
+            } else if (video == null) {
+                warnings += "The downloader returned no usable video file."
+            }
             val videoFile = video
             val videoHasAudio = if (videoFile != null && infoFile != null) {
                 withContext(Dispatchers.IO) { audioTrackProbe(videoFile) }
@@ -72,15 +79,14 @@ class VideoDownloader(
             }
             val info = infoFile
             if (videoFile != null && info != null && !videoHasAudio) {
-                val audioResult = runWithTimeout(
+                // A failed audio-only run adds no warning: the speech lane
+                // already reports unreadable audio.
+                runWithTimeout(
                     audioArgs(info, workDir),
                     workDir,
                     DOWNLOAD_TIMEOUT_MILLIS,
                     deadlineNanos,
                 )
-                if (!audioResult.succeeded && firstDownloadError == null) {
-                    firstDownloadError = describeFailure(audioResult)
-                }
                 audio = findFile(workDir, "audio", AudioExtensions)
             }
         }
@@ -94,7 +100,9 @@ class VideoDownloader(
                 METADATA_TIMEOUT_MILLIS,
                 deadlineNanos,
             )
-            if (!lookup.succeeded) {
+            if (lookup.exitCode == DEADLINE_EXIT_CODE) {
+                warnings += "The local media analysis deadline was reached before the metadata lookup."
+            } else if (!lookup.succeeded) {
                 warnings += "Video metadata lookup failed: ${describeFailure(lookup)}"
             } else {
                 metadata = parseJsonOutput(lookup.stdout).getOrElse { error ->
@@ -102,12 +110,6 @@ class VideoDownloader(
                     null
                 }
             }
-        }
-
-        if (needsVideo && video == null) warnings += "The downloader returned no usable video file."
-        if (needsVideo && video == null && audio == null && metadata == null) {
-            warnings += "Video download failed; continuing with available text: " +
-                (firstDownloadError ?: "the downloader returned no usable media file")
         }
 
         val duration = metadata?.let(::metadataDuration)
@@ -213,7 +215,7 @@ class VideoDownloader(
             ?: Long.MAX_VALUE
         if (remaining <= 0) {
             return YtDlpResult(
-                TIMEOUT_EXIT_CODE,
+                DEADLINE_EXIT_CODE,
                 "",
                 "the local media analysis deadline was reached",
             )
@@ -287,6 +289,7 @@ class VideoDownloader(
         const val DOWNLOAD_TIMEOUT_MILLIS = 180_000L
         const val METADATA_TIMEOUT_MILLIS = 45_000L
         const val TIMEOUT_EXIT_CODE = -1
+        const val DEADLINE_EXIT_CODE = -2
         val VideoExtensions = setOf("mp4", "mkv", "webm", "mov", "m4v")
         val AudioExtensions = setOf("m4a", "mp4", "webm", "ogg", "opus", "mp3", "aac")
     }

@@ -63,7 +63,9 @@ class AudioDecoder {
      * One preallocated destination plus the lazily created resampler. The
      * container rate can be wrong (HE-AAC with SBR reports 22.05 kHz and
      * outputs 44.1 kHz), so the resampler follows the decoder's output format
-     * and restarts if that format changes mid-stream.
+     * and restarts if that format changes mid-stream. [usedUs] is one
+     * track-wide budget across those segments, so no sequence of format
+     * changes can overflow the destination.
      */
     private class AudioSink {
         private val out = FloatArray(TARGET_RATE * MAX_MEDIA_SECONDS.toInt() + TARGET_RATE)
@@ -71,7 +73,7 @@ class AudioDecoder {
         private var completed = 0
         private var rate = 0
         private var channels = 0
-        private var framesInSegment = 0
+        private var usedUs = 0L
 
         fun format(rate: Int, channels: Int) {
             if (rate <= 0 || channels <= 0) return
@@ -79,7 +81,6 @@ class AudioDecoder {
             finishSegment()
             this.rate = rate
             this.channels = channels
-            framesInSegment = 0
         }
 
         /** [sampleCount] interleaved floats; the PTS is the buffer's start. */
@@ -87,30 +88,53 @@ class AudioDecoder {
             if (sampleCount <= 0 || rate <= 0 || channels <= 0) return
             val wholeFrames = sampleCount / channels
             if (wholeFrames <= 0) return
-            val segmentCap = MAX_MEDIA_SECONDS.toInt() * rate
-            var frames = minOf(wholeFrames, (segmentCap - framesInSegment).coerceAtLeast(0))
+            val remainingUs = (CAP_US - usedUs).coerceAtLeast(0)
+            val budgetFrames = ((remainingUs * rate + 999_999) / 1_000_000)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            var frames = minOf(wholeFrames, budgetFrames)
             if (presentationTimeUs != null) {
                 if (presentationTimeUs >= CAP_US) {
                     frames = 0
                 } else if (presentationTimeUs > 0) {
-                    val remainingUs = CAP_US - presentationTimeUs
-                    val beforeCap = ((remainingUs * rate + 999_999) / 1_000_000)
+                    val remainingToCapUs = CAP_US - presentationTimeUs
+                    val beforeCap = ((remainingToCapUs * rate + 999_999) / 1_000_000)
                         .coerceAtMost(Int.MAX_VALUE.toLong())
                         .toInt()
                     frames = minOf(frames, beforeCap)
                 }
             }
             if (frames <= 0) return
+            usedUs += frames * 1_000_000L / rate
+            // AAC encoders prepend priming samples stamped with a negative PTS.
+            // Dropping them mirrors ffmpeg's edit-list handling, so the
+            // transcript starts on the first real sample.
+            val skipped = if (presentationTimeUs != null && presentationTimeUs < 0) {
+                val priming = ((-presentationTimeUs * rate + 999_999) / 1_000_000)
+                    .coerceAtMost(Int.MAX_VALUE.toLong())
+                    .toInt()
+                minOf(frames, priming)
+            } else {
+                0
+            }
+            val kept = frames - skipped
+            if (kept <= 0) return
             val active = resampler ?: StreamingResampler(rate, TARGET_RATE, out, completed).also {
                 resampler = it
             }
-            val mono = if (channels == 1) {
-                interleaved
-            } else {
-                FloatArray(frames).also { downmixInto(interleaved, frames, channels, it) }
+            val mono = when {
+                channels == 1 && skipped == 0 -> interleaved
+                channels == 1 -> interleaved.copyOfRange(skipped, skipped + kept)
+                else -> {
+                    val source = if (skipped == 0) {
+                        interleaved
+                    } else {
+                        interleaved.copyOfRange(skipped * channels, frames * channels)
+                    }
+                    FloatArray(kept).also { downmixInto(source, kept, channels, it) }
+                }
             }
-            active.push(mono, frames)
-            framesInSegment += frames
+            active.push(mono, kept)
         }
 
         fun finish(): FloatArray {
