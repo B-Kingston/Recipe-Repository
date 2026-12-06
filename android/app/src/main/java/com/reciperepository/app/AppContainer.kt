@@ -5,6 +5,7 @@ import androidx.room.Room
 import com.reciperepository.app.ai.flow.AiBackends
 import com.reciperepository.app.ai.flow.AiCalls
 import com.reciperepository.app.ai.flow.AiLogins
+import com.reciperepository.app.ai.flow.AiSetup
 import com.reciperepository.app.ai.flow.GenerationJobs
 import com.reciperepository.app.ai.flow.GenerationWorker
 import com.reciperepository.app.ai.flow.MediaCleaner
@@ -87,6 +88,9 @@ class AppContainer(context: Context) {
         AiLogins(modelCatalog, db.endpointDao(), db.loginHealthDao(), secrets, codexAuth, claudeAuth)
     }
     val aiModels by lazy { ModelDiscovery(modelCatalog, db.endpointDao(), secrets) }
+    val aiSetup by lazy {
+        AiSetup(settings, secrets, db.endpointDao(), db.loginHealthDao(), aiModels, aiLogins, mediaCleaner, codexAuth, claudeAuth)
+    }
 
     val sttModels by lazy { SttModelManager(appContext.filesDir, http) }
 
