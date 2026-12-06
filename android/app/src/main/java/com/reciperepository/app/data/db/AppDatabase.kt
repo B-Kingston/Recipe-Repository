@@ -1,0 +1,52 @@
+package com.reciperepository.app.data.db
+
+import androidx.room.Database
+import androidx.room.RoomDatabase
+import androidx.room.TypeConverters
+
+/**
+ * The single local database. Version 1 mirrors the server's final schema
+ * (migrations 0001-0028) minus accounts, sessions, groups, invites, tokens,
+ * web-search keys, embeddings, and moments; photos are files, not blobs.
+ */
+@Database(
+    entities = [
+        RecipeEntity::class,
+        BlockEntity::class,
+        StepIngredientEntity::class,
+        SourceEntity::class,
+        VersionEntity::class,
+        VersionCounterEntity::class,
+        ThumbnailCandidateEntity::class,
+        DraftEntity::class,
+        DraftThumbnailEntity::class,
+        ChatMessageEntity::class,
+        NoteEntity::class,
+        SettingEntity::class,
+        EndpointEntity::class,
+        LoginHealthEntity::class,
+        RecipeSearchEntity::class,
+    ],
+    version = 1,
+    exportSchema = true,
+)
+@TypeConverters(AppConverters::class)
+abstract class AppDatabase : RoomDatabase() {
+
+    abstract fun recipeDao(): RecipeDao
+    abstract fun blockDao(): BlockDao
+    abstract fun sourceDao(): SourceDao
+    abstract fun versionDao(): VersionDao
+    abstract fun thumbnailDao(): ThumbnailDao
+    abstract fun searchDao(): SearchDao
+    abstract fun draftDao(): DraftDao
+    abstract fun chatDao(): ChatDao
+    abstract fun noteDao(): NoteDao
+    abstract fun settingsDao(): SettingsDao
+    abstract fun endpointDao(): EndpointDao
+    abstract fun loginHealthDao(): LoginHealthDao
+
+    companion object {
+        const val NAME = "recipes.db"
+    }
+}
