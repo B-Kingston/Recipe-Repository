@@ -75,15 +75,15 @@ internal class AiCalls(
                         throw AppError.AiLoginRefused(loginRefusedMessage(backend.login, backend.name))
 
                     e is AiFailure.Configuration -> throw notConfigured
-                    last -> throw AppError.Ai()
-                    else -> delay(RETRY_BACKOFF_MS)
+                    e.retryable && !last -> delay(RETRY_BACKOFF_MS)
+                    else -> throw AppError.Ai()
                 }
             } catch (e: AppError) {
                 if (last || e !is AppError.Ai) throw e
                 delay(RETRY_BACKOFF_MS)
             } catch (e: DataError) {
                 throw e.toAppError()
-            } catch (e: Throwable) {
+            } catch (_: Exception) {
                 throw AppError.Ai()
             }
         }

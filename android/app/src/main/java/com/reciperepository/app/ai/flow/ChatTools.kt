@@ -1,17 +1,16 @@
 package com.reciperepository.app.ai.flow
 
 import com.reciperepository.app.ai.AiFailure
-import com.reciperepository.app.ai.normalizeSourceUrl
 import com.reciperepository.app.ai.provider.Completion
 import com.reciperepository.app.ai.provider.CompletionRequest
 import com.reciperepository.app.ai.provider.ModelMessage
 import com.reciperepository.app.ai.provider.ToolCall
 import com.reciperepository.app.ai.provider.ToolResult
 import com.reciperepository.app.ai.redact
-import com.reciperepository.app.ai.search.formatSearchResults
-import com.reciperepository.app.ai.search.SearchResult
 import com.reciperepository.app.ai.search.WebSearch
 import com.reciperepository.app.ai.search.WebSearchConfig
+import com.reciperepository.app.ai.search.formatSearchResults
+import com.reciperepository.app.ai.search.normalizeSourceUrl
 import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.EDIT_TOOLS
 import com.reciperepository.app.domain.HOSTED_SEARCH_PROMPT
@@ -20,6 +19,7 @@ import com.reciperepository.app.domain.RecipeSnapshot
 import com.reciperepository.app.domain.ReasoningEffort
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.ToolDefinition
+import com.reciperepository.app.domain.draftChanged
 import com.reciperepository.app.domain.isEditTool
 import com.reciperepository.app.domain.runEditTool
 import com.reciperepository.app.domain.trimUnicode
@@ -30,6 +30,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.math.floor
@@ -243,7 +244,7 @@ private fun notePhoto(library: ChatLibrary, call: ToolCall): ToolResult {
 }
 
 private fun recipeVersion(library: ChatLibrary, call: ToolCall): ToolResult {
-    val version = whole(call.arguments["version"])
+    val version = whole(call.arguments["version"])?.toLong()
     val saved = library.versions.firstOrNull { it.version == version }
         ?: return ToolResult(
             call.id,
@@ -398,8 +399,9 @@ private suspend fun chatWithTools(
             }
             return runSearchTool(searcher, call, searchKey)
         }
-        if (draft != null && isEditTool(call.name)) {
-            val outcome = runEditTool(draft, call.name, call.arguments)
+        val current = draft
+        if (current != null && isEditTool(call.name)) {
+            val outcome = runEditTool(current, call.name, call.arguments)
             draft = outcome.proposal
             return ToolResult(call.id, outcome.output, outcome.isError)
         }
@@ -407,8 +409,8 @@ private suspend fun chatWithTools(
     }
 
     fun runEdits(calls: List<ToolCall>) {
-        val current = draft ?: return
         for (call in calls) {
+            val current = draft ?: return
             if (isEditTool(call.name)) draft = runEditTool(current, call.name, call.arguments).proposal
         }
     }
@@ -416,7 +418,7 @@ private suspend fun chatWithTools(
     fun proposal(): RecipeProposal? {
         val original = recipe ?: return null
         val edited = draft ?: return null
-        return edited.takeIf { com.reciperepository.app.domain.draftChanged(original, it) }
+        return edited.takeIf { draftChanged(original, it) }
     }
 
     while (true) {
@@ -438,16 +440,17 @@ private suspend fun chatWithTools(
             val claimed = (extractJson(response.text) as? JsonObject)?.get("sources")
             return ChatTurn(response.text, proposal(), chatSources(claimed, seen))
         }
-        val finish = calls.firstOrNull { answerReply(it) != null }
+        val finish = calls.firstNotNullOfOrNull { call -> answerReply(call)?.let { reply -> call to reply } }
         if (finish != null) {
+            val (answerCall, reply) = finish
             // Edits called alongside the answer still count.
-            runEdits(calls.filter { it !== finish })
-            val label = (finish.arguments["label"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+            runEdits(calls.filter { it !== answerCall })
+            val label = (answerCall.arguments["label"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
             val text = buildJsonObject {
-                put("reply", requireNotNull(answerReply(finish)))
+                put("reply", reply)
                 put("label", label)
             }.toString()
-            return ChatTurn(text, proposal(), chatSources(finish.arguments["sources"], seen))
+            return ChatTurn(text, proposal(), chatSources(answerCall.arguments["sources"], seen))
         }
         if (round == CHAT_TOOL_ROUNDS) {
             // The cook still gets the edits, this turn's included, to review.
@@ -495,7 +498,7 @@ private suspend fun runSearchTool(
         ToolResult(call.id, searcher(query))
     } catch (e: CancellationException) {
         throw e
-    } catch (e: Throwable) {
+    } catch (e: Exception) {
         ToolResult(call.id, "${redact(e.message ?: "The web search failed.", apiKey)} Answer without the web.", true)
     }
 }

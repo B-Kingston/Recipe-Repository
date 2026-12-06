@@ -2,7 +2,6 @@ package com.reciperepository.app.ai.flow
 
 import com.reciperepository.app.ai.ANTHROPIC_SPEC
 import com.reciperepository.app.ai.CLAUDE_PI_PROVIDER
-import com.reciperepository.app.ai.CODEX_BASE_URL
 import com.reciperepository.app.ai.CODEX_PI_PROVIDER
 import com.reciperepository.app.ai.OPENAI_COMPATIBLE_SPEC
 import com.reciperepository.app.ai.OPENAI_SPEC
@@ -13,6 +12,7 @@ import com.reciperepository.app.ai.oauth.ClaudeAuth
 import com.reciperepository.app.ai.oauth.CodexAuth
 import com.reciperepository.app.ai.provider.AnthropicAuth
 import com.reciperepository.app.ai.provider.AnthropicMessagesClient
+import com.reciperepository.app.ai.provider.CODEX_BASE_URL
 import com.reciperepository.app.ai.provider.ModelClient
 import com.reciperepository.app.ai.provider.OpenAiCompatibleClient
 import com.reciperepository.app.ai.provider.OpenAiResponsesClient
@@ -67,12 +67,12 @@ internal class AiBackends(
      * The active provider's backend. [provider] overrides the saved choice (the
      * video cleaner may run on its own), and [model] overrides its model.
      */
-    suspend fun resolve(provider: String = settings.aiProvider(), model: String? = null): Backend {
+    suspend fun resolve(provider: String? = null, model: String? = null): Backend {
         val effort = settings.reasoningEffort()
-        return when (provider) {
+        return when (val chosen = provider ?: settings.aiProvider()) {
             PROVIDER_CODEX -> codexBackend(model ?: settings.codexModel().ifBlank { DEFAULT_CODEX_MODEL }, effort)
             PROVIDER_CLAUDE -> claudeBackend(model ?: settings.claudeModel().ifBlank { DEFAULT_CLAUDE_MODEL }, effort)
-            else -> endpointBackend(provider, model, effort)
+            else -> endpointBackend(chosen, model, effort)
         }
     }
 
@@ -103,7 +103,9 @@ internal class AiBackends(
 
     private suspend fun endpointBackend(id: String, modelOverride: String?, effort: ReasoningEffort): Backend {
         val endpoint = endpoints.find(id) ?: throw AppError.AiNotConfigured()
-        val model = modelOverride ?: endpoint.model.trim()
+        // A blank stored model falls back to the preset's default, as endpoint_model does.
+        val model = modelOverride
+            ?: endpoint.model.trim().ifEmpty { ProviderPresets.bySpec(endpoint.spec)?.defaultModel.orEmpty() }
         val key = secrets.apiKey(id).orEmpty().trim()
         val baseUrl = endpoint.baseUrl.trim()
         if (baseUrl.isEmpty() || model.isEmpty()) throw AppError.AiNotConfigured()

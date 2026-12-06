@@ -4,6 +4,7 @@ import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.provider.Completion
 import com.reciperepository.app.ai.provider.CompletionRequest
 import com.reciperepository.app.ai.provider.ModelMessage
+import com.reciperepository.app.data.repo.DataError
 import com.reciperepository.app.data.repo.DraftRepository
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.domain.AppError
@@ -72,11 +73,15 @@ class RecipeGenerator internal constructor(
             acceptGenerated(completion, mode)
         }
         val sources = if (evidence == null) generated.sources else dedupeSources(generated.sources + evidence.source())
-        return drafts.createDraft(
-            generated.recipe,
-            sources,
-            evidenceJson = evidence?.let { AppJson.encodeToString(it) }.orEmpty(),
-        )
+        return try {
+            drafts.createDraft(
+                generated.recipe,
+                sources,
+                evidenceJson = evidence?.let { AppJson.encodeToString(it) }.orEmpty(),
+            )
+        } catch (e: DataError) {
+            throw e.toAppError()
+        }
     }
 
     private class Generated(val recipe: GeneratedRecipe, val sources: List<Source>)
