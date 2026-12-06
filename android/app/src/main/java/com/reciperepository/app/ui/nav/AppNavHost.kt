@@ -98,14 +98,17 @@ fun AppNavHost(
                 composable<Recipe> { entry ->
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Recipe>()
-                        RecipeScreen(
-                            recipeId = route.id,
-                            onBack = { navController.popBackStack() },
-                            onEdit = { navController.navigate(EditRecipe(route.id)) },
-                            onVersions = { navController.navigate(Versions(route.id)) },
-                            onNotes = { navController.navigate(Notes(route.id)) },
-                            onDeleted = { navController.popBackStack() },
-                        )
+                        RecipeWithChat(route.id, onOpenSettings = { navController.navigate(Settings) }) { ask ->
+                            RecipeScreen(
+                                recipeId = route.id,
+                                onBack = { navController.popBackStack() },
+                                onEdit = { navController.navigate(EditRecipe(route.id)) },
+                                onVersions = { navController.navigate(Versions(route.id)) },
+                                onNotes = { navController.navigate(Notes(route.id)) },
+                                onAsk = ask,
+                                onDeleted = { navController.popBackStack() },
+                            )
+                        }
                     }
                 }
                 composable<EditRecipe> { entry ->

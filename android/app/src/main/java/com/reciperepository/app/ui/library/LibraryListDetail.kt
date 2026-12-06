@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.reciperepository.app.R
 import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.EmptyState
+import com.reciperepository.app.ui.nav.RecipeWithChat
 import com.reciperepository.app.ui.recipe.RecipeScreen
 import kotlinx.coroutines.launch
 
@@ -74,14 +75,17 @@ fun LibraryListDetailRoute(
                 PickRecipe()
             } else {
                 val closeDetail: () -> Unit = { scope.launch { navigator.navigateBack() } }
-                RecipeScreen(
-                    recipeId = selected,
-                    onBack = closeDetail,
-                    onEdit = { onEditRecipe(selected) },
-                    onVersions = { onOpenVersions(selected) },
-                    onNotes = { onOpenNotes(selected) },
-                    onDeleted = closeDetail,
-                )
+                RecipeWithChat(selected, onOpenSettings = onOpenSettings) { ask ->
+                    RecipeScreen(
+                        recipeId = selected,
+                        onBack = closeDetail,
+                        onEdit = { onEditRecipe(selected) },
+                        onVersions = { onOpenVersions(selected) },
+                        onNotes = { onOpenNotes(selected) },
+                        onAsk = ask,
+                        onDeleted = closeDetail,
+                    )
+                }
             }
         },
     )
