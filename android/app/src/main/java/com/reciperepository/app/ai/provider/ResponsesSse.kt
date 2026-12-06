@@ -38,6 +38,7 @@ private class ResponsesStream {
     private var finalItems: List<JsonObject> = emptyList()
     private var usage = Usage()
     private var refused = false
+    private var terminal = false
     private var failure: String? = null
     private var incomplete: String? = null
 
@@ -52,6 +53,7 @@ private class ResponsesStream {
 
             "response.completed", "response.done", "response.incomplete" -> {
                 val response = event.obj("response") ?: return
+                terminal = true
                 finalItems = response.array("output").orEmpty().filterIsInstance<JsonObject>()
                 usage = usageOf(response, "input_tokens", "output_tokens")
                 if (response.string("status") == "incomplete") {
@@ -77,6 +79,9 @@ private class ResponsesStream {
     fun reply(label: String): ParsedReply {
         failure?.let { throw AiFailure.Worker(it, retryable = true) }
         incomplete?.let { throw AiFailure.Worker("$label response incomplete: $it") }
+        if (!terminal) {
+            throw AiFailure.Worker("$label stream ended before a terminal response event", retryable = true)
+        }
         val texts = StringBuilder()
         val toolCalls = mutableListOf<ToolCall>()
         for (item in finalItems.ifEmpty { doneItems }) {
