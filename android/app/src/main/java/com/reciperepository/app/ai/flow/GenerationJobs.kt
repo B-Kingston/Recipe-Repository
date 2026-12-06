@@ -15,6 +15,8 @@ import com.reciperepository.app.RecipeApp
 import com.reciperepository.app.data.db.AiJobDao
 import com.reciperepository.app.data.db.AiJobEntity
 import com.reciperepository.app.data.db.AppDatabase
+import com.reciperepository.app.data.repo.DataError
+import com.reciperepository.app.data.repo.DraftRepository
 import com.reciperepository.app.domain.AppError
 import com.reciperepository.app.domain.GENERIC_FAILURE
 import com.reciperepository.app.domain.newId
@@ -45,44 +47,50 @@ data class AiJob(
 )
 
 private const val KIND_GENERATE = "generate"
+private const val KIND_ALTER = "alter"
 
 private const val INTERRUPTED_MESSAGE = "The recipe generation was interrupted. Try again."
 
 /**
  * Generation that outlives the screen that started it: the job row in Room
- * holds the prompt and its state, and the worker only calls [run].
+ * holds its input and state, and the worker only calls [run]. An alteration
+ * carries the draft it changes and stores the new draft it produced.
  */
 class GenerationJobs internal constructor(
     db: AppDatabase,
     private val generator: RecipeGenerator,
+    private val drafts: DraftRepository,
     private val schedule: suspend (jobId: String) -> Unit,
 ) {
     private val jobs: AiJobDao = db.aiJobDao()
 
     /** Refuses a prompt the Add room rejects, stores a pending job, and schedules it. */
-    suspend fun start(prompt: String): String {
-        val text = requireResearchPrompt(prompt)
-        val id = newId()
-        jobs.insert(AiJobEntity(id, KIND_GENERATE, AiJobStatus.Pending.db, text, null, "", stamp()))
+    suspend fun start(prompt: String): String =
+        enqueue(KIND_GENERATE, requireResearchPrompt(prompt), sourceDraftId = null)
+
+    /** Refuses a missing draft or instruction, then schedules its alteration. */
+    suspend fun alter(draftId: String, instruction: String): String {
         try {
-            schedule(id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            finish(id, AiJobStatus.Failed, error = GENERIC_FAILURE)
-            throw AppError.Internal("The generation could not be scheduled.")
+            drafts.findDraft(draftId)
+        } catch (e: DataError) {
+            throw e.toAppError()
         }
-        return id
+        return enqueue(KIND_ALTER, requireAlterationInstruction(instruction), sourceDraftId = draftId)
     }
 
     fun observe(jobId: String): Flow<AiJob?> = jobs.observe(jobId).map { it?.toJob() }
 
-    /** The worker's body: generates the job's recipe and records the outcome. */
+    /** The worker's body: runs the job and records its outcome. */
     internal suspend fun run(jobId: String) {
         val job = jobs.find(jobId) ?: return
         if (job.status != AiJobStatus.Pending.db) return
         try {
-            finish(jobId, AiJobStatus.Done, generator.generate(job.prompt))
+            val completed = when (job.kind) {
+                KIND_ALTER -> generator.alter(job.sourceDraftId.orEmpty(), job.prompt)
+                KIND_GENERATE -> generator.generate(job.prompt)
+                else -> throw AppError.Internal("Unknown AI job kind.")
+            }
+            finish(jobId, AiJobStatus.Done, completed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: AppError) {
@@ -96,6 +104,31 @@ class GenerationJobs internal constructor(
     /** Jobs a process death left pending can never finish; call at startup. */
     internal suspend fun failPending() {
         jobs.failPending(INTERRUPTED_MESSAGE)
+    }
+
+    private suspend fun enqueue(kind: String, prompt: String, sourceDraftId: String?): String {
+        val id = newId()
+        jobs.insert(
+            AiJobEntity(
+                id = id,
+                kind = kind,
+                status = AiJobStatus.Pending.db,
+                prompt = prompt,
+                sourceDraftId = sourceDraftId,
+                draftId = null,
+                error = "",
+                createdAt = stamp(),
+            ),
+        )
+        try {
+            schedule(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            finish(id, AiJobStatus.Failed, error = GENERIC_FAILURE)
+            throw AppError.Internal("The generation could not be scheduled.")
+        }
+        return id
     }
 
     private suspend fun finish(jobId: String, status: AiJobStatus, draftId: String? = null, error: String = "") {

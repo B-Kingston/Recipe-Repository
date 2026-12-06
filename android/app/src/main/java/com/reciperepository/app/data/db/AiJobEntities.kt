@@ -19,8 +19,10 @@ data class AiJobEntity(
     val kind: String,
     /** pending, done, failed, or needs_settings. */
     val status: String,
-    /** The Add-recipe request the job runs on. */
+    /** The Add-recipe prompt, or an alteration's instruction. */
     val prompt: String,
+    /** The draft an alteration changes; null for a generation. */
+    @ColumnInfo(name = "source_draft_id") val sourceDraftId: String?,
     @ColumnInfo(name = "draft_id") val draftId: String?,
     val error: String,
     @ColumnInfo(name = "created_at") val createdAt: String,

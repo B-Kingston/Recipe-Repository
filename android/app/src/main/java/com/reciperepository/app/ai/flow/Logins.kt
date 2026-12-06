@@ -41,15 +41,12 @@ class AiLogins internal constructor(
 ) {
 
     suspend fun check(provider: String): LoginCheck = when (provider) {
-        PROVIDER_CODEX -> checkSubscription(CODEX_PI_PROVIDER) { codexAuth.validCredential() }
-        PROVIDER_CLAUDE -> checkSubscription(CLAUDE_PI_PROVIDER) { claudeAuth.validCredential() }
+        PROVIDER_CODEX -> checkSubscription(CODEX_PI_PROVIDER) { codexAuth.forceRefresh() }
+        PROVIDER_CLAUDE -> checkSubscription(CLAUDE_PI_PROVIDER) { claudeAuth.forceRefresh() }
         else -> checkEndpoint(provider)
     }
 
-    /**
-     * The stored token is refreshed when it is near expiry; a token a provider
-     * revoked early still reads as working until the next real call.
-     */
+    /** A forced refresh proves the stored subscription token still works, as the server's check does. */
     private suspend fun checkSubscription(provider: String, check: suspend () -> Unit): LoginCheck = try {
         check()
         health.record(provider, stamp(), null)

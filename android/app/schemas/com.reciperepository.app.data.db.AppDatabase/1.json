@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "6bb8b0d33a547073fa6ee9aeb65a29a1",
+    "identityHash": "a04eb54b58d9dd7ac9b7c790b97ddb06",
     "entities": [
       {
         "tableName": "recipes",
@@ -912,7 +912,7 @@
       },
       {
         "tableName": "ai_jobs",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `kind` TEXT NOT NULL, `status` TEXT NOT NULL, `prompt` TEXT NOT NULL, `draft_id` TEXT, `error` TEXT NOT NULL, `created_at` TEXT NOT NULL, PRIMARY KEY(`id`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `kind` TEXT NOT NULL, `status` TEXT NOT NULL, `prompt` TEXT NOT NULL, `source_draft_id` TEXT, `draft_id` TEXT, `error` TEXT NOT NULL, `created_at` TEXT NOT NULL, PRIMARY KEY(`id`))",
         "fields": [
           {
             "fieldPath": "id",
@@ -937,6 +937,11 @@
             "columnName": "prompt",
             "affinity": "TEXT",
             "notNull": true
+          },
+          {
+            "fieldPath": "sourceDraftId",
+            "columnName": "source_draft_id",
+            "affinity": "TEXT"
           },
           {
             "fieldPath": "draftId",
@@ -966,7 +971,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '6bb8b0d33a547073fa6ee9aeb65a29a1')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'a04eb54b58d9dd7ac9b7c790b97ddb06')"
     ]
   }
 }

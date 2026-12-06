@@ -43,7 +43,7 @@ internal class AiCalls(
     /** One call; a success clears an earlier refusal, as `track_login` does. */
     suspend fun complete(backend: Backend, request: CompletionRequest): Completion {
         val completion = try {
-            slots.withPermit { backend.client.complete(request) }
+            backend.client.complete(request)
         } catch (e: AiFailure.Auth) {
             record(backend.login, stamp())
             throw e
@@ -57,16 +57,20 @@ internal class AiCalls(
      * guidance. A missing login is never retried, and neither is a refused one.
      * [notConfigured] is what a missing configuration becomes (the video
      * cleaner has its own message).
+     *
+     * One permit covers the whole run (a generation and its retry, or a chat
+     * turn with all its tool rounds), as the server holds one worker slot per
+     * run rather than per HTTP call.
      */
     suspend fun <T> run(
         backend: Backend,
         notConfigured: AppError = AppError.AiNotConfigured(),
         attempt: suspend (Int) -> T,
-    ): T {
+    ): T = slots.withPermit {
         for (index in 0..1) {
             val last = index == 1
             try {
-                return attempt(index)
+                return@withPermit attempt(index)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AiFailure) {
