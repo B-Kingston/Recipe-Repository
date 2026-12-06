@@ -1,0 +1,151 @@
+package com.reciperepository.app.ui.components
+
+import android.content.res.Configuration
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import java.io.File
+
+/**
+ * The recipe page's opening: the dish on its plate beside the title, deck, and
+ * the facts a cook checks before starting. Page actions live with the screen.
+ *
+ * The plate sits beside the copy from 560 dp wide and stacks above it on a
+ * phone. Apply a shared-element key to [plateModifier] to fly it in from the
+ * library card.
+ */
+@Composable
+fun RecipeHero(
+    title: String,
+    description: String,
+    modifier: Modifier = Modifier,
+    plateName: String = "",
+    photo: File? = null,
+    servings: Long? = null,
+    prepMinutes: Long? = null,
+    cookMinutes: Long? = null,
+    plateModifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val wide = maxWidth >= 560.dp
+        val copy: @Composable (Modifier) -> Unit = { copyModifier ->
+            Column(
+                modifier = copyModifier,
+                horizontalAlignment = if (wide) Alignment.Start else Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.displaySmall,
+                    textAlign = if (wide) TextAlign.Start else TextAlign.Center,
+                )
+                if (description.isNotEmpty()) {
+                    Text(
+                        text = description,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = if (wide) TextAlign.Start else TextAlign.Center,
+                    )
+                }
+                FactRow(servings = servings, prepMinutes = prepMinutes, cookMinutes = cookMinutes)
+            }
+        }
+        if (wide) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(32.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PlateGlyph(
+                    title = title,
+                    plateName = plateName,
+                    photo = photo,
+                    size = 220.dp,
+                    modifier = plateModifier,
+                )
+                copy(Modifier.weight(1f))
+            }
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                PlateGlyph(
+                    title = title,
+                    plateName = plateName,
+                    photo = photo,
+                    size = 170.dp,
+                    modifier = plateModifier,
+                )
+                copy(Modifier)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FactRow(servings: Long?, prepMinutes: Long?, cookMinutes: Long?) {
+    val facts = buildList {
+        if (servings != null && servings > 0) add("Serves" to servings.toString())
+        if (prepMinutes != null && prepMinutes >= 0) add("Prep" to "$prepMinutes min")
+        if (cookMinutes != null && cookMinutes >= 0) add("Cook" to "$cookMinutes min")
+    }
+    if (facts.isEmpty()) return
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        facts.forEach { (label, value) ->
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = label, style = MaterialTheme.typography.labelMedium)
+                    Text(text = value, style = MaterialTheme.typography.titleSmall)
+                }
+            }
+        }
+    }
+}
+
+@Preview(name = "RecipeHero light", showBackground = true, widthDp = 390)
+@Preview(
+    name = "RecipeHero dark",
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    showBackground = true,
+    widthDp = 390,
+)
+@Preview(name = "RecipeHero wide", showBackground = true, widthDp = 900)
+@Composable
+private fun RecipeHeroPreview() {
+    ComponentPreview {
+        RecipeHero(
+            title = "Banana bread",
+            description = "A soft loaf with a dark crust, best the day after baking.",
+            plateName = "Banana bread",
+            servings = 8,
+            prepMinutes = 15,
+            cookMinutes = 55,
+        )
+    }
+}

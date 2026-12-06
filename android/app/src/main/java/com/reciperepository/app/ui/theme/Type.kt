@@ -10,9 +10,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.reciperepository.app.R
 
-// Both files are variable fonts. Each Font entry pins the weight axis for the
-// requested weight; Bricolage defaults to its ExtraBold master when the axis is
-// left alone, so every entry sets it explicitly.
+// Bricolage Grotesque carries headings, plates and ticket titles; Geist carries
+// everything read while cooking. Both are variable fonts. Each Font entry pins
+// the weight axis for the requested weight; Bricolage defaults to its ExtraBold
+// master when the axis is left alone, so every entry sets it explicitly.
 private fun bricolage(weight: Int, size: Int) = Font(
     resId = R.font.bricolage_grotesque,
     weight = FontWeight(weight),
@@ -80,19 +81,19 @@ private fun geistStyle(
 )
 
 val RecipeTypography = Typography(
-    displayLarge = bricolageStyle(57, 64, 700, -0.25),
-    displayMedium = bricolageStyle(45, 52, 700, 0.0),
-    displaySmall = bricolageStyle(36, 44, 700, 0.0),
-    headlineLarge = bricolageStyle(32, 40, 600, 0.0),
-    headlineMedium = bricolageStyle(28, 36, 600, 0.0),
-    headlineSmall = bricolageStyle(24, 32, 600, 0.0),
-    titleLarge = bricolageStyle(22, 28, 600, 0.0),
-    titleMedium = bricolageStyle(16, 24, 600, 0.15),
+    displayLarge = bricolageStyle(57, 64, 800, -0.5),
+    displayMedium = bricolageStyle(45, 52, 800, -0.25),
+    displaySmall = bricolageStyle(36, 44, 800, 0.0),
+    headlineLarge = bricolageStyle(32, 40, 700, 0.0),
+    headlineMedium = bricolageStyle(28, 36, 700, 0.0),
+    headlineSmall = bricolageStyle(24, 32, 700, 0.0),
+    titleLarge = bricolageStyle(22, 28, 700, 0.0),
+    titleMedium = bricolageStyle(16, 24, 700, 0.15),
     titleSmall = bricolageStyle(14, 20, 600, 0.1),
     bodyLarge = geistStyle(16, 24, 400, 0.5),
     bodyMedium = geistStyle(14, 20, 400, 0.25),
     bodySmall = geistStyle(12, 16, 400, 0.4),
-    labelLarge = geistStyle(14, 20, 500, 0.1),
-    labelMedium = geistStyle(12, 16, 500, 0.5),
-    labelSmall = geistStyle(11, 16, 500, 0.5),
+    labelLarge = geistStyle(14, 20, 700, 0.1),
+    labelMedium = geistStyle(12, 16, 600, 0.5),
+    labelSmall = geistStyle(11, 16, 600, 0.5),
 )
