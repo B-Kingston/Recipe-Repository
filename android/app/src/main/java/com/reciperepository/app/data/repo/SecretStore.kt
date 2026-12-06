@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.RegistryConfiguration
+import com.google.crypto.tink.aead.AeadConfig
 import com.google.crypto.tink.aead.AeadKeyTemplates
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
 import java.security.GeneralSecurityException
@@ -83,6 +84,8 @@ class SecretStore(
         private const val MASTER_KEY_URI = "android-keystore://recipe-secrets-master"
 
         fun create(context: Context): SecretStore {
+            // Tink resolves AES-GCM through its registry; nothing else registers it.
+            AeadConfig.register()
             val keyset = AndroidKeysetManager.Builder()
                 .withSharedPref(context, "recipe-secrets-keyset", "recipe-secrets-keystore")
                 .withKeyTemplate(AeadKeyTemplates.AES256_GCM)

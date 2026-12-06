@@ -2,6 +2,15 @@ package com.reciperepository.app
 
 import android.content.Context
 import androidx.room.Room
+import com.reciperepository.app.ai.flow.AiBackends
+import com.reciperepository.app.ai.flow.AiCalls
+import com.reciperepository.app.ai.flow.AiLogins
+import com.reciperepository.app.ai.flow.GenerationJobs
+import com.reciperepository.app.ai.flow.GenerationWorker
+import com.reciperepository.app.ai.flow.MediaCleaner
+import com.reciperepository.app.ai.flow.ModelDiscovery
+import com.reciperepository.app.ai.flow.RecipeChat
+import com.reciperepository.app.ai.flow.RecipeGenerator
 import com.reciperepository.app.ai.oauth.ClaudeAuth
 import com.reciperepository.app.ai.oauth.CodexAuth
 import com.reciperepository.app.ai.provider.ModelCatalog
@@ -57,12 +66,35 @@ class AppContainer(context: Context) {
     val modelCatalog by lazy { ModelCatalog(http) }
     val webSearch by lazy { WebSearch(http) }
 
+    private val aiBackends by lazy { AiBackends(http, settings, db.endpointDao(), secrets, codexAuth, claudeAuth) }
+    private val aiCalls by lazy { AiCalls(db.endpointDao(), db.loginHealthDao()) }
+
+    /** The import flow generates from its cleaned evidence through this. */
+    val recipeGenerator by lazy { RecipeGenerator(aiBackends, aiCalls, settings, drafts, images) }
+
+    /** The Add-recipe and draft-alteration flows: they become drafts, surviving the screen leaving. */
+    val generationJobs by lazy {
+        GenerationJobs(db, recipeGenerator, drafts) { jobId ->
+            GenerationWorker.enqueue(appContext, jobId)
+        }
+    }
+
+    val recipeChat by lazy {
+        RecipeChat(appScope, aiBackends, aiCalls, settings, secrets, webSearch, chats, recipes, notes)
+    }
+    val mediaCleaner by lazy { MediaCleaner(aiBackends, aiCalls, settings) }
+    val aiLogins by lazy {
+        AiLogins(modelCatalog, db.endpointDao(), db.loginHealthDao(), secrets, codexAuth, claudeAuth)
+    }
+    val aiModels by lazy { ModelDiscovery(modelCatalog, db.endpointDao(), secrets) }
+
     val sttModels by lazy { SttModelManager(appContext.filesDir, http) }
 
-    /** Startup housekeeping the server does at boot: fail answers a restart orphaned, prune drafts and stale media work. */
+    /** Startup housekeeping the server does at boot: fail answers and generations a restart orphaned, prune drafts and stale media work. */
     fun startUp() {
         appScope.launch {
             chats.failInterrupted()
+            generationJobs.failPending()
             drafts.deleteExpired()
             MediaWorkDir.sweepStale(appContext.cacheDir)
         }

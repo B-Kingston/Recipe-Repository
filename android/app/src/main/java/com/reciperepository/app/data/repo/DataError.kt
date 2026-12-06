@@ -1,5 +1,7 @@
 package com.reciperepository.app.data.repo
 
+import com.reciperepository.app.domain.AppError
+
 /**
  * What a data-layer operation refused. The app-wide AppError is built from
  * these later; messages keep the server's wording.
@@ -23,4 +25,11 @@ sealed class DataError(message: String) : Exception(message) {
 
     /** Input the user can fix; [message] is shown to them. */
     class Invalid(override val message: String) : DataError(message)
+}
+
+/** The app-wide error for a repository refusal, keeping the server's wording. */
+fun DataError.toAppError(): AppError = when (this) {
+    DataError.NotFound -> AppError.NotFound()
+    DataError.Stale -> AppError.BadRequest(message.orEmpty())
+    is DataError.Invalid -> AppError.BadRequest(message.orEmpty())
 }

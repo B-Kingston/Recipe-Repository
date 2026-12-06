@@ -123,19 +123,32 @@ class ClaudeAuth(
     /** The token of a usable credential, refreshing it first when expired. */
     suspend fun validCredential(): ClaudeCredential = refreshLock.withLock {
         val storedJson = secrets.claudeCredential() ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
-        val stored = runCatching { AppJson.decodeFromString<ClaudeCredential>(storedJson) }.getOrNull()
-            ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
+        val stored = decode(storedJson)
         if (stored.expires > now()) return@withLock stored
+        refreshAndStore(storedJson, stored)
+    }
+
+    /** Refreshes the stored token now, whatever its expiry, so Settings can prove the login (src/ai.rs::check_subscription_login). */
+    suspend fun forceRefresh(): ClaudeCredential = refreshLock.withLock {
+        val storedJson = secrets.claudeCredential() ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
+        refreshAndStore(storedJson, decode(storedJson))
+    }
+
+    suspend fun validAccessToken(): String = validCredential().access
+
+    private fun decode(json: String): ClaudeCredential =
+        runCatching { AppJson.decodeFromString<ClaudeCredential>(json) }.getOrNull()
+            ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
+
+    private suspend fun refreshAndStore(storedJson: String, stored: ClaudeCredential): ClaudeCredential {
         val refreshed = refresh(stored)
         // The server writes a refreshed token back only over the credential the
         // run started from; a login replaced meanwhile must win.
         if (secrets.claudeCredential() == storedJson) {
             secrets.putClaudeCredential(AppJson.encodeToString(refreshed))
         }
-        refreshed
+        return refreshed
     }
-
-    suspend fun validAccessToken(): String = validCredential().access
 
     private suspend fun refresh(credential: ClaudeCredential): ClaudeCredential {
         val response = http.oauthPost(

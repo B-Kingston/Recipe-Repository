@@ -130,19 +130,32 @@ class CodexAuth(
     /** The token and account id of a usable credential, refreshing it first when it is near expiry. */
     suspend fun validCredential(): CodexCredential = refreshLock.withLock {
         val storedJson = secrets.codexCredential() ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
-        val stored = runCatching { AppJson.decodeFromString<CodexCredential>(storedJson) }.getOrNull()
-            ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
+        val stored = decode(storedJson)
         if (stored.expires - REFRESH_MARGIN_MS > now()) return@withLock stored
+        refreshAndStore(storedJson, stored)
+    }
+
+    /** Refreshes the stored token now, whatever its expiry, so Settings can prove the login (src/ai.rs::check_subscription_login). */
+    suspend fun forceRefresh(): CodexCredential = refreshLock.withLock {
+        val storedJson = secrets.codexCredential() ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
+        refreshAndStore(storedJson, decode(storedJson))
+    }
+
+    suspend fun validAccessToken(): String = validCredential().access
+
+    private fun decode(json: String): CodexCredential =
+        runCatching { AppJson.decodeFromString<CodexCredential>(json) }.getOrNull()
+            ?: throw AiFailure.Configuration(NOT_LOGGED_IN)
+
+    private suspend fun refreshAndStore(storedJson: String, stored: CodexCredential): CodexCredential {
         val refreshed = refresh(stored)
         // The server writes a refreshed token back only over the credential the
         // run started from; a login replaced meanwhile must win.
         if (secrets.codexCredential() == storedJson) {
             secrets.putCodexCredential(AppJson.encodeToString(refreshed))
         }
-        refreshed
+        return refreshed
     }
-
-    suspend fun validAccessToken(): String = validCredential().access
 
     private suspend fun exchangeAuthorizationCode(code: String, verifier: String): CodexCredential {
         val response = http.oauthPost(
