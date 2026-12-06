@@ -2,9 +2,10 @@ package com.reciperepository.app.media.engine.frames
 
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
-import com.reciperepository.app.media.engine.MAX_MEDIA_SECONDS
-import com.reciperepository.app.media.engine.OCR_FRAME_WIDTH
-import com.reciperepository.app.media.engine.OCR_SCAN_HZ
+import com.reciperepository.app.media.evidence.MAX_MEDIA_SECONDS
+import com.reciperepository.app.media.evidence.FrameSignal
+import com.reciperepository.app.media.evidence.OCR_FRAME_WIDTH
+import com.reciperepository.app.media.evidence.OCR_SCAN_HZ
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -22,7 +23,8 @@ import kotlinx.coroutines.withContext
  * to disk. Here frames are not retained: the sampling pass measures a
  * quarter-width luma copy, and the full-width frame is decoded only when the
  * planner asks for one. The signal is the same mean absolute luma difference;
- * it is just measured on fewer pixels.
+ * it is just measured on fewer pixels. Because no frame files accumulate,
+ * there is no frame-set budget to enforce; at most one bitmap is alive at once.
  */
 class FrameSampler(private val video: File) : Closeable {
 

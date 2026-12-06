@@ -4,6 +4,7 @@ import io.kotest.property.Arb
 import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -64,16 +65,18 @@ class PageHtmlTest {
 
     @Test
     fun parserNeverThrowsOnArbitraryText() {
-        checkAll(Arb.string(0..200), Arb.string(0..40)) { value, wanted ->
-            val stripped = stripTags(value)
-            assertFalse(stripped.contains('<'))
-            val decoded = decodeEntities(value)
-            assertTrue(decoded.count { it == '&' } <= value.count { it == '&' })
-            if (!value.contains('&')) assertEquals(value, decoded)
-            htmlAttribute(value, wanted)
-            PageHtml(value).title()
-            PageHtml(value).meta(wanted)
-            accountTitle(value, wanted)
+        runBlocking {
+            checkAll(Arb.string(0..200), Arb.string(0..40)) { value, wanted ->
+                val stripped = stripTags(value)
+                assertFalse(stripped.contains('<'))
+                val decoded = decodeEntities(value)
+                assertTrue(decoded.count { it == '&' } <= value.count { it == '&' })
+                if (!value.contains('&')) assertEquals(value, decoded)
+                htmlAttribute(value, wanted)
+                PageHtml(value).title()
+                PageHtml(value).meta(wanted)
+                accountTitle(value, wanted)
+            }
         }
     }
 
@@ -109,9 +112,10 @@ class PageHtmlTest {
             assertEquals(PageMetadata.EMPTY, PageMetadataFetcher().fetch(server.url("/huge").toString()))
 
             // A redirect that leaves https social hosts is not followed.
+            val before = server.requestCount
             server.enqueue(MockResponse().setResponseCode(302).addHeader("Location", "http://www.instagram.com/p/x"))
             assertEquals(PageMetadata.EMPTY, PageMetadataFetcher().fetch(server.url("/redirect").toString()))
-            assertEquals(1, server.requestCount)
+            assertEquals(before + 1, server.requestCount)
         }
     }
 }

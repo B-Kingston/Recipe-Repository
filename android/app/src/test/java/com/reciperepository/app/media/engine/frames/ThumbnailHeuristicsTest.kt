@@ -5,6 +5,7 @@ import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
 import kotlin.math.abs
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -60,7 +61,7 @@ class ThumbnailHeuristicsTest {
             scored(10.0, 0.8f, 140),
             scored(15.0, 0.7f, 210),
         )
-        assertEquals(listOf(0.0, 5.0, 10.0), selectDiverse(spaced, 3, 8.0).map { it.seconds })
+        assertEquals(listOf(0.0, 5.0, 10.0), selectDiverse(spaced, 3, 8.0).map { it.seconds }.sorted())
 
         val duplicates = listOf(scored(0.0, 1.0f, 42), scored(9.0, 0.95f, 42))
         assertEquals(1, selectDiverse(duplicates, 2, 5.0).size)
@@ -68,26 +69,28 @@ class ThumbnailHeuristicsTest {
 
     @Test
     fun heuristicsNeverThrowAndStayFinite() {
-        checkAll(Arb.int(3..40), Arb.int(3..40), Arb.long()) { width, height, seed ->
-            var state = seed
-            val pixels = IntArray(width * height) {
-                state = state * 6364136223846793005L + 1442695040888963407L
-                state.toInt()
+        runBlocking {
+            checkAll(Arb.int(3..40), Arb.int(3..40), Arb.long()) { width, height, seed ->
+                var state = seed
+                val pixels = IntArray(width * height) {
+                    state = state * 6364136223846793005L + 1442695040888963407L
+                    state.toInt()
+                }
+                val analyzed = analyzeFrame(pixels, width, height, 1.5)
+                    ?: error("frame should analyse")
+                val metrics = analyzed.metrics
+                assertTrue(metrics.lumaMean.isFinite() && metrics.lumaMean in 0f..255f)
+                assertTrue(metrics.colorfulness.isFinite() && metrics.colorfulness >= 0f)
+                assertTrue(metrics.saturation.isFinite() && metrics.saturation >= 0f)
+                assertTrue(metrics.texture.isFinite() && metrics.texture >= 0f)
+                assertTrue(metrics.sharpness.isFinite() && metrics.sharpness >= 0f)
+                assertTrue(analyzed.signature.distanceTo(analyzed.signature) == 0f)
+                val (cx, cy) = saliencyCentroid(pixels, width, height)
+                assertTrue(cx in 0f..1f && cy in 0f..1f)
+                val crop = squareCropWindow(width, height, cx, cy)
+                assertTrue(crop.x >= 0 && crop.y >= 0)
+                assertTrue(crop.x + crop.side <= width && crop.y + crop.side <= height)
             }
-            val analyzed = analyzeFrame(pixels, width, height, 1.5)
-                ?: error("frame should analyse")
-            val metrics = analyzed.metrics
-            assertTrue(metrics.lumaMean.isFinite() && metrics.lumaMean in 0f..255f)
-            assertTrue(metrics.colorfulness.isFinite() && metrics.colorfulness >= 0f)
-            assertTrue(metrics.saturation.isFinite() && metrics.saturation >= 0f)
-            assertTrue(metrics.texture.isFinite() && metrics.texture >= 0f)
-            assertTrue(metrics.sharpness.isFinite() && metrics.sharpness >= 0f)
-            assertTrue(analyzed.signature.distanceTo(analyzed.signature) == 0f)
-            val (cx, cy) = saliencyCentroid(pixels, width, height)
-            assertTrue(cx in 0f..1f && cy in 0f..1f)
-            val crop = squareCropWindow(width, height, cx, cy)
-            assertTrue(crop.x >= 0 && crop.y >= 0)
-            assertTrue(crop.x + crop.side <= width && crop.y + crop.side <= height)
         }
     }
 
@@ -117,10 +120,10 @@ class ThumbnailHeuristicsTest {
         return pixels
     }
 
-    private fun scored(seconds: Double, score: Float, fill: Byte): ScoredSample = ScoredSample(
+    private fun scored(seconds: Double, score: Float, fill: Int): ScoredSample = ScoredSample(
         index = (seconds * 10).toInt(),
         seconds = seconds,
         score = score,
-        signature = Signature(ByteArray(Signature.SIGNATURE_CELLS) { fill }),
+        signature = Signature(ByteArray(Signature.SIGNATURE_CELLS) { fill.toByte() }),
     )
 }

@@ -1,6 +1,6 @@
 package com.reciperepository.app.media.engine.page
 
-import com.reciperepository.app.media.engine.HTML_MAX_BYTES
+import com.reciperepository.app.media.evidence.HTML_MAX_BYTES
 import com.reciperepository.app.media.engine.await
 import java.io.ByteArrayOutputStream
 import java.io.IOException

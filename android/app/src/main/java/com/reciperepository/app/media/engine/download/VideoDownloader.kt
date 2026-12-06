@@ -1,7 +1,7 @@
 package com.reciperepository.app.media.engine.download
 
-import com.reciperepository.app.media.engine.MAX_DOWNLOAD_BYTES
-import com.reciperepository.app.media.engine.MAX_DOWNLOAD_DIR_BYTES
+import com.reciperepository.app.media.evidence.MAX_DOWNLOAD_BYTES
+import com.reciperepository.app.media.evidence.MAX_DOWNLOAD_DIR_BYTES
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToLong

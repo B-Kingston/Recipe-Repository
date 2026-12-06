@@ -9,9 +9,11 @@ import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import com.reciperepository.app.media.evidence.TranscriptSegment
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -72,7 +74,7 @@ class SherpaSpeechToText(
 
     private suspend fun drain(into: MutableList<TranscriptSegment>) {
         while (!vad.empty()) {
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            currentCoroutineContext().ensureActive()
             val segment = vad.front()
             vad.pop()
             val start = segment.start / SAMPLE_RATE.toDouble()
@@ -111,6 +113,8 @@ class SherpaSpeechToText(
             minSilenceDuration = 0.5f,
             minSpeechDuration = 0.25f,
             windowSize = VAD_WINDOW,
+            // A segment is decoded in one recogniser pass; twenty seconds keeps
+            // ordinary sentences whole without unbounded decoder memory.
             maxSpeechDuration = 20f,
         ),
         sampleRate = SAMPLE_RATE,

@@ -5,9 +5,11 @@ import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.reciperepository.app.media.evidence.OcrFrameResult
 import java.io.Closeable
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
@@ -46,7 +48,7 @@ class TextRecognizer : Closeable {
                     )
                 }
             if (elements.isEmpty()) skippedFrameResult() else buildFrameResult(elements)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             warnings += "On-screen text reading was unavailable: ${error.message ?: "ML Kit failed"}"

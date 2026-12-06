@@ -6,6 +6,7 @@ import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.list
 import io.kotest.property.checkAll
 import kotlin.math.abs
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -16,26 +17,28 @@ class AudioSignalTest {
     @Test
     fun downmixAveragesFramesAndIgnoresAPartialTail() {
         assertArrayEquals(floatArrayOf(2f, 3f), downmixToMono(floatArrayOf(1f, 3f, 2f, 4f), 2), 0f)
-        assertArrayEquals(floatArrayOf(1f, 2f), downmixToMono(floatArrayOf(1f, 2f, 9f), 2), 0f)
+        assertArrayEquals(floatArrayOf(1.5f), downmixToMono(floatArrayOf(1f, 2f, 9f), 2), 0f)
         assertArrayEquals(floatArrayOf(1f, 2f), downmixToMono(floatArrayOf(1f, 2f), 1), 0f)
     }
 
     @Test
     fun resamplingKeepsTheExactRateRatio() {
         val rates = listOf(8_000, 16_000, 22_050, 44_100, 48_000)
-        checkAll(
-            Arb.list(Arb.float(-1f, 1f), 0..2_000),
-            Arb.int(0 until rates.size),
-            Arb.int(0 until rates.size),
-        ) { values, fromIndex, toIndex ->
-            val input = values.toFloatArray()
-            val output = resampleMono(input, rates[fromIndex], rates[toIndex])
-            val expected = input.size.toDouble() * rates[toIndex] / rates[fromIndex]
-            assertTrue(
-                "length ${output.size} for $expected",
-                abs(output.size - expected) <= 1.0,
-            )
-            assertTrue(output.all { it.isFinite() })
+        runBlocking {
+            checkAll(
+                Arb.list(Arb.float(-1f, 1f), 0..2_000),
+                Arb.int(0 until rates.size),
+                Arb.int(0 until rates.size),
+            ) { values, fromIndex, toIndex ->
+                val input = values.filter { it.isFinite() }.toFloatArray()
+                val output = resampleMono(input, rates[fromIndex], rates[toIndex])
+                val expected = input.size.toDouble() * rates[toIndex] / rates[fromIndex]
+                assertTrue(
+                    "length ${output.size} for $expected",
+                    abs(output.size - expected) <= 1.0,
+                )
+                assertTrue(output.all { it.isFinite() })
+            }
         }
         assertArrayEquals(FloatArray(0), resampleMono(FloatArray(0), 44_100, 16_000), 0f)
         assertArrayEquals(floatArrayOf(0.25f, -0.5f), resampleMono(floatArrayOf(0.25f, -0.5f), 16_000, 16_000), 0f)

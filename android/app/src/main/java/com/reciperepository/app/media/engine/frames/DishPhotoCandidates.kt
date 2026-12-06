@@ -2,7 +2,7 @@ package com.reciperepository.app.media.engine.frames
 
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
-import com.reciperepository.app.media.engine.MAX_MEDIA_SECONDS
+import com.reciperepository.app.media.evidence.MAX_MEDIA_SECONDS
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException

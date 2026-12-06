@@ -1,5 +1,7 @@
 package com.reciperepository.app.media.engine.ocr
 
+import com.reciperepository.app.media.evidence.OcrFrameResult
+import com.reciperepository.app.media.evidence.OcrLine
 import kotlin.math.roundToLong
 
 /** An axis-aligned text box, in the coordinate space of the recognised frame. */
@@ -10,24 +12,12 @@ data class OcrBox(val left: Double, val top: Double, val right: Double, val bott
 /** One recognised word-like element, the unit the row merger groups. */
 data class OcrElement(val text: String, val box: OcrBox, val score: Double?)
 
-/** One visual row of text and the mean confidence of its elements. */
-data class OcrLine(val text: String, val score: Double?)
-
-/**
- * One frame's reading, the shape pi/local-media.py returns for OCR frames.
- * [skipped] marks a frame the detector rejected before recognition.
- */
-data class OcrFrameResult(
-    val text: String,
-    val score: Double,
-    val lines: List<OcrLine>,
-    val skipped: Boolean = false,
-)
-
 /** Score below which a box is discarded (MEDIA_OCR_SCORE_THRESHOLD). */
+// Tuned for PaddleOCR; untuned for ML Kit — recalibrate from an on-device fixture.
 internal const val OCR_SCORE_THRESHOLD = 0.70
 
 /** A lone short word is usually background texture; a confident one is a label. */
+// Tuned for PaddleOCR; untuned for ML Kit — recalibrate from an on-device fixture.
 private const val LONE_WORD_MIN_ALNUM = 5
 private const val LONE_WORD_MIN_SCORE = 0.95
 
@@ -40,6 +30,12 @@ private const val ROW_OVERLAP = 0.5
  * confidence or wrong script first; survivors are merged into rows; only then
  * does the lone-word gate judge a row, so a quantity next to its ingredient
  * keeps both.
+ *
+ * ML Kit reports 0.0 when it has no confidence for an element. Treating that
+ * as the server's 0.0 would silently drop every box on devices without
+ * confidences, so the caller passes null instead: a null score passes the
+ * low-score gate (it is unknown, not low) and the lone-word gate treats it as
+ * 0.0, dropping an unconfident short label exactly as Paddle would.
  */
 internal fun buildFrameResult(
     elements: List<OcrElement>,

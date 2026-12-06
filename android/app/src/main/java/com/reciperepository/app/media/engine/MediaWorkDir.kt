@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.engine
 
+import com.reciperepository.app.media.evidence.STALE_WORKDIR_AGE_MILLIS
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -9,8 +10,9 @@ import java.io.IOException
  *
  * Open it with [use][kotlin.io.use] so every outcome — including cancellation
  * and failure — removes the downloaded video and decoded audio. Directories
- * left by a crashed run are swept once they are older than [STALE_AGE_MILLIS],
- * as the server's `cleanup_stale_workdirs` does before every extraction.
+ * left by a crashed run are swept once they are older than
+ * [STALE_WORKDIR_AGE_MILLIS], as the server's `cleanup_stale_workdirs` does
+ * before every extraction.
  */
 class MediaWorkDir private constructor(val dir: File) : Closeable {
 
@@ -20,7 +22,6 @@ class MediaWorkDir private constructor(val dir: File) : Closeable {
 
     companion object {
         private const val MEDIA_DIR = "media"
-        private const val STALE_AGE_MILLIS = 6L * 60 * 60 * 1000
 
         /** Creates a fresh work directory, first evicting stale ones. */
         fun open(cacheDir: File, runId: String): MediaWorkDir {
@@ -38,7 +39,7 @@ class MediaWorkDir private constructor(val dir: File) : Closeable {
         fun sweepStale(cacheDir: File, nowMillis: Long = System.currentTimeMillis()) {
             val mediaRoot = File(cacheDir, MEDIA_DIR)
             mediaRoot.listFiles()
-                ?.filter { it.isDirectory && nowMillis - it.lastModified() > STALE_AGE_MILLIS }
+                ?.filter { it.isDirectory && nowMillis - it.lastModified() > STALE_WORKDIR_AGE_MILLIS }
                 ?.forEach { it.deleteRecursively() }
         }
 

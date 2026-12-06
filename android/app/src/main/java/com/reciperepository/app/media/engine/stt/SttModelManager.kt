@@ -6,6 +6,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -81,13 +82,13 @@ class SttModelManager(
             val archive = File(root, "${model.id}.tar.bz2.part")
             val temporary = File(root, "${model.id}.tmp")
             try {
-                download(model.archiveUrl, model.archiveBytes, archive) { downloaded ->
+                download(model.archiveUrl, model.downloadBytes, model.archiveSha256, archive) { downloaded ->
                     emit(
                         SttInstallProgress(
                             model = model,
                             phase = SttInstallPhase.Downloading,
                             downloadedBytes = downloaded,
-                            totalBytes = model.archiveBytes,
+                            totalBytes = model.downloadBytes,
                         ),
                     )
                 }
@@ -95,13 +96,13 @@ class SttModelManager(
                     SttInstallProgress(
                         model = model,
                         phase = SttInstallPhase.Extracting,
-                        downloadedBytes = model.archiveBytes,
-                        totalBytes = model.archiveBytes,
+                        downloadedBytes = model.downloadBytes,
+                        totalBytes = model.downloadBytes,
                     ),
                 )
                 temporary.deleteRecursively()
                 temporary.mkdirs()
-                TarBz2.extract(archive, temporary) { name ->
+                ModelArchive.extract(archive, temporary) { name ->
                     name.substringAfterLast('/') in model.files
                 }
                 val missing = model.files.filter { File(temporary, it).length() <= 0 }
@@ -118,8 +119,8 @@ class SttModelManager(
                     SttInstallProgress(
                         model = model,
                         phase = SttInstallPhase.Done,
-                        downloadedBytes = model.archiveBytes,
-                        totalBytes = model.archiveBytes,
+                        downloadedBytes = model.downloadBytes,
+                        totalBytes = model.downloadBytes,
                     ),
                 )
             } finally {
@@ -131,10 +132,10 @@ class SttModelManager(
 
     private suspend fun ensureVad(onProgress: suspend (Long) -> Unit) {
         val target = vadFile
-        if (target.length() == VAD_BYTES) return
+        if (target.isFile && target.length() == VAD_BYTES && sha256(target) == VAD_SHA256) return
         val part = File(target.parentFile, "${target.name}.part")
         try {
-            download(VAD_URL, VAD_BYTES, part, onProgress)
+            download(VAD_URL, VAD_BYTES, VAD_SHA256, part, onProgress)
             target.delete()
             Files.move(part.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
         } finally {
@@ -145,11 +146,18 @@ class SttModelManager(
     private suspend fun download(
         url: String,
         expectedBytes: Long,
+        expectedSha256: String,
         target: File,
         onProgress: suspend (Long) -> Unit,
     ) {
         target.parentFile?.mkdirs()
-        val response = client.newCall(Request.Builder().url(url).build()).await()
+        val request = Request.Builder()
+            .url(url)
+            // The archives are already compressed; transparent gzip would
+            // change the byte count the size and digest checks rely on.
+            .header("Accept-Encoding", "identity")
+            .build()
+        val response = client.newCall(request).await()
         response.use {
             if (!it.isSuccessful) throw IOException("The model download failed (HTTP ${it.code}).")
             val body = it.body
@@ -158,6 +166,7 @@ class SttModelManager(
                 throw IOException("The model download has the wrong size.")
             }
             onProgress(0)
+            val digest = MessageDigest.getInstance("SHA-256")
             FileOutputStream(target).use { output ->
                 body.byteStream().use { input ->
                     val buffer = ByteArray(64 * 1024)
@@ -168,6 +177,7 @@ class SttModelManager(
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
                         total += read
                         if (total - lastReport >= PROGRESS_STEP || total == expectedBytes) {
                             onProgress(total)
@@ -176,12 +186,35 @@ class SttModelManager(
                     }
                 }
             }
-        }
-        if (target.length() != expectedBytes) {
-            target.delete()
-            throw IOException("The model download was incomplete.")
+            if (fileSize(target) != expectedBytes) {
+                target.delete()
+                throw IOException("The model download was incomplete.")
+            }
+            if (digest.digest().toHex() != expectedSha256) {
+                target.delete()
+                throw IOException("The model download was corrupted.")
+            }
         }
     }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(64 * 1024).use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().toHex()
+    }
+
+    private fun ByteArray.toHex(): String = joinToString("") {
+        (it.toInt() and 0xFF).toString(16).padStart(2, '0')
+    }
+
+    private fun fileSize(file: File): Long = if (file.isFile) file.length() else 0L
 
     private fun directorySize(dir: File): Long =
         dir.listFiles()?.sumOf { if (it.isDirectory) directorySize(it) else it.length() } ?: 0L
@@ -195,6 +228,8 @@ class SttModelManager(
         const val VAD_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
         const val VAD_BYTES = 643_854L
+        // From the same release's checksum.txt asset as the model archives.
+        const val VAD_SHA256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
         const val PROGRESS_STEP = 1024L * 1024
     }
 }

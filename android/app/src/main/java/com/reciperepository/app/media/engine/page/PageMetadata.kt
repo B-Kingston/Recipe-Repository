@@ -1,6 +1,6 @@
 package com.reciperepository.app.media.engine.page
 
-import com.reciperepository.app.media.engine.DESCRIPTION_MAX_CHARS
+import com.reciperepository.app.media.evidence.DESCRIPTION_MAX_CHARS
 
 /** Open Graph/title metadata of the social post page, as written on the page. */
 data class PageMetadata(val title: String, val description: String) {
@@ -24,7 +24,7 @@ internal class PageHtml(private val html: String) {
         val contentEnd = lower.indexOf("</title>", contentStart)
         if (contentEnd < 0) return null
         val text = boundedText(decodeEntities(stripTags(html.substring(contentStart, contentEnd))))
-        return text.takeIf { it.trim().isNotEmpty() }
+        return text.takeIf { it.trimUnicode().isNotEmpty() }
     }
 
     /**
@@ -42,7 +42,7 @@ internal class PageHtml(private val html: String) {
             val property = htmlAttribute(tag, "property") ?: htmlAttribute(tag, "name").orEmpty()
             if (property.equals(wanted, ignoreCase = true)) {
                 val content = htmlAttribute(tag, "content")
-                if (content != null && content.trim().isNotEmpty()) return content
+                if (content != null && content.trimUnicode().isNotEmpty()) return content
             }
             cursor = end + 1
         }
@@ -128,7 +128,7 @@ private fun decodeReference(name: String): String? {
  * when something was cut.
  */
 internal fun boundedText(value: String, max: Int = DESCRIPTION_MAX_CHARS): String {
-    val trimmed = value.trim()
+    val trimmed = value.trimUnicode()
     var end = 0
     var characters = 0
     while (characters < max && end < trimmed.length) {
@@ -150,7 +150,7 @@ private val TitlePlatformSuffixes = listOf(" on instagram", " on facebook")
  * account part is kept. Any other title is unchanged.
  */
 internal fun accountTitle(title: String, description: String): String {
-    fun isMark(character: Char) = character.isWhitespace() || isInvisibleMark(character)
+    fun isMark(character: Char) = isUnicodeSpace(character) || isInvisibleMark(character)
     fun flatten(text: String): String = text.split(EditMarks)
         .filter { it.isNotEmpty() }
         .joinToString(" ")
@@ -178,6 +178,18 @@ internal fun accountTitle(title: String, description: String): String {
 private fun isInvisibleMark(character: Char): Boolean =
     character in '\u200b'..'\u200f' || character == '\ufeff' || character == '\u00ad'
 
+/** Rust's char::is_whitespace: Java omits the non-breaking spaces and NEL. */
+private fun isUnicodeSpace(character: Char): Boolean =
+    character.isWhitespace() || Character.isSpaceChar(character) || character == '\u0085'
+
+private fun String.trimUnicode(): String {
+    var start = 0
+    var end = length
+    while (start < end && isUnicodeSpace(this[start])) start++
+    while (end > start && isUnicodeSpace(this[end - 1])) end--
+    return substring(start, end)
+}
+
 private fun String.asciiLowercase(): String {
     val characters = CharArray(length)
     for (index in indices) {
@@ -190,4 +202,4 @@ private fun String.asciiLowercase(): String {
 private val Whitespace = Regex("\\s+")
 
 /** Whitespace, bidi controls and zero-width marks: the delimiters account titles pad with. */
-private val EditMarks = Regex("[\\s\\p{Z}\\u200B-\\u200F\\uFEFF\\u00AD]+")
+private val EditMarks = Regex("[\\s\\p{Z}\\u0085\\u200B-\\u200F\\uFEFF\\u00AD]+")

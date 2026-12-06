@@ -4,12 +4,13 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import com.reciperepository.app.media.engine.MAX_MEDIA_SECONDS
+import com.reciperepository.app.media.evidence.MAX_MEDIA_SECONDS
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -63,13 +64,14 @@ class AudioDecoder {
 
     private class Decoded(val samples: FloatArray, val sampleRate: Int, val channels: Int)
 
-    private fun readRaw(extractor: MediaExtractor, format: MediaFormat): Decoded {
+    private suspend fun readRaw(extractor: MediaExtractor, format: MediaFormat): Decoded {
         val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         val encoding = format.pcmEncoding()
         val chunks = mutableListOf<FloatArray>()
         val buffer = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.LITTLE_ENDIAN)
         while (true) {
+            currentCoroutineContext().ensureActive()
             val size = extractor.readSampleData(buffer, 0)
             if (size < 0) break
             buffer.position(0)
@@ -80,7 +82,7 @@ class AudioDecoder {
         return Decoded(concatenate(chunks), sampleRate, channels)
     }
 
-    private fun decodeCodec(extractor: MediaExtractor, format: MediaFormat): Decoded {
+    private suspend fun decodeCodec(extractor: MediaExtractor, format: MediaFormat): Decoded {
         val mime = format.getString(MediaFormat.KEY_MIME) ?: return Decoded(FloatArray(0), 0, 1)
         val codec = MediaCodec.createDecoderByType(mime)
         var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -96,6 +98,7 @@ class AudioDecoder {
             var inputDone = false
             var outputDone = false
             while (!outputDone) {
+                currentCoroutineContext().ensureActive()
                 if (!inputDone) {
                     val index = codec.dequeueInputBuffer(TIMEOUT_US)
                     if (index >= 0) {
