@@ -28,9 +28,18 @@ class VideoImporter internal constructor(
     generator: RecipeGenerator,
     drafts: DraftRepository,
     private val schedule: suspend (runId: String) -> Unit,
+    analysisTimeoutMillis: Long = LOCAL_ANALYSIS_TIMEOUT_MILLIS,
 ) {
     private val store = ImportRunStore(db)
-    private val pipeline = ImportPipeline(store, cacheDir, lanes, cleaner, generator, drafts)
+    private val pipeline = ImportPipeline(
+        store,
+        cacheDir,
+        lanes,
+        cleaner,
+        generator,
+        drafts,
+        analysisTimeoutMillis,
+    )
 
     /**
      * Validates what the Add card sends and starts a run. The cleaner and the

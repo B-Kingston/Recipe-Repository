@@ -44,7 +44,13 @@ import io.kotest.property.checkAll
 import java.io.File
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -252,21 +258,66 @@ class VideoImporterTest {
         assertNull(importer.observe(expiredId).first())
     }
 
+    @Test
+    fun theMediaDeadlineBoundsExtractionOnlyAndItsPermitIsReleased(): Unit = runBlocking {
+        connect()
+        val slow = importer(
+            speech = FakeSpeechLane(delayMillis = 10_000),
+            analysisTimeoutMillis = 200,
+        )
+        val timedOut = slow.start(
+            URL,
+            "",
+            ImportOptions(caption = true, speech = true, onScreenText = false),
+        )
+        slow.run(timedOut)
+
+        val failed = requireNotNull(slow.observe(timedOut).first())
+        assertEquals(ImportStatus.Failed, failed.status)
+        assertEquals(ImportStage.Extract, failed.stage)
+        assertEquals("The local media analysis deadline was reached.", failed.errorMessage)
+        assertNull(failed.draftId)
+        assertEquals(ImportChannel(ImportChannelState.None, "Not read"), failed.speech)
+        assertEquals(0, server.requestCount)
+
+        // The permit is free again, and a slow cleaner is not on the media clock.
+        serveAi(cleanerDelayMillis = 1_500)
+        val fast = importer(analysisTimeoutMillis = 1_000)
+        val runId = fast.start(URL, "", ImportOptions())
+        fast.run(runId)
+
+        val done = requireNotNull(fast.observe(runId).first())
+        assertEquals(ImportStatus.Done, done.status)
+        assertNotNull(done.draftId)
+    }
+
+    @Test
+    fun localAnalysisRunsOneImportAtATime(): Unit = runBlocking {
+        connect()
+        serveAi()
+        val gate = CompletableDeferred<Unit>()
+        val caption = GatedCaptionSource(gate)
+        val importer = importer(caption = caption)
+        val runIds = List(2) { importer.start(URL, "", ImportOptions()) }
+        val jobs = runIds.map { runId -> launch { importer.run(runId) } }
+
+        caption.entered.await()
+        delay(100)
+        assertEquals(1, caption.peak.get())
+        gate.complete(Unit)
+        jobs.joinAll()
+
+        assertEquals(1, caption.peak.get())
+        for (runId in runIds) {
+            assertEquals(ImportStatus.Done, requireNotNull(importer.observe(runId).first()).status)
+        }
+    }
+
     @OptIn(ExperimentalKotest::class)
     @Test
     fun arbitraryLaneOutputsNeverBreakARunAndTheEvidenceStaysBounded(): Unit = runBlocking {
         connect()
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val body = request.body.readUtf8()
-                val reply = if (body.contains("strict recipe-evidence cleaning filter")) {
-                    CLEANED_EVIDENCE
-                } else {
-                    recipeReply()
-                }
-                return jsonResponse(completion(reply))
-            }
-        }
+        serveAi()
         val text = Arb.string(0..5_000)
         val texts = Arb.list(text, 0..6)
         checkAll(PropTestConfig(iterations = 8), text, text, texts, texts) { title, description, speech, ocr ->
@@ -328,6 +379,7 @@ class VideoImporterTest {
         speech: SpeechLane = FakeSpeechLane(),
         ocr: OnScreenTextLane = FakeOnScreenTextLane(),
         photos: PhotoLane = FakePhotoLane(),
+        analysisTimeoutMillis: Long = LOCAL_ANALYSIS_TIMEOUT_MILLIS,
     ): VideoImporter = VideoImporter(
         db = db,
         cacheDir = context.cacheDir,
@@ -336,6 +388,7 @@ class VideoImporterTest {
         generator = generator,
         drafts = drafts,
         schedule = { _ -> },
+        analysisTimeoutMillis = analysisTimeoutMillis,
     )
 
     private suspend fun insertExpiredRun(): String {
@@ -381,14 +434,29 @@ class VideoImporterTest {
         )
     }.toString()
 
+    /** Answers whichever call arrived: the cleaner's or the recipe generator's. */
+    private fun serveAi(cleanerDelayMillis: Long = 0) {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val cleaning = request.body.readUtf8().contains("strict recipe-evidence cleaning filter")
+                return if (cleaning) {
+                    jsonResponse(completion(CLEANED_EVIDENCE), cleanerDelayMillis)
+                } else {
+                    jsonResponse(completion(recipeReply()))
+                }
+            }
+        }
+    }
+
     private fun recipeReply(): String = buildJsonObject {
         put("recipe", AppJson.encodeToJsonElement(generatedRecipe()))
         put("sources", AppJson.encodeToJsonElement(emptyList<Source>()))
     }.toString()
 
-    private fun jsonResponse(body: String): MockResponse = MockResponse()
+    private fun jsonResponse(body: String, delayMillis: Long = 0): MockResponse = MockResponse()
         .setResponseCode(200)
         .setHeader("Content-Type", "application/json")
+        .setBodyDelay(delayMillis, TimeUnit.MILLISECONDS)
         .setBody(body)
 
     private class FakeCaptionSource(
@@ -420,12 +488,39 @@ class VideoImporterTest {
         ),
         private val available: Boolean = true,
         private val failure: Exception? = null,
+        private val delayMillis: Long = 0,
     ) : SpeechLane {
         override fun isAvailable(): Boolean = available
 
         override suspend fun transcribe(source: File, warnings: MutableList<String>): List<TranscriptSegment> {
+            if (delayMillis > 0) delay(delayMillis)
             failure?.let { throw it }
             return segments
+        }
+    }
+
+    /** Holds the first caption fetch so a second run can arrive while the permit is taken. */
+    private class GatedCaptionSource(private val gate: CompletableDeferred<Unit>) : CaptionSource {
+        private val active = AtomicInteger()
+        val peak = AtomicInteger()
+        val entered = CompletableDeferred<Unit>()
+
+        override suspend fun fetch(
+            url: String,
+            withCaption: Boolean,
+            workDir: File,
+            warnings: MutableList<String>,
+        ): ImportedPost {
+            val running = active.incrementAndGet()
+            peak.updateAndGet { maxOf(it, running) }
+            entered.complete(Unit)
+            try {
+                gate.await()
+            } finally {
+                active.decrementAndGet()
+            }
+            val video = File(workDir, "video.mp4").apply { writeText("video") }
+            return ImportedPost("Dal reel", "red lentils and cumin", 42, video, video)
         }
     }
 
