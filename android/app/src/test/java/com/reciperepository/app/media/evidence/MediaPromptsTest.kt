@@ -72,7 +72,7 @@ class MediaPromptsTest {
             description = "🍳".repeat(DESCRIPTION_MAX_CHARS + 5),
             durationSeconds = 42,
             transcriptSegments = longSegments,
-            ocr = (1..4).map { OcrSnippet(it.toLong(), "x".repeat(20_000)) },
+            ocr = (1..4).map { OcrSnippet(it.toLong(), "x".repeat(25_000)) },
             warnings = listOf("No local audio transcript was available; the draft uses the description and OCR."),
         )
         assertEquals("Social recipe video", assembled.title)
@@ -82,7 +82,12 @@ class MediaPromptsTest {
         assertTrue(assembled.description.endsWith("…"))
         assertEquals(2, assembled.audioSegments.size)
         assertEquals(19_999, assembled.audioTranscript.codePointCount())
+        // The card that crosses 60,000 is kept, then emission stops: exactly the
+        // server's collapse, so the bound is the cap plus one card.
         assertEquals(3, assembled.ocr.size)
+        val ocrCharacters = assembled.ocr.sumOf { it.text.codePointCount() }
+        assertTrue(ocrCharacters > OCR_MAX_CHARS)
+        assertTrue(ocrCharacters <= OCR_MAX_CHARS + assembled.ocr.maxOf { it.text.codePointCount() })
         assertEquals(42L, assembled.durationSeconds)
         assertEquals("", assembled.cleanedRecipeText)
         assertEquals(1, assembled.warnings.size)

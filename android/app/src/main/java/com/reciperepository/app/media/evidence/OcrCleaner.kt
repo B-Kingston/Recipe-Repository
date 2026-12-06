@@ -177,17 +177,10 @@ internal fun splitRawOcrToken(raw: String): List<String> {
  * readings before they reach the recipe model.
  */
 internal fun normalizeOcrToken(value: String): String? {
-    var token = normalizeOcrCharacters(value)
-    // Edge punctuation and a decorative hyphen are stripped until neither is
-    // exposed any more, so cleaning a row twice gives the same token.
-    while (true) {
-        val trimmed = token.trim(::isOcrEdgePunctuation)
-        // A hyphen hugging a word is decoration or a line-break artefact
-        // (-FOOD-); numbers keep theirs (-18).
-        val stripped = if (trimmed.anyCodePoint(::isAlphabetic)) trimmed.trim('-') else trimmed
-        if (stripped == token) break
-        token = stripped
-    }
+    val trimmed = normalizeOcrCharacters(value).trim(::isOcrEdgePunctuation)
+    // A hyphen hugging a word is decoration or a line-break artefact (-FOOD-);
+    // numbers keep theirs (-18).
+    val token = if (trimmed.anyCodePoint(::isAlphabetic)) trimmed.trim('-') else trimmed
     if (token.isEmpty() || token == "&") return null
     val alphanumeric = alphanumericCount(token)
     if (alphanumeric == 0 || alphanumeric * 2 < token.codePointCount()) return null

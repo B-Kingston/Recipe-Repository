@@ -39,6 +39,8 @@ data class MediaEvidence(
          * Builds the evidence from the channels the extractor collected, bounding
          * every free-text field to the server's caps: the title and description to
          * 20,000 characters, the transcript to 24,000, and the OCR cards to 60,000.
+         * As in the server's collapse, an OCR card that crosses the cap is kept and
+         * the cards after it are dropped.
          */
         fun assemble(
             sourceUrl: String,
@@ -51,7 +53,7 @@ data class MediaEvidence(
         ): MediaEvidence {
             val boundedDescription = boundedText(description, DESCRIPTION_MAX_CHARS)
             val boundedTitle = boundedText(title, DESCRIPTION_MAX_CHARS).ifEmpty { "Social recipe video" }
-            val segments = transcriptSegments.cappedByCharacters(TRANSCRIPT_MAX_CHARS) { it.text }
+            val segments = transcriptSegments.cappedBeforeExceeding(TRANSCRIPT_MAX_CHARS) { it.text }
             val transcript = boundedText(segments.joinToString(" ") { it.text.trimWhitespace() }, TRANSCRIPT_MAX_CHARS)
             return MediaEvidence(
                 sourceUrl = sourceUrl,
@@ -60,7 +62,7 @@ data class MediaEvidence(
                 durationSeconds = durationSeconds,
                 audioTranscript = transcript,
                 audioSegments = segments,
-                ocr = ocr.cappedByCharacters(OCR_MAX_CHARS) { it.text },
+                ocr = ocr.cappedLikeCards(OCR_MAX_CHARS),
                 warnings = warnings,
                 cleanedRecipeText = "",
             )
@@ -68,8 +70,8 @@ data class MediaEvidence(
     }
 }
 
-/** Keeps whole items while their combined text stays within [max]. */
-private fun <T> List<T>.cappedByCharacters(max: Int, text: (T) -> String): List<T> {
+/** The server's transcript cap: a segment that would cross [max] is not kept. */
+private fun <T> List<T>.cappedBeforeExceeding(max: Int, text: (T) -> String): List<T> {
     val kept = mutableListOf<T>()
     var characters = 0
     for (item in this) {
@@ -77,6 +79,18 @@ private fun <T> List<T>.cappedByCharacters(max: Int, text: (T) -> String): List<
         if (characters + length > max) break
         kept += item
         characters += length
+    }
+    return kept
+}
+
+/** The server's OCR collapse: the card that crosses [max] is kept, then emission stops. */
+private fun List<OcrSnippet>.cappedLikeCards(max: Int): List<OcrSnippet> {
+    val kept = mutableListOf<OcrSnippet>()
+    var characters = 0
+    for (snippet in this) {
+        if (characters >= max) break
+        kept += snippet
+        characters += snippet.text.codePointCount()
     }
     return kept
 }

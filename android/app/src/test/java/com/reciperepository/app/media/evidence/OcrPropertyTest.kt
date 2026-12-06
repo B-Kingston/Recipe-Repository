@@ -14,17 +14,16 @@ import org.junit.Test
 
 class OcrPropertyTest {
     @Test
-    fun cleaning_arbitrary_unicode_is_idempotent_and_never_throws() {
+    fun cleaning_arbitrary_unicode_settles_and_never_throws() {
         runBlocking {
             checkAll(300, Arb.list(Arb.string(0..30), 0..6)) { rows ->
-                // The server's numeric-context gate can see a token in a row the
-                // readability filter then drops, so one contrived row can shed a
-                // bare number on a second pass. From then on cleaning is a fixed
-                // point; that is the invariants the pipeline relies on.
-                val first = cleanOcrRows(rows.map { OcrRow(it) })
-                val second = first?.let { cleanOcrRows(it.rows) }
-                val third = second?.let { cleanOcrRows(it.rows) }
-                assertEquals(second?.plain(), third?.plain())
+                // The server strips edge punctuation once and its numeric-context
+                // gate can see a token in a row the readability filter then drops,
+                // so a contrived row can change again on a second pass. Cleaning
+                // must always settle, and the settled text must be a fixed point.
+                val settled = cleanUntilFixed(rows.map { OcrRow(it) })
+                if (settled != null) assertEquals(settled.plain(), cleanOcrRows(settled.rows)?.plain())
+
                 val frames = rows.map { OcrFrameResult(text = it, score = 0.0, lines = emptyList()) }
                 val snippets = cleanOcrBatch(frames, 0.25)
                 assertTrue(snippets.size <= frames.size)
@@ -42,21 +41,34 @@ class OcrPropertyTest {
             )
             val awkwardArb = Arb.int(0 until awkward.size).map { awkward[it] }
             checkAll(200, Arb.list(awkwardArb, 0..8)) { rows ->
-                val first = cleanOcrRows(rows.map { OcrRow(it, 0.99) })
-                val second = first?.let { cleanOcrRows(it.rows) }
-                val third = second?.let { cleanOcrRows(it.rows) }
-                assertEquals(second?.plain(), third?.plain())
+                val settled = cleanUntilFixed(rows.map { OcrRow(it, 0.99) })
+                if (settled != null) assertEquals(settled.plain(), cleanOcrRows(settled.rows)?.plain())
             }
 
-            // Every engine row carries real text, so all rows survive the
-            // readability filter and cleaning is idempotent outright.
+            // Alphanumeric rows: the server's single pass is idempotent here, so
+            // the pipeline relies on one application.
             val words = listOf("salt", "pepper", "miso", "rice", "place", "cook", "لغة", "cuisine")
             checkAll(200, Arb.list(Arb.string(0..12), 0..6)) { tails ->
-                val rows = tails.mapIndexed { index, tail -> "${words[index % words.size]} $tail" }
+                val rows = tails.mapIndexed { index, tail ->
+                    val junk = tail.filter { it.isLetterOrDigit() || it == ' ' }
+                    "${words[index % words.size]} $junk"
+                }
                 val first = cleanOcrRows(rows.map { OcrRow(it) })
                 assertEquals(first?.plain(), first?.let { cleanOcrRows(it.rows)?.plain() })
             }
         }
+    }
+
+    /** Applies cleaning until the text stops changing; `null` when the input is rejected. */
+    private fun cleanUntilFixed(rows: List<OcrRow>): OcrReading? {
+        var reading = cleanOcrRows(rows) ?: return null
+        repeat(2 * rows.sumOf { it.text.codePointCount() } + 4) {
+            val next = cleanOcrRows(reading.rows)
+                ?: throw AssertionError("cleaning rejected its own output for $rows")
+            if (next.plain() == reading.plain()) return reading
+            reading = next
+        }
+        throw AssertionError("cleaning did not settle for $rows")
     }
 
     @Test
