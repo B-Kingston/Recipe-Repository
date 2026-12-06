@@ -10,14 +10,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.reciperepository.app.data.repo.DisplaySettings
 import com.reciperepository.app.data.repo.ThemeMode
 import com.reciperepository.app.ui.nav.AppNavHost
 import com.reciperepository.app.ui.theme.RecipeTheme
+import com.reciperepository.app.work.WorkDestination
+import com.reciperepository.app.work.takeWorkDestination
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private var sharedText by mutableStateOf<String?>(null)
+    private var workDestination by mutableStateOf<WorkDestination?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,6 +41,11 @@ class MainActivity : ComponentActivity() {
                 AppNavHost(
                     sharedText = sharedText,
                     onSharedTextHandled = { sharedText = null },
+                    destination = workDestination,
+                    onDestinationHandled = { workDestination = null },
+                    onDraftOpened = { draftId ->
+                        lifecycleScope.launch { container.activeWork.draftOpened(draftId) }
+                    },
                 )
             }
         }
@@ -48,7 +58,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
+        if (intent == null) return
+        intent.takeWorkDestination()?.let { workDestination = it }
+        if (intent.action != Intent.ACTION_SEND) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
         if (!text.isNullOrBlank()) {
             sharedText = text

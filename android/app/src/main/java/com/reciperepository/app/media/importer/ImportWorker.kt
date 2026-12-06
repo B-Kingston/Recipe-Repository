@@ -1,10 +1,6 @@
 package com.reciperepository.app.media.importer
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.Context
-import android.content.pm.ServiceInfo
-import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
@@ -14,10 +10,12 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.reciperepository.app.RecipeApp
-import kotlinx.coroutines.CancellationException
+import com.reciperepository.app.work.draftTitle
+import com.reciperepository.app.work.importWorkName
+import com.reciperepository.app.work.trySetForeground
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -30,75 +28,62 @@ class ImportWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     override suspend fun doWork(): Result {
         val runId = inputData.getString(KEY_RUN_ID) ?: return Result.failure()
-        val importer = (applicationContext as RecipeApp).container.videoImporter
+        val container = (applicationContext as RecipeApp).container
+        val importer = container.videoImporter
+        val notifications = container.workNotifications
+        trySetForeground(notifications.importProgress(runId, null, waiting = false))
+        // Startup may still be reconciling this run; a worker must not race it.
+        container.awaitStartUp()
+        val started = importer.find(runId)?.status == ImportStatus.Running
         return coroutineScope {
             val progress = launch {
-                importer.observe(runId)
-                    .map(::progressCopy)
+                combine(importer.observe(runId), importer.activeAnalysis) { run, active -> run to active }
                     .distinctUntilChanged()
-                    .collect { copy ->
-                        try {
-                            setForeground(foregroundInfo(copy))
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            // A notification the system refuses must not stop the import.
-                        }
+                    .collect { (run, active) ->
+                        trySetForeground(
+                            notifications.importProgress(
+                                runId = runId,
+                                run = run,
+                                waiting = active != null && active != runId,
+                            ),
+                        )
                     }
             }
             try {
                 importer.run(runId)
-                Result.success()
             } finally {
                 progress.cancel()
             }
+            val finished = importer.find(runId)
+            if (started && finished != null) {
+                notifications.importFinished(finished, finished.draftId?.let { draftTitle(container.drafts, it) })
+            }
+            Result.success()
         }
     }
 
-    override suspend fun getForegroundInfo(): ForegroundInfo = foregroundInfo("Starting…")
-
-    private fun foregroundInfo(copy: String): ForegroundInfo {
-        val manager = applicationContext.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Video import", NotificationManager.IMPORTANCE_LOW),
-        )
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setContentTitle("Importing a recipe")
-            .setContentText(copy)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setOngoing(true)
-            .setSilent(true)
-            .build()
-        return ForegroundInfo(
-            NOTIFICATION_ID,
-            notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val container = (applicationContext as RecipeApp).container
+        val runId = inputData.getString(KEY_RUN_ID).orEmpty()
+        val active = container.videoImporter.activeAnalysis.value
+        return container.workNotifications.importProgress(
+            runId = runId,
+            run = container.videoImporter.find(runId),
+            waiting = active != null && active != runId,
         )
     }
 
     companion object {
         private const val KEY_RUN_ID = "run_id"
-        private const val CHANNEL_ID = "video-import"
-        private const val NOTIFICATION_ID = 2
 
-        /** Schedules one run; unique per run so a retry cannot start it twice. */
+        /** Schedules one run; a retry replaces the finished attempt under the same name. */
         fun enqueue(context: Context, runId: String) {
             val request = OneTimeWorkRequestBuilder<ImportWorker>()
                 .setInputData(workDataOf(KEY_RUN_ID to runId))
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
             WorkManager.getInstance(context)
-                .enqueueUniqueWork("import-$runId", ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(importWorkName(runId), ExistingWorkPolicy.REPLACE, request)
         }
     }
-}
-
-/** The import page's progress copy (web/src/import-run.ts) for the notification. */
-private fun progressCopy(run: ImportRun?): String = when {
-    run == null -> "Starting…"
-    run.status == ImportStatus.Done -> "Your recipe is ready."
-    run.status == ImportStatus.Failed -> "Import stopped."
-    run.stage == ImportStage.Extract -> "Watching the video…"
-    run.stage == ImportStage.Clean -> "Picking out the recipe…"
-    else -> "Writing the draft…"
 }

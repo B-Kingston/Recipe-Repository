@@ -56,6 +56,13 @@ interface ImportRunDao {
     @Query("SELECT * FROM import_runs WHERE id = :id")
     fun observe(id: String): Flow<ImportRunEntity?>
 
+    /** What the library may still show: running work, and finished work from the draft's day. */
+    @Query("SELECT * FROM import_runs WHERE status = 'running' OR created_at >= :since ORDER BY created_at DESC")
+    fun observeSince(since: String): Flow<List<ImportRunEntity>>
+
+    @Query("SELECT * FROM import_runs WHERE draft_id = :draftId")
+    suspend fun findByDraft(draftId: String): List<ImportRunEntity>
+
     @Update
     suspend fun update(run: ImportRunEntity)
 

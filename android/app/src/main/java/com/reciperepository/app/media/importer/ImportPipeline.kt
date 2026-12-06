@@ -20,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
@@ -40,6 +41,9 @@ internal class ImportPipeline(
     private val drafts: DraftRepository,
     private val analysisTimeoutMillis: Long = LOCAL_ANALYSIS_TIMEOUT_MILLIS,
 ) {
+
+    /** The run currently holding the local-analysis permit; null while it is free. */
+    val activeAnalysis = MutableStateFlow<String?>(null)
 
     suspend fun run(runId: String) {
         val stored = store.find(runId) ?: return
@@ -73,22 +77,29 @@ internal class ImportPipeline(
 
         state.update { it.copy(stage = ImportStage.Generate) }
         val draftId = generator.generate(prompt = "", evidence = cleaned, notes = state.current.notes)
-        state.update { it.copy(draftId = draftId) }
+        // The run must not point at the draft before its dish photos are there:
+        // the draft screen loads once and would never show them.
         storePhotos(draftId, extracted.photos, state)
-        state.update { it.copy(status = ImportStatus.Done) }
+        state.update { it.copy(draftId = draftId, status = ImportStatus.Done) }
     }
 
     /**
      * One local analysis at a time, as src/media.rs's MEDIA_JOB_LIMIT=1 slot
      * does: decoding, speech and OCR are memory-heavy on a phone. A waiting
      * run keeps the server's waiting picture (extract stage, channels
-     * waiting). The work directory is removed before the permit is released,
-     * so a queued run never inherits another's scratch space.
+     * waiting), and reports which run holds the slot so its notification can
+     * say it is queued. The work directory is removed before the permit is
+     * released, so a queued run never inherits another's scratch space.
      */
     private suspend fun extractWithinPermit(state: RunState): Extracted =
         MEDIA_PERMIT.withPermit {
-            withTimeout(analysisTimeoutMillis) {
-                MediaWorkDir.open(cacheDir, state.current.id).use { workDir -> extract(state, workDir.dir) }
+            activeAnalysis.value = state.current.id
+            try {
+                withTimeout(analysisTimeoutMillis) {
+                    MediaWorkDir.open(cacheDir, state.current.id).use { workDir -> extract(state, workDir.dir) }
+                }
+            } finally {
+                activeAnalysis.value = null
             }
         }
 

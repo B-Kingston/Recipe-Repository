@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
 
     <application
         android:name=".RecipeApp"
@@ -17,11 +18,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.RecipeRepository">
 
-        <!-- WorkManager's foreground service: a video import downloads and analyses media for minutes. -->
+        <!-- WorkManager's foreground service: generation and video import run for minutes.
+             Both types are declared because a running generation is dataSync while an
+             import uses mediaProcessing from Android 15 and dataSync below it. -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:exported="false"
-            android:foregroundServiceType="dataSync"
+            android:foregroundServiceType="dataSync|mediaProcessing"
             tools:node="merge" />
 
         <activity

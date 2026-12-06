@@ -16,16 +16,34 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import com.reciperepository.app.data.clearImages
 import com.reciperepository.app.data.db.AppDatabase
+import com.reciperepository.app.data.db.ImportRunEntity
 import com.reciperepository.app.data.generatedRecipe
 import com.reciperepository.app.data.repo.ImageStore
 import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.data.testDatabase
 import com.reciperepository.app.data.testImages
+import com.reciperepository.app.domain.AppJson
+import com.reciperepository.app.domain.newId
+import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.media.importer.CAPTION_WAITING
+import com.reciperepository.app.media.importer.ImportChannelState
+import com.reciperepository.app.media.importer.ImportOptions
+import com.reciperepository.app.media.importer.ImportStage
+import com.reciperepository.app.media.importer.ImportStatus
+import com.reciperepository.app.media.importer.OCR_WAITING
+import com.reciperepository.app.media.importer.SPEECH_WAITING
 import com.reciperepository.app.search.LibrarySearch
 import com.reciperepository.app.ui.theme.RecipeTheme
+import com.reciperepository.app.work.ActiveWork
+import com.reciperepository.app.work.WORK_PREFS
+import com.reciperepository.app.work.WorkAcknowledgements
+import com.reciperepository.app.work.WorkDestination
+import com.reciperepository.app.work.WorkNotifications
 import java.time.Duration
+import java.time.Instant
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -52,17 +70,20 @@ class LibraryScreenTest {
     private lateinit var images: ImageStore
     private lateinit var recipes: RecipeRepository
     private lateinit var settings: SettingsRepository
+    private lateinit var activeWork: ActiveWork
     private lateinit var viewModel: LibraryViewModel
 
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         clearImages(context)
+        context.getSharedPreferences(WORK_PREFS, Context.MODE_PRIVATE).edit().clear().commit()
         db = testDatabase(context)
         images = testImages(context)
         recipes = RecipeRepository(db, images)
         settings = SettingsRepository(db)
-        viewModel = LibraryViewModel(LibrarySearch(recipes, settings), images)
+        activeWork = ActiveWork(db, WorkAcknowledgements(context), WorkNotifications(context) { true })
+        viewModel = LibraryViewModel(LibrarySearch(recipes, settings), images, activeWork)
     }
 
     @After
@@ -132,24 +153,49 @@ class LibraryScreenTest {
         assertTrue(added)
     }
 
+    @Test
+    fun activeWorkShowsTheRunningStageOpensItAndDismissesAFinishedOne() {
+        add("Banana bread")
+        val running = addRun()
+        val opened = mutableListOf<WorkDestination>()
+        showLibrary(onOpenWork = { opened += it })
+
+        awaitText("Importing the recipe")
+        compose.onNodeWithText("Watching the video…").assertIsDisplayed()
+        compose.onNodeWithText("Importing the recipe").performClick()
+        assertEquals(listOf(WorkDestination.ImportRun(running)), opened)
+
+        val finished = addRun(status = ImportStatus.Done, stage = ImportStage.Generate, createdAt = stamp(Instant.now().plusSeconds(1)))
+        awaitText("Your recipe is ready")
+        compose.onNodeWithText("Review").assertIsDisplayed()
+
+        compose.onNodeWithContentDescription("Dismiss").performClick()
+        compose.waitUntil(timeoutMillis = 5_000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(25))
+            compose.onAllNodesWithText("Your recipe is ready").fetchSemanticsNodes().isEmpty()
+        }
+        compose.onNodeWithText("Importing the recipe").assertIsDisplayed()
+
+        // A retried run finishes with a new stamp; the result the cook dismissed must not hide it.
+        updateRun(finished, stamp(Instant.now().plusSeconds(2)))
+        awaitText("Your recipe is ready")
+    }
+
     private fun showLibrary(
         onAddRecipe: () -> Unit = {},
         onOpenRecipe: (String) -> Unit = {},
+        onOpenWork: (WorkDestination) -> Unit = {},
     ) {
         compose.setContent {
             RecipeTheme(dynamicColor = false) {
                 val state by viewModel.state.collectAsStateWithLifecycle()
                 LibraryScreen(
                     state = state,
-                    actions = LibraryActions(
+                    actions = viewModel.actions(
                         addRecipe = onAddRecipe,
+                        openSettings = {},
                         openRecipe = onOpenRecipe,
-                        setQuery = viewModel::setQuery,
-                        clearQuery = viewModel::clearQuery,
-                        setShelf = viewModel::setShelf,
-                        openFolder = viewModel::openFolder,
-                        closeFolder = viewModel::closeFolder,
-                        retry = viewModel::retry,
+                        openWork = onOpenWork,
                     ),
                     photoFor = viewModel::photo,
                 )
@@ -159,6 +205,47 @@ class LibraryScreenTest {
 
     private fun add(title: String): String = runBlocking {
         recipes.createRecipe(generatedRecipe(title = title, plateName = ""))
+    }
+
+    private fun addRun(
+        status: ImportStatus = ImportStatus.Running,
+        stage: ImportStage = ImportStage.Extract,
+        createdAt: String = stamp(),
+    ): String {
+        val id = newId()
+        runBlocking {
+            db.importRunDao().insert(
+                ImportRunEntity(
+                    id = id,
+                    sourceUrl = "https://www.instagram.com/reel/AbCdEf123/",
+                    notes = "",
+                    options = AppJson.encodeToString(ImportOptions()),
+                    stage = stage.db,
+                    status = status.db,
+                    captionState = ImportChannelState.Waiting.db,
+                    captionDetail = CAPTION_WAITING,
+                    speechState = ImportChannelState.Waiting.db,
+                    speechDetail = SPEECH_WAITING,
+                    ocrState = ImportChannelState.Waiting.db,
+                    ocrDetail = OCR_WAITING,
+                    errorMessage = "",
+                    errorSettings = false,
+                    warnings = "[]",
+                    details = "{}",
+                    draftId = if (status == ImportStatus.Done) "draft-$id" else null,
+                    createdAt = createdAt,
+                    updatedAt = createdAt,
+                ),
+            )
+        }
+        return id
+    }
+
+    private fun updateRun(id: String, updatedAt: String) {
+        runBlocking {
+            val stored = requireNotNull(db.importRunDao().find(id))
+            db.importRunDao().update(stored.copy(updatedAt = updatedAt))
+        }
     }
 
     /** Lets the Room emissions and the ViewModel's debounce run, then waits for [text]. */

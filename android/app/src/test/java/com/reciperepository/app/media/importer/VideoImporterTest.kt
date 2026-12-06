@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonArray
@@ -128,7 +129,17 @@ class VideoImporterTest {
         val importer = importer()
 
         val runId = importer.start(URL, "extra context", ImportOptions())
+        val photosAtDraft = CompletableDeferred<Int>()
+        val watcher = launch {
+            importer.observe(runId).collect { observed ->
+                val draftId = observed?.draftId ?: return@collect
+                if (!photosAtDraft.isCompleted) photosAtDraft.complete(drafts.thumbnails(draftId).size)
+            }
+        }
         importer.run(runId)
+        val photosWhenDraftFirstAppeared = withTimeout(5_000) { photosAtDraft.await() }
+        watcher.cancel()
+        assertEquals(1, photosWhenDraftFirstAppeared)
 
         val run = requireNotNull(importer.observe(runId).first())
         assertEquals(ImportStatus.Done, run.status)
@@ -248,7 +259,7 @@ class VideoImporterTest {
         val runningId = importer.start(URL, "", ImportOptions())
         val expiredId = insertExpiredRun()
 
-        importer.startUp()
+        importer.startUp { false }
 
         val failed = requireNotNull(importer.observe(runningId).first())
         assertEquals(ImportStatus.Failed, failed.status)

@@ -1,10 +1,8 @@
 package com.reciperepository.app.ai.flow
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.Context
-import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
@@ -22,6 +20,9 @@ import com.reciperepository.app.domain.AppError
 import com.reciperepository.app.domain.GENERIC_FAILURE
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.work.draftTitle
+import com.reciperepository.app.work.generationWorkName
+import com.reciperepository.app.work.trySetForeground
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -81,10 +82,10 @@ class GenerationJobs internal constructor(
 
     fun observe(jobId: String): Flow<AiJob?> = jobs.observe(jobId).map { it?.toJob() }
 
-    /** The worker's body: runs the job and records its outcome. */
-    internal suspend fun run(jobId: String) {
-        val job = jobs.find(jobId) ?: return
-        if (job.status != AiJobStatus.Pending.db) return
+    /** Runs the job and records its outcome; null when another run already settled it. */
+    internal suspend fun run(jobId: String): AiJob? {
+        val job = jobs.find(jobId) ?: return null
+        if (job.status != AiJobStatus.Pending.db) return null
         try {
             val completed = when (job.kind) {
                 KIND_ALTER -> generator.alter(job.sourceDraftId.orEmpty(), job.prompt)
@@ -100,11 +101,17 @@ class GenerationJobs internal constructor(
         } catch (_: Exception) {
             finish(jobId, AiJobStatus.Failed, error = GENERIC_FAILURE)
         }
+        return jobs.find(jobId)?.toJob()
     }
 
-    /** Jobs a process death left pending can never finish; call at startup. */
-    internal suspend fun failPending() {
-        jobs.failPending(INTERRUPTED_MESSAGE)
+    /**
+     * Jobs a process death left pending are failed only when WorkManager no
+     * longer holds their work: it may have started this process to run one.
+     */
+    internal suspend fun startUp(isScheduled: suspend (jobId: String) -> Boolean) {
+        for (job in jobs.pending()) {
+            if (!isScheduled(job.id)) jobs.fail(job.id, INTERRUPTED_MESSAGE)
+        }
     }
 
     private suspend fun enqueue(kind: String, prompt: String, sourceDraftId: String?): String {
@@ -135,56 +142,50 @@ class GenerationJobs internal constructor(
     private suspend fun finish(jobId: String, status: AiJobStatus, draftId: String? = null, error: String = "") {
         jobs.finish(jobId, status.db, draftId, error)
     }
-
-    private fun AiJobEntity.toJob() = AiJob(
-        id = id,
-        status = AiJobStatus.entries.firstOrNull { it.db == status } ?: AiJobStatus.Failed,
-        draftId = draftId,
-        error = error,
-        createdAt = createdAt,
-    )
 }
 
+internal fun AiJobEntity.toJob(): AiJob = AiJob(
+    id = id,
+    status = AiJobStatus.entries.firstOrNull { it.db == status } ?: AiJobStatus.Failed,
+    draftId = draftId,
+    error = error,
+    createdAt = createdAt,
+)
+
 /**
- * Runs one stored generation. Expedited so it starts now; WorkManager turns
- * expedited work into a foreground service below Android 12, which needs the
- * notification from [getForegroundInfo].
+ * Runs one stored generation. Expedited so it starts now, and foregrounded
+ * with the app's progress notification so the cook can leave the screen.
  */
 class GenerationWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
         val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
         val container = (applicationContext as RecipeApp).container
-        container.generationJobs.run(jobId)
+        val notifications = container.workNotifications
+        trySetForeground(notifications.generationProgress(jobId))
+        container.awaitStartUp()
+        val jobs = container.generationJobs
+        val finished = jobs.run(jobId) ?: return Result.success()
+        notifications.generationFinished(finished, finished.draftId?.let { draftTitle(container.drafts, it) })
         return Result.success()
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
-        val manager = applicationContext.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Recipe generation", NotificationManager.IMPORTANCE_LOW),
-        )
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setContentTitle("Generating a recipe")
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .setSilent(true)
-            .build()
-        return ForegroundInfo(NOTIFICATION_ID, notification)
+        val container = (applicationContext as RecipeApp).container
+        return container.workNotifications.generationProgress(inputData.getString(KEY_JOB_ID).orEmpty())
     }
 
     companion object {
         private const val KEY_JOB_ID = "job_id"
-        private const val CHANNEL_ID = "recipe-generation"
-        private const val NOTIFICATION_ID = 1
 
-        /** Schedules one job; run once the job row exists. */
+        /** Schedules one job once the job row exists; a job is never run twice. */
         fun enqueue(context: Context, jobId: String) {
             val request = OneTimeWorkRequestBuilder<GenerationWorker>()
                 .setInputData(workDataOf(KEY_JOB_ID to jobId))
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
-            WorkManager.getInstance(context).enqueue(request)
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork(generationWorkName(jobId), ExistingWorkPolicy.KEEP, request)
         }
     }
 }
