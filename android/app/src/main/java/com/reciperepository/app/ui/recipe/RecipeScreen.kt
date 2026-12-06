@@ -1,51 +1,582 @@
 package com.reciperepository.app.ui.recipe
 
+import android.content.ActivityNotFoundException
+import android.content.res.Configuration
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonGroup
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.reciperepository.app.R
+import com.reciperepository.app.domain.BlockLine
+import com.reciperepository.app.domain.ChartStepInput
+import com.reciperepository.app.domain.Scale
+import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.buildChart
+import com.reciperepository.app.media.image.normalizedPhotoJpeg
+import com.reciperepository.app.ui.appViewModel
+import com.reciperepository.app.ui.components.AppTopBar
+import com.reciperepository.app.ui.components.ConfirmDialog
+import com.reciperepository.app.ui.components.ErrorState
+import com.reciperepository.app.ui.components.LoadingState
+import com.reciperepository.app.ui.components.RecipeHero
+import com.reciperepository.app.ui.components.ServingsSelector
+import com.reciperepository.app.ui.components.SourceChips
+import com.reciperepository.app.ui.components.speckleBackground
+import com.reciperepository.app.ui.nav.sharedPlate
+import com.reciperepository.app.ui.theme.RecipeTheme
+import com.reciperepository.app.ui.userMessage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+/** Everything the recipe page's buttons do; the route wires them to the ViewModel. */
+internal class RecipeActions(
+    val onBack: () -> Unit = {},
+    val onEdit: () -> Unit = {},
+    val onVersions: () -> Unit = {},
+    val onNotes: () -> Unit = {},
+    val onAsk: () -> Unit = {},
+    val onSelectServings: (Long) -> Unit = {},
+    val onShowCard: () -> Unit = {},
+    val onShowChart: () -> Unit = {},
+    val onStartCooking: () -> Unit = {},
+    val onFocusStep: (Int) -> Unit = {},
+    val onExitStep: () -> Unit = {},
+    val onOpenSource: (String) -> Unit = {},
+    val onPickPhoto: () -> Unit = {},
+    val onRemovePhoto: () -> Unit = {},
+    val onChooseThumbnail: (Int) -> Unit = {},
+    val onDiscardThumbnails: () -> Unit = {},
+    val onSaveFiling: (folder: String, cuisine: String) -> Unit = { _, _ -> },
+    val onDelete: () -> Unit = {},
+    val onRetry: () -> Unit = {},
+)
+
+/**
+ * The recipe page: cook from the stored recipe, scale its amounts, manage its
+ * dish photo and filing, and open the version history. Navigation needs that
+ * belong to other screens are optional lambdas for the nav host.
+ */
+@Composable
+fun RecipeScreen(
+    recipeId: String,
+    onBack: () -> Unit,
+    onEdit: () -> Unit = {},
+    onVersions: () -> Unit = {},
+    onNotes: () -> Unit = {},
+    onAsk: () -> Unit = {},
+    onDeleted: () -> Unit = {},
+) {
+    val viewModel = appViewModel<RecipeViewModel>(key = "recipe-$recipeId") { container, _ ->
+        RecipeViewModel(
+            recipes = container.recipes,
+            notes = container.notes,
+            images = container.images,
+            recipeId = recipeId,
+        )
+    }
+    RecipeRoute(
+        viewModel = viewModel,
+        recipeId = recipeId,
+        onBack = onBack,
+        onEdit = onEdit,
+        onVersions = onVersions,
+        onNotes = onNotes,
+        onAsk = onAsk,
+        onDeleted = onDeleted,
+    )
+}
+
+@Composable
+internal fun RecipeRoute(
+    viewModel: RecipeViewModel,
+    recipeId: String,
+    onBack: () -> Unit,
+    onEdit: () -> Unit = {},
+    onVersions: () -> Unit = {},
+    onNotes: () -> Unit = {},
+    onAsk: () -> Unit = {},
+    onDeleted: () -> Unit = {},
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                viewModel.uploadPhoto(normalizedPhotoJpeg(context.contentResolver, uri))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                snackbar.showSnackbar(error.userMessage())
+            }
+        }
+    }
+    val actions = RecipeActions(
+        onBack = onBack,
+        onEdit = onEdit,
+        onVersions = onVersions,
+        onNotes = onNotes,
+        onAsk = onAsk,
+        onSelectServings = viewModel::selectServings,
+        onShowCard = viewModel::showCard,
+        onShowChart = viewModel::showChart,
+        onStartCooking = viewModel::startCooking,
+        onFocusStep = viewModel::focusStep,
+        onExitStep = viewModel::exitStep,
+        onOpenSource = { url ->
+            try {
+                CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
+            } catch (_: ActivityNotFoundException) {
+                // No browser handles the link; the chip stays a no-op.
+            }
+        },
+        onPickPhoto = {
+            picker.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+        },
+        onRemovePhoto = viewModel::removeThumbnail,
+        onChooseThumbnail = viewModel::chooseThumbnail,
+        onDiscardThumbnails = viewModel::discardThumbnails,
+        onSaveFiling = viewModel::saveFiling,
+        onDelete = viewModel::deleteRecipe,
+        onRetry = viewModel::retry,
+    )
+    val message = (state as? RecipeUiState.Ready)?.message
+    LaunchedEffect(message) {
+        if (message != null) {
+            snackbar.showSnackbar(message)
+            viewModel.dismissMessage()
+        }
+    }
+    val deleted = state is RecipeUiState.Deleted
+    LaunchedEffect(deleted) {
+        if (deleted) onDeleted()
+    }
+    RecipeContent(
+        recipeId = recipeId,
+        state = state,
+        actions = actions,
+        snackbarHostState = snackbar,
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RecipeScreen(recipeId: String, onBack: () -> Unit) {
+internal fun RecipeContent(
+    recipeId: String,
+    state: RecipeUiState,
+    actions: RecipeActions,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+) {
+    var menuOpen by remember(recipeId) { mutableStateOf(false) }
+    var confirmDelete by remember(recipeId) { mutableStateOf(false) }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+    val title = stringResource(R.string.recipe_title)
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("Recipe") },
+            AppTopBar(
+                title = title,
+                scrollBehavior = scrollBehavior,
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = actions.onBack) {
                         Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.recipe_back),
                         )
+                    }
+                },
+                actions = {
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = stringResource(R.string.recipe_more_actions),
+                            )
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.recipe_edit)) },
+                                onClick = {
+                                    menuOpen = false
+                                    actions.onEdit()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.recipe_versions)) },
+                                onClick = {
+                                    menuOpen = false
+                                    actions.onVersions()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.recipe_notes)) },
+                                onClick = {
+                                    menuOpen = false
+                                    actions.onNotes()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.recipe_delete),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                },
+                                onClick = {
+                                    menuOpen = false
+                                    confirmDelete = true
+                                },
+                            )
+                        }
                     }
                 },
             )
         },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .background(MaterialTheme.colorScheme.background)
+                .speckleBackground(),
         ) {
-            Text("Coming soon", style = MaterialTheme.typography.headlineSmall)
-            Text(recipeId, style = MaterialTheme.typography.bodySmall)
+            when (state) {
+                RecipeUiState.Loading -> LoadingState(
+                    modifier = Modifier.align(Alignment.Center),
+                    label = stringResource(R.string.recipe_loading),
+                )
+
+                RecipeUiState.Deleted -> LoadingState(modifier = Modifier.align(Alignment.Center))
+
+                is RecipeUiState.Failed -> ErrorState(
+                    message = state.message,
+                    onRetry = actions.onRetry,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+
+                is RecipeUiState.Ready -> RecipeSheet(
+                    recipeId = recipeId,
+                    recipe = state,
+                    actions = actions,
+                )
+            }
         }
     }
+    val ready = state as? RecipeUiState.Ready
+    if (confirmDelete && ready != null) {
+        ConfirmDialog(
+            title = stringResource(R.string.recipe_delete_title),
+            message = stringResource(R.string.recipe_delete_message, ready.title),
+            confirmLabel = stringResource(R.string.recipe_delete_confirm),
+            dismissLabel = stringResource(R.string.recipe_keep),
+            destructive = true,
+            onConfirm = {
+                confirmDelete = false
+                actions.onDelete()
+            },
+            onDismissRequest = { confirmDelete = false },
+        )
+    }
+}
+
+@Composable
+private fun RecipeSheet(
+    recipeId: String,
+    recipe: RecipeUiState.Ready,
+    actions: RecipeActions,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val expanded = maxWidth >= 840.dp
+        val edge = if (maxWidth >= 600.dp) 24.dp else 16.dp
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = if (expanded) 1160.dp else 720.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = edge, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                RecipeHero(
+                    title = recipe.title,
+                    description = recipe.description,
+                    plateName = recipe.plateName,
+                    photo = recipe.photo,
+                    servings = recipe.servings,
+                    prepMinutes = recipe.prepMinutes,
+                    cookMinutes = recipe.cookMinutes,
+                    plateModifier = Modifier.sharedPlate(recipeId),
+                )
+                if (recipe.scaledFrom != null) {
+                    Text(
+                        text = stringResource(R.string.recipe_scaled_note, recipe.scaledFrom),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                ServingsSelector(
+                    choices = recipe.servingsLinks,
+                    onSelect = actions.onSelectServings,
+                )
+                RecipeActionBar(
+                    view = recipe.view,
+                    hasSteps = recipe.steps.isNotEmpty(),
+                    actions = actions,
+                )
+                SourceChips(sources = recipe.sources, onOpen = actions.onOpenSource)
+                if (recipe.view == RecipeView.Chart) {
+                    FlowChartSection(
+                        chart = recipe.chart,
+                        onFocusStep = actions.onFocusStep,
+                        onPrevious = {
+                            recipe.chart.detail?.let { actions.onFocusStep(it.step - 1) }
+                        },
+                        onNext = {
+                            recipe.chart.detail?.let { actions.onFocusStep(it.step + 1) }
+                        },
+                        onExit = actions.onExitStep,
+                    )
+                } else {
+                    if (expanded) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(24.dp),
+                        ) {
+                            IngredientsSection(
+                                ingredients = recipe.ingredients,
+                                modifier = Modifier.width(360.dp),
+                            )
+                            MethodSection(steps = recipe.steps, modifier = Modifier.weight(1f))
+                        }
+                    } else {
+                        IngredientsSection(ingredients = recipe.ingredients)
+                        MethodSection(steps = recipe.steps)
+                    }
+                    NotesPreview(note = recipe.latestNote, onOpenNotes = actions.onNotes)
+                    DishPhotoSection(
+                        photoAvailable = recipe.photo != null,
+                        thumbnails = recipe.thumbnails,
+                        onPickPhoto = actions.onPickPhoto,
+                        onRemovePhoto = actions.onRemovePhoto,
+                        onChooseThumbnail = actions.onChooseThumbnail,
+                        onDiscardThumbnails = actions.onDiscardThumbnails,
+                    )
+                    FilingSection(
+                        folder = recipe.folder,
+                        cuisine = recipe.cuisine,
+                        onSave = actions.onSaveFiling,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecipeActionBar(view: RecipeView, hasSteps: Boolean, actions: RecipeActions) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (hasSteps) {
+                Button(onClick = actions.onStartCooking) {
+                    Text(stringResource(R.string.recipe_start_cooking))
+                }
+            }
+            OutlinedButton(onClick = actions.onAsk) {
+                Text(stringResource(R.string.recipe_ask))
+            }
+        }
+        ViewToggle(view = view, onCard = actions.onShowCard, onChart = actions.onShowChart)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ViewToggle(view: RecipeView, onCard: () -> Unit, onChart: () -> Unit) {
+    val interactions = remember { List(2) { MutableInteractionSource() } }
+    ButtonGroup(
+        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+        overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
+    ) {
+        customItem(
+            buttonGroupContent = {
+                ToggleButton(
+                    checked = view == RecipeView.Card,
+                    onCheckedChange = { if (it) onCard() },
+                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    interactionSource = interactions[0],
+                ) {
+                    Text(stringResource(R.string.recipe_card))
+                }
+            },
+            menuContent = { menu ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.recipe_card)) },
+                    onClick = {
+                        onCard()
+                        menu.dismiss()
+                    },
+                )
+            },
+        )
+        customItem(
+            buttonGroupContent = {
+                ToggleButton(
+                    checked = view == RecipeView.Chart,
+                    onCheckedChange = { if (it) onChart() },
+                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    interactionSource = interactions[1],
+                ) {
+                    Text(stringResource(R.string.recipe_flow_chart))
+                }
+            },
+            menuContent = { menu ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.recipe_flow_chart)) },
+                    onClick = {
+                        onChart()
+                        menu.dismiss()
+                    },
+                )
+            },
+        )
+    }
+}
+
+@Preview(name = "Recipe light", showBackground = true, widthDp = 390, heightDp = 900)
+@Preview(
+    name = "Recipe dark",
+    uiMode = Configuration.UI_MODE_NIGHT_YES,
+    showBackground = true,
+    widthDp = 390,
+    heightDp = 900,
+)
+@Composable
+private fun RecipePreview() {
+    RecipeTheme(dynamicColor = false) {
+        RecipeContent(
+            recipeId = "preview",
+            state = previewRecipe(),
+            actions = RecipeActions(),
+        )
+    }
+}
+
+@Preview(name = "Recipe chart", showBackground = true, widthDp = 900, heightDp = 800)
+@Composable
+private fun RecipeChartPreview() {
+    RecipeTheme(dynamicColor = false) {
+        RecipeContent(
+            recipeId = "preview",
+            state = previewRecipe(requestedStep = 2, view = RecipeView.Chart),
+            actions = RecipeActions(),
+        )
+    }
+}
+
+private fun previewRecipe(
+    requestedStep: Int? = null,
+    view: RecipeView = RecipeView.Card,
+): RecipeUiState.Ready {
+    val ingredients = listOf(
+        IngredientUi("eggs", "6", "", false),
+        IngredientUi("tomatoes", "800", "g", false),
+        IngredientUi("olive oil", "2", "tbsp", true),
+    )
+    val steps = listOf(
+        StepUi(1, "Sizzle the olive oil in a wide pan.", listOf("2 tbsp olive oil"), 120),
+        StepUi(2, "Simmer the tomatoes until thick.", listOf("800 g tomatoes"), 600),
+        StepUi(3, "Crack in the eggs, cover, and poach.", listOf("6 eggs"), 300),
+    )
+    val scale = Scale.of(4, null)
+    return RecipeUiState.Ready(
+        title = "Shakshuka",
+        description = "Eggs poached in a spiced tomato sauce.",
+        plateName = "Shakshuka",
+        photo = null,
+        servings = 4,
+        prepMinutes = 10,
+        cookMinutes = 25,
+        servingsLinks = scale.links(),
+        scaledFrom = null,
+        ingredients = ingredients,
+        steps = steps,
+        sources = listOf(Source("Serious Eats", "https://www.seriouseats.com/shakshuka")),
+        chart = buildChart(
+            title = "Shakshuka",
+            chartJson = "",
+            ingredients = listOf(
+                BlockLine("a", "eggs", "6", "", false),
+                BlockLine("b", "tomatoes", "800", "g", false),
+                BlockLine("c", "olive oil", "2", "tbsp", true),
+            ),
+            steps = steps.map { ChartStepInput(it.text, it.ingredients) },
+            requested = requestedStep,
+            scale = scale,
+        ),
+        view = view,
+        folder = "breakfast",
+        cuisine = "middle-eastern",
+        thumbnails = emptyList(),
+        latestNote = NoteUi("The eggs needed two extra minutes.", "15 Oct 2026, 22:11", false),
+    )
 }
