@@ -1,0 +1,261 @@
+package com.reciperepository.app.ai.search
+
+import com.reciperepository.app.ai.array
+import com.reciperepository.app.ai.obj
+import com.reciperepository.app.ai.redact
+import com.reciperepository.app.ai.string
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+/** The cook's search key, as Settings stores it. */
+data class WebSearchConfig(val provider: String, val apiKey: String)
+
+/** One search result, the same for every provider. */
+data class SearchResult(val title: String, val url: String, val snippet: String)
+
+/** A search API failure, worded for the model. [auth] marks a rejected key. */
+class WebSearchError(message: String, val auth: Boolean = false) : Exception(message)
+
+/**
+ * Web search through the account's search API, for models with no web search
+ * of their own (pi/web-search.ts). Each provider is one adapter that turns a
+ * query into a request and the response into results.
+ */
+class WebSearch(
+    private val http: OkHttpClient,
+    private val baseUrls: Map<String, String> = DEFAULT_BASE_URLS,
+) {
+
+    suspend fun search(config: WebSearchConfig, query: String): List<SearchResult> {
+        val provider = PROVIDERS[config.provider]
+            ?: throw WebSearchError("Unknown search provider ${config.provider}.")
+        // A key travels in a header: anything but printable ASCII is not a key.
+        if (config.apiKey.isEmpty() || config.apiKey.any { it !in '!'..'~' }) {
+            throw WebSearchError(
+                "${provider.label} cannot use the saved search key: it has spaces or characters a key never has.",
+                auth = true,
+            )
+        }
+        val baseUrl = baseUrls[config.provider]
+            ?: throw WebSearchError("Unknown search provider ${config.provider}.")
+        val request = provider.request(baseUrl, query, config.apiKey, RESULT_COUNT).toHttpRequest()
+        val response = try {
+            execute(request)
+        } catch (e: IOException) {
+            throw WebSearchError(
+                "${provider.label} could not be reached (${redact(e.message ?: "unknown error", config.apiKey)}).",
+            )
+        }
+        response.use {
+            if (it.code == 401 || it.code == 403) {
+                throw WebSearchError("${provider.label} rejected the search API key.", auth = true)
+            }
+            if (!it.isSuccessful) {
+                throw WebSearchError("${provider.label} search failed with HTTP ${it.code}.")
+            }
+            val body = runCatching { it.body.string() }.getOrNull()
+                ?: throw WebSearchError("${provider.label} returned a response that is not JSON.")
+            val json = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(body) }.getOrNull()
+                ?: throw WebSearchError("${provider.label} returned a response that is not JSON.")
+            return provider.results(json)
+                .filter { it.url.startsWith("https://") || it.url.startsWith("http://") }
+                .take(RESULT_COUNT)
+                .map { result ->
+                    val snippet = plain(result.snippet)
+                    SearchResult(
+                        title = plain(result.title).ifEmpty { result.url },
+                        url = result.url,
+                        snippet = if (snippet.length > SNIPPET_CHARS) {
+                            snippet.take(SNIPPET_CHARS).trimEnd() + "…"
+                        } else {
+                            snippet
+                        },
+                    )
+                }
+        }
+    }
+
+    private suspend fun execute(request: Request) = withContext(Dispatchers.IO) {
+        val call = http.newCall(request)
+        call.timeout().timeout(SEARCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        call.execute()
+    }
+
+    private companion object {
+        val DEFAULT_BASE_URLS = mapOf(
+            "brave" to "https://api.search.brave.com",
+            "exa" to "https://api.exa.ai",
+            "tavily" to "https://api.tavily.com",
+        )
+    }
+}
+
+/** Results the model gets per search. */
+private const val RESULT_COUNT = 6
+
+/** Characters of each result's snippet the model gets. */
+private const val SNIPPET_CHARS = 700
+
+private const val SEARCH_TIMEOUT_MS = 20_000L
+
+/** The account's search key when it names a provider the app knows. */
+fun webSearchConfig(value: JsonElement?): WebSearchConfig? {
+    val fields = value as? JsonObject ?: return null
+    val provider = fields.string("provider")?.trim().orEmpty()
+    val apiKey = fields.string("apiKey")?.trim().orEmpty()
+    return if (PROVIDERS.containsKey(provider) && apiKey.isNotEmpty()) WebSearchConfig(provider, apiKey) else null
+}
+
+/** The web_search tool result: numbered results with their URLs. */
+fun formatSearchResults(query: String, results: List<SearchResult>): String {
+    if (results.isEmpty()) return "No web results for \"$query\"."
+    val listing = results.mapIndexed { index, result ->
+        "${index + 1}. ${result.title}\n${result.url}" + if (result.snippet.isEmpty()) "" else "\n${result.snippet}"
+    }
+    return (listOf("Web results for \"$query\":") + listing).joinToString("\n\n")
+}
+
+private data class SearchRequest(
+    val url: String,
+    val headers: Map<String, String>,
+    val body: JsonObject?,
+) {
+    fun toHttpRequest(): Request {
+        val builder = Request.Builder().url(url)
+        headers.forEach { (name, value) -> builder.header(name, value) }
+        body?.let { builder.post(it.toString().toRequestBody("application/json".toMediaType())) }
+        return builder.build()
+    }
+}
+
+private class SearchProvider(
+    val label: String,
+    val request: (baseUrl: String, query: String, apiKey: String, count: Int) -> SearchRequest,
+    val results: (JsonElement) -> List<SearchResult>,
+)
+
+private val PROVIDERS = mapOf(
+    "brave" to SearchProvider(
+        label = "Brave Search",
+        request = { baseUrl, query, apiKey, count ->
+            val url = baseUrl.trimEnd('/').toHttpUrl().newBuilder()
+                .addPathSegments("res/v1/web/search")
+                .addQueryParameter("q", query)
+                .addQueryParameter("count", count.toString())
+                .addQueryParameter("extra_snippets", "true")
+                .build()
+            SearchRequest(
+                url.toString(),
+                mapOf("Accept" to "application/json", "X-Subscription-Token" to apiKey),
+                null,
+            )
+        },
+        results = { body ->
+            (body as? JsonObject)?.obj("web")?.array("results").orEmpty()
+                .filterIsInstance<JsonObject>()
+                .map { entry ->
+                    val snippets = listOf(entry.string("description").orEmpty()) +
+                        entry.array("extra_snippets").orEmpty().mapNotNull { primitiveText(it) }
+                    SearchResult(
+                        title = entry.string("title").orEmpty(),
+                        url = entry.string("url").orEmpty(),
+                        snippet = snippets.filter { it.isNotEmpty() }.joinToString(" … "),
+                    )
+                }
+        },
+    ),
+    "exa" to SearchProvider(
+        label = "Exa",
+        request = { baseUrl, query, apiKey, count ->
+            SearchRequest(
+                "${baseUrl.trimEnd('/')}/search",
+                jsonHeaders(apiKey, "x-api-key"),
+                buildJsonObject {
+                    put("query", query)
+                    put("numResults", count)
+                    put("type", "auto")
+                    put("contents", buildJsonObject {
+                        put("highlights", buildJsonObject { put("maxCharacters", SNIPPET_CHARS) })
+                    })
+                },
+            )
+        },
+        results = { body ->
+            (body as? JsonObject)?.array("results").orEmpty().filterIsInstance<JsonObject>().map { entry ->
+                val highlights = entry.array("highlights").orEmpty().mapNotNull { primitiveText(it) }
+                    .filter { it.isNotEmpty() }
+                SearchResult(
+                    title = entry.string("title").orEmpty(),
+                    url = entry.string("url").orEmpty(),
+                    snippet = highlights.joinToString(" … ").ifEmpty { entry.string("text").orEmpty() },
+                )
+            }
+        },
+    ),
+    "tavily" to SearchProvider(
+        label = "Tavily",
+        request = { baseUrl, query, apiKey, count ->
+            SearchRequest(
+                "${baseUrl.trimEnd('/')}/search",
+                jsonHeaders(apiKey, "Authorization", "Bearer $apiKey"),
+                buildJsonObject {
+                    put("query", query)
+                    put("max_results", count)
+                    put("search_depth", "basic")
+                },
+            )
+        },
+        results = { body ->
+            (body as? JsonObject)?.array("results").orEmpty().filterIsInstance<JsonObject>().map { entry ->
+                SearchResult(
+                    title = entry.string("title").orEmpty(),
+                    url = entry.string("url").orEmpty(),
+                    snippet = entry.string("content").orEmpty(),
+                )
+            }
+        },
+    ),
+)
+
+private fun jsonHeaders(apiKey: String, name: String, value: String = apiKey): Map<String, String> = mapOf(
+    "Content-Type" to "application/json",
+    "Accept" to "application/json",
+    name to value,
+)
+
+private fun primitiveText(value: JsonElement): String? =
+    (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+private val TAG = Regex("<[^>]*>")
+private val ENTITY = Regex("&(amp|quot|#39|lt|gt);")
+private val WHITESPACE = Regex("\\s+")
+private val ENTITIES = mapOf(
+    "amp" to "&",
+    "quot" to "\"",
+    "#39" to "'",
+    "lt" to "<",
+    "gt" to ">",
+)
+
+/**
+ * Plain text from a snippet that may carry markup (Brave bolds matches). Tags
+ * go first, then entities in one pass, so "&amp;lt;" stays "&lt;" and an
+ * escaped "&lt;b&gt;" stays the text "<b>".
+ */
+internal fun plain(value: String): String = value
+    .replace(TAG, "")
+    .replace(ENTITY) { ENTITIES.getValue(it.groupValues[1]) }
+    .replace(WHITESPACE, " ")
+    .trim()

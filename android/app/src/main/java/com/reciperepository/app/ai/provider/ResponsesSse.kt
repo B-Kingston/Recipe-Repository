@@ -1,0 +1,98 @@
+package com.reciperepository.app.ai.provider
+
+import com.reciperepository.app.ai.AiFailure
+import com.reciperepository.app.ai.array
+import com.reciperepository.app.ai.obj
+import com.reciperepository.app.ai.search.SourceCollector
+import com.reciperepository.app.ai.string
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * Reduces a Codex Responses SSE stream to what the worker needs. Event types
+ * follow the Responses API stream (pi-ai's mapCodexEvents); an event body that
+ * is not a JSON object is ignored, as the provider may add diagnostics.
+ */
+internal fun parseResponsesSse(text: String, label: String): ParsedReply {
+    val stream = ResponsesStream()
+    val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+    for (block in normalized.split("\n\n")) {
+        val data = block.lineSequence()
+            .filter { it.startsWith("data:") }
+            .joinToString("\n") { it.removePrefix("data:").trim() }
+            .trim()
+        if (data.isEmpty() || data == "[DONE]") continue
+        val event = runCatching { Json.parseToJsonElement(data) }.getOrNull() as? JsonObject ?: continue
+        stream.event(event)
+    }
+    return stream.reply(label)
+}
+
+private class ResponsesStream {
+    private val collector = SourceCollector()
+    private val itemTexts = StringBuilder()
+    private val deltas = StringBuilder()
+    private val toolCalls = mutableListOf<ToolCall>()
+    private var refused = false
+    private var failure: String? = null
+    private var incomplete: String? = null
+    private var usage = Usage()
+
+    fun event(event: JsonObject) {
+        when (event.string("type")) {
+            "error" -> failure = event.string("message") ?: event.string("code") ?: "Codex request failed."
+
+            "response.failed" -> {
+                val response = event.obj("response")
+                failure = response?.obj("error")?.string("message") ?: "Codex response failed."
+            }
+
+            "response.completed", "response.done", "response.incomplete" -> {
+                val response = event.obj("response") ?: return
+                response.array("output").orEmpty().filterIsInstance<JsonObject>().forEach(::collectItem)
+                usage = usageOf(response, "input_tokens", "output_tokens")
+                if (response.string("status") == "incomplete") {
+                    incomplete = response.obj("incomplete_details")?.string("reason") ?: "unknown reason"
+                }
+            }
+
+            "response.output_item.done" -> event.obj("item")?.let(::collectItem)
+
+            "response.output_text.delta" -> deltas.append(event.string("delta").orEmpty())
+
+            "response.refusal.delta" -> refused = true
+
+            "response.web_search_call.completed" -> collector.markInvoked()
+
+            "response.output_text.annotation.added" ->
+                event.obj("annotation")?.let { annotation ->
+                    if (annotation.string("type") == "url_citation") collector.add(annotation)
+                }
+        }
+    }
+
+    fun reply(label: String): ParsedReply {
+        failure?.let { throw AiFailure.Worker(it, retryable = true) }
+        incomplete?.let { throw AiFailure.Worker("$label response incomplete: $it") }
+        return ParsedReply(
+            text = if (itemTexts.isNotEmpty()) itemTexts.toString() else deltas.toString(),
+            toolCalls = toolCalls,
+            searched = collector.invoked,
+            refused = refused,
+            citations = collector.citations(),
+            usage = usage,
+        )
+    }
+
+    private fun collectItem(item: JsonObject) {
+        collector.collectResponsesItem(item)
+        when (item.string("type")) {
+            "message" -> for (part in item.array("content").orEmpty().filterIsInstance<JsonObject>()) {
+                if (part.string("type") == "refusal") refused = true
+                if (part.string("type") == "output_text") itemTexts.append(part.string("text").orEmpty())
+            }
+
+            "function_call" -> responsesToolCall(item)?.let(toolCalls::add)
+        }
+    }
+}
