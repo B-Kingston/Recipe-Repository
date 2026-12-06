@@ -5,7 +5,6 @@ internal const val OCR_ROW_MIN_ALNUM: Int = 3
 
 /** Total characters one frame's cleaned rows may keep. */
 private const val OCR_ROW_CHAR_BUDGET = 2_400
-
 /** Units a quantity is measured in, lower case, attached or as the next word. */
 private val OCR_UNITS = setOf(
     "c", "f", "g", "l", "kg", "lb", "lbs", "mg", "ml", "oz", "cm", "°c", "°f",

@@ -59,30 +59,19 @@ data class OcrReading(val rows: List<OcrRow>) {
 /** One engine reading of a sampled frame: the raw rows next to the cleaned reading. */
 data class SlotCapture(val raw: String, val cleaned: OcrReading?)
 
-/**
- * One engine frame result. [lines] are visual rows with scores when the engine
- * emitted them; otherwise [text] is split on newlines, which is how old fixtures
- * and the benchmark CLI carry rows.
- */
-data class OcrFrameInput(
-    val text: String,
-    val lines: List<Pair<String, Double?>> = emptyList(),
-    val skipped: Boolean = false,
-) {
-    companion object {
-        fun fromJson(frame: JsonObject): OcrFrameInput {
-            val lines = ((frame["lines"] as? JsonArray) ?: emptyList()).mapNotNull { element ->
-                val line = element as? JsonObject ?: return@mapNotNull null
-                val text = line.stringOrNull("text") ?: return@mapNotNull null
-                text to line.doubleOrNull("score")
-            }
-            return OcrFrameInput(
-                text = frame.stringOrNull("text") ?: "",
-                lines = lines,
-                skipped = frame.booleanOrNull("skipped") ?: false,
-            )
-        }
+/** Parses one engine frame of the bench envelope; `lines` and `skipped` are optional. */
+internal fun ocrFrameFromJson(frame: JsonObject): OcrFrameResult {
+    val lines = ((frame["lines"] as? JsonArray) ?: emptyList()).mapNotNull { element ->
+        val line = element as? JsonObject ?: return@mapNotNull null
+        val text = line.stringOrNull("text") ?: return@mapNotNull null
+        OcrLine(text, line.doubleOrNull("score"))
     }
+    return OcrFrameResult(
+        text = frame.stringOrNull("text") ?: "",
+        score = frame.doubleOrNull("score") ?: 0.0,
+        lines = lines,
+        skipped = frame.booleanOrNull("skipped") ?: false,
+    )
 }
 
 /** One caption chain's outcome for the media debugger. */
@@ -98,15 +87,15 @@ data class CollapseOutcome(
 )
 
 /** The rows of one engine frame result, `lines` first and newline text as the fallback. */
-fun frameRows(frame: OcrFrameInput): List<OcrRow> {
+fun frameRows(frame: OcrFrameResult): List<OcrRow> {
     if (frame.lines.isNotEmpty()) {
-        return frame.lines.map { (text, score) -> OcrRow(text, score) }
+        return frame.lines.map { OcrRow(it.text, it.score) }
     }
     return frame.text.split('\n').map { OcrRow(it) }
 }
 
 /** Reads one engine frame result; `null` when it carries no text at all. */
-fun frameCapture(frame: OcrFrameInput): SlotCapture? {
+fun frameCapture(frame: OcrFrameResult): SlotCapture? {
     val rows = frameRows(frame)
     val raw = rows.map { it.text.trimWhitespace() }
         .filter { it.isNotEmpty() }
@@ -159,7 +148,7 @@ fun cleanOcrBatch(envelope: JsonObject, defaultStepSeconds: Double): List<OcrSni
     val readings = mutableListOf<OcrReading?>()
     frames.forEachIndexed { index, element ->
         val frame = element as? JsonObject ?: return@forEachIndexed
-        val reading = frameCapture(OcrFrameInput.fromJson(frame))?.cleaned ?: return@forEachIndexed
+        val reading = frameCapture(ocrFrameFromJson(frame))?.cleaned ?: return@forEachIndexed
         val seconds = frame.doubleOrNull("seconds") ?: index * defaultStepSeconds
         jobs += OcrJob("benchmark-frame-${index.toString().padStart(4, '0')}.jpg", seconds, 0)
         readings += reading
@@ -168,7 +157,7 @@ fun cleanOcrBatch(envelope: JsonObject, defaultStepSeconds: Double): List<OcrSni
 }
 
 /** Same gate and collapse for frames that are already plain data (the on-device engine). */
-fun cleanOcrBatch(frames: List<OcrFrameInput>, defaultStepSeconds: Double): List<OcrSnippet> {
+fun cleanOcrBatch(frames: List<OcrFrameResult>, defaultStepSeconds: Double): List<OcrSnippet> {
     val jobs = frames.mapIndexed { index, _ ->
         OcrJob("frame-$index", index * defaultStepSeconds, 0)
     }

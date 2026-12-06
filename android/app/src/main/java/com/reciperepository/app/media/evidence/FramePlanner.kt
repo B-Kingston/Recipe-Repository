@@ -3,29 +3,6 @@ package com.reciperepository.app.media.evidence
 import kotlin.math.floor
 import kotlin.math.min
 
-/** Upper bound on OCR frame jobs per extraction (media.rs `OCR_MAX_FRAME_JOBS`). */
-const val OCR_MAX_FRAME_JOBS: Int = 160
-
-/** OCR cadence of the steady grid. */
-private const val OCR_BASE_HZ: Double = 1.0
-
-/**
- * A sample is a shot-change onset when its luma-change score is a local peak and
- * at least this multiple of the median score around it. Handheld footage never
- * goes quiet, so the ratio follows each video's own level of motion instead of a
- * fixed YDIF threshold.
- */
-private const val OCR_CUT_RATIO: Double = 2.0
-
-/** Half-width of the median window, in seconds of video. */
-private const val OCR_CUT_WINDOW_SECONDS: Double = 1.0
-
-/** A peak below this YDIF is sensor noise on static footage. */
-private const val OCR_CUT_MIN_YDIF: Double = 1.0
-
-/** Per-sample change evidence emitted by ffmpeg's signalstats pass. */
-data class FrameSignal(val seconds: Double, val ydif: Double)
-
 /**
  * The extracted OCR candidate frames plus their change timeline.
  * [frames] are the frame file names in extraction order; their count is the

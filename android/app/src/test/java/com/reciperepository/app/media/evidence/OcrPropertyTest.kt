@@ -25,7 +25,7 @@ class OcrPropertyTest {
                 val second = first?.let { cleanOcrRows(it.rows) }
                 val third = second?.let { cleanOcrRows(it.rows) }
                 assertEquals(second?.plain(), third?.plain())
-                val frames = rows.map { OcrFrameInput(it) }
+                val frames = rows.map { OcrFrameResult(text = it, score = 0.0, lines = emptyList()) }
                 val snippets = cleanOcrBatch(frames, 0.25)
                 assertTrue(snippets.size <= frames.size)
                 snippets.forEach { snippet ->

@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.evidence
 
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonObject
@@ -56,16 +57,16 @@ class OcrGoldenTest {
         val frames = envelope["frames"] as JsonArray
         assertEquals(expected.size, frames.size)
         frames.forEachIndexed { index, element ->
-            val cleaned = frameCapture(OcrFrameInput.fromJson(element.jsonObject))?.cleaned?.plain()
+            val cleaned = frameCapture(ocrFrameFromJson(element.jsonObject))?.cleaned?.plain()
             assertEquals("frame $index", expected[index], cleaned)
         }
 
         // Newline text is the fallback contract; a skipped frame has no capture.
         assertEquals(
             "Add 2 tbsp oil / Cook on low",
-            frameCapture(OcrFrameInput(text = "Add 2 tbsp oil\nCook on low"))?.raw,
+            frameCapture(textFrame("Add 2 tbsp oil\nCook on low"))?.raw,
         )
-        assertNull(frameCapture(OcrFrameInput(text = "", skipped = true)))
+        assertNull(frameCapture(textFrame("").copy(skipped = true)))
 
         // Frames carry their own seconds when present; otherwise they sit
         // defaultStepSeconds apart and round to the nearest whole second.
@@ -177,7 +178,7 @@ class OcrGoldenTest {
     @Test
     fun cleaner_keeps_the_servers_tuned_row_rules() {
         fun clean(raw: String): String? =
-            cleanOcrRows(frameRows(OcrFrameInput(text = raw)))?.plain()
+            cleanOcrRows(frameRows(textFrame(raw)))?.plain()
 
         // Counters and stray digits go; quantities keep whatever unit follows.
         assertEquals("Place 6 tomatoes in a lightly oiled pan", clean("00:00:00.000 Place 6 tomatoes in a lightly oiled pan"))
@@ -223,12 +224,36 @@ class OcrGoldenTest {
         )) {
             assertTrue(
                 "singleton noise emitted: $noise",
-                cleanOcrBatch(listOf(OcrFrameInput(text = noise)), 0.5).isEmpty(),
+                cleanOcrBatch(listOf(textFrame(noise)), 0.5).isEmpty(),
             )
         }
     }
 
-    private fun planReel(name: String): List<Int> {        val signals = parseFrameSignals(resource(name).toByteArray(Charsets.UTF_8))
+    @Test
+    fun quality_gate_cleans_captured_production_snippets() {
+        // 81 snippets captured from a running reel: raw OCR salad that the row
+        // gate must trim to ordinary words, with the unreadable ones dropped.
+        val snippets = Json.decodeFromString<List<OcrSnippet>>(resource("dznq-raw-snippets.json"))
+        assertEquals(81, snippets.size)
+        val cleaned = snippets
+            .mapNotNull { snippet -> cleanOcrRows(frameRows(textFrame(snippet.text)))?.plain() }
+            .filter(::standaloneReadingIsStrong)
+        assertTrue(cleaned.size < snippets.size)
+        for (text in cleaned) {
+            assertTrue("not useful: $text", readingIsUseful(text))
+            for (token in text.splitWhitespace()) {
+                assertTrue(
+                    "not an OCR token: $token",
+                    splitRawOcrToken(token).any { normalizeOcrToken(it) != null },
+                )
+            }
+        }
+    }
+
+    private fun textFrame(text: String) = OcrFrameResult(text = text, score = 0.0, lines = emptyList())
+
+    private fun planReel(name: String): List<Int> {
+        val signals = parseFrameSignals(resource(name).toByteArray(Charsets.UTF_8))
         val plan = planOcrJobs(FrameSample(frames(signals.size), 15, signals), 60.0)
         assertTrue(plan.warnings.isEmpty())
         assertTrue(plan.jobs.zipWithNext().all { (a, b) -> a.seconds <= b.seconds })

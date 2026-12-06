@@ -4,23 +4,6 @@ import com.reciperepository.app.domain.Source
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Post-description and post-title cap (media.rs `DESCRIPTION_MAX_CHARS`). */
-internal const val DESCRIPTION_MAX_CHARS: Int = 20_000
-
-/** Flat-transcript cap (media.rs `TRANSCRIPT_MAX_CHARS`). */
-internal const val TRANSCRIPT_MAX_CHARS: Int = 24_000
-
-/** On-screen-text cap for one video (media.rs `OCR_MAX_CHARS`). */
-internal const val OCR_MAX_CHARS: Int = 60_000
-
-/** One timed stretch of speech from the transcription helper (media.rs `TranscriptSegment`). */
-@Serializable
-data class TranscriptSegment(
-    @SerialName("start_seconds") val startSeconds: Double = 0.0,
-    @SerialName("end_seconds") val endSeconds: Double = 0.0,
-    val text: String = "",
-)
-
 /** One clean on-screen card, first seen [timestampSeconds] into the video (media.rs `OcrSnippet`). */
 @Serializable
 data class OcrSnippet(

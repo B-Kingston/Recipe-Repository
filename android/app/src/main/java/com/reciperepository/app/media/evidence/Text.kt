@@ -44,9 +44,23 @@ internal fun List<Int>.codePointString(): String {
 }
 
 /** Rust's `char::is_alphabetic`: the Unicode Alphabetic property. */
+/*
+ * Rust's character classes come from the Unicode scalar tables. On the JVM these use
+ * java.lang.Character's tables; on API 29 the platform's ICU tables are older (Unicode
+ * 12), so a character added later may classify differently on a device than in the
+ * JVM goldens. ASCII, emoji and the scripts the OCR fixtures contain are the same.
+ */
+
+/**
+ * Rust's `char::is_alphabetic`: the Unicode Alphabetic property. The JVM and Android's
+ * ICU tables are not the same Unicode version (see the note above).
+ */
 internal fun isAlphabetic(codePoint: Int): Boolean = Character.isAlphabetic(codePoint)
 
-/** Rust's `char::is_numeric`: the Nd, Nl and No general categories. */
+/**
+ * Rust's `char::is_numeric`: the Nd, Nl and No general categories, with the same
+ * JVM-vs-device Unicode table caveat as [isAlphabetic].
+ */
 internal fun isNumeric(codePoint: Int): Boolean = when (Character.getType(codePoint)) {
     Character.DECIMAL_DIGIT_NUMBER.toInt(),
     Character.LETTER_NUMBER.toInt(),
