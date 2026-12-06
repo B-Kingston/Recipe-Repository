@@ -48,6 +48,7 @@ sealed interface ActiveItem {
         val draftId: String?,
         val error: String,
         override val createdAt: String,
+        val updatedAt: String,
     ) : ActiveItem {
         override val id: String get() = runId
         override val finished: Boolean get() = status != ImportStatus.Running
@@ -79,24 +80,28 @@ class ActiveWork(
             acknowledgements.seen,
         ) { jobs, runs, seen ->
             (jobs.map { it.toJob().toActive() } + runs.map { it.toRun().toActive() })
-                .filter { !it.finished || it.id !in seen }
+                .filter { !it.finished || it.ackKey !in seen }
                 .sortedByDescending { it.createdAt }
         }
     }
 
     /** Opening a finished item settles it; a running one keeps running. */
     suspend fun markSeen(item: ActiveItem) {
-        if (item.finished) acknowledge(item.id)
+        if (item.finished) acknowledge(item.ackKey, item.id)
     }
 
     /** Opening a draft from anywhere settles every job or run that produced it. */
     suspend fun draftOpened(draftId: String) {
-        db.aiJobDao().findByDraft(draftId).forEach { acknowledge(it.id) }
-        db.importRunDao().findByDraft(draftId).forEach { acknowledge(it.id) }
+        db.aiJobDao().findByDraft(draftId).forEach {
+            acknowledge(jobAckKey(it.id, it.createdAt), it.id)
+        }
+        db.importRunDao().findByDraft(draftId).forEach {
+            acknowledge(runAckKey(it.id, it.updatedAt), it.id)
+        }
     }
 
-    private fun acknowledge(workId: String) {
-        acknowledgements.markSeen(workId)
+    private fun acknowledge(key: String, workId: String) {
+        acknowledgements.markSeen(key)
         notifications.clearFinished(workId)
     }
 }
@@ -116,4 +121,20 @@ private fun ImportRun.toActive(): ActiveItem.Import = ActiveItem.Import(
     draftId = draftId,
     error = errorMessage,
     createdAt = createdAt,
+    updatedAt = updatedAt,
 )
+
+/*
+ * An acknowledgement names the state that was opened, not just the row: a
+ * retried run finishes with a new stamp and must show up again, while the
+ * result the cook already read stays settled.
+ */
+private fun jobAckKey(id: String, createdAt: String): String = "job:$id@$createdAt"
+
+private fun runAckKey(id: String, updatedAt: String): String = "run:$id@$updatedAt"
+
+private val ActiveItem.ackKey: String
+    get() = when (this) {
+        is ActiveItem.Generation -> jobAckKey(jobId, createdAt)
+        is ActiveItem.Import -> runAckKey(runId, updatedAt)
+    }

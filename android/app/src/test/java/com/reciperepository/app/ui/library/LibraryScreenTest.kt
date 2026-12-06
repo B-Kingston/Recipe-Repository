@@ -165,7 +165,7 @@ class LibraryScreenTest {
         compose.onNodeWithText("Importing the recipe").performClick()
         assertEquals(listOf(WorkDestination.ImportRun(running)), opened)
 
-        addRun(status = ImportStatus.Done, stage = ImportStage.Generate, createdAt = stamp(Instant.now().plusSeconds(1)))
+        val finished = addRun(status = ImportStatus.Done, stage = ImportStage.Generate, createdAt = stamp(Instant.now().plusSeconds(1)))
         awaitText("Your recipe is ready")
         compose.onNodeWithText("Review").assertIsDisplayed()
 
@@ -175,6 +175,10 @@ class LibraryScreenTest {
             compose.onAllNodesWithText("Your recipe is ready").fetchSemanticsNodes().isEmpty()
         }
         compose.onNodeWithText("Importing the recipe").assertIsDisplayed()
+
+        // A retried run finishes with a new stamp; the result the cook dismissed must not hide it.
+        updateRun(finished, stamp(Instant.now().plusSeconds(2)))
+        awaitText("Your recipe is ready")
     }
 
     private fun showLibrary(
@@ -235,6 +239,13 @@ class LibraryScreenTest {
             )
         }
         return id
+    }
+
+    private fun updateRun(id: String, updatedAt: String) {
+        runBlocking {
+            val stored = requireNotNull(db.importRunDao().find(id))
+            db.importRunDao().update(stored.copy(updatedAt = updatedAt))
+        }
     }
 
     /** Lets the Room emissions and the ViewModel's debounce run, then waits for [text]. */

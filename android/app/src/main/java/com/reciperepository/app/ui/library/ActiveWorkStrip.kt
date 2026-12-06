@@ -171,6 +171,7 @@ private val previewWork = listOf(
         draftId = null,
         error = "",
         createdAt = "2026-12-06T09:00:00.000000Z",
+        updatedAt = "2026-12-06T09:00:30.000000Z",
     ),
     ActiveItem.Generation(
         jobId = "job",

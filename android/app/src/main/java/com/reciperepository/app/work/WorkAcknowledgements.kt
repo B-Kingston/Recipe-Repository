@@ -11,8 +11,8 @@ private const val SEEN_KEY = "seen"
 
 /**
  * Which finished work the cook has already opened or dismissed. It is this
- * device's reading state, not library data, so it lives in preferences; the
- * work rows themselves expire with their drafts.
+ * device's reading state, not library data, so it lives in preferences; a
+ * key names the row and the state that was seen, so a later retry shows again.
  */
 class WorkAcknowledgements(context: Context) {
     private val prefs = context.getSharedPreferences(WORK_PREFS, Context.MODE_PRIVATE)
