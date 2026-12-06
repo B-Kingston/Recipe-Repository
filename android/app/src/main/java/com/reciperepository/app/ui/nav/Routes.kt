@@ -18,9 +18,6 @@ data class Versions(val recipeId: String)
 @Serializable
 data class Notes(val recipeId: String)
 
-@Serializable
-data class Chat(val recipeId: String)
-
 /** Add screen; [sharedText] carries an Android ACTION_SEND payload when present. */
 @Serializable
 data class AddRecipe(val sharedText: String? = null)
