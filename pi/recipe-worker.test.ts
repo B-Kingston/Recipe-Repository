@@ -19,7 +19,9 @@ import {
   answerChat,
   hostedSearchAnswer,
   chatReply,
+  chatSources,
   chatWithTools,
+  searchResultPages,
   formatChatNotes,
   runChatTool,
   runSearchTool,
@@ -462,6 +464,7 @@ test("chatWithTools offers web_search with a search key and answers it through t
   const searchResult = contexts[1].messages[2] as ReturnType<typeof runChatTool>;
   assert.match(resultText(searchResult), /1\. Hing\nhttps:\/\/example\.com\/hing\nGarlic powder works\./);
   assert.ok(logged.every((line) => !line.includes("tvly-secret")), "the search key is never logged");
+  assert.deepEqual(result.sources, [{ title: "Hing", url: "https://example.com/hing", }], "an answer that named none shows the pages it found");
 
   const without = await chatWithTools(async (context) => {
     assert.deepEqual(context.tools, [...CHAT_TOOLS, ANSWER_TOOL]);
@@ -1436,4 +1439,48 @@ test("the answer tool finishes the turn, with edits called alongside it", async 
   const results = contexts[1].messages.slice(2).map((message) => resultText(message as ReturnType<typeof runChatTool>));
   assert.match(results[0], /Give answer your reply/);
   assert.match(results[1], /There is no tool json\. When you are done, call answer/);
+});
+
+test("searchResultPages reads the URLs of a listed and of a prose search result", () => {
+  const listed = searchResultPages('Web results for "hing":\n\n1. Hing, explained\nhttps://example.com/hing\nGarlic powder works.\n\n2. Substitutes\nhttps://www.example.org/subs/#top');
+  assert.deepEqual([...listed], [["https://example.com/hing", "Hing, explained"], ["https://www.example.org/subs", "Substitutes"]]);
+  const prose = searchResultPages('Web search for "rest":\nRest it 5 minutes (https://example.com/rest).\nhttps://example.com/other.\nnot a url: ftp://example.com/x');
+  assert.deepEqual([...prose], [["https://example.com/rest", ""], ["https://example.com/other", ""]]);
+});
+
+test("chatSources keeps claimed pages a search returned, else the pages found", () => {
+  const seen = new Map([["https://example.com/a", "A page"], ["https://www.example.org/b", ""], ["https://example.com/c", "C"]]);
+  assert.deepEqual(chatSources([
+    { title: "My title", url: "https://example.com/a#frag" },
+    { title: "Invented", url: "https://made-up.example/x" },
+    { title: "", url: "https://www.example.org/b" },
+    { title: "Dup", url: "https://example.com/a" },
+    null,
+  ], seen), [
+    { url: "https://example.com/a", title: "My title" },
+    { url: "https://www.example.org/b", title: "example.org" },
+  ]);
+  assert.deepEqual(chatSources([{ title: "Invented", url: "https://made-up.example/x" }], seen).map((source) => source.url), [
+    "https://example.com/a", "https://www.example.org/b", "https://example.com/c",
+  ]);
+  assert.deepEqual(chatSources([{ title: "x", url: "https://example.com/a" }], new Map()), [], "no search, no sources");
+  const many = new Map(Array.from({ length: 12 }, (_, n) => [`https://example.com/${n}`, ""] as [string, string]));
+  assert.equal(chatSources(null, many).length, 8);
+});
+
+test("answerChat returns the sources the answer tool lists, checked against the search", async () => {
+  const call: ChatModelCall = async (context) => context.messages.length === 1
+    ? reply([toolCall("search_web", { query: "rest time" })], "toolUse")
+    : reply([toolCall("answer", {
+      reply: "Rest it five minutes.",
+      sources: [{ title: "Resting eggs", url: "https://example.com/rest" }, { title: "Invented", url: "https://made-up.example/x" }],
+    }, "call-answer")], "toolUse");
+  const result = await answerChat(CHAT_REQUEST as never, fakeModelCall(call, async (query) =>
+    `Web search for "${query}":\nRest 5 minutes.\nhttps://example.com/rest\nhttps://example.com/other`, []) as never, () => {});
+  assert.deepEqual(result.sources, [{ title: "Resting eggs", url: "https://example.com/rest" }]);
+  const quiet = await answerChat(CHAT_REQUEST as never, fakeModelCall(async () => reply([toolCall("answer", {
+    reply: "Fine.",
+    sources: [{ title: "Invented", url: "https://made-up.example/x" }],
+  }, "call-answer")], "toolUse"), null, []) as never, () => {});
+  assert.deepEqual(quiet.sources, [], "a page no search returned is never shown");
 });

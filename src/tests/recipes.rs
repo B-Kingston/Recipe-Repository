@@ -997,6 +997,7 @@ async fn seed_title_proposal(db: &SqlitePool, title: &str) -> String {
         "r",
         &answer,
         "Done.",
+        "",
         AnswerProposal::Ready(ProposalRow {
             label: "Serves 6",
             json: &json,
@@ -1060,6 +1061,7 @@ async fn chat_answers_are_filled_in_only_in_their_own_thread() {
             recipe_id,
             &answer,
             "No.",
+            "",
             AnswerProposal::None,
         )
         .await

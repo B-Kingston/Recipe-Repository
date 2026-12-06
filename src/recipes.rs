@@ -2887,6 +2887,8 @@ pub(crate) struct ChatMessage {
     pub(crate) proposal_json: String,
     /// The recipe's `updated_at` when the chat read it for that proposal.
     pub(crate) proposal_base: String,
+    /// The web pages the answer relied on (`Source` JSON array), or empty.
+    pub(crate) sources_json: String,
     pub(crate) created_at: String,
 }
 
@@ -2899,7 +2901,7 @@ pub(crate) async fn chat_thread(
     recipe_id: &str,
 ) -> Result<Vec<ChatMessage>> {
     Ok(sqlx::query_as(
-        "SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,created_at
+        "SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at
          FROM recipe_chat_messages WHERE user_id=? AND recipe_id=? ORDER BY rowid",
     )
     .bind(user_id)
@@ -2977,6 +2979,7 @@ pub(crate) async fn finish_chat_answer(
     recipe_id: &str,
     answer_id: &str,
     reply: &str,
+    sources_json: &str,
     proposal: AnswerProposal<'_>,
 ) -> Result<()> {
     let (label, json, base, change_state) = match &proposal {
@@ -2985,10 +2988,11 @@ pub(crate) async fn finish_chat_answer(
         AnswerProposal::None => ("", "", "", ""),
     };
     sqlx::query(
-        "UPDATE recipe_chat_messages SET content=?,status='done',change_label=?,change_state=?,proposal_json=?,proposal_base=?
+        "UPDATE recipe_chat_messages SET content=?,status='done',sources_json=?,change_label=?,change_state=?,proposal_json=?,proposal_base=?
          WHERE id=? AND user_id=? AND recipe_id=? AND status='pending'",
     )
     .bind(reply)
+    .bind(sources_json)
     .bind(label)
     .bind(change_state)
     .bind(json)

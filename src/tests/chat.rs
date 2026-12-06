@@ -1,6 +1,7 @@
 use crate::chat::{
     Segment, accept_change, ask, change_summary, chat_prompt, clear, decline_change, divider_label,
-    model_label, proposal_view, return_target, toggle_drawer, valid_proposal, word_diff,
+    model_label, proposal_view, return_target, sources_json, toggle_drawer, valid_proposal,
+    word_diff,
 };
 use crate::htmx::Flash;
 use crate::recipes::{
@@ -9,7 +10,7 @@ use crate::recipes::{
 };
 use crate::{
     AppError, AppState, ChatDrawerForm, ChatForm, ChatProposal, ProposedIngredient, ProposedStep,
-    RecipeProposal, RecipeQuery, RecipeSnapshot, SnapshotIngredient, SnapshotStep, stamp,
+    RecipeProposal, RecipeQuery, RecipeSnapshot, SnapshotIngredient, SnapshotStep, Source, stamp,
 };
 use axum::{
     Form,
@@ -88,6 +89,7 @@ fn row(id: &str, role: &str, content: &str, status: &str) -> ChatMessage {
         change_state: String::new(),
         proposal_json: String::new(),
         proposal_base: String::new(),
+        sources_json: String::new(),
         created_at: stamp(),
     }
 }
@@ -216,6 +218,7 @@ async fn seed_proposal(
         "r",
         &answer,
         "Swapped the eggs for tofu.",
+        "",
         AnswerProposal::Ready(ProposalRow {
             label,
             json: &json,
@@ -1352,6 +1355,7 @@ async fn an_answer_landing_after_an_accept_shows_its_proposal_as_stale() {
         "r",
         &second,
         "Serves 8 now.",
+        "",
         AnswerProposal::Ready(ProposalRow {
             label: "Serves 8",
             json: &json,
@@ -1401,6 +1405,7 @@ async fn a_thread_cleared_while_the_model_runs_drops_the_late_answer() {
         "r",
         &answer,
         "Done.",
+        "",
         AnswerProposal::Ready(ProposalRow {
             label: "Made vegan",
             json: &json,
@@ -1426,6 +1431,7 @@ async fn a_refused_proposal_says_the_change_was_not_made() {
         "r",
         &answer,
         "Swapped the eggs for tofu.",
+        "",
         AnswerProposal::Refused,
     )
     .await
@@ -1710,6 +1716,87 @@ async fn a_ready_row_from_before_proposals_can_be_dismissed() {
             .await
             .contains(&format!("/chat/{answer}/deny"))
     );
+}
+
+fn source(title: &str, url: &str) -> Source {
+    Source {
+        title: title.into(),
+        url: url.into(),
+    }
+}
+
+#[test]
+fn an_answer_keeps_only_web_sources_once_each() {
+    assert_eq!(sources_json(&[]), "");
+    let kept = sources_json(&[
+        source("Serious Eats", "https://www.seriouseats.com/shakshuka"),
+        source("Again", "https://www.seriouseats.com/shakshuka"),
+        source("Script", "javascript:alert(1)"),
+        source("", "http://example.com/a"),
+        source("Data", "data:text/html,hi"),
+    ]);
+    let kept: Vec<Source> = serde_json::from_str(&kept).unwrap();
+    let kept: Vec<(&str, &str)> = kept
+        .iter()
+        .map(|s| (s.title.as_str(), s.url.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("Serious Eats", "https://www.seriouseats.com/shakshuka"),
+            ("http://example.com/a", "http://example.com/a"),
+        ]
+    );
+    let many: Vec<Source> = (0..12)
+        .map(|n| source("p", &format!("https://example.com/{n}")))
+        .collect();
+    let many: Vec<Source> = serde_json::from_str(&sources_json(&many)).unwrap();
+    assert_eq!(many.len(), 8);
+}
+
+#[tokio::test]
+async fn an_answer_that_searched_shows_a_sources_pill() {
+    let db = database().await;
+    let s = state(db.clone());
+    let answer = start_chat_turn(&db, "u1", "r", "How long should it rest?")
+        .await
+        .unwrap()
+        .unwrap();
+    let json = sources_json(&[source("Resting <eggs>", "https://example.com/rest")]);
+    finish_chat_answer(
+        &db,
+        "u1",
+        "r",
+        &answer,
+        "Five minutes.",
+        &json,
+        AnswerProposal::None,
+    )
+    .await
+    .unwrap();
+    let plain = start_chat_turn(&db, "u1", "r", "And the salt?")
+        .await
+        .unwrap()
+        .unwrap();
+    finish_chat_answer(
+        &db,
+        "u1",
+        "r",
+        &plain,
+        "To taste.",
+        "",
+        AnswerProposal::None,
+    )
+    .await
+    .unwrap();
+    toggle_drawer(State(s.clone()), user("u1"), Path("r".into()), drawer("on"))
+        .await
+        .unwrap();
+    let html = page(&s, "u1", "r").await;
+    assert_eq!(html.matches("class=\"chat-sources\"").count(), 1);
+    assert!(html.contains("1 source<"));
+    assert!(html.contains("href=\"https://example.com/rest\""));
+    assert!(html.contains("Resting &#60;eggs&#62;"));
 }
 
 #[test]

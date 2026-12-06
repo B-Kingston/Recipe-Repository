@@ -349,7 +349,7 @@ struct Block {
     unit: String,
     optional: i64,
 }
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, FromRow, Serialize, Deserialize)]
 struct Source {
     title: String,
     url: String,

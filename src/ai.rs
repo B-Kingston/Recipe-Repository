@@ -762,7 +762,7 @@ The cook may also come back after cooking to say how it went ("it came out too s
 
 You have tools for what the cook has kept with this recipe. recipe_notes lists their notes: each is about the whole recipe or about one saved version, and some have a photo. note_photo shows a note's photo. recipe_version shows a saved version of the recipe. Read the notes whenever they could matter: the cook has cooked it before, asks about next time, mentions a note or photo, or asks what changed. A note about an older version describes that version, which may differ from the current recipe, so check the version before relying on its amounts.
 
-You may also be able to search the web with search_web. Search when the answer depends on facts you are not sure of: a particular product or brand, an unfamiliar ingredient or regional dish, a safe cooking temperature, a substitution ratio you would otherwise guess. Do not search for what the recipe, the notes, or ordinary cooking knowledge already answers, and search at most a few times per answer. When you used what you found, end the reply with the pages you relied on, one URL per line.
+You may also be able to search the web with search_web. Search when the answer depends on facts you are not sure of: a particular product or brand, an unfamiliar ingredient or regional dish, a safe cooking temperature, a substitution ratio you would otherwise guess. Do not search for what the recipe, the notes, or ordinary cooking knowledge already answers, and search at most a few times per answer. Search too when the cook asks you to look something up or research it. Whenever you searched, list the pages you relied on as `sources` in answer (each with its title and the URL exactly as the search returned it); the app shows them under your reply, so do not write URLs or a list of sources in the reply itself.
 
 show_recipe shows the recipe as your edits have left it, numbered; it changes nothing. You can also edit the recipe with the edit tools (change_details, add_ingredient, change_ingredient, remove_ingredient, move_ingredient, add_step, change_step, remove_step, move_step), but only when the cook asks you to change, adapt, or save something in it (for example "make it vegan", "scale it to 6", "use butter instead", "add that to the recipe"). A question such as "can I use butter?" is not a request: answer it, and you may offer to make the change. The edits do not save anything: the cook sees every change you made and accepts or denies them all together. When the cook asks for a change:
 - make every edit it needs, so the recipe reads correctly as a whole: when an ingredient's amount or name changes, change the ingredient lines of the steps that list it too, and rewrite step text that mentions it;
@@ -784,6 +784,9 @@ pub(crate) struct ChatReply {
     /// The recipe as the model's edit tools left it; None without edits.
     #[serde(default)]
     pub(crate) proposal: Option<crate::RecipeProposal>,
+    /// The web pages the answer relied on; empty when it searched nothing.
+    #[serde(default)]
+    pub(crate) sources: Vec<crate::Source>,
 }
 
 /// Answers one recipe-chat turn through the user's AI setup (shared or own,

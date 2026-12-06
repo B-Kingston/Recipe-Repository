@@ -160,6 +160,8 @@ export interface ChatResponse extends ChatAnswer {
   toolCalls: string[];
   search: ChatSearch;
   proposal: RecipeProposal | null;
+  /** The web pages the answer relied on, each one a page a search returned. */
+  sources: RecipeSource[];
 }
 
 /** A note the cook kept on the recipe, as the host sends it with a chat
@@ -1223,7 +1225,7 @@ export async function answerChat(
   const searching = searchModeOf(request) !== "off";
   const { call, canSeePhotos, hostedSearch } = await modelCall(request, searching);
   const search = searching && !hostedSearch ? webSearchConfig(request.webSearch) : null;
-  const { text, toolCalls, proposal } = await chatWithTools(call, request.systemPrompt, request.prompt, chatLibrary(request.library), {
+  const { text, toolCalls, proposal, sources } = await chatWithTools(call, request.systemPrompt, request.prompt, chatLibrary(request.library), {
     canSeePhotos,
     search,
     hostedSearch,
@@ -1239,7 +1241,7 @@ export async function answerChat(
     throw error;
   }
   const mode: ChatSearch = hostedSearch ? "hosted" : search ? "api" : "none";
-  return { ...answer, label: proposal ? answer.label : "", toolCalls, search: mode, proposal };
+  return { ...answer, label: proposal ? answer.label : "", toolCalls, search: mode, proposal, sources };
 }
 
 /** How the provider's own web search is asked one question. */
@@ -1470,6 +1472,13 @@ export const ANSWER_TOOL: Tool = {
   parameters: Type.Object({
     reply: Type.String({ minLength: 1, description: "Your answer to the cook, in plain text." }),
     label: Type.Optional(Type.String({ description: "A one- or two-word name for the edits you made, or empty without edits." })),
+    sources: Type.Optional(Type.Array(
+      Type.Object({
+        title: Type.String({ description: "The page's title." }),
+        url: Type.String({ description: "The page's URL, exactly as a web search returned it." }),
+      }),
+      { description: "The web pages from search_web that your answer relied on; empty or left out when you did not search." },
+    )),
   }),
 };
 
@@ -1498,6 +1507,45 @@ function searchesUsed(call: ToolCall): ToolResultMessage {
 /** A searcher over the account's search API: numbered results with their URLs. */
 export function apiSearcher(search: WebSearchConfig, fetchImpl: typeof fetch = globalThis.fetch): (query: string) => Promise<string> {
   return (query) => webSearch(search, query, fetchImpl).then((results) => formatSearchResults(query, results));
+}
+
+/** The pages named in one search result: every URL in the text, titled by
+ * the numbered line above it when the result is a list (apiSearcher), else
+ * untitled. Normalized URL to title. */
+export function searchResultPages(text: string): Map<string, string> {
+  const pages = new Map<string, string>();
+  const lines = text.split("\n");
+  lines.forEach((line, index) => {
+    for (const match of line.matchAll(/https?:\/\/[^\s<>"')\]]+/g)) {
+      const url = normalizeSourceUrl(match[0].replace(/[.,;:!?]+$/, ""));
+      if (!url) continue;
+      const alone = line.trim() === match[0];
+      const title = alone && index > 0 ? (lines[index - 1].match(/^\d+\.\s+(.+)$/)?.[1] ?? "").trim() : "";
+      if (title || !pages.has(url)) pages.set(url, title);
+    }
+  });
+  return pages;
+}
+
+/** Most sources one chat answer shows. */
+const CHAT_SOURCES = 8;
+
+/** The sources an answer shows: the pages it claimed that a search really
+ * returned (`seen`), or when it claimed none, the first pages the searches
+ * returned, so research always leaves its trail. Titles fall back to the
+ * search result's, then the site's name. */
+export function chatSources(claimed: unknown, seen: Map<string, string>): RecipeSource[] {
+  const picked = new Map<string, string>();
+  for (const entry of Array.isArray(claimed) ? (claimed as (SourceLike | null)[]) : []) {
+    const url = normalizeSourceUrl(entry?.url);
+    if (!url || !seen.has(url) || picked.has(url)) continue;
+    picked.set(url, trimmedString(entry?.title));
+  }
+  if (picked.size === 0) for (const url of seen.keys()) picked.set(url, "");
+  return [...picked].slice(0, CHAT_SOURCES).map(([url, title]) => ({
+    url,
+    title: title || seen.get(url) || new URL(url).hostname.replace(/^www\./, ""),
+  }));
 }
 
 /** The query of a search_web call; "" when it has none. */
@@ -1625,6 +1673,15 @@ export interface ChatToolOptions {
   recipe?: RecipeProposal | null;
 }
 
+/** What a chat turn came to. */
+export interface ChatOutcome {
+  text: string;
+  toolCalls: string[];
+  proposal: RecipeProposal | null;
+  /** The pages the answer relied on; empty when it searched nothing. */
+  sources: RecipeSource[];
+}
+
 /** Runs the chat: the model may call the tools (web_search with a search
  * key, the edit tools with a recipe) for up to CHAT_TOOL_ROUNDS turns, then
  * must answer. Each call is logged by name and arguments (never photo bytes
@@ -1643,9 +1700,16 @@ export async function chatWithTools(
     hostedSearch = null,
     recipe = null,
   }: ChatToolOptions = {},
-): Promise<{ text: string; toolCalls: string[]; proposal: RecipeProposal | null }> {
+): Promise<ChatOutcome> {
   const draft = recipe ? copyDraft(recipe) : null;
-  const searcher = hostedSearch ?? (search ? apiSearcher(search, fetchImpl) : null);
+  const seen = new Map<string, string>();
+  const pageSearcher = hostedSearch ?? (search ? apiSearcher(search, fetchImpl) : null);
+  // Every page a search returns may be cited, and only those.
+  const searcher = pageSearcher && (async (query: string) => {
+    const result = await pageSearcher(query);
+    for (const [url, title] of searchResultPages(result)) if (title || !seen.has(url)) seen.set(url, title);
+    return result;
+  });
   const context: Context = {
     systemPrompt,
     messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
@@ -1692,7 +1756,13 @@ export async function chatWithTools(
     checkStop(response);
     const calls = response.content.filter((part): part is ToolCall => part.type === "toolCall");
     if (calls.length === 0) {
-      return { text: assistantText(response), toolCalls, proposal: proposal() };
+      let claimed: unknown = null;
+      try {
+        claimed = (extractJson(assistantText(response)) as { sources?: unknown } | null)?.sources;
+      } catch {
+        // Prose: no claimed sources, so the pages found stand in.
+      }
+      return { text: assistantText(response), toolCalls, proposal: proposal(), sources: chatSources(claimed, seen) };
     }
     const finish = calls.find((part) => part.name === ANSWER_TOOL.name
       && typeof part.arguments.reply === "string" && part.arguments.reply.trim());
@@ -1700,14 +1770,19 @@ export async function chatWithTools(
       // Edits called alongside the answer still count.
       runLastEdits(calls.filter((toolCall) => toolCall !== finish));
       const label = typeof finish.arguments.label === "string" ? finish.arguments.label : "";
-      return { text: JSON.stringify({ reply: finish.arguments.reply, label }), toolCalls, proposal: proposal() };
+      return {
+        text: JSON.stringify({ reply: finish.arguments.reply, label }),
+        toolCalls,
+        proposal: proposal(),
+        sources: chatSources(finish.arguments.sources, seen),
+      };
     }
     if (round === CHAT_TOOL_ROUNDS) {
       // The cook still gets the edits, this turn's included, to review.
       runLastEdits(calls);
       const edited = proposal();
       if (edited) {
-        return { text: JSON.stringify({ reply: CHAT_ROUNDS_OUT_REPLY, label: "" }), toolCalls, proposal: edited };
+        return { text: JSON.stringify({ reply: CHAT_ROUNDS_OUT_REPLY, label: "" }), toolCalls, proposal: edited, sources: chatSources(null, seen) };
       }
       throw new WorkerError("output", "The model kept calling tools without answering.");
     }

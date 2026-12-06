@@ -3,16 +3,23 @@
    card itself changes. A proposal lists only what differs: details as
    before → after, ingredients and steps with inserted words in <ins> and
    deleted ones in <del> (and a + / − marker, so it reads in e-ink too).
-   A saved change leaves a divider in the thread where the recipe changed. #}
-<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title">
+   A saved change leaves a divider in the thread where the recipe changed.
+   An answer that searched the web has a Sources pill (a <details>, so it
+   opens without script) listing the pages it relied on.
+   Expand (chat.ts, so hidden until the script shows it) pops the drawer
+   out into a dialog centred over the page. #}
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{ recipe.id }}">
   <div class="chat-head">
     <h2 id="recipe-chat-title" class="section-label">Ask about this recipe</h2>
+    <div class="chat-head-actions">
     {% if !chat.messages.is_empty() %}
     <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/clear" data-confirm="Clear this conversation? It cannot be undone." hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
       <input type="hidden" name="back" value="{{ chat.back }}">
       <button class="quiet compact">Clear conversation</button>
     </form>
     {% endif %}
+    <button type="button" class="quiet compact" data-chat-expand hidden>Expand</button>
+    </div>
   </div>
   {% if chat.notice != "" %}<p class="notice" role="status">{{ chat.notice }}</p>{% endif %}
   {% if chat.messages.is_empty() %}
@@ -34,6 +41,16 @@
       <p class="chat-bubble is-pending">Thinking…</p>
       {% else if message.status == "done" %}
       <p class="chat-bubble">{{ message.content }}</p>
+      {% if !message.sources.is_empty() %}
+      <details class="chat-sources">
+        <summary>{{ message.sources.len() }} source{% if message.sources.len() != 1 %}s{% endif %}</summary>
+        <ol class="chat-source-list">
+          {% for source in message.sources %}
+          <li><a href="{{ source.url }}" target="_blank" rel="noopener noreferrer">{{ source.title }}</a></li>
+          {% endfor %}
+        </ol>
+      </details>
+      {% endif %}
       {% if message.kept %}
       <p class="chat-kept"><a href="/recipes/{{ recipe.id }}#notes">Kept in notes</a></p>
       {% else %}
@@ -53,7 +70,7 @@
         <h3 class="chat-diff-heading">Details</h3>
         <ul class="chat-diff">
           {% for detail in proposal.details %}
-          <li class="chat-diff-item is-changed"><span class="chat-diff-place">{{ detail.name }}</span> <del>{{ detail.before }}</del> <span class="chat-diff-arrow" aria-hidden="true">→</span><span class="visually-hidden">becomes</span> <ins>{{ detail.after }}</ins></li>
+          <li class="chat-diff-item chat-diff-detail is-changed"><span class="chat-diff-place">{{ detail.name }}</span> <del>{{ detail.before }}</del> <span class="chat-diff-arrow" aria-hidden="true">→</span><span class="visually-hidden">becomes</span> <ins>{{ detail.after }}</ins></li>
           {% endfor %}
         </ul>
         {% endif %}
@@ -74,7 +91,7 @@
         {% endif %}
         <div class="chat-proposal-actions">
           {% if !proposal.stale %}
-          <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/{{ message.id }}/accept" data-busy-label="Saving…" hx-swap="innerHTML show:none">
+          <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/{{ message.id }}/accept" data-busy-label="Saving…" data-chat-collapse hx-swap="innerHTML show:none">
             <input type="hidden" name="back" value="{{ chat.back }}">
             <button class="primary compact">Accept</button>
           </form>

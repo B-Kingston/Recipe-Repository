@@ -25,7 +25,8 @@ use crate::recipes::{
 };
 use crate::{
     AppError, AppState, AuthUser, ChatDrawerForm, ChatForm, ChatProposal, Recipe, RecipeProposal,
-    RecipeSnapshot, Result, app_setting, display_timestamp, moments, required, set_app_setting,
+    RecipeSnapshot, Result, Source, app_setting, display_timestamp, moments, required,
+    set_app_setting,
 };
 use axum::{
     Form,
@@ -105,6 +106,8 @@ pub(crate) struct ChatView {
     pub(crate) change_label: String,
     /// The proposed change, listed for the cook; None without one.
     pub(crate) proposal: Option<ProposalView>,
+    /// The web pages the answer relied on, shown in a Sources pill.
+    pub(crate) sources: Vec<Source>,
     pub(crate) time: String,
     /// The answer was kept as a note on the recipe.
     pub(crate) kept: bool,
@@ -144,6 +147,7 @@ pub(crate) async fn panel(
                 .then(|| serde_json::from_str::<ChatProposal>(&row.proposal_json).ok())
                 .flatten()
                 .map(|proposal| proposal_view(&proposal, row.proposal_base != recipe.updated_at)),
+            sources: serde_json::from_str(&row.sources_json).unwrap_or_default(),
             kept: kept.contains(&row.id),
             time: display_timestamp(&row.created_at),
             id: row.id,
@@ -336,6 +340,7 @@ async fn answer(state: &AppState, user: &AuthUser, recipe_id: &str, answer_id: &
         return Err(AppError::Ai);
     }
     let label = model_label(&reply.label);
+    let sources_json = sources_json(&reply.sources);
     let json = match reply.proposal {
         None => None,
         Some(after) if valid_proposal(&snapshot, &after) => Some(
@@ -353,6 +358,7 @@ async fn answer(state: &AppState, user: &AuthUser, recipe_id: &str, answer_id: &
                 recipe_id,
                 answer_id,
                 &reply_text,
+                &sources_json,
                 AnswerProposal::Refused,
             )
             .await;
@@ -372,9 +378,46 @@ async fn answer(state: &AppState, user: &AuthUser, recipe_id: &str, answer_id: &
         recipe_id,
         answer_id,
         &reply_text,
+        &sources_json,
         proposal,
     )
     .await
+}
+
+/// Most sources an answer keeps, and the longest title and URL kept.
+const MAX_SOURCES: usize = 8;
+const MAX_SOURCE_TITLE_CHARS: usize = 160;
+const MAX_SOURCE_URL_CHARS: usize = 600;
+
+/// The sources an answer stores, as JSON ("" for none): only web links (the
+/// pills render them as `href`s, so never another scheme), each once, with a
+/// bounded title, falling back to the URL itself.
+pub(crate) fn sources_json(sources: &[Source]) -> String {
+    let mut kept: Vec<Source> = Vec::new();
+    for source in sources {
+        let url = source.url.trim();
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !web || url.len() > MAX_SOURCE_URL_CHARS || kept.iter().any(|seen| seen.url == url) {
+            continue;
+        }
+        let title = clip(source.title.trim(), MAX_SOURCE_TITLE_CHARS);
+        kept.push(Source {
+            title: if title.is_empty() {
+                url.to_string()
+            } else {
+                title
+            },
+            url: url.to_string(),
+        });
+        if kept.len() == MAX_SOURCES {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&kept).unwrap_or_default()
+    }
 }
 
 /// Whether a proposal can be stored: a title, named ingredients, worded
