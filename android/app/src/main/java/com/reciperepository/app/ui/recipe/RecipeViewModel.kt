@@ -1,5 +1,7 @@
 package com.reciperepository.app.ui.recipe
 
+import android.content.ContentResolver
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.reciperepository.app.data.repo.DataError
@@ -20,6 +22,7 @@ import com.reciperepository.app.domain.inferStepIngredients
 import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.search.Shelf
 import com.reciperepository.app.ui.userMessage
+import com.reciperepository.app.media.image.normalizedPhotoJpeg
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -45,6 +48,7 @@ internal class RecipeViewModel(
     private val recipes: RecipeRepository,
     private val notes: NoteRepository,
     private val images: ImageStore,
+    private val resolver: ContentResolver,
     private val recipeId: String,
 ) : ViewModel() {
 
@@ -131,7 +135,9 @@ internal class RecipeViewModel(
 
     fun removeThumbnail() = launchAction { recipes.removeThumbnail(recipeId) }
 
-    fun uploadPhoto(jpeg: ByteArray) = launchAction { recipes.uploadThumbnail(recipeId, jpeg) }
+    fun uploadPhoto(picked: Uri) = launchAction {
+        recipes.uploadThumbnail(recipeId, normalizedPhotoJpeg(resolver, picked))
+    }
 
     fun deleteRecipe() = launchAction {
         recipes.deleteRecipe(recipeId)

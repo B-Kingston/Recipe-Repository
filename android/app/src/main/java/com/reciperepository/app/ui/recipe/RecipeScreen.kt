@@ -48,7 +48,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +63,6 @@ import com.reciperepository.app.domain.ChartStepInput
 import com.reciperepository.app.domain.Scale
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.buildChart
-import com.reciperepository.app.media.image.normalizedPhotoJpeg
 import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.AppTopBar
 import com.reciperepository.app.ui.components.ConfirmDialog
@@ -76,9 +74,6 @@ import com.reciperepository.app.ui.components.SourceChips
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.nav.sharedPlate
 import com.reciperepository.app.ui.theme.RecipeTheme
-import com.reciperepository.app.ui.userMessage
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 
 /** Everything the recipe page's buttons do; the route wires them to the ViewModel. */
 internal class RecipeActions(
@@ -118,11 +113,13 @@ fun RecipeScreen(
     onAsk: () -> Unit = {},
     onDeleted: () -> Unit = {},
 ) {
+    val resolver = LocalContext.current.applicationContext.contentResolver
     val viewModel = appViewModel<RecipeViewModel>(key = "recipe-$recipeId") { container, _ ->
         RecipeViewModel(
             recipes = container.recipes,
             notes = container.notes,
             images = container.images,
+            resolver = resolver,
             recipeId = recipeId,
         )
     }
@@ -152,18 +149,9 @@ internal fun RecipeRoute(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            try {
-                viewModel.uploadPhoto(normalizedPhotoJpeg(context.contentResolver, uri))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
-                snackbar.showSnackbar(error.userMessage())
-            }
-        }
+        viewModel.uploadPhoto(uri)
     }
     val actions = RecipeActions(
         onBack = onBack,

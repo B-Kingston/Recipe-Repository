@@ -220,7 +220,7 @@ class RecipeScreenTest {
                 ),
             ),
         )
-        id to RecipeViewModel(recipes, notes, images, id)
+        id to RecipeViewModel(recipes, notes, images, context.contentResolver, id)
     }
 
     private fun setContent(viewModel: RecipeViewModel, recipeId: String) {
