@@ -16,6 +16,9 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 IMAGE="recipe-android-build"
 DOCKERFILE="${SCRIPT_DIR}/docker/Dockerfile"
 VOLUME="kr-android-gradle"
+# ~/.android holds the debug signing key; without it every build signs with a
+# new key and cannot install over the last one.
+ANDROID_HOME_VOLUME="kr-android-home"
 USER_ID="$(id -u)"
 GROUP_ID="$(id -g)"
 
@@ -53,6 +56,7 @@ run_args=(
   --rm
   --volume "${SCRIPT_DIR}:/work"
   --volume "${VOLUME}:/home/builder/.gradle"
+  --volume "${ANDROID_HOME_VOLUME}:/home/builder/.android"
   --workdir /work
 )
 
