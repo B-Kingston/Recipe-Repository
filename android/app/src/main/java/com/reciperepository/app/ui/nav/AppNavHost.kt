@@ -82,6 +82,9 @@ fun AppNavHost(
                         LibraryListDetailRoute(
                             onAddRecipe = { navController.navigate(AddRecipe()) },
                             onOpenSettings = { navController.navigate(Settings) },
+                            onEditRecipe = { id -> navController.navigate(EditRecipe(id)) },
+                            onOpenVersions = { id -> navController.navigate(Versions(id)) },
+                            onOpenNotes = { id -> navController.navigate(Notes(id)) },
                         )
                     } else {
                         NavAnimatedDestination(this) {
@@ -96,7 +99,14 @@ fun AppNavHost(
                 composable<Recipe> { entry ->
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Recipe>()
-                        RecipeScreen(recipeId = route.id, onBack = { navController.popBackStack() })
+                        RecipeScreen(
+                            recipeId = route.id,
+                            onBack = { navController.popBackStack() },
+                            onEdit = { navController.navigate(EditRecipe(route.id)) },
+                            onVersions = { navController.navigate(Versions(route.id)) },
+                            onNotes = { navController.navigate(Notes(route.id)) },
+                            onDeleted = { navController.popBackStack() },
+                        )
                     }
                 }
                 composable<EditRecipe> { entry ->

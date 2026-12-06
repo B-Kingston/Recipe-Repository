@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -53,7 +54,9 @@ fun ServingsSelector(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         ButtonGroup(
-            modifier = Modifier.weight(1f),
+            // A fixed-width group breaks when it folds choices into the overflow
+            // menu (it lowers maxWidth below the fixed minWidth); loosen the minimum.
+            modifier = Modifier.weight(1f).wrapContentWidth(Alignment.Start),
             horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
             overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
         ) {

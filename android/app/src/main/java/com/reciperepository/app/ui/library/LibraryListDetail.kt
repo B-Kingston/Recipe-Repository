@@ -35,6 +35,9 @@ import kotlinx.coroutines.launch
 fun LibraryListDetailRoute(
     onAddRecipe: () -> Unit,
     onOpenSettings: () -> Unit,
+    onEditRecipe: (String) -> Unit,
+    onOpenVersions: (String) -> Unit,
+    onOpenNotes: (String) -> Unit,
 ) {
     val viewModel = appViewModel { container, _ ->
         LibraryViewModel(container.librarySearch, container.images)
@@ -70,9 +73,14 @@ fun LibraryListDetailRoute(
             if (selected == null) {
                 PickRecipe()
             } else {
+                val closeDetail: () -> Unit = { scope.launch { navigator.navigateBack() } }
                 RecipeScreen(
                     recipeId = selected,
-                    onBack = { scope.launch { navigator.navigateBack() } },
+                    onBack = closeDetail,
+                    onEdit = { onEditRecipe(selected) },
+                    onVersions = { onOpenVersions(selected) },
+                    onNotes = { onOpenNotes(selected) },
+                    onDeleted = closeDetail,
                 )
             }
         },
