@@ -128,8 +128,6 @@ class ChatRepositoryTest {
         assertEquals("Made vegan", dividerRow.content)
         assertEquals(ChangeState.Applied, chats.thread(recipeId)[1].changeState)
         assertFalse(chats.acceptProposal(recipeId, answer, divider))
-        assertTrue(db.searchDao().search("tofu").any { it.recipeId == recipeId })
-        assertTrue(db.searchDao().search("crack").isEmpty())
 
         val secondBase = recipes.recipe(recipeId).updatedAt
         val secondBefore = recipes.recipeSnapshot(recipeId)

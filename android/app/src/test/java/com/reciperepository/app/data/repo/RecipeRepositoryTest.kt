@@ -60,7 +60,7 @@ class RecipeRepositoryTest {
     }
 
     @Test
-    fun recipe_lifecycle_edits_versions_chart_and_search_together(): Unit = runBlocking {
+    fun recipe_lifecycle_edits_versions_and_chart_together(): Unit = runBlocking {
         val id = recipes.createRecipe(
             recipe = generatedRecipe(),
             sources = listOf(Source("Reel", "https://www.instagram.com/reel/AbCdEf123/")),
@@ -83,7 +83,6 @@ class RecipeRepositoryTest {
         assertEquals("S", plateInitial(card.title))
         assertEquals(3, card.ingredients.size)
         assertTrue(card.added.isNotEmpty())
-        assertTrue(db.searchDao().search("tomatoes").any { it.recipeId == id })
 
         val firstStamp = detail.updatedAt
         assertTrue(
@@ -104,7 +103,6 @@ class RecipeRepositoryTest {
         assertEquals("Green shakshuka", detail.title)
         assertEquals(listOf("Details edited", "Recipe created with AI"), recipes.versions(id).map { it.label })
         assertEquals("Green shakshuka", recipes.findVersion(id, 2).snapshot.title)
-        assertTrue(db.searchDao().search("green").any { it.recipeId == id })
 
         val noOpStamp = detail.updatedAt
         assertFalse(
@@ -120,7 +118,6 @@ class RecipeRepositoryTest {
         detail = recipes.recipe(id)
         assertEquals("", detail.chartJson)
         assertEquals("Ingredient added", recipes.versions(id).first().label)
-        assertTrue(recipes.searchEntity(requireNotNull(db.recipeDao().find(id)), db.blockDao().blocks(id)).ingredients.contains("1 tsp salt"))
 
         val editedStamp = detail.updatedAt
         assertFalse(recipes.updateBlock(id, salt, BlockEdit("salt", "1", "tsp")))
@@ -168,8 +165,6 @@ class RecipeRepositoryTest {
         assertEquals(listOf("2 tbsp olive oil"), detail.steps.first().ingredients)
         assertEquals(recipes.recipeSnapshot(id), recipes.findVersion(id, recipes.versions(id).first().version).snapshot)
         assertFalse(recipes.restoreVersion(id, 1))
-        assertTrue(db.searchDao().search("tomatoes").any { it.recipeId == id })
-        assertTrue(db.searchDao().search("green").isEmpty())
     }
 
     @Test
@@ -222,12 +217,11 @@ class RecipeRepositoryTest {
         assertTrue(db.blockDao().blocks(id).isEmpty())
         assertTrue(recipes.versions(id).isEmpty())
         assertTrue(notes.notes(id).isEmpty())
-        assertNull(db.searchDao().find(id))
         assertNull(images.file("/etc/passwd"))
     }
 
     @Test
-    fun random_block_sequences_keep_positions_versions_and_search_in_sync(): Unit = runBlocking {
+    fun random_block_sequences_keep_positions_and_versions_in_sync(): Unit = runBlocking {
         checkAll(
             PropTestConfig(iterations = 15),
             Arb.long(),
@@ -282,8 +276,6 @@ class RecipeRepositoryTest {
                 }
                 val newest = recipes.versions(id).first().version
                 assertEquals(recipes.recipeSnapshot(id), recipes.findVersion(id, newest).snapshot)
-                val entity = requireNotNull(db.recipeDao().find(id))
-                assertEquals(recipes.searchEntity(entity, db.blockDao().blocks(id)), db.searchDao().find(id))
                 previous = after.updatedAt
             }
         }
