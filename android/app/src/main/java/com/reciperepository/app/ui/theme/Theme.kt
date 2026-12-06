@@ -15,14 +15,14 @@ import androidx.compose.ui.platform.LocalContext
  *
  * The fallback schemes are Enamelware: cobalt [LightColors] on the pale enamel
  * ground, and a blue-black [DarkColors] for night cooking. Dynamic colour
- * (Android 12+) replaces the accents with the wallpaper's, so the setting that
- * will let a cook turn it off is this [dynamicColor] switch.
+ * (Android 12+) replaces the accents with the wallpaper's; it is off unless the
+ * cook turns it on in Settings, so Enamelware is the default look.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun RecipeTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val colorScheme = when {

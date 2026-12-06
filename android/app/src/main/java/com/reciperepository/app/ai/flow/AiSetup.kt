@@ -58,8 +58,6 @@ data class AiSetupSnapshot(
     val cleanerModel: String,
     val cleanerConfigured: Boolean,
     val webSearch: WebSearchSetup,
-    /** The saved provider last refused its login. */
-    val activeRefused: Boolean,
 )
 
 /** A started Codex device flow, with the deadline and poll pace its page uses. */
@@ -123,11 +121,6 @@ class AiSetup(
         val endpoints = endpointDao.all().map { it.toSetup() }
         val codex = subscriptionHealth(CODEX_PI_PROVIDER)
         val claude = subscriptionHealth(CLAUDE_PI_PROVIDER)
-        val activeRefused = when (provider) {
-            PROVIDER_CODEX -> codex.refused
-            PROVIDER_CLAUDE -> claude.refused
-            else -> endpoints.firstOrNull { it.id == provider }?.keyRejected == true
-        }
         val webSearchProvider = settings.value(WEB_SEARCH_PROVIDER_SETTING).orEmpty()
         val webSearchKey = secrets.webSearchKey(webSearchProvider)
         return AiSetupSnapshot(
@@ -146,12 +139,14 @@ class AiSetup(
             } else {
                 WebSearchSetup(webSearchProvider, maskKey(webSearchKey))
             },
-            activeRefused = activeRefused,
         )
     }
 
     /** The models a provider offers; an endpoint's list is discovered and kept even while a refresh fails. */
     suspend fun models(provider: String): List<String> = discovery.models(provider)
+
+    /** Whether a video import can run its cleaning pass on the saved cleaner setup. */
+    suspend fun cleanerConfigured(): Boolean = cleaner.configured()
 
     /**
      * Saves the provider, its model, and the effort together, as the server's

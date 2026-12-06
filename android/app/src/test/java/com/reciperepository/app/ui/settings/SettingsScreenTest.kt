@@ -5,6 +5,7 @@ import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -55,10 +56,9 @@ import org.robolectric.annotation.Config
 
 /**
  * The Settings journey through the real ViewModel, an in-memory Room database,
- * TestSecrets and an OpenAI-compatible endpoint on MockWebServer: add a
- * provider (bad URL first), pick its discovered model, save units and chat,
- * add and remove a search key, then delete the provider and watch the AI
- * choice fall back to Codex.
+ * TestSecrets and an OpenAI-compatible endpoint on MockWebServer: choices save
+ * as they change (no Save taps), typed forms submit from their card, and the AI
+ * choice falls back to Codex when its endpoint is removed.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp")
@@ -118,7 +118,10 @@ class SettingsScreenTest {
         compose.onNodeWithTag("settings-base-url").performScrollTo().performTextInput("localhost:11434")
         compose.onNodeWithTag("settings-api-key").performTextInput("sk-test-12345678")
         compose.onNodeWithText("Add and use").performScrollTo().performClick()
-        awaitText("Server URL must be a web address starting with http:// or https://, such as https://api.example.com/v1.")
+        awaitText(
+            "Server URL must be a web address starting with http:// or https://, such as https://api.example.com/v1.",
+        )
+        awaitSnackbarGone()
 
         server.enqueue(
             json("""{"data":[{"id":"mock-model-sol","created":1},{"id":"mock-model-luna","created":2}]}"""),
@@ -127,6 +130,7 @@ class SettingsScreenTest {
         compose.onNodeWithTag("settings-base-url").performTextInput(server.url("/v1").toString().trimEnd('/'))
         compose.onNodeWithText("Add and use").performScrollTo().performClick()
         awaitText("Provider added.")
+        awaitSnackbarGone()
 
         val endpointId = runBlocking { db.endpointDao().all().single().id }
         val name = server.url("/").host + ":" + server.port
@@ -141,28 +145,32 @@ class SettingsScreenTest {
         compose.onNodeWithTag("settings-ai-model-menu").performScrollTo().performClick()
         awaitText("mock-model-luna")
         compose.onNodeWithText("mock-model-luna").performClick()
-        compose.onNodeWithText("Save").performScrollTo().performClick()
         awaitText("Settings saved.")
+        awaitSnackbarGone()
         runBlocking { assertEquals("mock-model-luna", db.endpointDao().find(endpointId)?.model) }
 
         compose.onNodeWithText("Imperial (cups, oz, °F)").performScrollTo().performClick()
-        compose.onNodeWithText("Save units").performScrollTo().performClick()
         awaitText("Units saved.")
+        awaitSnackbarGone()
         runBlocking { assertEquals(MeasurementSystem.Imperial, settings.measurementSystem()) }
 
         compose.onNodeWithText("Show the recipe chat").performScrollTo().performClick()
-        compose.onNodeWithText("Save recipe chat").performScrollTo().performClick()
         awaitText("Recipe chat saved.")
+        awaitSnackbarGone()
         runBlocking { assertFalse(settings.recipeChatEnabled()) }
 
         compose.onNodeWithText("Dark").performScrollTo().performClick()
-        compose.onNodeWithText("Dynamic colour").performScrollTo().performClick()
-        compose.onNodeWithText("Save display").performScrollTo().performClick()
         awaitText("Display saved.")
+        awaitSnackbarGone()
+        awaitStored { settings.displaySettings() == DisplaySettings(ThemeMode.Dark, dynamicColour = false) }
+        compose.onNodeWithText("Dynamic colour").performScrollTo().performClick()
+        awaitText("Display saved.")
+        awaitSnackbarGone()
         runBlocking {
-            val display = DisplaySettings(ThemeMode.Dark, dynamicColour = false)
-            assertEquals(display, settings.displaySettings())
-            assertEquals(display, settings.observeDisplaySettings().first())
+            assertEquals(
+                DisplaySettings(ThemeMode.Dark, dynamicColour = true),
+                settings.observeDisplaySettings().first(),
+            )
         }
 
         compose.onNodeWithTag("settings-web-search-key")
@@ -170,6 +178,7 @@ class SettingsScreenTest {
             .performTextInput("brave-key-98765432")
         compose.onNodeWithText("Save search key").performScrollTo().performClick()
         awaitText("Search key saved.")
+        awaitSnackbarGone()
         compose.onNodeWithText("key ••••5432").assertExists()
         runBlocking {
             assertEquals("brave", settings.value("web_search_provider"))
@@ -177,6 +186,7 @@ class SettingsScreenTest {
         }
         compose.onNodeWithTag("settings-web-search-remove").performScrollTo().performClick()
         awaitText("Search key removed.")
+        awaitSnackbarGone()
         runBlocking {
             assertNull(settings.value("web_search_provider"))
             assertNull(secrets.webSearchKey("brave"))
@@ -186,6 +196,7 @@ class SettingsScreenTest {
         compose.onNodeWithText("Remove $name and its API key?").assertExists()
         compose.onNodeWithText("Remove provider").performClick()
         awaitText("Provider removed.")
+        awaitSnackbarGone()
         runBlocking {
             assertEquals(AI_PROVIDER_CODEX, settings.aiProvider())
             assertTrue(db.endpointDao().all().isEmpty())
@@ -206,7 +217,26 @@ class SettingsScreenTest {
     private fun awaitText(text: String) {
         compose.waitUntil(timeoutMillis = 10_000) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(25))
+            compose.mainClock.advanceTimeBy(50)
             compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.waitForIdle()
+    }
+
+    /** Waits for the snackbar to time out so it cannot swallow the next tap. */
+    private fun awaitSnackbarGone() {
+        compose.waitUntil(timeoutMillis = 10_000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(25))
+            compose.mainClock.advanceTimeBy(50)
+            compose.onAllNodesWithTag("settings-snackbar").fetchSemanticsNodes().isEmpty()
+        }
+        compose.waitForIdle()
+    }
+
+    private fun awaitStored(predicate: suspend () -> Boolean) {
+        compose.waitUntil(timeoutMillis = 10_000) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(25))
+            runBlocking { predicate() }
         }
         compose.waitForIdle()
     }
