@@ -16,8 +16,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * Decodes a social video's audio track to the 16 kHz mono float samples the
- * speech recogniser expects. Decoding stops at [MAX_MEDIA_SECONDS], so a long
- * post never costs more than the server's five-minute analysis cap.
+ * speech recogniser expects. Decoding streams into one preallocated output
+ * buffer and stops at [MAX_MEDIA_SECONDS], so a long post never costs more
+ * than the server's five-minute analysis cap.
  */
 class AudioDecoder {
 
@@ -36,22 +37,18 @@ class AudioDecoder {
                 }
                 val format = extractor.getTrackFormat(track)
                 extractor.selectTrack(track)
-                val decoded = if (format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_RAW) {
-                    readRaw(extractor, format)
+                val sink = AudioSink()
+                if (format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_RAW) {
+                    readRaw(extractor, format, sink)
                 } else {
-                    decodeCodec(extractor, format)
+                    decodeCodec(extractor, format, sink)
                 }
-                if (decoded.samples.isEmpty()) {
+                val decoded = sink.finish()
+                if (decoded.isEmpty()) {
                     warnings += AUDIO_UNREADABLE
                     return@withContext FloatArray(0)
                 }
-                val frameCap = MAX_MEDIA_SECONDS.toInt() * decoded.sampleRate
-                val capped = if (decoded.samples.size > frameCap * decoded.channels) {
-                    decoded.samples.copyOf(frameCap * decoded.channels)
-                } else {
-                    decoded.samples
-                }
-                resampleMono(downmixToMono(capped, decoded.channels), decoded.sampleRate, TARGET_RATE)
+                decoded
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -62,39 +59,112 @@ class AudioDecoder {
             }
         }
 
-    private class Decoded(val samples: FloatArray, val sampleRate: Int, val channels: Int)
+    /**
+     * One preallocated destination plus the lazily created resampler. The
+     * container rate can be wrong (HE-AAC with SBR reports 22.05 kHz and
+     * outputs 44.1 kHz), so the resampler follows the decoder's output format
+     * and restarts if that format changes mid-stream.
+     */
+    private class AudioSink {
+        private val out = FloatArray(TARGET_RATE * MAX_MEDIA_SECONDS.toInt() + TARGET_RATE)
+        private var resampler: StreamingResampler? = null
+        private var completed = 0
+        private var rate = 0
+        private var channels = 0
+        private var framesInSegment = 0
 
-    private suspend fun readRaw(extractor: MediaExtractor, format: MediaFormat): Decoded {
+        fun format(rate: Int, channels: Int) {
+            if (rate <= 0 || channels <= 0) return
+            if (rate == this.rate && channels == this.channels) return
+            finishSegment()
+            this.rate = rate
+            this.channels = channels
+            framesInSegment = 0
+        }
+
+        /** [sampleCount] interleaved floats; the PTS is the buffer's start. */
+        fun push(interleaved: FloatArray, sampleCount: Int, presentationTimeUs: Long? = null) {
+            if (sampleCount <= 0 || rate <= 0 || channels <= 0) return
+            val wholeFrames = sampleCount / channels
+            if (wholeFrames <= 0) return
+            val segmentCap = MAX_MEDIA_SECONDS.toInt() * rate
+            var frames = minOf(wholeFrames, (segmentCap - framesInSegment).coerceAtLeast(0))
+            if (presentationTimeUs != null) {
+                if (presentationTimeUs >= CAP_US) {
+                    frames = 0
+                } else if (presentationTimeUs > 0) {
+                    val remainingUs = CAP_US - presentationTimeUs
+                    val beforeCap = ((remainingUs * rate + 999_999) / 1_000_000)
+                        .coerceAtMost(Int.MAX_VALUE.toLong())
+                        .toInt()
+                    frames = minOf(frames, beforeCap)
+                }
+            }
+            if (frames <= 0) return
+            val active = resampler ?: StreamingResampler(rate, TARGET_RATE, out, completed).also {
+                resampler = it
+            }
+            val mono = if (channels == 1) {
+                interleaved
+            } else {
+                FloatArray(frames).also { downmixInto(interleaved, frames, channels, it) }
+            }
+            active.push(mono, frames)
+            framesInSegment += frames
+        }
+
+        fun finish(): FloatArray {
+            finishSegment()
+            return if (completed == 0) FloatArray(0) else out.copyOf(completed)
+        }
+
+        private fun finishSegment() {
+            val active = resampler ?: return
+            active.finish()
+            completed = active.written
+            resampler = null
+        }
+    }
+
+    private suspend fun readRaw(extractor: MediaExtractor, format: MediaFormat, sink: AudioSink) {
         val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         val encoding = format.pcmEncoding()
-        val chunks = mutableListOf<FloatArray>()
+        sink.format(sampleRate, channels)
+        val capFrames = MAX_MEDIA_SECONDS.toInt() * sampleRate
+        var framesRead = 0
         val buffer = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.LITTLE_ENDIAN)
-        while (true) {
+        while (framesRead < capFrames) {
             currentCoroutineContext().ensureActive()
             val size = extractor.readSampleData(buffer, 0)
             if (size < 0) break
             buffer.position(0)
             buffer.limit(size)
-            chunks += pcmToFloats(buffer, size, encoding)
+            val floats = pcmToFloats(buffer, size, encoding)
+            val frames = floats.size / channels
+            if (frames > 0) {
+                val use = minOf(frames, capFrames - framesRead)
+                sink.push(floats, use * channels)
+                framesRead += use
+            }
             extractor.advance()
         }
-        return Decoded(concatenate(chunks), sampleRate, channels)
     }
 
-    private suspend fun decodeCodec(extractor: MediaExtractor, format: MediaFormat): Decoded {
-        val mime = format.getString(MediaFormat.KEY_MIME) ?: return Decoded(FloatArray(0), 0, 1)
+    private suspend fun decodeCodec(extractor: MediaExtractor, format: MediaFormat, sink: AudioSink) {
+        val mime = format.getString(MediaFormat.KEY_MIME) ?: return
         val codec = MediaCodec.createDecoderByType(mime)
-        var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         var encoding = format.pcmEncoding()
         var started = false
         try {
             codec.configure(format, null, null, 0)
             codec.start()
             started = true
+            sink.format(
+                format.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+            )
             val info = MediaCodec.BufferInfo()
-            val chunks = mutableListOf<FloatArray>()
             var inputDone = false
             var outputDone = false
             while (!outputDone) {
@@ -102,38 +172,46 @@ class AudioDecoder {
                 if (!inputDone) {
                     val index = codec.dequeueInputBuffer(TIMEOUT_US)
                     if (index >= 0) {
-                        val buffer = codec.getInputBuffer(index)
-                        val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
-                        if (size < 0) {
+                        val sampleTime = extractor.sampleTime
+                        if (sampleTime < 0 || sampleTime >= CAP_US) {
                             codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
+                            val buffer = codec.getInputBuffer(index)
+                            val size = if (buffer == null) -1 else extractor.readSampleData(buffer, 0)
+                            if (size < 0) {
+                                codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(index, 0, size, sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
                 }
                 when (val index = codec.dequeueOutputBuffer(info, TIMEOUT_US)) {
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val output = codec.outputFormat
-                        sampleRate = output.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        channels = output.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        sink.format(
+                            output.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+                            output.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                        )
                         encoding = output.pcmEncoding()
                     }
                     MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                     else -> if (index >= 0) {
                         val buffer = codec.getOutputBuffer(index)
-                        if (buffer != null && info.size > 0) {
+                        if (buffer != null && info.size > 0 && info.presentationTimeUs < CAP_US) {
                             buffer.position(info.offset)
                             buffer.limit(info.offset + info.size)
-                            chunks += pcmToFloats(buffer, info.size, encoding)
+                            val floats = pcmToFloats(buffer, info.size, encoding)
+                            sink.push(floats, floats.size, info.presentationTimeUs)
                         }
                         codec.releaseOutputBuffer(index, false)
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                     }
                 }
             }
-            return Decoded(concatenate(chunks), sampleRate, channels)
         } finally {
             if (started) codec.stop()
             codec.release()
@@ -162,17 +240,6 @@ class AudioDecoder {
         }
     }
 
-    private fun concatenate(chunks: List<FloatArray>): FloatArray {
-        val total = chunks.sumOf { it.size }
-        val samples = FloatArray(total)
-        var offset = 0
-        for (chunk in chunks) {
-            chunk.copyInto(samples, offset)
-            offset += chunk.size
-        }
-        return samples
-    }
-
     private fun MediaFormat.pcmEncoding(): Int =
         if (containsKey(MediaFormat.KEY_PCM_ENCODING)) {
             getInteger(MediaFormat.KEY_PCM_ENCODING)
@@ -183,6 +250,7 @@ class AudioDecoder {
     private companion object {
         const val TARGET_RATE = 16_000
         const val TIMEOUT_US = 10_000L
+        const val CAP_US = MAX_MEDIA_SECONDS * 1_000_000L
         const val AUDIO_UNREADABLE = "The local audio track could not be extracted."
     }
 }
