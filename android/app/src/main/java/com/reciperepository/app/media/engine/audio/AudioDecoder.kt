@@ -173,7 +173,7 @@ class AudioDecoder {
                     val index = codec.dequeueInputBuffer(TIMEOUT_US)
                     if (index >= 0) {
                         val sampleTime = extractor.sampleTime
-                        if (sampleTime < 0 || sampleTime >= CAP_US) {
+                        if (sampleTime >= CAP_US) {
                             codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
