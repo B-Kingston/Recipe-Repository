@@ -54,7 +54,6 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -149,7 +148,7 @@ class DraftScreenTest {
             }
         }
         waitForState(viewModel) { it is DraftUiState.Ready }
-        assertNull((viewModel.state.value as DraftUiState.Ready).selectedCandidate)
+        assertEquals(0, (viewModel.state.value as DraftUiState.Ready).selectedCandidate)
 
         compose.onNodeWithText("Draft for review · not saved yet").assertIsDisplayed()
         compose.onNodeWithText("Shakshuka").assertIsDisplayed()

@@ -103,13 +103,8 @@ internal class DraftViewModel(
         if (_state.value is DraftUiState.Failed) load()
     }
 
-    /** Tapping the chosen frame again clears it, so Save can store the draft without a photo. */
     fun selectCandidate(index: Int) = updateReady { ready ->
-        if (!ready.idle()) {
-            ready
-        } else {
-            ready.copy(selectedCandidate = if (ready.selectedCandidate == index) null else index)
-        }
+        if (ready.idle()) ready.copy(selectedCandidate = index) else ready
     }
 
     fun updateInstruction(text: String) = updateReady { ready ->
@@ -203,6 +198,8 @@ internal class DraftViewModel(
                         candidates = candidates,
                         evidence = parseEvidence(draft.evidenceJson),
                     ),
+                    // As the server's form: the best-ranked frame starts chosen.
+                    selectedCandidate = candidates.firstOrNull()?.index,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled

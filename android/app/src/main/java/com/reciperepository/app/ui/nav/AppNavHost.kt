@@ -143,7 +143,18 @@ fun AppNavHost(
                 composable<Draft> { entry ->
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Draft>()
-                        DraftScreen(draftId = route.id, onBack = { navController.popBackStack() })
+                        DraftScreen(
+                            draftId = route.id,
+                            onBack = { navController.popBackStack() },
+                            onSaved = { recipeId ->
+                                navController.navigate(Recipe(recipeId)) { popUpTo<Library>() }
+                            },
+                            onAltered = { draftId ->
+                                navController.navigate(Draft(draftId)) { popUpTo<Draft> { inclusive = true } }
+                            },
+                            onAddRecipe = { navController.navigate(AddRecipe()) { popUpTo<Library>() } },
+                            onOpenSettings = { navController.navigate(Settings) },
+                        )
                     }
                 }
                 composable<ImportRun> { entry ->
