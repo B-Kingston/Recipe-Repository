@@ -17,12 +17,13 @@ interface SearchDao {
     suspend fun find(recipeId: String): RecipeSearchEntity?
 
     /**
-     * FTS4 hits for a MATCH expression, with the `pcx` matchinfo blob the
-     * search package turns into BM25 scores. Column order follows
-     * [RecipeSearchEntity].
+     * FTS4 hits for a MATCH expression, with the `pcnalx` matchinfo blob the
+     * search package turns into BM25 scores: phrase count, column count,
+     * document hit counts, average row length, and per-row length and hits.
+     * Column order follows [RecipeSearchEntity].
      */
     @Query(
-        """SELECT recipe_id AS recipeId, matchinfo(recipe_search, 'pcx') AS matchinfo
+        """SELECT recipe_id AS recipeId, matchinfo(recipe_search, 'pcnalx') AS matchinfo
            FROM recipe_search WHERE recipe_search MATCH :matchQuery""",
     )
     suspend fun search(matchQuery: String): List<SearchHit>

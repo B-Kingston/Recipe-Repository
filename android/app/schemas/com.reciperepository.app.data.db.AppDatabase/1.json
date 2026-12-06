@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "6158d896adae2257e0f70f5358625cc4",
+    "identityHash": "437cf689be85fc80ea94fbda00e21f30",
     "entities": [
       {
         "tableName": "recipes",
@@ -912,7 +912,7 @@
       },
       {
         "tableName": "recipe_search",
-        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`recipe_id` TEXT NOT NULL, `title` TEXT NOT NULL, `plate_name` TEXT NOT NULL, `description` TEXT NOT NULL, `ingredients` TEXT NOT NULL, `steps` TEXT NOT NULL, `cuisine` TEXT NOT NULL)",
+        "createSql": "CREATE VIRTUAL TABLE IF NOT EXISTS `${TABLE_NAME}` USING FTS4(`recipe_id` TEXT NOT NULL, `title` TEXT NOT NULL, `plate_name` TEXT NOT NULL, `description` TEXT NOT NULL, `ingredients` TEXT NOT NULL, `steps` TEXT NOT NULL, `cuisine` TEXT NOT NULL, tokenize=unicode61, notindexed=`recipe_id`)",
         "fields": [
           {
             "fieldPath": "recipeId",
@@ -963,12 +963,14 @@
         },
         "ftsVersion": "FTS4",
         "ftsOptions": {
-          "tokenizer": "simple",
+          "tokenizer": "unicode61",
           "tokenizerArgs": [],
           "contentTable": "",
           "languageIdColumnName": "",
           "matchInfo": "FTS4",
-          "notIndexedColumns": [],
+          "notIndexedColumns": [
+            "recipe_id"
+          ],
           "prefixSizes": [],
           "preferredOrder": "ASC"
         },
@@ -977,7 +979,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '6158d896adae2257e0f70f5358625cc4')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '437cf689be85fc80ea94fbda00e21f30')"
     ]
   }
 }

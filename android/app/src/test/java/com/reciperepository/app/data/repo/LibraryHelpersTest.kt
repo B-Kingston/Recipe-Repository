@@ -22,9 +22,6 @@ class LibraryHelpersTest {
         assertEquals("", totalTime(null, null))
         assertEquals("", totalTime(-5, 0))
 
-        assertEquals("Pad thai", cleanPlateName("  Pad   thai "))
-        assertEquals("", cleanPlateName("Soft wholemeal roti"))
-        assertEquals("", cleanPlateName("Supercalifragilistic"))
         assertEquals("C", plateInitial("chicken adobo"))
         assertEquals("É", plateInitial("  \u201céclairs\u201d"))
         assertEquals("1", plateInitial("10-minute soup"))
@@ -60,20 +57,9 @@ class LibraryHelpersTest {
         assertEquals("not a date", displayTimestamp("not a date"))
 
         checkAll(PropTestConfig(iterations = 300), Arb.string()) { raw ->
-            val plate = cleanPlateName(raw)
-            assertTrue(plate.isEmpty() || codePointLength(plate) <= PLATE_NAME_MAX)
-            assertTrue(plate.isEmpty() || plate.split(' ').size <= 2)
-            assertEquals(plate, cleanPlateName(plate))
-
-            val squashed = squash(raw)
-            assertTrue(squashed == squash(squashed))
-            assertTrue(squashed.none { it == '\n' || it == '\t' })
-            assertTrue(!squashed.contains("http://") && !squashed.contains("https://"))
-
-            val clipped = clip(raw, 12)
-            assertTrue(codePointLength(clipped) <= 12)
-            assertEquals(clipped, clip(clipped, 12))
-            assertTrue(codePointLength(raw) <= 12 || clipped.endsWith("…"))
+            displayTimestamp(raw)
+            val stamped = stampAdded(listOf(libraryCard(raw, createdAt = raw))).single()
+            assertTrue(stamped.added == "" || stamped.added.contains(" "))
         }
     }
 }

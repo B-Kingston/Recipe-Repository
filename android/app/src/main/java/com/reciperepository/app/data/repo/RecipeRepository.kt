@@ -61,6 +61,7 @@ data class RecipeDetail(
     val plateName: String,
     val folder: String,
     val cuisine: String,
+    /** The bare image file name, or null without a dish photo. */
     val thumbnailPath: String?,
     val createdAt: String,
     val updatedAt: String,
@@ -69,7 +70,10 @@ data class RecipeDetail(
     val sources: List<Source>,
 )
 
-/** The detail form's fields, as updateRecipe takes them. */
+/**
+ * The detail form's fields, as updateRecipe takes them. [plateName] is the
+ * cleaned plate name (one or two words, at most the domain limit) or empty.
+ */
 data class RecipeDetails(
     val title: String,
     val description: String = "",
@@ -96,7 +100,7 @@ enum class BlockMove(val delta: Long) { Up(-1), Down(1) }
 /** A dish-photo candidate as the media pipeline hands it over. */
 class ThumbCandidate(val seconds: Long, val jpeg: ByteArray)
 
-/** A stored dish-photo candidate for a saved recipe. */
+/** A stored dish-photo candidate for a saved recipe; [imagePath] is a bare file name. */
 data class ThumbnailCandidate(val index: Int, val seconds: Long, val imagePath: String)
 
 data class VersionSummary(val version: Long, val label: String, val createdAt: String) {
@@ -143,7 +147,10 @@ class RecipeRepository(
     suspend fun recipeSnapshot(id: String): RecipeSnapshot =
         db.withTransaction { snapshotInTransaction(id) }
 
-    /** Saves a generated recipe as a new one, with a version and a search row. */
+    /**
+     * Saves a validated, normalised generated recipe as a new one, with a
+     * version and a search row.
+     */
     suspend fun createRecipe(
         recipe: GeneratedRecipe,
         sources: List<Source> = emptyList(),
@@ -155,7 +162,7 @@ class RecipeRepository(
             insertRecipe(
                 recipeId = id,
                 title = recipe.title,
-                plateName = cleanPlateName(recipe.plateName),
+                plateName = recipe.plateName,
                 description = recipe.description,
                 servings = recipe.servings,
                 prepMinutes = recipe.prepMinutes,
@@ -174,15 +181,10 @@ class RecipeRepository(
 
     /** Updates the details; an unchanged form records nothing. */
     suspend fun updateRecipe(id: String, details: RecipeDetails): Boolean {
-        val title = details.title.trim()
+        val title = trimUnicode(details.title)
         if (title.isEmpty()) throw DataError.Invalid("Recipe title is required.")
-        val plateName = cleanPlateName(details.plateName)
-        if (plateName.isEmpty() && details.plateName.trim().isNotEmpty()) {
-            throw DataError.Invalid(
-                "Plate name must be one or two words, at most $PLATE_NAME_MAX characters.",
-            )
-        }
-        val description = details.description.trim()
+        val plateName = details.plateName
+        val description = trimUnicode(details.description)
         requireValidNumbers(details)
         var changed = false
         db.withTransaction {
@@ -229,8 +231,8 @@ class RecipeRepository(
                     section = section,
                     position = position,
                     text = text,
-                    quantity = if (ingredient) edit.quantity.trim() else "",
-                    unit = if (ingredient) edit.unit.trim() else "",
+                    quantity = if (ingredient) trimUnicode(edit.quantity) else "",
+                    unit = if (ingredient) trimUnicode(edit.unit) else "",
                     optional = edit.optional,
                 ),
             )
@@ -269,7 +271,7 @@ class RecipeRepository(
         db.withTransaction {
             val block = blockDao.find(recipeId, blockId) ?: throw DataError.NotFound
             if (edit != null) {
-                val text = edit.text.trim()
+                val text = trimUnicode(edit.text)
                 if (text.isNotEmpty() && blockEditDiffers(block, text, edit)) {
                     saveBlockEdit(recipeId, block, text, edit)
                     changed = true
@@ -652,7 +654,7 @@ class RecipeRepository(
         recipeDao.find(id) ?: throw DataError.NotFound
 
     private fun requiredBlockText(edit: BlockEdit): String {
-        val text = edit.text.trim()
+        val text = trimUnicode(edit.text)
         if (text.isEmpty()) throw DataError.Invalid("Block text is required.")
         return text
     }
@@ -672,7 +674,7 @@ class RecipeRepository(
     ): Boolean {
         if (text != block.text || edit.optional != block.optional) return true
         if (block.section == Section.Ingredient) {
-            return edit.quantity.trim() != block.quantity || edit.unit.trim() != block.unit
+            return trimUnicode(edit.quantity) != block.quantity || trimUnicode(edit.unit) != block.unit
         }
         return blockDao.stepUses(block.id) != normalizeLines(edit.stepIngredients)
     }
@@ -688,8 +690,8 @@ class RecipeRepository(
         blockDao.updateFields(
             blockId = block.id,
             text = text,
-            quantity = if (ingredient) edit.quantity.trim() else "",
-            unit = if (ingredient) edit.unit.trim() else "",
+            quantity = if (ingredient) trimUnicode(edit.quantity) else "",
+            unit = if (ingredient) trimUnicode(edit.unit) else "",
             optional = edit.optional,
         )
         if (block.section == Section.Step) replaceStepUses(block.id, edit.stepIngredients)
@@ -754,7 +756,7 @@ class RecipeRepository(
     private fun normalizeLines(lines: List<String>): List<String> =
         lines.asSequence()
             .flatMap { it.split('\n').asSequence() }
-            .map { it.trim() }
+            .map { trimUnicode(it) }
             .filter { it.isNotEmpty() }
             .toList()
 
@@ -835,4 +837,25 @@ class RecipeRepository(
     }
 
     private class StoredCandidate(val index: Int, val seconds: Long, val path: String)
+
+    /**
+     * Collapses whitespace runs to single spaces and drops web addresses (a
+     * Markdown link keeps its label): a citation's URL slug once outweighed
+     * the dish's own name in search.
+     * TODO(merge): search.squash.
+     */
+    private fun squash(text: String): String =
+        text.split(Regex("\\s+"))
+            .mapNotNull { word ->
+                val start = listOf(word.indexOf("http://"), word.indexOf("https://"))
+                    .filter { it >= 0 }
+                    .minOrNull()
+                val kept = if (start == null) {
+                    word
+                } else {
+                    word.substring(0, start).trimEnd('(', '[', ']', '<').trimStart('(', '[')
+                }
+                kept.takeIf { it.isNotEmpty() }
+            }
+            .joinToString(" ")
 }

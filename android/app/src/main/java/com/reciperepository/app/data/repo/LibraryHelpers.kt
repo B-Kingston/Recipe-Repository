@@ -13,6 +13,7 @@ data class LibraryCard(
     val servings: Long?,
     val prepMinutes: Long?,
     val cookMinutes: Long?,
+    /** The bare image file name, or null without a dish photo. */
     val thumbnailPath: String?,
     val folder: String,
     val cuisine: String,
@@ -49,9 +50,6 @@ const val TICKET_COLUMNS_AFTER: Int = 8
 /** A phone-sized ticket shows this many ingredients. */
 const val TICKET_PHONE_ITEMS: Int = 6
 
-/** Longest plate name that reads in the plate's well. */
-const val PLATE_NAME_MAX: Int = 16
-
 /** Prep plus cook time, such as "35 min" or "1 h 10 min"; empty when neither is set. */
 fun totalTime(prepMinutes: Long?, cookMinutes: Long?): String =
     formatTotalTime(prepMinutes, cookMinutes)
@@ -69,22 +67,8 @@ private fun formatTotalTime(prepMinutes: Long?, cookMinutes: Long?): String {
 }
 
 /** The title's first letter or digit, upper-cased; empty when it has neither. */
-fun plateInitial(title: String): String = plateInitialOf(title)
-
-private fun plateInitialOf(title: String): String =
+fun plateInitial(title: String): String =
     title.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: ""
-
-/**
- * A plate name as stored: whitespace collapsed, at most two words and
- * [PLATE_NAME_MAX] characters, else empty (the plate then shows the title's
- * initial).
- */
-fun cleanPlateName(name: String): String {
-    val words = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-    val cleaned = words.joinToString(" ")
-    if (words.size > 2 || codePointLength(cleaned) > PLATE_NAME_MAX) return ""
-    return cleaned
-}
 
 /** The letter a title is filed under: A-Z, or '#' for anything else. */
 fun fileLetter(title: String): Char {
@@ -133,33 +117,11 @@ private fun utcTime(stored: String): OffsetDateTime? =
         ?.withOffsetSameInstant(ZoneOffset.UTC)
 
 /**
- * Collapses whitespace runs to single spaces and drops web addresses (a
- * Markdown link keeps its label): a citation's URL slug once outweighed the
- * dish's own name in search.
+ * Rust's `str::trim()`: Unicode White_Space at both ends.
+ * TODO(merge): domain.text.trim.
  */
-fun squash(text: String): String =
-    text.split(Regex("\\s+"))
-        .mapNotNull { word ->
-            val start = listOf(word.indexOf("http://"), word.indexOf("https://"))
-                .filter { it >= 0 }
-                .minOrNull()
-            val kept = if (start == null) {
-                word
-            } else {
-                word.substring(0, start).trimEnd('(', '[', ']', '<').trimStart('(', '[')
-            }
-            kept.takeIf { it.isNotEmpty() }
-        }
-        .joinToString(" ")
-
-/** [text] cut to at most [max] characters, ending in "…" when it was cut. */
-internal fun clip(text: String, max: Int): String {
-    if (max <= 0) return ""
-    val characters = codePointLength(text)
-    if (characters <= max) return text
-    val end = text.offsetByCodePoints(0, max - 1)
-    return text.substring(0, end) + "…"
-}
+internal fun trimUnicode(text: String): String = text.trim { it.isWhitespace() }
 
 /** Character count in Unicode code points, as Rust's `chars().count()`. */
-internal fun codePointLength(text: String): Int = text.codePointCount(0, text.length)
+// TODO(merge): domain.text.charCount.
+internal fun charCount(text: String): Int = text.codePointCount(0, text.length)

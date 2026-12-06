@@ -16,17 +16,9 @@ import com.reciperepository.app.domain.ProposedIngredient
 import com.reciperepository.app.domain.ProposedStep
 import com.reciperepository.app.domain.RecipeProposal
 import com.reciperepository.app.domain.RecipeSnapshot
-import com.reciperepository.app.domain.SnapshotIngredient
-import com.reciperepository.app.domain.SnapshotStep
 import com.reciperepository.app.domain.Source
-import io.kotest.common.ExperimentalKotest
-import io.kotest.property.Arb
-import io.kotest.property.PropTestConfig
-import io.kotest.property.arbitrary.list
-import io.kotest.property.arbitrary.string
-import io.kotest.property.checkAll
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,7 +30,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-@OptIn(ExperimentalKotest::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ChatRepositoryTest {
@@ -109,10 +100,8 @@ class ChatRepositoryTest {
             recipeId,
             answer,
             "Swapped the eggs for tofu.",
-            sources = listOf(
-                Source("Recipe", "https://example.com/recipe"),
-                Source("Bad", "javascript:alert(1)"),
-                Source("Duplicate", "https://example.com/recipe"),
+            sourcesJson = AppJson.encodeToString(
+                listOf(Source("Recipe", "https://example.com/recipe")),
             ),
             proposal = AnswerProposal.Ready("Made vegan", ChatProposal(before, after), base),
         )
@@ -123,7 +112,10 @@ class ChatRepositoryTest {
         assertEquals(listOf("Recipe"), finished.sources.map { it.title })
         assertTrue(finished.proposal != null)
 
-        assertTrue(chats.acceptProposal(recipeId, answer))
+        val divider = { label: String, _: RecipeSnapshot, _: RecipeSnapshot ->
+            label.ifEmpty { "Changed" }
+        }
+        assertTrue(chats.acceptProposal(recipeId, answer, divider))
         val saved = recipes.recipe(recipeId)
         assertEquals(listOf("firm tofu", "salt"), saved.ingredients.map { it.text })
         assertEquals(eggsBlock, saved.ingredients.first().id)
@@ -131,11 +123,11 @@ class ChatRepositoryTest {
         assertEquals("Serve with bread.", saved.steps.last().text)
         assertEquals("", saved.chartJson)
         assertEquals(listOf("Chat: Made vegan", "Recipe created with AI"), recipes.versions(recipeId).map { it.label })
-        val divider = chats.thread(recipeId).last()
-        assertEquals(ChatRole.Change, divider.role)
-        assertEquals("Made vegan", divider.content)
+        val dividerRow = chats.thread(recipeId).last()
+        assertEquals(ChatRole.Change, dividerRow.role)
+        assertEquals("Made vegan", dividerRow.content)
         assertEquals(ChangeState.Applied, chats.thread(recipeId)[1].changeState)
-        assertFalse(chats.acceptProposal(recipeId, answer))
+        assertFalse(chats.acceptProposal(recipeId, answer, divider))
         assertTrue(db.searchDao().search("tofu").any { it.recipeId == recipeId })
         assertTrue(db.searchDao().search("crack").isEmpty())
 
@@ -159,8 +151,12 @@ class ChatRepositoryTest {
             recipeId,
             secondAnswer,
             "Serves 8 now.",
-            emptyList(),
-            AnswerProposal.Ready("Serves 8", ChatProposal(secondBefore, detailsOnly), secondBase),
+            sourcesJson = "",
+            proposal = AnswerProposal.Ready(
+                "Serves 8",
+                ChatProposal(secondBefore, detailsOnly),
+                secondBase,
+            ),
         )
         assertTrue(
             recipes.updateRecipe(
@@ -175,12 +171,14 @@ class ChatRepositoryTest {
                 ),
             ),
         )
-        val stale = runCatching { chats.acceptProposal(recipeId, secondAnswer) }.exceptionOrNull()
+        val stale = runCatching {
+            chats.acceptProposal(recipeId, secondAnswer, divider)
+        }.exceptionOrNull()
         assertTrue(stale is DataError.Stale)
         assertEquals("Renamed", recipes.recipe(recipeId).title)
         assertEquals(ChangeState.Ready, chats.thread(recipeId).single { it.id == secondAnswer }.changeState)
         assertTrue(chats.declineProposal(recipeId, secondAnswer))
-        assertFalse(chats.acceptProposal(recipeId, secondAnswer))
+        assertFalse(chats.acceptProposal(recipeId, secondAnswer, divider))
         assertEquals(
             ChangeState.Discarded,
             chats.thread(recipeId).single { it.id == secondAnswer }.changeState,
@@ -194,83 +192,4 @@ class ChatRepositoryTest {
         chats.clear(recipeId)
         assertTrue(chats.thread(recipeId).isEmpty())
     }
-
-    @Test
-    fun chat_text_helpers_tidy_labels_and_store_only_web_sources(): Unit = runBlocking {
-        assertEquals("Made vegan", modelLabel("  made   vegan. "))
-        assertEquals("", modelLabel("a one two three four"))
-        assertEquals("", modelLabel("Scaled the whole recipe up for a crowd"))
-        assertEquals("", modelLabel("   "))
-
-        val before = snapshot()
-        val servings = before.copy(servings = 6)
-        val title = before.copy(title = "Other")
-        val ingredients = before.copy(
-            ingredients = before.ingredients + SnapshotIngredient("salt", "1", "tsp", false),
-        )
-        val method = before.copy(steps = before.steps + SnapshotStep("Serve.", emptyList()))
-        assertEquals("Recipe saved", changeSummary(before, before))
-        assertEquals("Servings changed", changeSummary(before, servings))
-        assertEquals("Title changed", changeSummary(before, title))
-        assertEquals("Ingredients changed", changeSummary(before, ingredients))
-        assertEquals("Title and servings changed", changeSummary(before, title.copy(servings = 6)))
-        assertEquals("Recipe changed", changeSummary(before, before.copy(title = "A", servings = 6, steps = method.steps)))
-        assertEquals("Servings changed", dividerLabel("", before, servings))
-
-        val json = sourcesJson(
-            listOf(
-                Source("", " https://example.com/one "),
-                Source("Two", "https://example.com/two"),
-                Source("Duplicate", "https://example.com/two"),
-                Source("Local", "file:///etc/passwd"),
-            ) + (1..20).map { Source("Page $it", "https://example.com/$it") },
-        )
-        val kept = AppJson.decodeFromString<List<Source>>(json)
-        assertEquals(8, kept.size)
-        assertEquals("https://example.com/one", kept[0].title)
-        assertEquals("https://example.com/one", kept[0].url)
-        assertEquals(8, kept.map { it.url }.toSet().size)
-
-        checkAll(PropTestConfig(iterations = 100), Arb.list(Arb.string(), 0..20)) { values ->
-            val stored = sourcesJson(values.map { Source("title", it) })
-            if (stored.isNotEmpty()) {
-                val decoded = AppJson.decodeFromString<List<Source>>(stored)
-                assertTrue(decoded.size <= 8)
-                assertTrue(decoded.all { it.url.startsWith("https://") || it.url.startsWith("http://") })
-                assertEquals(decoded.size, decoded.map { it.url }.toSet().size)
-                assertTrue(decoded.all { it.title.isNotEmpty() })
-            }
-        }
-
-        val proposal = afterProposal(snapshot())
-        assertTrue(proposal.changes(snapshot()))
-        val chat = ChatProposal(snapshot(), proposal)
-        assertEquals("Flatbread", chat.after.title)
-    }
-
-    private fun snapshot(servings: Long = 4): RecipeSnapshot = RecipeSnapshot(
-        schemaVersion = 1,
-        title = "Shakshuka",
-        plateName = "",
-        description = "Eggs in sauce",
-        servings = servings,
-        prepMinutes = 10,
-        cookMinutes = 25,
-        ingredients = listOf(SnapshotIngredient("eggs", "6", "", false)),
-        steps = listOf(SnapshotStep("Crack in the eggs.", listOf("6 eggs"))),
-    )
-
-    private fun afterProposal(before: RecipeSnapshot): RecipeProposal = RecipeProposal(
-        title = "Flatbread",
-        description = before.description,
-        servings = before.servings,
-        prepMinutes = before.prepMinutes,
-        cookMinutes = before.cookMinutes,
-        ingredients = before.ingredients.mapIndexed { index, item ->
-            ProposedIngredient(index, item.name, item.quantity, item.unit, item.optional)
-        },
-        steps = before.steps.mapIndexed { index, step ->
-            ProposedStep(index, step.text, step.ingredients)
-        },
-    )
 }

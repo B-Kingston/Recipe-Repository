@@ -11,6 +11,7 @@ import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.db.DraftEntity
 import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.stamp
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import org.junit.After
@@ -111,8 +112,8 @@ class DraftRepositoryTest {
                 recipeJson = AppJson.encodeToString(generatedRecipe(title = "Old draft")),
                 sourcesJson = "[]",
                 evidenceJson = "",
-                createdAt = now.minusSeconds(7200).toString(),
-                expiresAt = now.minusSeconds(3600).toString(),
+                createdAt = stamp(now.minusSeconds(7200)),
+                expiresAt = stamp(now.minusSeconds(3600)),
             ),
         )
         return id

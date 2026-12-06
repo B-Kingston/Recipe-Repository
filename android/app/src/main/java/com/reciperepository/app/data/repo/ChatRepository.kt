@@ -83,15 +83,14 @@ class ChatRepository(
      * the thread is still running, so the thread stays in order.
      */
     suspend fun startTurn(recipeId: String, question: String): String? {
-        val text = question.trim()
+        val text = trimUnicode(question)
         if (text.isEmpty()) throw DataError.Invalid("Question is required.")
-        if (codePointLength(text) > MAX_QUESTION_CHARS) {
+        if (charCount(text) > MAX_QUESTION_CHARS) {
             throw DataError.Invalid("Keep the question under $MAX_QUESTION_CHARS characters.")
         }
         recipes.requireRecipe(recipeId)
-        var answerId: String? = null
-        db.withTransaction {
-            if (chats.hasPending(recipeId)) return@withTransaction
+        return db.withTransaction {
+            if (chats.hasPending(recipeId)) return@withTransaction null
             val answer = newId()
             val now = stamp()
             chats.insert(
@@ -124,17 +123,19 @@ class ChatRepository(
                     createdAt = now,
                 ),
             )
-            answerId = answer
+            answer
         }
-        return answerId
     }
 
-    /** Fills in a pending answer, with what it did about a change. */
+    /**
+     * Fills in a pending answer, with the already-encoded source list and what
+     * it did about a change.
+     */
     suspend fun finishAnswer(
         recipeId: String,
         answerId: String,
         reply: String,
-        sources: List<Source>,
+        sourcesJson: String,
         proposal: AnswerProposal,
     ) {
         val ready = proposal as? AnswerProposal.Ready
@@ -142,7 +143,7 @@ class ChatRepository(
             recipeId = recipeId,
             answerId = answerId,
             content = reply,
-            sourcesJson = sourcesJson(sources),
+            sourcesJson = sourcesJson,
             changeLabel = ready?.label.orEmpty(),
             changeState = when (proposal) {
                 AnswerProposal.None -> ChangeState.None
@@ -186,10 +187,16 @@ class ChatRepository(
     /**
      * Applies an accepted proposal in one transaction. A kept item keeps its
      * row (and its step moment); removed items go and new ones are inserted.
+     * [dividerLabel] names the change (the model's label, else a summary the
+     * domain builds) because the persisted divider and version carry it.
      * Throws [DataError.Stale] when the recipe changed after the chat read it,
      * and returns false when the proposal was already decided or cleared.
      */
-    suspend fun acceptProposal(recipeId: String, answerId: String): Boolean {
+    suspend fun acceptProposal(
+        recipeId: String,
+        answerId: String,
+        dividerLabel: (modelLabel: String, before: RecipeSnapshot, after: RecipeSnapshot) -> String,
+    ): Boolean {
         var applied = false
         db.withTransaction {
             val row = chats.readyProposal(recipeId, answerId) ?: return@withTransaction
@@ -208,16 +215,13 @@ class ChatRepository(
             }
             recipes.ensureHistory(recipeId)
             // The chat never names the plate: a new title clears the old name.
-            val plateName = if (proposal.after.title.trim() == recipe.title) {
-                recipe.plateName
-            } else {
-                ""
-            }
+            val title = trimUnicode(proposal.after.title)
+            val plateName = if (title == recipe.title) recipe.plateName else ""
             recipeDao.updateDetails(
                 id = recipeId,
-                title = proposal.after.title.trim(),
+                title = title,
                 plateName = plateName,
-                description = proposal.after.description.trim(),
+                description = trimUnicode(proposal.after.description),
                 servings = proposal.after.servings,
                 prepMinutes = proposal.after.prepMinutes,
                 cookMinutes = proposal.after.cookMinutes,
@@ -236,9 +240,9 @@ class ChatRepository(
                 if (existing != null) {
                     blockDao.updateFields(
                         blockId = existing.id,
-                        text = item.name.trim(),
-                        quantity = item.quantity.trim(),
-                        unit = item.unit.trim(),
+                        text = trimUnicode(item.name),
+                        quantity = trimUnicode(item.quantity),
+                        unit = trimUnicode(item.unit),
                         optional = item.optional,
                     )
                     blockDao.setPosition(existing.id, position.toLong())
@@ -249,9 +253,9 @@ class ChatRepository(
                             recipeId = recipeId,
                             section = Section.Ingredient,
                             position = position.toLong(),
-                            text = item.name.trim(),
-                            quantity = item.quantity.trim(),
-                            unit = item.unit.trim(),
+                            text = trimUnicode(item.name),
+                            quantity = trimUnicode(item.quantity),
+                            unit = trimUnicode(item.unit),
                             optional = item.optional,
                         ),
                     )
@@ -268,7 +272,7 @@ class ChatRepository(
                     ?.takeIf { placedSteps.add(it) }
                     ?.let { steps.getOrNull(it) }
                 val stepId = if (existing != null) {
-                    blockDao.updateStepText(existing.id, position.toLong(), item.text.trim())
+                    blockDao.updateStepText(existing.id, position.toLong(), trimUnicode(item.text))
                     existing.id
                 } else {
                     newId().also { id ->
@@ -278,7 +282,7 @@ class ChatRepository(
                                 recipeId = recipeId,
                                 section = Section.Step,
                                 position = position.toLong(),
-                                text = item.text.trim(),
+                                text = trimUnicode(item.text),
                                 quantity = "",
                                 unit = "",
                                 optional = false,
@@ -354,80 +358,5 @@ class ChatRepository(
             createdAt = createdAt,
         )
     }
-}
 
-/** Most sources an answer keeps, and the longest title and URL kept. */
-private const val MAX_SOURCES = 8
-private const val MAX_SOURCE_TITLE_CHARS = 160
-private const val MAX_SOURCE_URL_CHARS = 600
-
-/**
- * The sources an answer stores, as JSON ("" for none): only web links, each
- * once, with a bounded title falling back to the URL itself.
- */
-internal fun sourcesJson(sources: List<Source>): String {
-    val kept = mutableListOf<Source>()
-    for (source in sources) {
-        val url = source.url.trim()
-        val web = url.startsWith("https://") || url.startsWith("http://")
-        if (!web ||
-            url.toByteArray(Charsets.UTF_8).size > MAX_SOURCE_URL_CHARS ||
-            kept.any { it.url == url }
-        ) {
-            continue
-        }
-        val title = clip(source.title.trim(), MAX_SOURCE_TITLE_CHARS)
-        kept += Source(title.ifEmpty { url }, url)
-        if (kept.size == MAX_SOURCES) break
-    }
-    return if (kept.isEmpty()) "" else AppJson.encodeToString(kept.toList())
-}
-
-private const val MAX_LABEL_WORDS = 3
-private const val MAX_LABEL_CHARS = 24
-
-/**
- * The model's name for a change, tidied: one to three words, sentence case,
- * no trailing full stop. Anything longer is dropped.
- */
-internal fun modelLabel(raw: String): String {
-    val words = raw.trim().trimEnd('.', '!').split(Regex("\\s+")).filter { it.isNotEmpty() }
-    val label = words.joinToString(" ")
-    if (words.isEmpty() || words.size > MAX_LABEL_WORDS || codePointLength(label) > MAX_LABEL_CHARS) {
-        return ""
-    }
-    return sentenceCase(label)
-}
-
-/** A short name for what differs, when the model gave no usable label. */
-internal fun changeSummary(before: RecipeSnapshot, after: RecipeSnapshot): String {
-    val parts = mutableListOf<String>()
-    if (before.title != after.title) {
-        parts += "title"
-    } else if (before.description != after.description) {
-        parts += "description"
-    }
-    if (before.servings != after.servings) parts += "servings"
-    if (before.prepMinutes != after.prepMinutes || before.cookMinutes != after.cookMinutes) {
-        parts += "timing"
-    }
-    if (before.ingredients != after.ingredients) parts += "ingredients"
-    if (before.steps != after.steps) parts += "method"
-    val summary = when (parts.size) {
-        0 -> return "Recipe saved"
-        1 -> "${parts[0]} changed"
-        2 -> "${parts[0]} and ${parts[1]} changed"
-        else -> "recipe changed"
-    }
-    return sentenceCase(summary)
-}
-
-/** The divider's label: the model's name, else a summary of what differs. */
-internal fun dividerLabel(label: String, before: RecipeSnapshot, after: RecipeSnapshot): String =
-    modelLabel(label).ifEmpty { changeSummary(before, after) }
-
-private fun sentenceCase(text: String): String {
-    if (text.isEmpty()) return text
-    val end = text.offsetByCodePoints(0, 1)
-    return text.substring(0, end).uppercase() + text.substring(end)
 }

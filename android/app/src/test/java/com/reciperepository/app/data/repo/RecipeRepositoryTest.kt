@@ -66,6 +66,8 @@ class RecipeRepositoryTest {
             sources = listOf(Source("Reel", "https://www.instagram.com/reel/AbCdEf123/")),
             chart = ChartRecipe.fromGenerated(generatedRecipe()),
         )
+        assertEquals("Shakshuka", recipes.observeRecipe(id).first()?.title)
+        assertEquals(1, recipes.observeVersions(id).first().size)
         var detail = recipes.recipe(id)
         assertEquals("Shakshuka", detail.title)
         assertEquals(listOf("eggs", "tomatoes", "olive oil"), detail.ingredients.map { it.text })

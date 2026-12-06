@@ -11,6 +11,7 @@ import com.reciperepository.app.domain.SnapshotIngredient
 import com.reciperepository.app.domain.SnapshotStep
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.newId
+import com.reciperepository.app.domain.stamp
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import java.time.Duration
@@ -29,6 +30,7 @@ data class Draft(
     val expiresAt: String,
 )
 
+/** A draft photo candidate; [imagePath] is a bare file name in ImageStore. */
 data class DraftThumbnail(val index: Int, val seconds: Long, val imagePath: String)
 
 /**
@@ -42,7 +44,7 @@ class DraftRepository(
 ) {
     private val drafts = db.draftDao()
 
-    /** Stores a generated recipe for [DRAFT_HOURS] hours; returns its id. */
+    /** Stores a validated generated recipe for [DRAFT_HOURS] hours; returns its id. */
     suspend fun createDraft(
         recipe: GeneratedRecipe,
         sources: List<Source>,
@@ -57,8 +59,8 @@ class DraftRepository(
                 recipeJson = AppJson.encodeToString(recipe),
                 sourcesJson = AppJson.encodeToString(sources),
                 evidenceJson = evidenceJson,
-                createdAt = now.toString(),
-                expiresAt = now.plus(Duration.ofHours(DRAFT_HOURS)).toString(),
+                createdAt = stamp(now),
+                expiresAt = stamp(now.plus(Duration.ofHours(DRAFT_HOURS))),
             ),
         )
         return id
@@ -66,12 +68,12 @@ class DraftRepository(
 
     /** A live draft; an expired one is not found. */
     suspend fun findDraft(id: String): Draft =
-        (drafts.find(id, Instant.now().toString()) ?: throw DataError.NotFound).toDraft()
+        (drafts.find(id, stamp()) ?: throw DataError.NotFound).toDraft()
 
     /** Deletes expired drafts and their candidate photos; returns how many drafts went. */
     suspend fun deleteExpired(now: Instant = Instant.now()): Int {
         val (paths, removed) = db.withTransaction {
-            val ids = drafts.expired(now.toString())
+            val ids = drafts.expired(stamp(now))
             if (ids.isEmpty()) {
                 emptyList<String>() to 0
             } else {
@@ -126,7 +128,7 @@ class DraftRepository(
 
     /** Candidate photos of a live draft, in storage order. */
     suspend fun thumbnails(draftId: String): List<DraftThumbnail> {
-        if (drafts.find(draftId, Instant.now().toString()) == null) return emptyList()
+        if (drafts.find(draftId, stamp()) == null) return emptyList()
         return drafts.thumbnails(draftId).map { DraftThumbnail(it.idx, it.seconds, it.imagePath) }
     }
 
@@ -146,7 +148,7 @@ class DraftRepository(
             recipes.insertRecipe(
                 recipeId = recipeId,
                 title = draft.recipe.title,
-                plateName = cleanPlateName(draft.recipe.plateName),
+                plateName = draft.recipe.plateName,
                 description = draft.recipe.description,
                 servings = draft.recipe.servings,
                 prepMinutes = draft.recipe.prepMinutes,

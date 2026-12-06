@@ -118,20 +118,23 @@ class NoteRepository(
     suspend fun keptChatAnswers(recipeId: String): Set<String> =
         notes.keptChatAnswers(recipeId).toSet()
 
-    /** Keeps a finished chat answer as a note on the whole recipe, once. */
-    suspend fun keepChatAnswer(recipeId: String, messageId: String) {
-        val answer = chats.answerText(recipeId, messageId) ?: throw DataError.NotFound
+    /**
+     * Keeps an already clipped finished chat answer as a note on the whole
+     * recipe, once.
+     */
+    suspend fun keepChatAnswer(recipeId: String, messageId: String, body: String) {
+        chats.answerText(recipeId, messageId) ?: throw DataError.NotFound
         insertNote(
             recipeId = recipeId,
             version = null,
-            body = clip(answer, MAX_NOTE_CHARS),
+            body = body,
             chatMessageId = messageId,
         )
     }
 
     private fun noteBody(raw: String): String {
-        val body = raw.trim().replace("\r\n", "\n")
-        if (codePointLength(body) > MAX_NOTE_CHARS) {
+        val body = trimUnicode(raw).replace("\r\n", "\n")
+        if (charCount(body) > MAX_NOTE_CHARS) {
             throw DataError.Invalid("Keep a note under $MAX_NOTE_CHARS characters.")
         }
         return body
@@ -145,4 +148,5 @@ class NoteRepository(
 
     private fun NoteEntity.toNote(): Note =
         Note(id, version, body, photoPath, chatMessageId, createdAt)
+
 }
