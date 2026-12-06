@@ -1,7 +1,5 @@
 package com.reciperepository.app.ui.nav
 
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -12,11 +10,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.window.core.layout.WindowSizeClass
 import com.reciperepository.app.ui.chat.ChatPane
 import com.reciperepository.app.ui.chat.ChatSheet
+import com.reciperepository.app.ui.rememberOpenUrl
 
 /**
  * A recipe and its chat: "Ask" opens the chat as a bottom sheet, or as a side pane
@@ -29,8 +27,7 @@ fun RecipeWithChat(
     recipe: @Composable (onAsk: () -> Unit) -> Unit,
 ) {
     var chatOpen by rememberSaveable(recipeId) { mutableStateOf(false) }
-    val context = LocalContext.current
-    val openUrl = { url: String -> CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url)) }
+    val openUrl = rememberOpenUrl()
     val sidePane = currentWindowAdaptiveInfoV2().windowSizeClass
         .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_LARGE_LOWER_BOUND)
     val ask = { chatOpen = true }

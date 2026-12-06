@@ -104,8 +104,8 @@ app/src/main/java/com/reciperepository/app/
   coroutine and survives the screen leaving; state is in Room so the UI observes `Flow`s.
 - UI: Material 3 Expressive (`MaterialExpressiveTheme`, `MotionScheme.expressive()`,
   expressive components such as `ButtonGroup`, `FloatingToolbar`, `LoadingIndicator`,
-  `MaterialShapes`). Dynamic colour on Android 12+, with a fallback scheme seeded from the
-  web app's cobalt `#1E3FA6` and enamel red `#C93A2F`. Edge-to-edge, light and dark, adaptive
+  `MaterialShapes`). The Enamelware scheme (the web app's cobalt `#1E3FA6` and enamel red
+  `#C93A2F`) by default; wallpaper dynamic colour on Android 12+ is an opt-in Settings switch. Edge-to-edge, light and dark, adaptive
   layouts (list-detail on wide screens).
 - Code quality comes first: idiomatic, minimal Kotlin, no dead code or speculative
   abstraction, comments only for *why*.
