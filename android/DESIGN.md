@@ -122,7 +122,7 @@ two from 600 dp), `ExpressiveFab` "Add recipe", Settings in the app bar.
 Expanded: the list is the left pane of list-detail, selected recipe right.
 A–Z sections by `fileLetter`; Folders and Cuisines group cards under
 `SectionHeader`s (pinned only; no embeddings). Search matches title,
-description, ingredients, and method through FTS/BM25 and shows "Results for
+description, ingredients, and method with the server's keyword ranking and shows "Results for
 “…”" with a clear action. Empty states: "No recipes yet." with Add, "No dishes
 match." with the query, "Nothing in this folder." Cards keep the added-date
 stamp; the server ticket's ingredient preview moves into the detail pane. No group view.
@@ -221,7 +221,7 @@ Configure AI and preferences. One scrolling column (max 720 dp) of cards with
 - Video cleaner: provider (same as AI or chosen) and model.
 - Web search: provider key, masked, replace/remove. Units: Metric / Imperial / As written.
 - Recipe chat: on/off. Video import pack: the card below.
-- Display: dynamic colour switch (Android 12+), light/dark/system. About/search: FTS word search and on-device processing.
+- Display: dynamic colour switch (Android 12+), light/dark/system. About: everything is stored and processed on this device.
 Account, groups, invites, recovery email, and the media debugger are not ported.
 Settings saves confirm in place with a notice, as on the server.
 ### Video import pack card
