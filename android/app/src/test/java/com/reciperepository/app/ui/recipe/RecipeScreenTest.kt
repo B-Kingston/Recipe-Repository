@@ -1,7 +1,12 @@
 package com.reciperepository.app.ui.recipe
 
 import android.content.Context
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.filterToOne
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
@@ -11,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.test.core.app.ApplicationProvider
 import com.reciperepository.app.data.clearImages
 import com.reciperepository.app.data.repo.DataError
@@ -20,6 +27,9 @@ import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.testDatabase
 import com.reciperepository.app.data.testImages
 import com.reciperepository.app.data.db.AppDatabase
+import com.reciperepository.app.domain.ChartCell
+import com.reciperepository.app.domain.ChartLeaf
+import com.reciperepository.app.domain.ChartView
 import com.reciperepository.app.domain.GeneratedRecipe
 import com.reciperepository.app.domain.GeneratedStep
 import com.reciperepository.app.domain.Ingredient
@@ -33,6 +43,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -40,6 +51,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /** The recipe journey through the real ViewModel and an in-memory Room database. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -177,6 +189,78 @@ class RecipeScreenTest {
         }
         assertEquals("", runBlocking { recipes.recipe(id) }.folder)
         assertEquals("", runBlocking { recipes.recipe(id) }.cuisine)
+    }
+
+    // Native graphics give real font metrics. Robolectric's default fake font makes
+    // TextLayoutResult.hasVisualOverflow report horizontal overflow for every short line.
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun chart_grows_at_large_font_scale_without_clipping() {
+        val chart = ChartView(
+            cells = listOf(
+                ChartCell(1, "Heat the olive oil", 0, 1, active = false, dimmed = true),
+                ChartCell(
+                    2,
+                    "Simmer the tomatoes until thick and glossy, then season",
+                    1,
+                    1,
+                    active = true,
+                    dimmed = false,
+                ),
+                ChartCell(3, "Crack in the eggs, cover, and poach gently", 2, 1, active = false, dimmed = true),
+            ),
+            leaves = listOf(
+                ChartLeaf("2 tbsp extra-virgin olive oil, plus more for the pan", 0, active = true, dimmed = false),
+                ChartLeaf("200 g ripe tomatoes, roughly chopped", 1, active = true, dimmed = false),
+                ChartLeaf("6 eggs, at room temperature", 2, active = false, dimmed = true),
+            ),
+            unlinked = emptyList(),
+            detail = null,
+            stepCount = 3,
+        )
+        compose.setContent {
+            RecipeTheme(dynamicColor = false) {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f),
+                ) {
+                    FlowChartSection(
+                        chart = chart,
+                        onFocusStep = {},
+                        onPrevious = {},
+                        onNext = {},
+                        onExit = {},
+                    )
+                }
+            }
+        }
+
+        (chart.leaves.map { it.label } + chart.cells.map { it.label }).forEach { label ->
+            compose.onNodeWithText(label, useUnmergedTree = true)
+                .performScrollTo()
+                .assertIsDisplayed()
+                .assertTextNotTruncated(label)
+        }
+        compose.onNodeWithContentDescription("Step 2: Simmer the tomatoes until thick and glossy, then season")
+            .performScrollTo()
+            .assertIsSelected()
+        compose.onNodeWithContentDescription("Cooking-flow chart").assertIsDisplayed()
+    }
+
+    private fun SemanticsNodeInteraction.assertTextNotTruncated(label: String) {
+        val results = mutableListOf<TextLayoutResult>()
+        val node = fetchSemanticsNode()
+        val action = node.config[SemanticsActions.GetTextLayoutResult].action
+        assertNotNull("No text layout result on $this", action)
+        assertTrue("Could not read the text layout of $this", checkNotNull(action).invoke(results))
+        val layout = results.firstOrNull()
+        assertTrue(
+            "Text \"$label\" is clipped: node ${node.size}, " +
+                "layout ${layout?.size}, lines ${layout?.lineCount}, " +
+                "overflowHeight ${layout?.didOverflowHeight}, " +
+                "constraints ${layout?.layoutInput?.constraints}, " +
+                "paragraph ${layout?.multiParagraph?.width}x${layout?.multiParagraph?.height}",
+            layout != null && !layout.hasVisualOverflow,
+        )
     }
 
     private fun openRecipe(): Pair<String, RecipeViewModel> = runBlocking {
