@@ -20,7 +20,6 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import androidx.window.core.layout.WindowSizeClass
 import com.reciperepository.app.ui.add.AddRecipeScreen
-import com.reciperepository.app.ui.chat.ChatScreen
 import com.reciperepository.app.ui.draft.DraftScreen
 import com.reciperepository.app.ui.edit.EditRecipeScreen
 import com.reciperepository.app.ui.importrun.ImportRunScreen
@@ -125,12 +124,6 @@ fun AppNavHost(
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<Notes>()
                         NotesScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
-                    }
-                }
-                composable<Chat> { entry ->
-                    NavAnimatedDestination(this) {
-                        val route = entry.toRoute<Chat>()
-                        ChatScreen(recipeId = route.recipeId, onBack = { navController.popBackStack() })
                     }
                 }
                 composable<AddRecipe> { entry ->
