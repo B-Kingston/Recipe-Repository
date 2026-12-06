@@ -1,12 +1,9 @@
 package com.reciperepository.app.ui.recipe
 
-import android.content.ActivityNotFoundException
 import android.content.res.Configuration
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -64,6 +61,7 @@ import com.reciperepository.app.domain.Scale
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.buildChart
 import com.reciperepository.app.ui.appViewModel
+import com.reciperepository.app.ui.openUrl
 import com.reciperepository.app.ui.components.AppTopBar
 import com.reciperepository.app.ui.components.ConfirmDialog
 import com.reciperepository.app.ui.components.ErrorState
@@ -165,13 +163,7 @@ internal fun RecipeRoute(
         onStartCooking = viewModel::startCooking,
         onFocusStep = viewModel::focusStep,
         onExitStep = viewModel::exitStep,
-        onOpenSource = { url ->
-            try {
-                CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
-            } catch (_: ActivityNotFoundException) {
-                // No browser handles the link; the chip stays a no-op.
-            }
-        },
+        onOpenSource = { url -> context.openUrl(url) },
         onPickPhoto = {
             picker.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
