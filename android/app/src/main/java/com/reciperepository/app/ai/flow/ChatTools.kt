@@ -417,8 +417,7 @@ private suspend fun chatWithTools(
 
     fun proposal(): RecipeProposal? {
         val original = recipe ?: return null
-        val edited = draft ?: return null
-        return edited.takeIf { draftChanged(original, it) }
+        return draft.takeIf { draftChanged(original, it) }
     }
 
     while (true) {

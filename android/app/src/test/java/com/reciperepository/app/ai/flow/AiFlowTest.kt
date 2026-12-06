@@ -7,7 +7,9 @@ import com.reciperepository.app.ai.OPENAI_COMPATIBLE_SPEC
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.oauth.ClaudeAuth
+import com.reciperepository.app.ai.oauth.ClaudeCredential
 import com.reciperepository.app.ai.oauth.CodexAuth
+import com.reciperepository.app.ai.oauth.CodexCredential
 import com.reciperepository.app.ai.provider.ModelCatalog
 import com.reciperepository.app.ai.search.WebSearch
 import com.reciperepository.app.ai.string
@@ -25,6 +27,8 @@ import com.reciperepository.app.data.repo.RecipeDetails
 import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.data.repo.SettingsRepository
+import com.reciperepository.app.data.repo.ThumbCandidate
+import com.reciperepository.app.data.fakeJpeg
 import com.reciperepository.app.data.generatedRecipe
 import com.reciperepository.app.data.testDatabase
 import com.reciperepository.app.domain.AppError
@@ -128,8 +132,8 @@ class AiFlowTest {
         val http = OkHttpClient()
         val backends = AiBackends(http, settings, db.endpointDao(), secrets, CodexAuth(http, secrets), ClaudeAuth(http, secrets))
         val calls = AiCalls(db.endpointDao(), db.loginHealthDao())
-        generator = RecipeGenerator(backends, calls, settings, drafts)
-        jobs = GenerationJobs(db, generator) { _ -> }
+        generator = RecipeGenerator(backends, calls, settings, drafts, images)
+        jobs = GenerationJobs(db, generator, drafts) { _ -> }
         chat = RecipeChat(
             CoroutineScope(SupervisorJob() + Dispatchers.Default),
             backends,
@@ -154,7 +158,7 @@ class AiFlowTest {
     }
 
     @Test
-    fun aVideoEvidenceGenerationSavesTheDraftWithItsSourceAndChart(): Unit = runBlocking {
+    fun aVideoEvidenceGenerationSavesTheDraftAndAnAlterationMakesANewOne(): Unit = runBlocking {
         server.enqueue(jsonResponse(completion(recipeReply())))
         val draftId = generator.generate("", evidence = evidence(), notes = "Extra context from the cook")
 
@@ -162,10 +166,7 @@ class AiFlowTest {
         assertEquals("Shakshuka", draft.recipe.title)
         assertEquals(listOf(Source("Dal reel", "https://www.instagram.com/reel/abc")), draft.sources)
         assertTrue(draft.evidenceJson.contains("\"source_url\""))
-        val recipeId = drafts.applyDraft(draftId)
-        val saved = recipes.recipe(recipeId)
-        val chart = AppJson.decodeFromString<ChartRecipe>(saved.chartJson)
-        assertEquals(listOf("Heat the oil", "Simmer sauce", "Poach eggs"), chart.steps.map { it.chart_label })
+        drafts.storeThumbnails(draftId, listOf(ThumbCandidate(3, fakeJpeg(7))))
 
         val body = bodyOf(server)
         assertEquals("mock-model", body.string("model"))
@@ -176,6 +177,38 @@ class AiFlowTest {
         assertTrue(prompt.contains("Original social URL (attribution only):\nhttps://www.instagram.com/reel/abc"))
         assertTrue(prompt.contains("CLEANED RECIPE-ONLY VIDEO EVIDENCE:\nDish: Dal"))
         assertTrue(prompt.contains("USER'S ADDITIONAL CONTEXT:\nExtra context from the cook"))
+
+        // An alteration makes a new draft from the same evidence and leaves the original.
+        server.enqueue(jsonResponse(completion(recipeReply(generatedRecipe(title = "Green shakshuka")))))
+        val alterJobId = jobs.alter(draftId, "  Make it green  ")
+        jobs.run(alterJobId)
+        val alterJob = requireNotNull(db.aiJobDao().find(alterJobId))
+        assertEquals(AiJobStatus.Done.db, alterJob.status)
+        assertEquals(draftId, alterJob.sourceDraftId)
+        val alteredId = requireNotNull(alterJob.draftId)
+        assertTrue(alteredId != draftId)
+        val altered = drafts.findDraft(alteredId)
+        assertEquals("Green shakshuka", altered.recipe.title)
+        assertEquals(draft.sources, altered.sources)
+        assertEquals(draft.evidenceJson, altered.evidenceJson)
+        val copiedThumbnails = drafts.thumbnails(alteredId)
+        assertEquals(listOf(3L), copiedThumbnails.map { it.seconds })
+        assertEquals(fakeJpeg(7).toList(), ImageStore(context).read(copiedThumbnails.single().imagePath)?.toList())
+        val alterRequest = bodyOf(server)
+        assertTrue(messages(alterRequest).first().string("content").orEmpty().contains("imported social-video evidence"))
+        assertEquals(
+            "User requested changes:\nMake it green\n\nCurrent recipe JSON:\n" + AppJson.encodeToString(draft.recipe),
+            messages(alterRequest).last().string("content"),
+        )
+        assertThrows(AppError.BadRequest::class.java) { runBlocking { jobs.alter(draftId, "   ") } }
+        assertThrows(AppError.NotFound::class.java) { runBlocking { jobs.alter("missing", "Make it green") } }
+
+        val recipeId = drafts.applyDraft(draftId)
+        val saved = recipes.recipe(recipeId)
+        val chart = AppJson.decodeFromString<ChartRecipe>(saved.chartJson)
+        assertEquals(listOf("Heat the oil", "Simmer sauce", "Poach eggs"), chart.steps.map { it.chart_label })
+        // The original's application does not consume the altered draft.
+        assertEquals("Green shakshuka", drafts.findDraft(alteredId).recipe.title)
 
         // The Add room's video links belong to the import, not a research generation.
         val video = assertThrows(AppError.BadRequest::class.java) {
@@ -429,6 +462,68 @@ class AiFlowTest {
                 .any { it.obj("function")?.string("name") == "search_web" },
         )
         assertFalse(finalBody.toString().contains("tvly-mock-key"))
+    }
+
+    @Test
+    fun aSubscriptionLoginCheckForcesARefreshAndRecordsItsHealth(): Unit = runBlocking {
+        val http = OkHttpClient()
+        val fixedNow = System.currentTimeMillis()
+        val tokenUrl = server.url("/oauth/token").toString()
+        val codex = CodexAuth(http, secrets, tokenUrl = tokenUrl, now = { fixedNow })
+        val claude = ClaudeAuth(http, secrets, tokenUrl = tokenUrl, now = { fixedNow })
+        val subscriptionLogins = AiLogins(
+            ModelCatalog(http),
+            db.endpointDao(),
+            db.loginHealthDao(),
+            secrets,
+            codex,
+            claude,
+        )
+        secrets.putCodexCredential(
+            AppJson.encodeToString(
+                CodexCredential(
+                    access = codexToken("old"),
+                    refresh = "codex-refresh-1",
+                    expires = fixedNow + 3_600_000,
+                    accountId = "acct-1",
+                ),
+            ),
+        )
+        secrets.putClaudeCredential(
+            AppJson.encodeToString(
+                ClaudeCredential(access = "claude-old", refresh = "claude-refresh-1", expires = fixedNow + 3_600_000),
+            ),
+        )
+
+        // Both tokens are still valid by expiry; the check must refresh them anyway.
+        server.enqueue(
+            jsonResponse(
+                """{"access_token":"${codexToken("new")}","refresh_token":"codex-refresh-2","expires_in":3600}""",
+            ),
+        )
+        assertEquals(LoginCheck.Works, subscriptionLogins.check("pi"))
+        val refreshedCodex = AppJson.decodeFromString<CodexCredential>(requireNotNull(secrets.codexCredential()))
+        assertEquals(codexToken("new"), refreshedCodex.access)
+        assertEquals("codex-refresh-2", refreshedCodex.refresh)
+        assertNull(requireNotNull(db.loginHealthDao().find("openai-codex")).authFailedAt)
+
+        server.enqueue(jsonResponse("""{"access_token":"claude-new","refresh_token":"claude-refresh-2","expires_in":3600}"""))
+        assertEquals(LoginCheck.Works, subscriptionLogins.check("claude"))
+        assertEquals(
+            "claude-new",
+            AppJson.decodeFromString<ClaudeCredential>(requireNotNull(secrets.claudeCredential())).access,
+        )
+
+        server.enqueue(jsonResponse("""{"error":"invalid_grant"}""", status = 401))
+        assertEquals(LoginCheck.Refused, subscriptionLogins.check("pi"))
+        assertNotNull(db.loginHealthDao().find("openai-codex")?.authFailedAt)
+    }
+
+    private fun codexToken(marker: String): String {
+        fun part(text: String): String =
+            java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray(Charsets.UTF_8))
+        val payload = """{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-1"},"marker":"$marker"}"""
+        return "${part("""{"alg":"none"}""")}.${part(payload)}.sig"
     }
 
     private suspend fun awaitAnswer(recipeId: String, answerId: String): ChatMessage {

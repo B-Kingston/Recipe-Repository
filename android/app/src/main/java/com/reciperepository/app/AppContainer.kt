@@ -70,11 +70,11 @@ class AppContainer(context: Context) {
     private val aiCalls by lazy { AiCalls(db.endpointDao(), db.loginHealthDao()) }
 
     /** The import flow generates from its cleaned evidence through this. */
-    val recipeGenerator by lazy { RecipeGenerator(aiBackends, aiCalls, settings, drafts) }
+    val recipeGenerator by lazy { RecipeGenerator(aiBackends, aiCalls, settings, drafts, images) }
 
-    /** The Add-recipe flow: a prompt becomes a draft, surviving the screen leaving. */
+    /** The Add-recipe and draft-alteration flows: they become drafts, surviving the screen leaving. */
     val generationJobs by lazy {
-        GenerationJobs(db, recipeGenerator) { jobId ->
+        GenerationJobs(db, recipeGenerator, drafts) { jobId ->
             GenerationWorker.enqueue(appContext, jobId)
         }
     }
