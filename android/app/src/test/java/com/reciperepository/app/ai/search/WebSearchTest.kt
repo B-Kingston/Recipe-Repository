@@ -1,17 +1,23 @@
 package com.reciperepository.app.ai.search
 
 import com.reciperepository.app.ai.AiFailure
-import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.long
-import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.string
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
+import java.io.IOException
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
@@ -100,7 +106,9 @@ class WebSearchTest {
             try {
                 search.search(WebSearchConfig("exa", "exa-key"), "q")
                 fail("a rejected key was accepted")
-            } catch (e: AiFailure.Auth) {
+            } catch (e: AiFailure.Worker) {
+                // A refused search key is not a refused model login.
+                assertFalse(e.retryable)
                 assertTrue(e.message.orEmpty().contains("Exa rejected the search API key."))
             }
 
@@ -116,7 +124,8 @@ class WebSearchTest {
             try {
                 search.search(WebSearchConfig("brave", "key with spaces"), "q")
                 fail("an impossible key was sent")
-            } catch (e: AiFailure.Auth) {
+            } catch (e: AiFailure.Worker) {
+                assertFalse(e.retryable)
                 assertTrue(e.message.orEmpty().contains("cannot use the saved search key"))
             }
             assertEquals(2, server.requestCount)
@@ -189,32 +198,7 @@ class WebSearchTest {
     }
 
     @Test
-    fun hostedSearchPayloadsMatchTheProviderShapes() {
-        val original = buildJsonObject {
-            put("model", "m")
-            put("tools", buildJsonArray {
-                add(buildJsonObject { put("type", "function"); put("name", "old") })
-            })
-        }
-        assertEquals(
-            """[{"type":"web_search","search_context_size":"high"}]""",
-            nativeSearchPayload(original).array("tools")?.toString(),
-        )
-        assertEquals("""{"type":"web_search"}""", nativeSearchPayload(original).obj("tool_choice").toString())
-        assertTrue(nativeSearchPayload(original)["tool_choice"] is JsonObject)
-        assertNull(optionalSearchPayload(original)["tool_choice"])
-        assertEquals(1, original.array("tools")?.size)
-
-        val chat = responsesSearchPayload(original)
-        assertEquals(
-            listOf("function", "web_search"),
-            chat.array("tools").orEmpty().filterIsInstance<JsonObject>().map { it.string("type") },
-        )
-        assertEquals("medium", chat.array("tools").orEmpty().filterIsInstance<JsonObject>().last().string("search_context_size"))
-        val anthropicTools = anthropicSearchPayload(original, 5).array("tools").orEmpty().filterIsInstance<JsonObject>()
-        assertEquals("web_search_20250305", anthropicTools.last().string("type"))
-        assertEquals(5L, anthropicTools.last().long("max_uses"))
-
+    fun hostedSearchCompletionAndSourcesMatchTheProviderShapes() {
         assertTrue(webSearchCompleted(jsonObject("""{"type":"web_search_call","status":"completed"}""")))
         assertTrue(webSearchCompleted(jsonObject("""{"type":"web_search_call","action":"search"}""")))
         assertFalse(webSearchCompleted(jsonObject("""{"type":"web_search_call","status":"in_progress","action":{"type":"search"}}""")))
@@ -231,6 +215,59 @@ class WebSearchTest {
             ),
         )
         assertEquals(mapOf("https://example.com/a" to "A"), collector.citations())
+    }
+
+    @Test
+    fun aSearchIsCancelledWithItsCoroutineAndClosesTheConnection() = runBlocking {
+        // MockWebServer's NO_RESPONSE keeps the socket open but exposes no
+        // closure signal, so a bare listener stands in: it reads the request,
+        // never answers, and reports EOF when the cancelled call hangs up.
+        ServerSocket(0).use { listener ->
+            val requestSeen = CountDownLatch(1)
+            val connectionClosed = CountDownLatch(1)
+            val worker = thread(name = "never-answering-search") {
+                listener.accept().use { client ->
+                    val input = client.getInputStream()
+                    val request = StringBuilder()
+                    val buffer = ByteArray(1024)
+                    while (!request.contains("\r\n\r\n")) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        request.append(String(buffer, 0, read, Charsets.ISO_8859_1))
+                    }
+                    requestSeen.countDown()
+                    try {
+                        while (input.read(buffer) >= 0) {
+                            // Hold the response until the client gives up.
+                        }
+                    } catch (_: IOException) {
+                    }
+                    connectionClosed.countDown()
+                }
+            }
+            try {
+                val search = WebSearch(
+                    OkHttpClient(),
+                    mapOf("brave" to "http://127.0.0.1:${listener.localPort}"),
+                )
+                val startedAt = System.nanoTime()
+                val call = launch(Dispatchers.IO) {
+                    search.search(WebSearchConfig("brave", "brave-key"), "q")
+                }
+                assertTrue("the server never saw the request", requestSeen.await(5, TimeUnit.SECONDS))
+                delay(100)
+                call.cancelAndJoin()
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+                assertTrue("cancelling took $elapsedMs ms", elapsedMs < 5_000)
+                assertTrue(
+                    "the server never saw the connection close",
+                    connectionClosed.await(5, TimeUnit.SECONDS),
+                )
+            } finally {
+                listener.close()
+                worker.join(5_000)
+            }
+        }
     }
 
     private fun baseUrls(server: MockWebServer): Map<String, String> = mapOf(

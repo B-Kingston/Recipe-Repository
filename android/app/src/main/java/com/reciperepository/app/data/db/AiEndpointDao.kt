@@ -51,4 +51,11 @@ interface LoginHealthDao {
              updated_at = excluded.updated_at, auth_failed_at = excluded.auth_failed_at""",
     )
     suspend fun record(provider: String, updatedAt: String, failedAt: String?)
+
+    /** Clears a refusal and stamps the success; a no-op when no flag was set. */
+    @Query(
+        """UPDATE login_health SET auth_failed_at = NULL, updated_at = :at
+           WHERE provider = :provider AND auth_failed_at IS NOT NULL""",
+    )
+    suspend fun clearFailure(provider: String, at: String)
 }

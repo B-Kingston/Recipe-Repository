@@ -2,13 +2,10 @@ package com.reciperepository.app.ai.search
 
 import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.array
+import com.reciperepository.app.ai.await
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.redact
 import com.reciperepository.app.ai.string
-import java.io.IOException
-import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -42,7 +39,7 @@ class WebSearch(
             ?: throw AiFailure.Configuration("Unknown search provider ${config.provider}.")
         // A key travels in a header: anything but printable ASCII is not a key.
         if (config.apiKey.isEmpty() || config.apiKey.any { it !in '!'..'~' }) {
-            throw AiFailure.Auth(
+            throw AiFailure.Worker(
                 "${provider.label} cannot use the saved search key: it has spaces or characters a key never has.",
             )
         }
@@ -50,16 +47,16 @@ class WebSearch(
             ?: throw AiFailure.Configuration("Unknown search provider ${config.provider}.")
         val request = provider.request(baseUrl, query, config.apiKey, RESULT_COUNT).toHttpRequest()
         val response = try {
-            execute(request)
-        } catch (e: IOException) {
-            throw AiFailure.Worker(
-                "${provider.label} could not be reached (${redact(e.message ?: "unknown error", config.apiKey)}).",
-                cause = e,
-            )
+            http.await(request, SEARCH_TIMEOUT_MS, config.apiKey)
+        } catch (e: AiFailure.Worker) {
+            // A refused search key is not a refused model login, so only a
+            // transport failure reaches here.
+            val reason = e.cause?.message?.let { redact(it, config.apiKey) } ?: "API request timed out."
+            throw AiFailure.Worker("${provider.label} could not be reached ($reason).", cause = e)
         }
         response.use {
             if (it.code == 401 || it.code == 403) {
-                throw AiFailure.Auth("${provider.label} rejected the search API key.")
+                throw AiFailure.Worker("${provider.label} rejected the search API key.")
             }
             if (!it.isSuccessful) {
                 throw AiFailure.Worker("${provider.label} search failed with HTTP ${it.code}.")
@@ -89,12 +86,6 @@ class WebSearch(
                     )
                 }
         }
-    }
-
-    private suspend fun execute(request: Request) = withContext(Dispatchers.IO) {
-        val call = http.newCall(request)
-        call.timeout().timeout(SEARCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        call.execute()
     }
 
     private companion object {

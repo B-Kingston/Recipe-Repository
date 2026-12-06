@@ -1,6 +1,7 @@
 package com.reciperepository.app.ai.oauth
 
 import com.reciperepository.app.ai.AiFailure
+import com.reciperepository.app.ai.isAuthFailureText
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.string
 import com.reciperepository.app.ai.transientStatus
@@ -206,7 +207,11 @@ class CodexAuth(
         if (!response.ok) {
             val detail = if (response.text.isEmpty()) "" else ": ${response.text.take(ERROR_BODY_CHARS)}"
             val message = "OAuth refresh failed for $CODEX_PI_PROVIDER: token refresh failed with status ${response.status}$detail"
-            throw if (response.status in 400..499) {
+            // A 429, a timeout or a 5xx is a failed refresh, not a refused login:
+            // a phone that loses signal must not flag the subscription.
+            val refused = (response.status in 400..499 && response.status !in REFRESH_RETRY_STATUSES) ||
+                isAuthFailureText("HTTP ${response.status}: ${response.text}")
+            throw if (refused) {
                 AiFailure.Auth(message)
             } else {
                 AiFailure.Worker(message, retryable = transientStatus(response.status))
@@ -244,6 +249,9 @@ class CodexAuth(
 
         /** Refresh a token before it lapses in the middle of a long generation. */
         const val REFRESH_MARGIN_MS = 5 * 60 * 1000
+
+        /** 4xx statuses that mean "try again later", not "the login was refused". */
+        val REFRESH_RETRY_STATUSES = setOf(408, 425, 429)
 
         /** One refresh at a time: two parallel runs must not spend the same
          *  rotating refresh token, or the provider revokes the login. */

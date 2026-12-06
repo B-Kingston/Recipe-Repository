@@ -95,11 +95,21 @@ internal class AiCalls(
         throw AppError.Ai()
     }
 
-    /** A refused login is stamped so Settings flags it until a run signs in again. */
+    /**
+     * A refused login is stamped so Settings flags it until a run signs in again.
+     * A success clears an existing flag only; it must not rewrite the row's
+     * `updated_at` on every call, which would wake every observer of the table.
+     */
     private suspend fun record(login: AiLogin, failedAt: String?) {
         val now = stamp()
         when (login) {
-            is AiLogin.Subscription -> loginHealth.record(login.provider, now, failedAt)
+            is AiLogin.Subscription ->
+                if (failedAt == null) {
+                    loginHealth.clearFailure(login.provider, now)
+                } else {
+                    loginHealth.record(login.provider, now, failedAt)
+                }
+
             is AiLogin.Endpoint -> endpoints.markAuthFailed(login.id, failedAt)
         }
     }

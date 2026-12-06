@@ -1,6 +1,7 @@
 package com.reciperepository.app.ai.oauth
 
 import com.reciperepository.app.ai.AiFailure
+import com.reciperepository.app.ai.isAuthFailureText
 import com.reciperepository.app.ai.string
 import com.reciperepository.app.ai.transientStatus
 import com.reciperepository.app.data.repo.SecretStore
@@ -163,7 +164,11 @@ class ClaudeAuth(
         if (!response.ok) {
             val detail = if (response.text.isEmpty()) "" else ": ${response.text.take(ERROR_BODY_CHARS)}"
             val message = "OAuth refresh failed for $CLAUDE_PI_PROVIDER: token refresh failed with status ${response.status}$detail"
-            throw if (response.status in 400..499) {
+            // A 429, a timeout or a 5xx is a failed refresh, not a refused login:
+            // a phone that loses signal must not flag the subscription.
+            val refused = (response.status in 400..499 && response.status !in REFRESH_RETRY_STATUSES) ||
+                isAuthFailureText("HTTP ${response.status}: ${response.text}")
+            throw if (refused) {
                 AiFailure.Auth(message)
             } else {
                 AiFailure.Worker(message, retryable = transientStatus(response.status))
@@ -198,6 +203,9 @@ class ClaudeAuth(
 
         /** pi-ai subtracts five minutes so a token is refreshed before it lapses. */
         const val EXPIRY_MARGIN_MS = 5 * 60 * 1000
+
+        /** 4xx statuses that mean "try again later", not "the login was refused". */
+        val REFRESH_RETRY_STATUSES = setOf(408, 425, 429)
 
         /** One refresh at a time: two parallel runs must not spend the same
          *  rotating refresh token, or the provider revokes the login. */

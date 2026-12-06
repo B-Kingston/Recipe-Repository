@@ -5,6 +5,7 @@ import com.reciperepository.app.ai.ApiHttp
 import com.reciperepository.app.ai.ProviderPresets
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.boolean
+import com.reciperepository.app.ai.httpFailure
 import com.reciperepository.app.ai.long
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.parseJsonBody
@@ -29,6 +30,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -345,28 +347,59 @@ class ProviderClientsTest {
     }
 
     @Test
-    fun refusedKeysBecomeAuthFailures() = runBlocking {
+    fun httpFailuresFollowTheWorkerAuthContract() {
         val key = "sk-secret-key-1"
-        MockWebServer().use { server ->
-            server.start()
-            val clients = listOf(
-                OpenAiResponsesClient(OkHttpClient(), server.url("/openai").toString().trimEnd('/'), { ResponsesAuth.ApiKey(key) }, "m") to "/openai/responses",
-                AnthropicMessagesClient(OkHttpClient(), server.url("/anthropic").toString().trimEnd('/'), { AnthropicAuth.ApiKey(key) }, "m") to "/anthropic/v1/messages",
-                OpenAiCompatibleClient(OkHttpClient(), server.url("/compat").toString().trimEnd('/'), key, "m") to "/compat/chat/completions",
-            )
-            for ((client, path) in clients) {
-                server.enqueue(jsonResponse("""{"error":{"message":"bad key"}}""", 401))
-                try {
-                    client.complete(CompletionRequest(systemPrompt = "s", messages = listOf(ModelMessage.User("p"))))
-                    fail("$path accepted a refused key")
-                } catch (e: AiFailure.Auth) {
-                    assertTrue(e.message.orEmpty().contains("HTTP 401"))
-                    assertTrue(!e.message.orEmpty().contains(key))
-                    assertEquals(false, e.retryable)
-                }
+        val padding = "x".repeat(400)
+        val cases = listOf(
+            FailureCase(401, "", "401", auth = true),
+            FailureCase(400, """{"error":{"message":"API key not valid"}}""", "Gemini", auth = true),
+            FailureCase(400, """{"error":"Incorrect API key provided"}""", "xAI", auth = true),
+            FailureCase(400, "$padding invalid_grant", "wording after the cut", auth = true),
+            FailureCase(403, """{"error":{"code":"unsupported_country_region_territory"}}""", "region block"),
+            FailureCase(400, """{"error":"bad request"}""", "plain 400"),
+            FailureCase(429, "", "429", retryable = true),
+        )
+        for (case in cases) {
+            val failure = httpFailure(case.status, case.body, key)
+            val label = "${case.label} (HTTP ${case.status})"
+            when {
+                case.auth -> assertTrue("$label was ${failure::class.simpleName}", failure is AiFailure.Auth)
+                case.retryable ->
+                    assertTrue("$label was not a retryable Worker", failure is AiFailure.Worker && failure.retryable)
+                else -> assertTrue("$label was not a final Worker", failure is AiFailure.Worker && !failure.retryable)
             }
+            assertFalse("$label leaked the key", failure.message.orEmpty().contains(key))
         }
     }
+
+    @Test
+    fun sseFailureEventsMapTokenExpiryAndAccountLimits() {
+        val auth = assertThrows(AiFailure.Auth::class.java) {
+            parseResponsesSse(sse("""{"type":"error","code":"token_expired"}"""), "Codex")
+        }
+        assertFalse(auth.retryable)
+
+        val limited = assertThrows(AiFailure.Worker::class.java) {
+            parseResponsesSse(
+                sse("""{"type":"error","code":"usage_limit_reached","message":"try later"}"""),
+                "Codex",
+            )
+        }
+        assertFalse(limited.retryable)
+
+        val retried = assertThrows(AiFailure.Worker::class.java) {
+            parseResponsesSse(sse("""{"type":"error","code":"server_error","message":"boom"}"""), "Codex")
+        }
+        assertTrue(retried.retryable)
+    }
+
+    private data class FailureCase(
+        val status: Int,
+        val body: String,
+        val label: String,
+        val auth: Boolean = false,
+        val retryable: Boolean = false,
+    )
 
     @Test
     fun modelDiscoveryFollowsEachBackend() = runBlocking {

@@ -2,6 +2,7 @@ package com.reciperepository.app.ai.provider
 
 import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.array
+import com.reciperepository.app.ai.isAuthFailureText
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.search.SourceCollector
 import com.reciperepository.app.ai.string
@@ -44,11 +45,12 @@ private class ResponsesStream {
 
     fun event(event: JsonObject) {
         when (event.string("type")) {
-            "error" -> failure = event.string("message") ?: event.string("code") ?: "Codex request failed."
+            "error" -> failure = failureText(event, "Codex request failed.")
 
             "response.failed" -> {
                 val response = event.obj("response")
-                failure = response?.obj("error")?.string("message") ?: "Codex response failed."
+                failure = response?.obj("error")?.let { failureText(it, "Codex response failed.") }
+                    ?: "Codex response failed."
             }
 
             "response.completed", "response.done", "response.incomplete" -> {
@@ -77,7 +79,13 @@ private class ResponsesStream {
     }
 
     fun reply(label: String): ParsedReply {
-        failure?.let { throw AiFailure.Worker(it, retryable = true) }
+        failure?.let {
+            throw when {
+                isAuthFailureText(it) -> AiFailure.Auth(it)
+                USAGE_LIMIT.containsMatchIn(it) -> AiFailure.Worker(it, retryable = false)
+                else -> AiFailure.Worker(it, retryable = true)
+            }
+        }
         incomplete?.let { throw AiFailure.Worker("$label response incomplete: $it") }
         if (!terminal) {
             throw AiFailure.Worker("$label stream ended before a terminal response event", retryable = true)
@@ -106,3 +114,13 @@ private class ResponsesStream {
         )
     }
 }
+
+/** A provider error event's text: the worker reads the code and the message together. */
+private fun failureText(error: JsonObject, fallback: String): String {
+    val code = error.string("code")
+    val message = error.string("message")
+    return if (code == null && message == null) fallback else "${code.orEmpty()}: ${message.orEmpty()}"
+}
+
+/** Codes that mean the account cannot use the model, not that the request was malformed. */
+private val USAGE_LIMIT = Regex("usage_limit_reached|usage_not_included|rate_limit_exceeded")
