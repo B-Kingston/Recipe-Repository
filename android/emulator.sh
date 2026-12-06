@@ -5,6 +5,7 @@
 #   ./emulator.sh boot [phone|tablet]   start a headless emulator and wait for boot
 #   ./emulator.sh run                   build, install and launch the debug app
 #   ./emulator.sh test                  build and run the instrumented tests
+#   ./emulator.sh shots <dir>           pull the screenshot tour's PNGs into <dir>
 #   ./emulator.sh shot <file.png>       save a screenshot
 #   ./emulator.sh logs                  this app's log since launch
 #   ./emulator.sh stop                  shut the emulator down
@@ -47,7 +48,15 @@ case "${1:-}" in
     "$HERE/build.sh" assembleDebug assembleDebugAndroidTest
     "$ADB" install -r -t "$APK"
     "$ADB" install -r -t "$TEST_APK"
+    # Every run starts from a fresh install state: no recipes, keyset, or jobs.
+    "$ADB" shell pm clear "$APP_ID" >/dev/null
     "$ADB" shell am instrument -w -r "$APP_ID.test/androidx.test.runner.AndroidJUnitRunner"
+    ;;
+  shots)
+    dest="${2:?usage: shots <dir>}"
+    mkdir -p "$dest"
+    "$ADB" pull "/sdcard/Android/data/$APP_ID/files/screenshots/." "$dest" >/dev/null
+    find "$dest" -name '*.png' | sort
     ;;
   shot)
     "$ADB" exec-out screencap -p >"${2:?usage: shot <file.png>}"
@@ -61,7 +70,7 @@ case "${1:-}" in
     "$ADB" emu kill
     ;;
   *)
-    sed -n '2,11p' "$0"
+    sed -n '2,12p' "$0"
     exit 1
     ;;
 esac
