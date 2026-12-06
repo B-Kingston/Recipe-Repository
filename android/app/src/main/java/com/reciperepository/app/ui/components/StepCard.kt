@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -51,7 +52,10 @@ fun StepCard(
             verticalAlignment = Alignment.Top,
         ) {
             Box(
-                modifier = Modifier.size(32.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 32.dp, minHeight = 32.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape)
+                    .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
