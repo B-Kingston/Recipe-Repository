@@ -2,6 +2,7 @@ package com.reciperepository.app.ui.add
 
 import com.reciperepository.app.domain.canonicalSocialUrl
 import com.reciperepository.app.domain.isUnicodeSpace
+import com.reciperepository.app.domain.promptLink
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
@@ -81,13 +82,6 @@ private fun detectLink(link: String): DetectedLink {
 private fun linkIdentity(word: String): String? {
     val link = promptLink(word) ?: return null
     return canonicalSocialUrl(link).getOrNull() ?: link
-}
-
-// Port of src/ai.rs::prompt_link: the link a word holds, without the punctuation around it.
-private fun promptLink(word: String): String? {
-    val url = word.trimStart('(', '<', '"', '\'')
-        .trimEnd(',', '.', ')', ';', '>', '"', '\'', '!', '?')
-    return url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
 }
 
 private fun pageHost(link: String): String {

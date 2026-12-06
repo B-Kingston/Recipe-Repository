@@ -137,6 +137,14 @@ fun AppNavHost(
                         AddRecipeScreen(
                             sharedText = route.sharedText,
                             onBack = { navController.popBackStack() },
+                            onOpenDraft = { draftId ->
+                                navController.navigate(Draft(draftId)) { popUpTo<AddRecipe> { inclusive = true } }
+                            },
+                            onOpenImport = { runId ->
+                                navController.navigate(ImportRun(runId)) { popUpTo<AddRecipe> { inclusive = true } }
+                            },
+                            onOpenSettings = { navController.navigate(Settings) },
+                            onRunInBackground = { navController.popBackStack<Library>(inclusive = false) },
                         )
                     }
                 }
@@ -160,7 +168,16 @@ fun AppNavHost(
                 composable<ImportRun> { entry ->
                     NavAnimatedDestination(this) {
                         val route = entry.toRoute<ImportRun>()
-                        ImportRunScreen(runId = route.id, onBack = { navController.popBackStack() })
+                        ImportRunScreen(
+                            runId = route.id,
+                            onBack = { navController.popBackStack() },
+                            onReviewDraft = { draftId ->
+                                navController.navigate(Draft(draftId)) { popUpTo<ImportRun> { inclusive = true } }
+                            },
+                            onOpenSettings = { navController.navigate(Settings) },
+                            onImportAnother = { navController.navigate(AddRecipe()) { popUpTo<Library>() } },
+                            onRunInBackground = { navController.popBackStack<Library>(inclusive = false) },
+                        )
                     }
                 }
                 composable<Settings> {

@@ -64,8 +64,8 @@ fun routePrompt(prompt: String): PromptRoute {
 }
 
 // Port of src/ai.rs::prompt_link
-/** The link a prompt word holds, without the punctuation around it. */
-private fun promptLink(word: String): String? {
+/** The link a prompt word holds, without the punctuation around it; the Add card detects links with it too. */
+fun promptLink(word: String): String? {
     val url = word.trimStart('(', '<', '"', '\'')
         .trimEnd(',', '.', ')', ';', '>', '"', '\'', '!', '?')
     return url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
