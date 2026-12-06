@@ -1,6 +1,8 @@
 package com.reciperepository.app.ai
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Job
@@ -63,9 +65,9 @@ internal class ApiHttp(client: OkHttpClient) {
 
     /**
      * One POST whose successful body is read line by line, never buffered whole
-     * (a streamed reply may be minutes long). The call is cancelled and its body
-     * closed with the coroutine, and a latched cancellation also interrupts a
-     * read already under way. A non-2xx reply maps through [httpFailure].
+     * (a streamed reply may be minutes long). The call and its body are closed
+     * with the coroutine, and a latched cancellation also interrupts a read
+     * already under way. A non-2xx reply maps through [httpFailure].
      */
     suspend fun postForStream(
         url: String,
@@ -81,30 +83,18 @@ internal class ApiHttp(client: OkHttpClient) {
         }.build()
         val call = client.newCall(request)
         val response = call.await(timeoutMs, secret)
-        response.use {
-            if (!it.isSuccessful) throw httpFailure(it.code, it.body.string(), secret)
-            val source = it.body.source()
-            // A child job completes the moment the enclosing coroutine is
-            // cancelled, so this handler can close the socket under a read
-            // that is already blocked; the coroutine's own handler would not
-            // run until that read returned.
-            val watcher = coroutineContext[Job]?.let { Job(it) }
-            val cancellation = watcher?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
+        response.use { reply ->
+            if (!reply.isSuccessful) {
+                throw httpFailure(reply.code, call.readCancellable(secret) { reply.body.string() }, secret)
             }
-            try {
+            val source = reply.body.source()
+            val job = coroutineContext[Job]
+            call.readCancellable(secret) {
                 while (true) {
-                    coroutineContext.ensureActive()
+                    job?.ensureActive()
                     val line = source.readUtf8Line() ?: break
                     onLine(line)
                 }
-            } catch (e: IOException) {
-                coroutineContext.ensureActive()
-                val reason = redact(e.message ?: "unknown error", secret)
-                throw AiFailure.Worker("API request failed: $reason", retryable = true, cause = e)
-            } finally {
-                cancellation?.dispose()
-                watcher?.complete()
             }
         }
     }
@@ -120,11 +110,36 @@ internal class ApiHttp(client: OkHttpClient) {
             headers.forEach { (name, value) -> header(name, value) }
             if (body == null) get() else post(body.toRequestBody(JSON))
         }.build()
-        val response = client.await(request, timeoutMs, secret)
-        return response.use {
-            val text = it.body.string()
-            if (!it.isSuccessful) throw httpFailure(it.code, text, secret)
+        val call = client.newCall(request)
+        val response = call.await(timeoutMs, secret)
+        return response.use { reply ->
+            val text = call.readCancellable(secret) { reply.body.string() }
+            if (!reply.isSuccessful) throw httpFailure(reply.code, text, secret)
             text
+        }
+    }
+
+    /**
+     * Runs [read] with [this] call cancelled when the coroutine is. The child
+     * job completes the moment the enclosing coroutine is cancelled, so the
+     * handler can close the socket under a read that is already blocked; the
+     * coroutine's own handler would not run until that read returned. Once a
+     * read has failed, a cancellation wins, and any transport failure maps
+     * through [asAiFailure].
+     */
+    private suspend fun <T> Call.readCancellable(secret: String, read: () -> T): T {
+        val watcher = coroutineContext[Job]?.let { Job(it) }
+        val cancellation = watcher?.invokeOnCompletion { cause ->
+            if (cause != null) cancel()
+        }
+        try {
+            return read()
+        } catch (e: IOException) {
+            coroutineContext.ensureActive()
+            throw e.asAiFailure(secret)
+        } finally {
+            cancellation?.dispose()
+            watcher?.complete()
         }
     }
 
@@ -166,10 +181,23 @@ private suspend fun Call.await(timeoutMs: Long, secret: String): Response {
             }
         } ?: throw AiFailure.Worker("API request timed out.", retryable = false)
     } catch (e: IOException) {
-        val reason = redact(e.message ?: "unknown error", secret)
-        throw AiFailure.Worker("API request failed: $reason", retryable = true, cause = e)
+        throw e.asAiFailure(secret)
     }
 }
+
+/**
+ * The worker's transport mapping. OkHttp's call timeout is an
+ * [InterruptedIOException] that is not a [SocketTimeoutException]; the worker
+ * treats every timeout as final. Anything else is a transport failure worth
+ * one retry. The message never quotes [secret].
+ */
+private fun IOException.asAiFailure(secret: String): AiFailure =
+    if (this is InterruptedIOException && this !is SocketTimeoutException) {
+        AiFailure.Worker("API request timed out.", retryable = false)
+    } else {
+        val reason = redact(message ?: "unknown error", secret)
+        AiFailure.Worker("API request failed: $reason", retryable = true, cause = this)
+    }
 
 /**
  * The worker's status mapping: 401 and a provider's refused-key wording mean
