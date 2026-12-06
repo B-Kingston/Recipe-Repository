@@ -5,16 +5,14 @@ import androidx.lifecycle.viewModelScope
 import com.reciperepository.app.data.repo.Block
 import com.reciperepository.app.data.repo.BlockEdit
 import com.reciperepository.app.data.repo.BlockMove
-import com.reciperepository.app.data.repo.DataError
 import com.reciperepository.app.data.repo.RecipeDetail
 import com.reciperepository.app.data.repo.RecipeDetails
 import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.Step
-import com.reciperepository.app.domain.AppError
-import com.reciperepository.app.domain.GENERIC_FAILURE
 import com.reciperepository.app.domain.Section
 import com.reciperepository.app.domain.cleanPlateName
 import com.reciperepository.app.domain.trimUnicode
+import com.reciperepository.app.ui.userMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -231,7 +229,7 @@ class EditRecipeViewModel(
                     steps = recipe.steps,
                 )
             } catch (error: Throwable) {
-                EditUiState.Failed(error.displayMessage())
+                EditUiState.Failed(error.userMessage())
             }
         }
     }
@@ -263,7 +261,7 @@ class EditRecipeViewModel(
 
     private fun fail(error: Throwable) {
         updateContent {
-            it.copy(busy = false, notice = EditNotice.Error(error.displayMessage()))
+            it.copy(busy = false, notice = EditNotice.Error(error.userMessage()))
         }
     }
 
@@ -305,10 +303,4 @@ private fun number(raw: String): Long? = raw.trimUnicode().ifEmpty { null }?.toL
 private fun numbersValid(vararg raws: String): Boolean = raws.all { raw ->
     val text = raw.trimUnicode()
     text.isEmpty() || text.toLongOrNull()?.let { it >= 0 } == true
-}
-
-private fun Throwable.displayMessage(): String = when (this) {
-    is AppError -> userMessage
-    is DataError -> message ?: GENERIC_FAILURE
-    else -> GENERIC_FAILURE
 }

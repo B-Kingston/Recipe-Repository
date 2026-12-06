@@ -4,15 +4,13 @@ import android.content.ContentResolver
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.reciperepository.app.data.repo.DataError
 import com.reciperepository.app.data.repo.ImageStore
 import com.reciperepository.app.data.repo.Note
 import com.reciperepository.app.data.repo.NoteRepository
 import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.VersionSummary
-import com.reciperepository.app.domain.AppError
-import com.reciperepository.app.domain.GENERIC_FAILURE
 import com.reciperepository.app.media.image.normalizedPhotoJpeg
+import com.reciperepository.app.ui.userMessage
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -192,14 +190,14 @@ class NotesViewModel(
             try {
                 recipes.recipe(recipeId)
             } catch (error: Throwable) {
-                _state.value = NotesUiState.Failed(error.displayMessage())
+                _state.value = NotesUiState.Failed(error.userMessage())
                 return@launch
             }
             combine(
                 notes.observeNotes(recipeId),
                 recipes.observeVersions(recipeId),
             ) { list, versions -> list to versions }
-                .catch { error -> _state.value = NotesUiState.Failed(error.displayMessage()) }
+                .catch { error -> _state.value = NotesUiState.Failed(error.userMessage()) }
                 .collect { (list, versions) ->
                     val rows = list.map { it.toRow() }
                     val current = _state.value as? NotesUiState.Content
@@ -227,7 +225,7 @@ class NotesViewModel(
 
     private fun fail(error: Throwable) {
         updateContent {
-            it.copy(busy = false, notice = NotesNotice.Error(error.displayMessage()))
+            it.copy(busy = false, notice = NotesNotice.Error(error.userMessage()))
         }
     }
 
@@ -247,10 +245,4 @@ class NotesViewModel(
         photo = photoPath?.let { images.file(it) },
         fromChat = chatMessageId != null,
     )
-}
-
-private fun Throwable.displayMessage(): String = when (this) {
-    is AppError -> userMessage
-    is DataError -> message ?: GENERIC_FAILURE
-    else -> GENERIC_FAILURE
 }

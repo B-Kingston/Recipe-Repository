@@ -3,7 +3,7 @@ package com.reciperepository.app.ui.edit
 import android.content.Context
 import android.os.Looper
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -127,11 +127,11 @@ class EditRecipeScreenTest {
     private fun content(viewModel: EditRecipeViewModel): EditUiState.Content =
         viewModel.state.value as EditUiState.Content
 
+    /** Robolectric keeps the main looper paused; idle it so the ViewModel's Room and flow work runs. */
     private fun waitForUi(predicate: () -> Boolean) {
         compose.waitUntil(10_000) {
             shadowOf(Looper.getMainLooper()).idle()
             predicate()
         }
     }
-
 }
