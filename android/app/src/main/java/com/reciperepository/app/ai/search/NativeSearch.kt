@@ -4,8 +4,6 @@ import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.obj
 import com.reciperepository.app.ai.string
 import java.util.LinkedHashMap
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -29,37 +27,6 @@ fun normalizeSourceUrl(value: String?): String? {
     return url.newBuilder().encodedPath(path).fragment(null).build().toString()
 }
 
-/** Forces the hosted web_search tool onto a Codex Responses payload. */
-fun nativeSearchPayload(payload: JsonObject): JsonObject = JsonObject(
-    payload + mapOf(
-        "tools" to JsonArray(listOf(webSearchTool("high"))),
-        "tool_choice" to buildJsonObject { put("type", "web_search") },
-    ),
-)
-
-/** Attaches the hosted web_search tool without forcing its use. */
-fun optionalSearchPayload(payload: JsonObject): JsonObject =
-    JsonObject(payload + ("tools" to JsonArray(listOf(webSearchTool("high")))))
-
-/** Adds the hosted web_search tool beside a Responses payload's own function tools. */
-fun responsesSearchPayload(payload: JsonObject): JsonObject =
-    JsonObject(payload + ("tools" to JsonArray(toolsOf(payload) + webSearchTool("medium"))))
-
-/**
- * Attaches Anthropic's server-side web_search tool. The tool is never forced:
- * Anthropic rejects a forced tool while extended thinking is on. [maxUses] caps
- * the searches in one request so a long research turn ends with an answer
- * rather than a `pause_turn` the caller cannot continue.
- */
-fun anthropicSearchPayload(payload: JsonObject, maxUses: Int? = null): JsonObject {
-    val search = buildJsonObject {
-        put("type", "web_search_20250305")
-        put("name", "web_search")
-        if (maxUses != null) put("max_uses", maxUses)
-    }
-    return JsonObject(payload + ("tools" to JsonArray(toolsOf(payload) + search)))
-}
-
 /** Whether a Responses API web_search_call ran to completion. */
 fun webSearchCompleted(item: JsonObject): Boolean {
     val status = item["status"]
@@ -80,9 +47,6 @@ internal fun webSearchTool(contextSize: String?): JsonObject = buildJsonObject {
     put("type", "web_search")
     if (contextSize != null) put("search_context_size", contextSize)
 }
-
-private fun toolsOf(payload: JsonObject): List<JsonElement> =
-    (payload["tools"] as? JsonArray).orEmpty()
 
 /**
  * Normalized URL to title for the citations a provider's reply carries,

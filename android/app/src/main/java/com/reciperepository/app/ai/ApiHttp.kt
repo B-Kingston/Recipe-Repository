@@ -2,9 +2,11 @@ package com.reciperepository.app.ai
 
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -23,14 +25,14 @@ internal const val MODEL_TIMEOUT_MS = 600_000L
 internal const val SHORT_TIMEOUT_MS = 30_000L
 
 /**
- * One HTTP exchange through OkHttp, with the worker's error mapping: 401 and
- * 403 mean the login or key was refused, transient statuses are retryable
- * worker failures, and no message ever quotes [secret].
+ * One HTTP exchange through OkHttp, with the worker's error mapping: a 401 or
+ * the provider's refused-key wording means the login was refused, transient
+ * statuses are retryable worker failures, and no message ever quotes [secret].
  */
 internal class ApiHttp(client: OkHttpClient) {
 
     // An injected client's defaults (OkHttp's 10 s read timeout) are far below
-    // a high-effort generation; the caller's withTimeout owns the deadline.
+    // a high-effort generation; the call's timeout owns the deadline.
     private val client = client.newBuilder()
         .callTimeout(0, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -58,6 +60,54 @@ internal class ApiHttp(client: OkHttpClient) {
         secret: String,
         timeoutMs: Long = MODEL_TIMEOUT_MS,
     ): String = send(url, headers, body.toString(), secret, timeoutMs)
+
+    /**
+     * One POST whose successful body is read line by line, never buffered whole
+     * (a streamed reply may be minutes long). The call is cancelled and its body
+     * closed with the coroutine, and a latched cancellation also interrupts a
+     * read already under way. A non-2xx reply maps through [httpFailure].
+     */
+    suspend fun postForStream(
+        url: String,
+        headers: Map<String, String>,
+        body: JsonElement,
+        secret: String,
+        timeoutMs: Long = MODEL_TIMEOUT_MS,
+        onLine: (String) -> Unit,
+    ) {
+        val request = Request.Builder().url(url).apply {
+            headers.forEach { (name, value) -> header(name, value) }
+            post(body.toString().toRequestBody(JSON))
+        }.build()
+        val call = client.newCall(request)
+        val response = call.await(timeoutMs, secret)
+        response.use {
+            if (!it.isSuccessful) throw httpFailure(it.code, it.body.string(), secret)
+            val source = it.body.source()
+            // A child job completes the moment the enclosing coroutine is
+            // cancelled, so this handler can close the socket under a read
+            // that is already blocked; the coroutine's own handler would not
+            // run until that read returned.
+            val watcher = coroutineContext[Job]?.let { Job(it) }
+            val cancellation = watcher?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val line = source.readUtf8Line() ?: break
+                    onLine(line)
+                }
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                val reason = redact(e.message ?: "unknown error", secret)
+                throw AiFailure.Worker("API request failed: $reason", retryable = true, cause = e)
+            } finally {
+                cancellation?.dispose()
+                watcher?.complete()
+            }
+        }
+    }
 
     private suspend fun send(
         url: String,
@@ -87,16 +137,18 @@ internal class ApiHttp(client: OkHttpClient) {
  * The response, cancelled with the coroutine; a timeout or transport failure
  * becomes an [AiFailure], never a raw exception.
  */
-internal suspend fun OkHttpClient.await(request: Request, timeoutMs: Long, secret: String): Response {
-    val call = newCall(request)
+internal suspend fun OkHttpClient.await(request: Request, timeoutMs: Long, secret: String): Response =
+    newCall(request).await(timeoutMs, secret)
+
+private suspend fun Call.await(timeoutMs: Long, secret: String): Response {
     // OkHttp enforces this across the whole exchange, the body read included,
     // which withTimeout alone cannot interrupt.
-    call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+    timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
     return try {
-        withTimeout(timeoutMs) {
+        withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { continuation ->
-                continuation.invokeOnCancellation { call.cancel() }
-                call.enqueue(
+                continuation.invokeOnCancellation { cancel() }
+                enqueue(
                     object : Callback {
                         override fun onFailure(call: Call, e: IOException) {
                             if (continuation.isActive) continuation.resumeWith(Result.failure(e))
@@ -112,21 +164,25 @@ internal suspend fun OkHttpClient.await(request: Request, timeoutMs: Long, secre
                     },
                 )
             }
-        }
-    } catch (e: TimeoutCancellationException) {
-        throw AiFailure.Worker("API request timed out.", retryable = false, cause = e)
+        } ?: throw AiFailure.Worker("API request timed out.", retryable = false)
     } catch (e: IOException) {
         val reason = redact(e.message ?: "unknown error", secret)
         throw AiFailure.Worker("API request failed: $reason", retryable = true, cause = e)
     }
 }
 
-/** The worker's status mapping, with an error body cut short as it does. */
+/**
+ * The worker's status mapping: 401 and a provider's refused-key wording mean
+ * the login was refused, transient statuses are retryable worker failures, and
+ * no message ever quotes [secret]. The message is cut short as the worker does,
+ * but the refusal check sees the whole body.
+ */
 internal fun httpFailure(status: Int, detail: String, secret: String): AiFailure {
-    val text = redact(detail, secret).trim().take(300)
+    val redacted = redact(detail, secret)
+    val text = redacted.trim().take(300)
     val message = "API returned HTTP $status" + if (text.isEmpty()) "" else ": $text"
     return when {
-        status == 401 || status == 403 -> AiFailure.Auth(message)
+        status == 401 || isAuthFailureText("HTTP $status: $redacted") -> AiFailure.Auth(message)
         transientStatus(status) -> AiFailure.Worker(message, retryable = true)
         else -> AiFailure.Worker(message)
     }

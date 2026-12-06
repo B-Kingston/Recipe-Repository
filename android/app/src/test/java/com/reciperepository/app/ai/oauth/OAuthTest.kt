@@ -3,6 +3,7 @@ package com.reciperepository.app.ai.oauth
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.reciperepository.app.TestSecrets
+import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.string
 import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.domain.AppJson
@@ -27,6 +28,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -215,6 +217,46 @@ class OAuthTest {
             now = stored.expires + 1
             assertEquals("sk-ant-oat-3", auth.validAccessToken())
             assertEquals(replacement, store.claudeCredential())
+        }
+    }
+
+    @Test
+    fun refreshStatusesDistinguishAFailedRefreshFromARefusedLogin() = runBlocking {
+        store.putCodexCredential(
+            AppJson.encodeToString(
+                CodexCredential(access = "old", refresh = "codex-refresh", expires = now - 1, accountId = "acct-1"),
+            ),
+        )
+        store.putClaudeCredential(
+            AppJson.encodeToString(ClaudeCredential(access = "old", refresh = "claude-refresh", expires = now - 1)),
+        )
+        MockWebServer().use { server ->
+            server.start()
+
+            server.enqueue(json("""{"error":"rate_limited"}""", 429))
+            val codexLimited = assertThrows(AiFailure.Worker::class.java) {
+                runBlocking { codexAuth(server).forceRefresh() }
+            }
+            assertTrue(codexLimited.retryable)
+
+            server.enqueue(json("""{"error":"invalid_grant"}""", 400))
+            val codexRefused = assertThrows(AiFailure.Auth::class.java) {
+                runBlocking { codexAuth(server).forceRefresh() }
+            }
+            assertFalse(codexRefused.retryable)
+
+            server.enqueue(json("""{"error":"rate_limited"}""", 429))
+            val claudeLimited = assertThrows(AiFailure.Worker::class.java) {
+                runBlocking { claudeAuth(server).forceRefresh() }
+            }
+            assertTrue(claudeLimited.retryable)
+
+            server.enqueue(json("""{"error":"invalid_grant"}""", 400))
+            val claudeRefused = assertThrows(AiFailure.Auth::class.java) {
+                runBlocking { claudeAuth(server).forceRefresh() }
+            }
+            assertFalse(claudeRefused.retryable)
+            assertEquals(4, server.requestCount)
         }
     }
 

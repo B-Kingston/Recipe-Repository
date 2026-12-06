@@ -30,3 +30,29 @@ sealed class AiFailure(message: String, val retryable: Boolean, cause: Throwable
  */
 fun redact(text: String, secret: String): String =
     if (secret.length >= 8) text.replace(secret, "[key]") else text
+
+/**
+ * Whether [text] names a refused login, copied from the worker's
+ * AUTH_FAILURE_PATTERNS (pi/recipe-worker.ts:321-334) with its flags. The last
+ * pattern is the app's one extension: Gemini is a preset here, so its bad-key
+ * wording reaches the compatible client, which the server never uses.
+ */
+internal fun isAuthFailureText(text: String): Boolean =
+    AUTH_FAILURE_PATTERNS.any { it.containsMatchIn(text) }
+
+private val AUTH_FAILURE_PATTERNS: List<Regex> = listOf(
+    Regex("OAuth refresh failed", RegexOption.IGNORE_CASE),
+    Regex("invalid_grant", RegexOption.IGNORE_CASE),
+    Regex("\\bHTTP 401\\b"),
+    Regex("\\bstatus[=: ]+401\\b", RegexOption.IGNORE_CASE),
+    Regex("authentication_error", RegexOption.IGNORE_CASE),
+    Regex("invalid[ _-]?(?:x-)?api[ _-]?key", RegexOption.IGNORE_CASE),
+    Regex("incorrect api key", RegexOption.IGNORE_CASE),
+    Regex("\\b401\\b[^\\n]{0,40}unauthori[sz]ed", RegexOption.IGNORE_CASE),
+    Regex("unauthori[sz]ed[^\\n]{0,40}\\b401\\b", RegexOption.IGNORE_CASE),
+    Regex("\\btoken_expired\\b", RegexOption.IGNORE_CASE),
+    Regex("authentication token (?:is expired|has been invalidated)", RegexOption.IGNORE_CASE),
+    Regex("try signing in again", RegexOption.IGNORE_CASE),
+    // Extension: Gemini's OpenAI-compatible endpoint reports a bad key this way.
+    Regex("API key not valid|API_KEY_INVALID", RegexOption.IGNORE_CASE),
+)

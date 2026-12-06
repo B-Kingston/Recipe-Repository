@@ -3,6 +3,8 @@ package com.reciperepository.app.ai.flow
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.reciperepository.app.TestSecrets
+import com.reciperepository.app.ai.AiFailure
+import com.reciperepository.app.ai.CODEX_PI_PROVIDER
 import com.reciperepository.app.ai.OPENAI_COMPATIBLE_SPEC
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.obj
@@ -10,7 +12,11 @@ import com.reciperepository.app.ai.oauth.ClaudeAuth
 import com.reciperepository.app.ai.oauth.ClaudeCredential
 import com.reciperepository.app.ai.oauth.CodexAuth
 import com.reciperepository.app.ai.oauth.CodexCredential
+import com.reciperepository.app.ai.provider.Completion
+import com.reciperepository.app.ai.provider.CompletionRequest
 import com.reciperepository.app.ai.provider.ModelCatalog
+import com.reciperepository.app.ai.provider.ModelClient
+import com.reciperepository.app.ai.provider.ModelMessage
 import com.reciperepository.app.ai.search.WebSearch
 import com.reciperepository.app.ai.string
 import com.reciperepository.app.data.clearImages
@@ -35,6 +41,7 @@ import com.reciperepository.app.domain.AppError
 import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.ChartRecipe
 import com.reciperepository.app.domain.GeneratedRecipe
+import com.reciperepository.app.domain.ReasoningEffort
 import com.reciperepository.app.domain.SearchMode
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.newId
@@ -517,6 +524,45 @@ class AiFlowTest {
         server.enqueue(jsonResponse("""{"error":"invalid_grant"}""", status = 401))
         assertEquals(LoginCheck.Refused, subscriptionLogins.check("pi"))
         assertNotNull(db.loginHealthDao().find("openai-codex")?.authFailedAt)
+    }
+
+    @Test
+    fun aSubscriptionSuccessClearsItsRefusalOnlyOnce(): Unit = runBlocking {
+        val client = FakeClient()
+        val backend = Backend(
+            client = client,
+            model = "gpt-6-luna",
+            effort = ReasoningEffort.Low,
+            hasWebSearch = true,
+            login = AiLogin.Subscription(CODEX_PI_PROVIDER),
+            name = "ChatGPT (Codex)",
+        )
+        val calls = AiCalls(db.endpointDao(), db.loginHealthDao())
+        val request = CompletionRequest(systemPrompt = "s", messages = listOf(ModelMessage.User("p")))
+
+        assertThrows(AiFailure.Auth::class.java) {
+            runBlocking { calls.complete(backend, request) }
+        }
+        val refused = checkNotNull(db.loginHealthDao().find(CODEX_PI_PROVIDER))
+        assertNotNull(refused.authFailedAt)
+
+        client.refused = false
+        calls.complete(backend, request)
+        val cleared = checkNotNull(db.loginHealthDao().find(CODEX_PI_PROVIDER))
+        assertNull(cleared.authFailedAt)
+        assertTrue("a successful run must stamp the clear", cleared.updatedAt != refused.updatedAt)
+
+        calls.complete(backend, request)
+        assertEquals(cleared.updatedAt, checkNotNull(db.loginHealthDao().find(CODEX_PI_PROVIDER)).updatedAt)
+    }
+
+    private class FakeClient : ModelClient {
+        var refused = true
+
+        override suspend fun complete(request: CompletionRequest): Completion {
+            if (refused) throw AiFailure.Auth("The subscription was refused.")
+            return Completion(label = "Codex", text = "ok")
+        }
     }
 
     private fun codexToken(marker: String): String {
