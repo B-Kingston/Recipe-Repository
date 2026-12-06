@@ -16,6 +16,7 @@ import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.media.engine.MediaWorkDir
 import com.reciperepository.app.media.engine.stt.SttModelManager
+import com.reciperepository.app.search.LibrarySearch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +50,7 @@ class AppContainer(context: Context) {
     val chats by lazy { ChatRepository(db, recipes) }
     val notes by lazy { NoteRepository(db, images) }
     val settings by lazy { SettingsRepository(db) }
+    val librarySearch by lazy { LibrarySearch(recipes, settings) }
 
     val codexAuth by lazy { CodexAuth(http, secrets) }
     val claudeAuth by lazy { ClaudeAuth(http, secrets) }
