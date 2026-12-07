@@ -18,6 +18,7 @@ import com.reciperepository.app.ai.provider.ModelCatalog
 import com.reciperepository.app.ai.search.WebSearch
 import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.repo.ChatRepository
+import com.reciperepository.app.data.repo.DisplaySettings
 import com.reciperepository.app.data.repo.DraftRepository
 import com.reciperepository.app.data.repo.ImageStore
 import com.reciperepository.app.data.repo.NoteRepository
@@ -48,6 +49,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
@@ -79,6 +83,14 @@ class AppContainer(context: Context) {
     val notes by lazy { NoteRepository(db, images) }
     val settings by lazy { SettingsRepository(db) }
     val librarySearch by lazy { LibrarySearch(recipes, settings) }
+
+    /**
+     * The saved display choice, read once at startup so a recreated Activity
+     * restyles itself at once instead of showing the system's frame first.
+     */
+    val displaySettings: StateFlow<DisplaySettings?> by lazy {
+        settings.observeDisplaySettings().stateIn(appScope, SharingStarted.Eagerly, null)
+    }
 
     val codexAuth by lazy { CodexAuth(http, secrets) }
     val claudeAuth by lazy { ClaudeAuth(http, secrets) }

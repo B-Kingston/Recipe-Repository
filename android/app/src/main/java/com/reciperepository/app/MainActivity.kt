@@ -11,7 +11,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import com.reciperepository.app.data.repo.DisplaySettings
 import com.reciperepository.app.data.repo.ThemeMode
 import com.reciperepository.app.ui.nav.AppNavHost
 import com.reciperepository.app.ui.theme.RecipeTheme
@@ -30,10 +29,10 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
         val container = (application as RecipeApp).container
         setContent {
-            // Compose nothing until the saved display choice arrives: a cook who chose
-            // Dark must never see a light first frame. The window background covers it.
-            val display by container.settings.observeDisplaySettings()
-                .collectAsStateWithLifecycle(initialValue = null as DisplaySettings?)
+            // Compose nothing until the saved display choice is first read; after that a
+            // recreated Activity gets it at once. Until then the window background, which
+            // follows the system theme, shows.
+            val display by container.displaySettings.collectAsStateWithLifecycle()
             val current = display ?: return@setContent
             val darkTheme = when (current.themeMode) {
                 ThemeMode.System -> isSystemInDarkTheme()

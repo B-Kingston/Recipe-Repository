@@ -14,23 +14,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -40,14 +42,12 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -61,7 +61,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.reciperepository.app.R
 import com.reciperepository.app.ui.components.SectionHeader
-import kotlinx.coroutines.flow.collect
 
 /** A settings tray: flat surface, one rim, a title, and a status chip. */
 @Composable
@@ -213,8 +212,8 @@ internal fun ModelField(
     placeholder: String? = null,
     readOnly: Boolean = false,
     onPick: ((String) -> Unit)? = null,
+    blankOption: String? = null,
     onSave: (() -> Unit)? = null,
-    onOpenOptions: (() -> Unit)? = null,
     menuModifier: Modifier = Modifier,
     saveModifier: Modifier = Modifier,
 ) {
@@ -243,13 +242,7 @@ internal fun ModelField(
                             )
                         }
                     }
-                    IconButton(
-                        onClick = {
-                            onOpenOptions?.invoke()
-                            expanded = true
-                        },
-                        modifier = menuModifier,
-                    ) {
+                    IconButton(onClick = { expanded = true }, modifier = menuModifier) {
                         Icon(
                             imageVector = Icons.Filled.ArrowDropDown,
                             contentDescription = stringResource(R.string.settings_ai_choose_model),
@@ -259,6 +252,15 @@ internal fun ModelField(
             },
         )
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (blankOption != null) {
+                DropdownMenuItem(
+                    text = { Text(blankOption) },
+                    onClick = {
+                        expanded = false
+                        (onPick ?: onValueChange)("")
+                    },
+                )
+            }
             options.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(option) },
@@ -276,20 +278,11 @@ internal fun ModelField(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SecretField(
-    value: String,
-    onValueChange: (String) -> Unit,
+    state: TextFieldState,
     label: String,
     modifier: Modifier = Modifier,
     onDone: (() -> Unit)? = null,
 ) {
-    val state: TextFieldState = rememberTextFieldState(value)
-    LaunchedEffect(value) {
-        if (value != state.text.toString()) state.setTextAndPlaceCursorAtEnd(value)
-    }
-    val latestOnValueChange by rememberUpdatedState(onValueChange)
-    LaunchedEffect(state) {
-        snapshotFlow { state.text.toString() }.collect { latestOnValueChange(it) }
-    }
     OutlinedSecureTextField(
         state = state,
         modifier = modifier.fillMaxWidth(),
@@ -299,6 +292,63 @@ internal fun SecretField(
             onDone?.invoke()
             it()
         },
+    )
+}
+
+/** A submit button that shows a small indicator while it runs, keeping its accessible name. */
+@Composable
+internal fun SubmitButton(
+    label: String,
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Button(
+        onClick = onClick,
+        enabled = !busy,
+        modifier = modifier.accessibleLabel(label, busy),
+    ) {
+        SubmitLabel(label, busy)
+    }
+}
+
+/** A text-button submit, with the same contract as [SubmitButton]. */
+@Composable
+internal fun SubmitTextButton(
+    label: String,
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = !busy,
+        modifier = modifier.accessibleLabel(label, busy),
+    ) {
+        SubmitLabel(label, busy)
+    }
+}
+
+private fun Modifier.accessibleLabel(label: String, busy: Boolean): Modifier =
+    if (busy) semantics { contentDescription = label } else this
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun SubmitLabel(label: String, busy: Boolean) {
+    if (busy) {
+        LoadingIndicator(Modifier.size(20.dp))
+    } else {
+        Text(label)
+    }
+}
+
+/** Radio rows announced as one group, so TalkBack gives "n of m". */
+@Composable
+internal fun RadioGroup(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier = Modifier.selectableGroup(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        content = content,
     )
 }
 

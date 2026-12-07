@@ -52,7 +52,7 @@ import com.reciperepository.app.ui.components.ErrorState
 import com.reciperepository.app.ui.components.LoadingState
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.theme.RecipeTheme
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 
 /** The settings' user actions, passed down from the navigation host. */
@@ -70,20 +70,17 @@ class SettingsActions(
     val startCodex: () -> Unit = {},
     val startClaude: () -> Unit = {},
     val dismissSignIn: () -> Unit = {},
-    val updateClaudeCode: (String) -> Unit = {},
     val connectClaude: () -> Unit = {},
     val askRemoveEndpoint: (String) -> Unit = {},
     val askDisconnect: (String) -> Unit = {},
     val confirm: () -> Unit = {},
     val dismissConfirm: () -> Unit = {},
-    val updateNewEndpoint: (NewEndpoint) -> Unit = {},
+    val updateNewEndpoint: ((NewEndpoint) -> NewEndpoint) -> Unit = {},
     val addEndpoint: () -> Unit = {},
     val selectCleanerProvider: (String) -> Unit = {},
     val updateCleanerModel: (String) -> Unit = {},
     val saveCleanerModel: (String) -> Unit = {},
-    val loadCleanerModels: () -> Unit = {},
     val selectWebSearchProvider: (String) -> Unit = {},
-    val updateWebSearchKey: (String) -> Unit = {},
     val saveWebSearchKey: () -> Unit = {},
     val removeWebSearchKey: () -> Unit = {},
     val selectMeasurement: (MeasurementSystem) -> Unit = {},
@@ -101,7 +98,8 @@ fun SettingsRoute(
         SettingsViewModel(container.aiSetup, container.settings)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    SettingsScreen(state = state, actions = viewModel.actions(onBack, onOpenUrl))
+    val actions = remember(viewModel, onBack, onOpenUrl) { viewModel.actions(onBack, onOpenUrl) }
+    SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
 }
 
 internal fun SettingsViewModel.actions(
@@ -121,7 +119,6 @@ internal fun SettingsViewModel.actions(
     startCodex = ::startCodexSignIn,
     startClaude = ::startClaudeSignIn,
     dismissSignIn = ::dismissSignIn,
-    updateClaudeCode = ::updateClaudeCode,
     connectClaude = ::connectClaude,
     askRemoveEndpoint = ::askRemoveEndpoint,
     askDisconnect = ::askDisconnect,
@@ -132,9 +129,7 @@ internal fun SettingsViewModel.actions(
     selectCleanerProvider = ::selectCleanerProvider,
     updateCleanerModel = ::updateCleanerModel,
     saveCleanerModel = ::saveCleanerModel,
-    loadCleanerModels = ::loadCleanerModels,
     selectWebSearchProvider = ::selectWebSearchProvider,
-    updateWebSearchKey = ::updateWebSearchKey,
     saveWebSearchKey = ::saveWebSearchKey,
     removeWebSearchKey = ::removeWebSearchKey,
     selectMeasurement = ::selectMeasurement,
@@ -149,6 +144,7 @@ internal fun SettingsViewModel.actions(
 fun SettingsScreen(
     state: SettingsUiState,
     actions: SettingsActions,
+    secrets: SecretInputs = remember { SecretInputs() },
     modifier: Modifier = Modifier,
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -156,11 +152,10 @@ fun SettingsScreen(
     val context = LocalContext.current
     val message by rememberUpdatedState(state.message)
     LaunchedEffect(Unit) {
-        // One collector: a result that arrives while a snackbar shows waits its turn
-        // instead of cancelling the showing one.
+        // The newest result replaces the showing one, so a choice confirms as it is made.
         snapshotFlow { message }
             .filterNotNull()
-            .collect { shown ->
+            .collectLatest { shown ->
                 actions.messageShown(shown)
                 snackbars.showSnackbar(settingsMessageText(context, shown))
             }
@@ -215,9 +210,9 @@ fun SettingsScreen(
                         onRetry = actions.retry,
                     )
                     else -> {
-                        AiProviderCard(state.ai, actions)
+                        AiProviderCard(state.ai, state.busy, secrets.endpointKey, actions)
                         CleanerCard(state.cleaner, state.ai.endpoints, actions)
-                        WebSearchCard(state.webSearch, actions)
+                        WebSearchCard(state.webSearch, state.busy, secrets.webSearchKey, actions)
                         UnitsCard(state.units, actions)
                         ChatCard(state.chatEnabled, actions)
                         // Settings → Video import: the import pack card belongs here, below Recipe chat.
@@ -229,7 +224,7 @@ fun SettingsScreen(
         }
     }
     state.confirm?.let { SettingsConfirmDialog(it, actions) }
-    state.signIn?.let { SignInDialog(it, actions) }
+    state.signIn?.let { SignInDialog(it, state.busy, secrets.claudeCode, actions) }
 }
 
 private fun settingsMessageText(context: Context, message: SettingsMessage): String = when (message) {

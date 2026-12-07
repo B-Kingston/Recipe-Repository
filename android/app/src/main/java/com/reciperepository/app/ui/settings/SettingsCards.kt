@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -37,7 +38,7 @@ import com.reciperepository.app.ai.flow.EndpointSetup
 import com.reciperepository.app.domain.ReasoningEffort
 
 @Composable
-internal fun AiProviderCard(state: AiCardState, actions: SettingsActions) {
+internal fun AiProviderCard(state: AiCardState, busy: Busy?, endpointKey: TextFieldState, actions: SettingsActions) {
     val health = state.healthFor(state.provider)
     SettingsCard(
         title = stringResource(R.string.settings_ai_title),
@@ -51,34 +52,39 @@ internal fun AiProviderCard(state: AiCardState, actions: SettingsActions) {
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        SubscriptionRow(
-            title = stringResource(R.string.settings_ai_codex),
-            selected = state.provider == PROVIDER_CODEX,
-            connected = state.codex.configured,
-            refused = state.codex.refused,
-            onSelect = { actions.selectProvider(PROVIDER_CODEX) },
-            actions = actions,
-            provider = PROVIDER_CODEX,
-        )
-        SubscriptionRow(
-            title = stringResource(R.string.settings_ai_claude),
-            selected = state.provider == PROVIDER_CLAUDE,
-            connected = state.claude.configured,
-            refused = state.claude.refused,
-            onSelect = { actions.selectProvider(PROVIDER_CLAUDE) },
-            actions = actions,
-            provider = PROVIDER_CLAUDE,
-        )
-        state.endpoints.forEach { endpoint ->
-            EndpointRow(
-                endpoint = endpoint,
-                selected = state.provider == endpoint.id,
-                onSelect = { actions.selectProvider(endpoint.id) },
+        RadioGroup {
+            SubscriptionRow(
+                title = stringResource(R.string.settings_ai_codex),
+                selected = state.provider == PROVIDER_CODEX,
+                connected = state.codex.configured,
+                refused = state.codex.refused,
+                onSelect = { actions.selectProvider(PROVIDER_CODEX) },
                 actions = actions,
+                provider = PROVIDER_CODEX,
+                busy = busy,
             )
+            SubscriptionRow(
+                title = stringResource(R.string.settings_ai_claude),
+                selected = state.provider == PROVIDER_CLAUDE,
+                connected = state.claude.configured,
+                refused = state.claude.refused,
+                onSelect = { actions.selectProvider(PROVIDER_CLAUDE) },
+                actions = actions,
+                provider = PROVIDER_CLAUDE,
+                busy = busy,
+            )
+            state.endpoints.forEach { endpoint ->
+                EndpointRow(
+                    endpoint = endpoint,
+                    selected = state.provider == endpoint.id,
+                    onSelect = { actions.selectProvider(endpoint.id) },
+                    actions = actions,
+                    busy = busy,
+                )
+            }
         }
         AiProviderDetails(state, actions)
-        NewEndpointForm(state.newEndpoint, actions)
+        NewEndpointForm(state.newEndpoint, endpointKey, busy, actions)
     }
 }
 
@@ -104,6 +110,7 @@ private fun SubscriptionRow(
     onSelect: () -> Unit,
     actions: SettingsActions,
     provider: String,
+    busy: Busy?,
 ) {
     ProviderRow(
         title = title,
@@ -127,9 +134,11 @@ private fun SubscriptionRow(
         },
         actions = if (connected) {
             {
-                TextButton(onClick = { actions.checkLogin(provider) }) {
-                    Text(stringResource(R.string.settings_ai_refresh_sign_in))
-                }
+                SubmitTextButton(
+                    label = stringResource(R.string.settings_ai_refresh_sign_in),
+                    busy = busy == Busy.LoginCheck,
+                    onClick = { actions.checkLogin(provider) },
+                )
                 TextButton(
                     onClick = if (provider == PROVIDER_CODEX) actions.startCodex else actions.startClaude,
                 ) {
@@ -151,6 +160,7 @@ private fun EndpointRow(
     selected: Boolean,
     onSelect: () -> Unit,
     actions: SettingsActions,
+    busy: Busy?,
 ) {
     ProviderRow(
         title = endpoint.name,
@@ -174,9 +184,11 @@ private fun EndpointRow(
             }
         },
         actions = {
-            TextButton(onClick = { actions.checkLogin(endpoint.id) }) {
-                Text(stringResource(R.string.settings_ai_test_key))
-            }
+            SubmitTextButton(
+                label = stringResource(R.string.settings_ai_test_key),
+                busy = busy == Busy.LoginCheck,
+                onClick = { actions.checkLogin(endpoint.id) },
+            )
             val removeDescription = stringResource(R.string.settings_ai_remove_description, endpoint.name)
             TextButton(
                 onClick = { actions.askRemoveEndpoint(endpoint.id) },
@@ -314,7 +326,12 @@ private fun SubscriptionDetails(
 }
 
 @Composable
-private fun NewEndpointForm(form: NewEndpoint, actions: SettingsActions) {
+private fun NewEndpointForm(
+    form: NewEndpoint,
+    endpointKey: TextFieldState,
+    busy: Busy?,
+    actions: SettingsActions,
+) {
     HorizontalDivider()
     Text(
         text = stringResource(R.string.settings_ai_add_title),
@@ -325,13 +342,13 @@ private fun NewEndpointForm(form: NewEndpoint, actions: SettingsActions) {
         label = stringResource(R.string.settings_ai_provider),
         value = preset.label,
         options = ProviderPresets.all.map { it.key to it.label },
-        onSelect = { actions.updateNewEndpoint(form.copy(presetKey = it)) },
+        onSelect = { key -> actions.updateNewEndpoint { it.copy(presetKey = key) } },
         buttonModifier = Modifier.testTag("settings-preset"),
     )
     if (preset.custom) {
         OutlinedTextField(
             value = form.baseUrl,
-            onValueChange = { actions.updateNewEndpoint(form.copy(baseUrl = it)) },
+            onValueChange = { value -> actions.updateNewEndpoint { it.copy(baseUrl = value) } },
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("settings-base-url"),
@@ -341,7 +358,7 @@ private fun NewEndpointForm(form: NewEndpoint, actions: SettingsActions) {
         )
         OutlinedTextField(
             value = form.model,
-            onValueChange = { actions.updateNewEndpoint(form.copy(model = it)) },
+            onValueChange = { value -> actions.updateNewEndpoint { it.copy(model = value) } },
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("settings-endpoint-model"),
@@ -351,12 +368,13 @@ private fun NewEndpointForm(form: NewEndpoint, actions: SettingsActions) {
         )
     }
     SecretField(
-        value = form.apiKey,
-        onValueChange = { actions.updateNewEndpoint(form.copy(apiKey = it)) },
+        state = endpointKey,
         label = stringResource(R.string.settings_ai_api_key),
         modifier = Modifier.testTag("settings-api-key"),
     )
-    Button(onClick = actions.addEndpoint) {
-        Text(stringResource(R.string.settings_ai_add))
-    }
+    SubmitButton(
+        label = stringResource(R.string.settings_ai_add),
+        busy = busy == Busy.AddEndpoint,
+        onClick = actions.addEndpoint,
+    )
 }
