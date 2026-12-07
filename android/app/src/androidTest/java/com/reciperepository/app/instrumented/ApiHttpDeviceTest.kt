@@ -22,7 +22,7 @@ import org.junit.runner.RunWith
 class ApiHttpDeviceTest {
 
     @Test
-    fun aModelsBodyTooBigForTheSocketBufferIsReadOffTheMainThread() = runBlocking(Dispatchers.Main) {
+    fun aModelsBodyTooBigForTheSocketBufferIsReadOffTheMainThread() {
         val entries = (0 until ENTRIES).joinToString(",") { """{"id":"m$it"}""" }
         MockWebServer().use { server ->
             server.enqueue(
@@ -31,9 +31,13 @@ class ApiHttpDeviceTest {
                     .setHeader("Content-Type", "application/json")
                     .setBody("""{"data":[$entries]}"""),
             )
+            // The server starts on the test thread; only the client call runs on Main.
             server.start()
+            val url = server.url("/models").toString()
 
-            val json = ApiHttp(OkHttpClient()).getJson(server.url("/models").toString(), emptyMap(), "k")
+            val json = runBlocking(Dispatchers.Main) {
+                ApiHttp(OkHttpClient()).getJson(url, emptyMap(), "k")
+            }
 
             assertEquals(ENTRIES, (json as JsonObject).array("data").orEmpty().size)
         }
