@@ -65,15 +65,17 @@ class AudioDecoder {
      * outputs 44.1 kHz), so the resampler follows the decoder's output format
      * and restarts if that format changes mid-stream. [usedUs] is one
      * track-wide budget across those segments, so no sequence of format
-     * changes can overflow the destination.
+     * changes can overflow the destination. Only kept frames use it: priming
+     * samples are dropped first, and each segment is folded in rounded up.
      */
-    private class AudioSink {
+    internal class AudioSink {
         private val out = FloatArray(TARGET_RATE * MAX_MEDIA_SECONDS.toInt() + TARGET_RATE)
         private var resampler: StreamingResampler? = null
         private var completed = 0
         private var rate = 0
         private var channels = 0
         private var usedUs = 0L
+        private var segmentFrames = 0L
 
         fun format(rate: Int, channels: Int) {
             if (rate <= 0 || channels <= 0) return
@@ -88,24 +90,6 @@ class AudioDecoder {
             if (sampleCount <= 0 || rate <= 0 || channels <= 0) return
             val wholeFrames = sampleCount / channels
             if (wholeFrames <= 0) return
-            val remainingUs = (CAP_US - usedUs).coerceAtLeast(0)
-            val budgetFrames = ((remainingUs * rate + 999_999) / 1_000_000)
-                .coerceAtMost(Int.MAX_VALUE.toLong())
-                .toInt()
-            var frames = minOf(wholeFrames, budgetFrames)
-            if (presentationTimeUs != null) {
-                if (presentationTimeUs >= CAP_US) {
-                    frames = 0
-                } else if (presentationTimeUs > 0) {
-                    val remainingToCapUs = CAP_US - presentationTimeUs
-                    val beforeCap = ((remainingToCapUs * rate + 999_999) / 1_000_000)
-                        .coerceAtMost(Int.MAX_VALUE.toLong())
-                        .toInt()
-                    frames = minOf(frames, beforeCap)
-                }
-            }
-            if (frames <= 0) return
-            usedUs += frames * 1_000_000L / rate
             // AAC encoders prepend priming samples stamped with a negative PTS.
             // Dropping them mirrors ffmpeg's edit-list handling, so the
             // transcript starts on the first real sample.
@@ -113,12 +97,31 @@ class AudioDecoder {
                 val priming = ((-presentationTimeUs * rate + 999_999) / 1_000_000)
                     .coerceAtMost(Int.MAX_VALUE.toLong())
                     .toInt()
-                minOf(frames, priming)
+                minOf(wholeFrames, priming)
             } else {
                 0
             }
-            val kept = frames - skipped
+            val available = wholeFrames - skipped
+            if (available <= 0) return
+            val remainingUs = (CAP_US - usedUs).coerceAtLeast(0)
+            val budgetFrames = ((remainingUs * rate + 999_999) / 1_000_000 - segmentFrames)
+                .coerceAtLeast(0)
+                .coerceAtMost(Int.MAX_VALUE.toLong())
+                .toInt()
+            var kept = minOf(available, budgetFrames)
+            if (presentationTimeUs != null) {
+                if (presentationTimeUs >= CAP_US) {
+                    kept = 0
+                } else if (presentationTimeUs > 0) {
+                    val remainingToCapUs = CAP_US - presentationTimeUs
+                    val beforeCap = ((remainingToCapUs * rate + 999_999) / 1_000_000)
+                        .coerceAtMost(Int.MAX_VALUE.toLong())
+                        .toInt()
+                    kept = minOf(kept, beforeCap)
+                }
+            }
             if (kept <= 0) return
+            segmentFrames += kept
             val active = resampler ?: StreamingResampler(rate, TARGET_RATE, out, completed).also {
                 resampler = it
             }
@@ -129,7 +132,7 @@ class AudioDecoder {
                     val source = if (skipped == 0) {
                         interleaved
                     } else {
-                        interleaved.copyOfRange(skipped * channels, frames * channels)
+                        interleaved.copyOfRange(skipped * channels, (skipped + kept) * channels)
                     }
                     FloatArray(kept).also { downmixInto(source, kept, channels, it) }
                 }
@@ -143,6 +146,10 @@ class AudioDecoder {
         }
 
         private fun finishSegment() {
+            if (rate > 0 && segmentFrames > 0) {
+                usedUs += (segmentFrames * 1_000_000L + rate - 1) / rate
+                segmentFrames = 0
+            }
             val active = resampler ?: return
             active.finish()
             completed = active.written
@@ -237,8 +244,14 @@ class AudioDecoder {
                 }
             }
         } finally {
-            if (started) codec.stop()
-            codec.release()
+            // A codec that errored throws from stop(); release must still run,
+            // or the device runs out of codec instances.
+            try {
+                if (started) codec.stop()
+            } catch (_: IllegalStateException) {
+            } finally {
+                codec.release()
+            }
         }
     }
 

@@ -5,6 +5,7 @@
 #   ./emulator.sh boot [phone|tablet]   start a headless emulator and wait for boot
 #   ./emulator.sh run                   build, install and launch the debug app
 #   ./emulator.sh test                  build and run the instrumented tests
+#   RR_NETWORK_TESTS=1 ./emulator.sh test   also run the tests that need the network
 #   ./emulator.sh shots <dir>           pull the screenshot tour's PNGs into <dir>
 #   ./emulator.sh shot <file.png>       save a screenshot
 #   ./emulator.sh logs                  this app's log since launch
@@ -50,7 +51,11 @@ case "${1:-}" in
     "$ADB" install -r -t "$TEST_APK"
     # Every run starts from a fresh install state: no recipes, keyset, or jobs.
     "$ADB" shell pm clear "$APP_ID" >/dev/null
-    "$ADB" shell am instrument -w -r "$APP_ID.test/androidx.test.runner.AndroidJUnitRunner"
+    network=()
+    if [[ "${RR_NETWORK_TESTS:-0}" == 1 ]]; then
+      network=(-e network true)
+    fi
+    "$ADB" shell am instrument -w -r "${network[@]}" "$APP_ID.test/androidx.test.runner.AndroidJUnitRunner"
     ;;
   shots)
     dest="${2:?usage: shots <dir>}"
@@ -70,7 +75,7 @@ case "${1:-}" in
     "$ADB" emu kill
     ;;
   *)
-    sed -n '2,12p' "$0"
+    sed -n '2,13p' "$0"
     exit 1
     ;;
 esac

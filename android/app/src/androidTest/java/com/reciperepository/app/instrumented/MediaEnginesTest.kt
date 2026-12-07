@@ -63,10 +63,9 @@ class MediaEnginesTest {
      * A six-minute 48 kHz stereo AAC tone, audio only, made from android/ with:
      * docker run --rm -v "$PWD":/w -w /w --entrypoint ffmpeg jrottenberg/ffmpeg:4.4-alpine -y -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=360" -ac 2 -ar 48000 -c:a aac -b:a 24k app/src/androidTest/assets/media/engine/cap-360s.m4a
      *
-     * The decoder must stop at 300 s (4,800,000 samples at 16 kHz) even
-     * without a usable PTS on every segment, drop the AAC priming, and keep
-     * the retained heap near the 19.2 MB result rather than the 6-minute
-     * source.
+     * The decoder must stop at 300 s (4,800,000 samples at 16 kHz), drop the
+     * AAC priming, and keep the retained heap near the 19.2 MB result rather
+     * than the 6-minute source.
      */
     @Test
     fun decodingStopsAtTheFiveMinuteCapWithinBoundedMemory() = runBlocking {
