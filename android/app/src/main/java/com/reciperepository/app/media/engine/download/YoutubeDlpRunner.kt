@@ -94,6 +94,7 @@ class YoutubeDlpRunner(
             try {
                 ensureInitialized()
                 val target = ytDlpFile()
+                recoverInterruptedInstall(target, release)
                 val recorded = preferences.getString(KEY_INSTALLED_VERSION, null)
                 if (recorded == release.version && target.isFile) {
                     return@withTimeoutOrNull true
@@ -122,6 +123,29 @@ class YoutubeDlpRunner(
     private fun ytDlpFile(): File {
         val base = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
         return File(File(base, YoutubeDL.ytdlpDirName), YoutubeDL.ytdlpBin)
+    }
+
+    /**
+     * Process death in the middle of [install] leaves both the moved-aside
+     * backup and a half-downloaded temp file behind. The backup is then the
+     * last binary known to run, so it must be restored before the next install
+     * can move the current one aside; otherwise a bad pin becomes the only
+     * copy there is.
+     */
+    private fun recoverInterruptedInstall(target: File, release: YtDlpRelease) {
+        val directory = target.parentFile ?: return
+        directory.listFiles()
+            ?.filter { it.name.startsWith("yt-dlp-") && it.name.endsWith(".part") }
+            ?.forEach { it.delete() }
+        val previous = File(directory, PREVIOUS_NAME)
+        if (!previous.exists()) return
+        if (preferences.getString(KEY_INSTALLED_VERSION, null) == release.version && target.isFile) {
+            // The install finished; only the backup's deletion was lost.
+            previous.delete()
+        } else {
+            target.delete()
+            previous.renameTo(target)
+        }
     }
 
     private suspend fun readVersion(): String? {
