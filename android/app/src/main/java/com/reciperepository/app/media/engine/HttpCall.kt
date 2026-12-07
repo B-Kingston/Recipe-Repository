@@ -1,7 +1,6 @@
 package com.reciperepository.app.media.engine
 
 import java.io.IOException
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -17,7 +16,7 @@ internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont
 
         override fun onResponse(call: Call, response: Response) {
             if (continuation.isActive) {
-                continuation.resume(response)
+                continuation.resume(response) { _, value, _ -> value.close() }
             } else {
                 response.close()
             }

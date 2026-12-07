@@ -5,9 +5,11 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -67,7 +69,8 @@ internal class ApiHttp(client: OkHttpClient) {
      * One POST whose successful body is read line by line, never buffered whole
      * (a streamed reply may be minutes long). The call and its body are closed
      * with the coroutine, and a latched cancellation also interrupts a read
-     * already under way. A non-2xx reply maps through [httpFailure].
+     * already under way. A non-2xx reply maps through [httpFailure];
+     * [onLine] runs on an IO thread.
      */
     suspend fun postForStream(
         url: String,
@@ -81,19 +84,21 @@ internal class ApiHttp(client: OkHttpClient) {
             headers.forEach { (name, value) -> header(name, value) }
             post(body.toString().toRequestBody(JSON))
         }.build()
-        val call = client.newCall(request)
-        val response = call.await(timeoutMs, secret)
-        response.use { reply ->
-            if (!reply.isSuccessful) {
-                throw httpFailure(reply.code, call.readCancellable(secret) { reply.body.string() }, secret)
-            }
-            val source = reply.body.source()
-            val job = coroutineContext[Job]
-            call.readCancellable(secret) {
-                while (true) {
-                    job?.ensureActive()
-                    val line = source.readUtf8Line() ?: break
-                    onLine(line)
+        withContext(Dispatchers.IO) {
+            val call = client.newCall(request)
+            val response = call.await(timeoutMs, secret)
+            response.use { reply ->
+                if (!reply.isSuccessful) {
+                    throw httpFailure(reply.code, call.errorDetail(reply, secret), secret)
+                }
+                val source = reply.body.source()
+                val job = coroutineContext[Job]
+                call.readCancellable(secret) {
+                    while (true) {
+                        job?.ensureActive()
+                        val line = source.readUtf8Line() ?: break
+                        onLine(line)
+                    }
                 }
             }
         }
@@ -110,41 +115,49 @@ internal class ApiHttp(client: OkHttpClient) {
             headers.forEach { (name, value) -> header(name, value) }
             if (body == null) get() else post(body.toRequestBody(JSON))
         }.build()
-        val call = client.newCall(request)
-        val response = call.await(timeoutMs, secret)
-        return response.use { reply ->
-            val text = call.readCancellable(secret) { reply.body.string() }
-            if (!reply.isSuccessful) throw httpFailure(reply.code, text, secret)
-            text
+        return withContext(Dispatchers.IO) {
+            val call = client.newCall(request)
+            val response = call.await(timeoutMs, secret)
+            response.use { reply ->
+                if (!reply.isSuccessful) throw httpFailure(reply.code, call.errorDetail(reply, secret), secret)
+                call.readCancellable(secret) { reply.body.string() }
+            }
         }
     }
 
-    /**
-     * Runs [read] with [this] call cancelled when the coroutine is. The child
-     * job completes the moment the enclosing coroutine is cancelled, so the
-     * handler can close the socket under a read that is already blocked; the
-     * coroutine's own handler would not run until that read returned. Once a
-     * read has failed, a cancellation wins, and any transport failure maps
-     * through [asAiFailure].
-     */
-    private suspend fun <T> Call.readCancellable(secret: String, read: () -> T): T {
-        val watcher = coroutineContext[Job]?.let { Job(it) }
-        val cancellation = watcher?.invokeOnCompletion { cause ->
-            if (cause != null) cancel()
-        }
+    /** An error body, best effort: a failed read keeps the status's own mapping. */
+    private suspend fun Call.errorDetail(reply: Response, secret: String): String =
         try {
-            return read()
-        } catch (e: IOException) {
-            coroutineContext.ensureActive()
-            throw e.asAiFailure(secret)
-        } finally {
-            cancellation?.dispose()
-            watcher?.complete()
+            readCancellable(secret) { reply.body.string() }
+        } catch (_: AiFailure.Worker) {
+            ""
         }
-    }
 
     private companion object {
         val JSON = "application/json".toMediaType()
+    }
+}
+
+/**
+ * Runs [read] with [this] call cancelled when the coroutine is. The child job
+ * completes the moment the enclosing coroutine is cancelled, so the handler can
+ * close the socket under a read that is already blocked; the coroutine's own
+ * handler would not run until that read returned. Once a read has failed, a
+ * cancellation wins, and any transport failure maps through [asAiFailure].
+ */
+internal suspend fun <T> Call.readCancellable(secret: String, read: () -> T): T {
+    val watcher = coroutineContext[Job]?.let { Job(it) }
+    val cancellation = watcher?.invokeOnCompletion { cause ->
+        if (cause != null) cancel()
+    }
+    try {
+        return read()
+    } catch (e: IOException) {
+        coroutineContext.ensureActive()
+        throw e.asAiFailure(secret)
+    } finally {
+        cancellation?.dispose()
+        watcher?.complete()
     }
 }
 
@@ -155,7 +168,7 @@ internal class ApiHttp(client: OkHttpClient) {
 internal suspend fun OkHttpClient.await(request: Request, timeoutMs: Long, secret: String): Response =
     newCall(request).await(timeoutMs, secret)
 
-private suspend fun Call.await(timeoutMs: Long, secret: String): Response {
+internal suspend fun Call.await(timeoutMs: Long, secret: String): Response {
     // OkHttp enforces this across the whole exchange, the body read included,
     // which withTimeout alone cannot interrupt.
     timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -171,7 +184,7 @@ private suspend fun Call.await(timeoutMs: Long, secret: String): Response {
 
                         override fun onResponse(call: Call, response: Response) {
                             if (continuation.isActive) {
-                                continuation.resumeWith(Result.success(response))
+                                continuation.resume(response) { _, value, _ -> value.close() }
                             } else {
                                 response.close()
                             }
