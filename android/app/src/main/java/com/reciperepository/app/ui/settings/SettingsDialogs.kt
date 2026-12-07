@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
@@ -63,11 +64,16 @@ internal fun SettingsConfirmDialog(confirm: SettingsConfirm, actions: SettingsAc
 }
 
 @Composable
-internal fun SignInDialog(state: SignInState, actions: SettingsActions) {
+internal fun SignInDialog(
+    state: SignInState,
+    busy: Busy?,
+    claudeCode: TextFieldState,
+    actions: SettingsActions,
+) {
     when (state) {
         is SignInState.Starting -> AlertDialog(
             onDismissRequest = actions.dismissSignIn,
-            title = { Text(subscriptionTitle(state.provider)) },
+            title = { Text(stringResource(R.string.settings_codex_title)) },
             text = { LoadingState(label = stringResource(R.string.settings_signing_in)) },
             confirmButton = {},
             dismissButton = {
@@ -77,14 +83,9 @@ internal fun SignInDialog(state: SignInState, actions: SettingsActions) {
             },
         )
         is SignInState.Codex -> CodexDialog(state, actions)
-        is SignInState.Claude -> ClaudeDialog(state, actions)
+        is SignInState.Claude -> ClaudeDialog(state, busy, claudeCode, actions)
     }
 }
-
-@Composable
-private fun subscriptionTitle(provider: String): String = stringResource(
-    if (provider == PROVIDER_CODEX) R.string.settings_codex_title else R.string.settings_claude_title,
-)
 
 @Composable
 private fun CodexDialog(state: SignInState.Codex, actions: SettingsActions) {
@@ -151,7 +152,12 @@ private fun CodexDialog(state: SignInState.Codex, actions: SettingsActions) {
 }
 
 @Composable
-private fun ClaudeDialog(state: SignInState.Claude, actions: SettingsActions) {
+private fun ClaudeDialog(
+    state: SignInState.Claude,
+    busy: Busy?,
+    claudeCode: TextFieldState,
+    actions: SettingsActions,
+) {
     AlertDialog(
         onDismissRequest = actions.dismissSignIn,
         title = { Text(stringResource(R.string.settings_claude_title)) },
@@ -175,8 +181,7 @@ private fun ClaudeDialog(state: SignInState.Claude, actions: SettingsActions) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 SecretField(
-                    value = state.code,
-                    onValueChange = actions.updateClaudeCode,
+                    state = claudeCode,
                     label = stringResource(R.string.settings_claude_code),
                     modifier = Modifier.testTag("settings-claude-code"),
                     onDone = actions.connectClaude,
@@ -185,9 +190,11 @@ private fun ClaudeDialog(state: SignInState.Claude, actions: SettingsActions) {
             }
         },
         confirmButton = {
-            TextButton(onClick = actions.connectClaude) {
-                Text(stringResource(R.string.settings_claude_connect))
-            }
+            SubmitTextButton(
+                label = stringResource(R.string.settings_claude_connect),
+                busy = busy == Busy.ClaudeExchange,
+                onClick = actions.connectClaude,
+            )
         },
         dismissButton = {
             TextButton(onClick = actions.dismissSignIn) {

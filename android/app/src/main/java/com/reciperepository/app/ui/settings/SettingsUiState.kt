@@ -1,9 +1,9 @@
 package com.reciperepository.app.ui.settings
 
+import androidx.compose.foundation.text.input.TextFieldState
 import com.reciperepository.app.ai.PROVIDER_CLAUDE
 import com.reciperepository.app.ai.PROVIDER_CODEX
 import com.reciperepository.app.ai.ProviderPresets
-import com.reciperepository.app.ai.flow.AiSetupSnapshot
 import com.reciperepository.app.ai.flow.ClaudeSignIn
 import com.reciperepository.app.ai.flow.EndpointSetup
 import com.reciperepository.app.ai.flow.ProviderHealth
@@ -51,7 +51,7 @@ enum class SignInError { CodexExpired, CodexCheckFailed, CodexFailed, ClaudeCode
 
 /** A subscription sign-in being shown, as a dialog over Settings. */
 sealed interface SignInState {
-    data class Starting(val provider: String) : SignInState
+    data object Starting : SignInState
 
     data class Codex(
         val userCode: String,
@@ -62,19 +62,31 @@ sealed interface SignInState {
 
     data class Claude(
         val signIn: ClaudeSignIn,
-        val code: String = "",
         val error: SignInError? = null,
         val errorText: String? = null,
     ) : SignInState
 }
 
-/** The "Add a provider with an API key" form. */
+/** A form submit that is running, so its button waits instead of submitting twice. */
+enum class Busy { AddEndpoint, SearchKey, ClaudeExchange, LoginCheck }
+
+/** The "Add a provider with an API key" form; its key lives in [SecretInputs]. */
 data class NewEndpoint(
     val presetKey: String = ProviderPresets.all.first().key,
     val baseUrl: String = "",
     val model: String = "",
-    val apiKey: String = "",
 )
+
+/**
+ * The text of the three secret fields Settings asks for. It is Compose text
+ * state, not saved state, so an Activity recreation keeps it and process death
+ * does not: keys and pasted codes must never enter a saved-state Bundle.
+ */
+class SecretInputs {
+    val endpointKey = TextFieldState()
+    val webSearchKey = TextFieldState()
+    val claudeCode = TextFieldState()
+}
 
 /** The AI provider card: the saved choice, its statuses, and the add form. */
 data class AiCardState(
@@ -91,14 +103,15 @@ data class AiCardState(
 )
 
 /** The saved model each provider generates with. */
-fun AiCardState.modelFor(provider: String): String = when (provider) {
-    PROVIDER_CODEX -> codexModel
-    PROVIDER_CLAUDE -> claudeModel
-    else -> endpoints.firstOrNull { it.id == provider }?.model.orEmpty()
-}
+fun AiCardState.modelFor(provider: String): String =
+    modelFor(provider, codexModel, claudeModel, endpoints)
 
-/** The model a fresh snapshot says [provider] generates with. */
-fun AiSetupSnapshot.modelFor(provider: String): String = when (provider) {
+private fun modelFor(
+    provider: String,
+    codexModel: String,
+    claudeModel: String,
+    endpoints: List<EndpointSetup>,
+): String = when (provider) {
     PROVIDER_CODEX -> codexModel
     PROVIDER_CLAUDE -> claudeModel
     else -> endpoints.firstOrNull { it.id == provider }?.model.orEmpty()
@@ -125,8 +138,6 @@ data class WebSearchCardState(
     val provider: String = ProviderPresets.webSearch.first().key,
     val savedProvider: String = "",
     val savedKeyMasked: String = "",
-    /** The key being typed; cleared once saved. */
-    val key: String = "",
 )
 
 data class SettingsUiState(
@@ -139,6 +150,7 @@ data class SettingsUiState(
     val chatEnabled: Boolean = true,
     val display: DisplaySettings = DisplaySettings(),
     val message: SettingsMessage? = null,
+    val busy: Busy? = null,
     val confirm: SettingsConfirm? = null,
     val signIn: SignInState? = null,
 )

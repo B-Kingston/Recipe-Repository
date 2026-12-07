@@ -3,6 +3,7 @@ package com.reciperepository.app.ui.settings
 import android.content.Context
 import android.os.Looper
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import com.reciperepository.app.TestSecrets
+import com.reciperepository.app.ai.PROVIDER_CLAUDE
 import com.reciperepository.app.ai.flow.AiBackends
 import com.reciperepository.app.ai.flow.AiCalls
 import com.reciperepository.app.ai.flow.AiLogins
@@ -34,6 +36,7 @@ import com.reciperepository.app.data.repo.SecretStore
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.data.repo.ThemeMode
 import com.reciperepository.app.data.testDatabase
+import com.reciperepository.app.domain.ReasoningEffort
 import com.reciperepository.app.ui.theme.RecipeTheme
 import java.time.Duration
 import kotlinx.coroutines.flow.first
@@ -46,6 +49,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -69,6 +73,7 @@ class SettingsScreenTest {
     private lateinit var secrets: SecretStore
     private lateinit var settings: SettingsRepository
     private lateinit var server: MockWebServer
+    private lateinit var setup: AiSetup
     private lateinit var viewModel: SettingsViewModel
 
     @Before
@@ -84,7 +89,7 @@ class SettingsScreenTest {
         val claudeAuth = ClaudeAuth(http, secrets)
         val endpoints = db.endpointDao()
         val health = db.loginHealthDao()
-        val setup = AiSetup(
+        setup = AiSetup(
             settings = settings,
             secrets = secrets,
             endpointDao = endpoints,
@@ -99,7 +104,6 @@ class SettingsScreenTest {
             codexAuth = codexAuth,
             claudeAuth = claudeAuth,
         )
-        viewModel = SettingsViewModel(setup, settings)
     }
 
     @After
@@ -110,6 +114,7 @@ class SettingsScreenTest {
 
     @Test
     fun settingsJourneyConfiguresAnEndpointAndFallsBackWhenItIsRemoved() {
+        viewModel = SettingsViewModel(setup, settings)
         showSettings()
         awaitText("AI provider")
 
@@ -128,9 +133,13 @@ class SettingsScreenTest {
         )
         compose.onNodeWithTag("settings-base-url").performScrollTo().performTextClearance()
         compose.onNodeWithTag("settings-base-url").performTextInput(server.url("/v1").toString().trimEnd('/'))
-        compose.onNodeWithText("Add and use").performScrollTo().performClick()
+        compose.runOnIdle {
+            viewModel.addEndpoint()
+            viewModel.addEndpoint()
+        }
         awaitText("Provider added.")
         awaitSnackbarGone()
+        assertTrue(viewModel.secrets.endpointKey.text.isEmpty())
 
         val endpointId = runBlocking { db.endpointDao().all().single().id }
         val name = server.url("/").host + ":" + server.port
@@ -179,6 +188,7 @@ class SettingsScreenTest {
         compose.onNodeWithText("Save search key").performScrollTo().performClick()
         awaitText("Search key saved.")
         awaitSnackbarGone()
+        assertTrue(viewModel.secrets.webSearchKey.text.isEmpty())
         compose.onNodeWithText("key ••••5432").assertExists()
         runBlocking {
             assertEquals("brave", settings.value("web_search_provider"))
@@ -205,13 +215,67 @@ class SettingsScreenTest {
         compose.onNodeWithTag("settings-provider-pi").assertIsSelected()
     }
 
+    /** Five choices made faster than their saves land still leave storage on the last tap. */
+    @Test
+    fun rapidChoicesPersistTheFinalState() {
+        val endpointId = runBlocking {
+            setup.addEndpoint(
+                presetKey = "custom-openai",
+                baseUrl = "http://127.0.0.1:1/v1",
+                apiKey = "sk-test-12345678",
+                model = "",
+            )
+        }
+        viewModel = SettingsViewModel(setup, settings)
+        awaitViewModel { !viewModel.state.value.loading }
+
+        viewModel.selectProvider(endpointId)
+        viewModel.selectEffort(ReasoningEffort.High)
+        viewModel.selectTheme(ThemeMode.Dark)
+        viewModel.setDynamicColour(true)
+        viewModel.selectMeasurement(MeasurementSystem.Imperial)
+
+        awaitViewModel {
+            runBlocking {
+                settings.aiProvider() == endpointId &&
+                    settings.reasoningEffort() == ReasoningEffort.High &&
+                    settings.displaySettings() == DisplaySettings(ThemeMode.Dark, dynamicColour = true) &&
+                    settings.measurementSystem() == MeasurementSystem.Imperial
+            }
+        }
+        val state = viewModel.state.value
+        assertEquals(endpointId, state.ai.provider)
+        assertEquals(ReasoningEffort.High, state.ai.effort)
+        assertEquals(DisplaySettings(ThemeMode.Dark, dynamicColour = true), state.display)
+        assertEquals(MeasurementSystem.Imperial, state.units)
+
+        viewModel.selectProvider(PROVIDER_CLAUDE)
+        awaitViewModel {
+            viewModel.state.value.message ==
+                SettingsMessage.Failed("Connect your Claude subscription before selecting it.")
+        }
+        assertEquals(endpointId, viewModel.state.value.ai.provider)
+    }
+
     private fun showSettings() {
         compose.setContent {
             RecipeTheme(dynamicColor = false) {
                 val state by viewModel.state.collectAsStateWithLifecycle()
-                SettingsScreen(state = state, actions = viewModel.actions({}, {}))
+                val actions = remember(viewModel) { viewModel.actions({}, {}) }
+                SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
             }
         }
+    }
+
+    /** Drives the ViewModel without a composition, idling the looper between resumes. */
+    private fun awaitViewModel(predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!predicate()) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (System.currentTimeMillis() > deadline) fail("Timed out waiting for the ViewModel")
+            Thread.sleep(5)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
     }
 
     private fun awaitText(text: String) {

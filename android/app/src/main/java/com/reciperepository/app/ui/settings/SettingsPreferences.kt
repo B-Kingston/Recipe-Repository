@@ -4,10 +4,9 @@ import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.Button
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,12 +60,12 @@ internal fun CleanerCard(
             onValueChange = actions.updateCleanerModel,
             options = state.modelOptions,
             placeholder = stringResource(R.string.settings_cleaner_provider_model),
+            blankOption = stringResource(R.string.settings_cleaner_provider_model),
             onPick = { model ->
                 actions.updateCleanerModel(model)
                 actions.saveCleanerModel(model)
             },
             onSave = { actions.saveCleanerModel(state.model) },
-            onOpenOptions = actions.loadCleanerModels,
             menuModifier = Modifier.testTag("settings-cleaner-model-menu"),
             saveModifier = Modifier.testTag("settings-cleaner-model-save"),
         )
@@ -74,7 +73,12 @@ internal fun CleanerCard(
 }
 
 @Composable
-internal fun WebSearchCard(state: WebSearchCardState, actions: SettingsActions) {
+internal fun WebSearchCard(
+    state: WebSearchCardState,
+    busy: Busy?,
+    key: TextFieldState,
+    actions: SettingsActions,
+) {
     SettingsCard(
         title = stringResource(R.string.settings_web_search_title),
         status = {
@@ -102,12 +106,12 @@ internal fun WebSearchCard(state: WebSearchCardState, actions: SettingsActions) 
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                TextButton(
+                SubmitTextButton(
+                    label = stringResource(R.string.settings_web_search_remove),
+                    busy = busy == Busy.SearchKey,
                     onClick = actions.removeWebSearchKey,
                     modifier = Modifier.testTag("settings-web-search-remove"),
-                ) {
-                    Text(stringResource(R.string.settings_web_search_remove))
-                }
+                )
             }
         }
         Text(
@@ -129,15 +133,16 @@ internal fun WebSearchCard(state: WebSearchCardState, actions: SettingsActions) 
             buttonModifier = Modifier.testTag("settings-web-search-provider"),
         )
         SecretField(
-            value = state.key,
-            onValueChange = actions.updateWebSearchKey,
+            state = key,
             label = stringResource(R.string.settings_web_search_api_key),
             modifier = Modifier.testTag("settings-web-search-key"),
             onDone = actions.saveWebSearchKey,
         )
-        Button(onClick = actions.saveWebSearchKey) {
-            Text(stringResource(R.string.settings_web_search_save))
-        }
+        SubmitButton(
+            label = stringResource(R.string.settings_web_search_save),
+            busy = busy == Busy.SearchKey,
+            onClick = actions.saveWebSearchKey,
+        )
     }
 }
 
@@ -148,13 +153,15 @@ internal fun UnitsCard(selected: MeasurementSystem, actions: SettingsActions) {
         status = { StatusChip(measurementLabel(selected), connected = true) },
     ) {
         CardNote(stringResource(R.string.settings_units_note))
-        MeasurementSystem.entries.forEach { system ->
-            RadioRow(
-                label = measurementOptionLabel(system),
-                selected = selected == system,
-                onSelect = { actions.selectMeasurement(system) },
-                modifier = Modifier.testTag("settings-units-${system.db}"),
-            )
+        RadioGroup {
+            MeasurementSystem.entries.forEach { system ->
+                RadioRow(
+                    label = measurementOptionLabel(system),
+                    selected = selected == system,
+                    onSelect = { actions.selectMeasurement(system) },
+                    modifier = Modifier.testTag("settings-units-${system.db}"),
+                )
+            }
         }
     }
 }
@@ -208,21 +215,23 @@ internal fun DisplayCard(display: DisplaySettings, actions: SettingsActions) {
         status = { StatusChip(themeLabel, connected = true) },
     ) {
         CardNote(stringResource(R.string.settings_display_note))
-        RadioRow(
-            label = stringResource(R.string.settings_display_system),
-            selected = display.themeMode == ThemeMode.System,
-            onSelect = { actions.selectTheme(ThemeMode.System) },
-        )
-        RadioRow(
-            label = stringResource(R.string.settings_display_light),
-            selected = display.themeMode == ThemeMode.Light,
-            onSelect = { actions.selectTheme(ThemeMode.Light) },
-        )
-        RadioRow(
-            label = stringResource(R.string.settings_display_dark),
-            selected = display.themeMode == ThemeMode.Dark,
-            onSelect = { actions.selectTheme(ThemeMode.Dark) },
-        )
+        RadioGroup {
+            RadioRow(
+                label = stringResource(R.string.settings_display_system),
+                selected = display.themeMode == ThemeMode.System,
+                onSelect = { actions.selectTheme(ThemeMode.System) },
+            )
+            RadioRow(
+                label = stringResource(R.string.settings_display_light),
+                selected = display.themeMode == ThemeMode.Light,
+                onSelect = { actions.selectTheme(ThemeMode.Light) },
+            )
+            RadioRow(
+                label = stringResource(R.string.settings_display_dark),
+                selected = display.themeMode == ThemeMode.Dark,
+                onSelect = { actions.selectTheme(ThemeMode.Dark) },
+            )
+        }
         SwitchRow(
             label = stringResource(R.string.settings_display_dynamic),
             checked = display.dynamicColour,

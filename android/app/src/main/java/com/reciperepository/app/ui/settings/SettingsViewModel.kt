@@ -1,5 +1,6 @@
 package com.reciperepository.app.ui.settings
 
+import androidx.compose.foundation.text.input.clearText
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.reciperepository.app.ai.PROVIDER_CLAUDE
@@ -11,7 +12,6 @@ import com.reciperepository.app.ai.flow.ClaudeExchange
 import com.reciperepository.app.ai.flow.CodexPoll
 import com.reciperepository.app.ai.flow.CodexSignIn
 import com.reciperepository.app.ai.flow.LoginCheck
-import com.reciperepository.app.data.repo.DisplaySettings
 import com.reciperepository.app.data.repo.MeasurementSystem
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.data.repo.ThemeMode
@@ -21,12 +21,16 @@ import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.ui.userMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Settings' state and actions. Choices save as they change and report through
@@ -40,6 +44,15 @@ class SettingsViewModel(
 
     private val _state = MutableStateFlow(SettingsUiState())
     val state: StateFlow<SettingsUiState> = _state.asStateFlow()
+
+    /** Typed keys and codes, deliberately unsaved, so process death forgets them. */
+    val secrets = SecretInputs()
+
+    /**
+     * One save at a time. Each reads the current UI state, so the final stored
+     * values equal the final UI state however fast the cook taps.
+     */
+    private val saves = Mutex()
 
     private var modelJob: Job? = null
     private var cleanerModelsJob: Job? = null
@@ -60,7 +73,11 @@ class SettingsViewModel(
 
     fun selectProvider(provider: String) {
         val ai = _state.value.ai
-        if (provider != ai.provider) persistAi(provider, ai.modelFor(provider), ai.effort)
+        if (provider == ai.provider) return
+        _state.update {
+            it.copy(ai = it.ai.copy(provider = provider, model = it.ai.modelFor(provider), modelOptions = emptyList()))
+        }
+        saveAi()
     }
 
     /** Records a typed model; the card's Save action commits it. */
@@ -72,68 +89,80 @@ class SettingsViewModel(
     fun saveModel() {
         val ai = _state.value.ai
         val subscription = ai.provider == PROVIDER_CODEX || ai.provider == PROVIDER_CLAUDE
-        if (subscription || ai.model.isNotBlank()) persistAi(ai.provider, ai.model, ai.effort)
+        if (!subscription && ai.model.isBlank()) return
+        saveAi()
     }
 
     fun pickModel(model: String) {
-        val ai = _state.value.ai
-        if (model != ai.model) {
-            _state.update { it.copy(ai = it.ai.copy(model = model)) }
-            persistAi(ai.provider, model, ai.effort)
-        }
+        if (model == _state.value.ai.model) return
+        _state.update { it.copy(ai = it.ai.copy(model = model)) }
+        saveAi()
     }
 
     fun selectEffort(effort: ReasoningEffort) {
-        val ai = _state.value.ai
-        if (effort != ai.effort) persistAi(ai.provider, ai.model, effort)
+        if (effort == _state.value.ai.effort) return
+        _state.update { it.copy(ai = it.ai.copy(effort = effort)) }
+        saveAi()
     }
 
-    /** Saves provider, model, and effort together, as the server's one form does. */
-    private fun persistAi(provider: String, model: String, effort: ReasoningEffort) = launchAction {
-        setup.saveAiSettings(provider, model, effort)
-        val providerChanged = provider != _state.value.ai.provider
-        _state.update { current ->
-            val ai = current.ai
-            current.copy(
-                ai = ai.copy(
-                    provider = provider,
-                    model = model,
-                    effort = effort,
-                    modelOptions = if (providerChanged) emptyList() else ai.modelOptions,
-                    codexModel = if (provider == PROVIDER_CODEX) model else ai.codexModel,
-                    claudeModel = if (provider == PROVIDER_CLAUDE) model else ai.claudeModel,
-                    endpoints = ai.endpoints.map { endpoint ->
-                        if (endpoint.id == provider) endpoint.copy(model = model) else endpoint
-                    },
-                ),
-                message = SettingsMessage.Notice(SettingsNotice.SettingsSaved),
-            )
-        }
-        loadModels(provider)
-        if (providerChanged && _state.value.cleaner.provider.isEmpty()) {
+    private fun saveAi() = save(revert = ::revertAi) {
+        val ai = _state.value.ai
+        setup.saveAiSettings(ai.provider, ai.model, ai.effort)
+        recordSavedModel(ai)
+        loadModels(ai.provider)
+        if (_state.value.cleaner.provider.isEmpty()) {
             val configured = setup.cleanerConfigured()
             _state.update { it.copy(cleaner = it.cleaner.copy(configured = configured)) }
         }
+        SettingsNotice.SettingsSaved
     }
 
-    fun checkLogin(provider: String) = launchAction {
+    /** Puts the AI card back on the stored values after a save was refused. */
+    private suspend fun revertAi() {
+        val snapshot = setup.snapshot()
+        _state.update { it.copy(ai = snapshot.toCardState(newEndpoint = it.ai.newEndpoint)) }
+        loadModels(_state.value.ai.provider)
+    }
+
+    /** Mirrors [AiSetup.saveAiSettings]: a blank model keeps the stored one. */
+    private fun recordSavedModel(ai: AiCardState) {
+        if (ai.model.isBlank()) return
+        _state.update { current ->
+            current.copy(
+                ai = current.ai.copy(
+                    codexModel = if (ai.provider == PROVIDER_CODEX) ai.model else current.ai.codexModel,
+                    claudeModel = if (ai.provider == PROVIDER_CLAUDE) ai.model else current.ai.claudeModel,
+                    endpoints = current.ai.endpoints.map { endpoint ->
+                        if (endpoint.id == ai.provider) endpoint.copy(model = ai.model) else endpoint
+                    },
+                ),
+            )
+        }
+    }
+
+    fun checkLogin(provider: String) = save(revert = {}, busy = Busy.LoginCheck) {
         val notice = when (setup.checkLogin(provider)) {
             LoginCheck.Works -> loginWorksNotice(provider)
             LoginCheck.Refused -> SettingsNotice.LoginRefused
             LoginCheck.Failed -> SettingsNotice.LoginCheckFailed
         }
-        refreshAi(notice, selectSavedProvider = false)
+        refreshAi(selectSavedProvider = false)
+        notice
     }
 
-    fun updateNewEndpoint(form: NewEndpoint) {
-        _state.update { it.copy(ai = it.ai.copy(newEndpoint = form)) }
+    fun updateNewEndpoint(transform: (NewEndpoint) -> NewEndpoint) {
+        _state.update { current ->
+            current.copy(ai = current.ai.copy(newEndpoint = transform(current.ai.newEndpoint)))
+        }
     }
 
-    fun addEndpoint() = launchAction {
+    fun addEndpoint() = save(revert = {}, busy = Busy.AddEndpoint) {
         val form = _state.value.ai.newEndpoint
-        setup.addEndpoint(form.presetKey, form.baseUrl, form.apiKey, form.model)
+        setup.addEndpoint(form.presetKey, form.baseUrl, secrets.endpointKey.text.toString(), form.model)
+        secrets.endpointKey.clearText()
         _state.update { it.copy(ai = it.ai.copy(newEndpoint = NewEndpoint())) }
-        refreshAi(SettingsNotice.ProviderAdded, selectSavedProvider = true)
+        refreshAi(selectSavedProvider = true)
+        SettingsNotice.ProviderAdded
     }
 
     fun askRemoveEndpoint(id: String) {
@@ -153,20 +182,22 @@ class SettingsViewModel(
         val confirm = _state.value.confirm ?: return
         _state.update { it.copy(confirm = null) }
         when (confirm) {
-            is SettingsConfirm.RemoveEndpoint -> launchAction {
+            is SettingsConfirm.RemoveEndpoint -> save(revert = {}) {
                 setup.deleteEndpoint(confirm.id)
-                refreshAi(SettingsNotice.ProviderRemoved, selectSavedProvider = true)
+                refreshAi(selectSavedProvider = true)
+                SettingsNotice.ProviderRemoved
             }
-            is SettingsConfirm.Disconnect -> launchAction {
+            is SettingsConfirm.Disconnect -> save(revert = {}) {
                 setup.disconnect(confirm.provider)
-                refreshAi(SettingsNotice.Disconnected, selectSavedProvider = true)
+                refreshAi(selectSavedProvider = true)
+                SettingsNotice.Disconnected
             }
         }
     }
 
     fun startCodexSignIn() {
         signInJob?.cancel()
-        _state.update { it.copy(signIn = SignInState.Starting(PROVIDER_CODEX)) }
+        _state.update { it.copy(signIn = SignInState.Starting) }
         signInJob = viewModelScope.launch {
             try {
                 val signIn = setup.startCodex()
@@ -185,6 +216,7 @@ class SettingsViewModel(
 
     fun startClaudeSignIn() {
         signInJob?.cancel()
+        secrets.claudeCode.clearText()
         try {
             _state.update { it.copy(signIn = SignInState.Claude(setup.startClaude())) }
         } catch (e: Exception) {
@@ -193,24 +225,33 @@ class SettingsViewModel(
         }
     }
 
-    fun updateClaudeCode(code: String) {
+    fun connectClaude() {
+        if (_state.value.busy != null) return
+        val signIn = (_state.value.signIn as? SignInState.Claude)?.signIn ?: return
         _state.update { current ->
             val claude = current.signIn as? SignInState.Claude ?: return@update current
-            current.copy(signIn = claude.copy(code = code, error = null, errorText = null))
+            current.copy(signIn = claude.copy(error = null, errorText = null))
         }
-    }
-
-    fun connectClaude() {
-        val claude = _state.value.signIn as? SignInState.Claude ?: return
-        launchAction {
-            when (val result = setup.exchangeClaude(claude.signIn, claude.code)) {
+        save(revert = {}, busy = Busy.ClaudeExchange) {
+            when (val result = setup.exchangeClaude(signIn, secrets.claudeCode.text.toString())) {
                 ClaudeExchange.Complete -> {
+                    secrets.claudeCode.clearText()
                     _state.update { it.copy(signIn = null) }
-                    refreshAi(SettingsNotice.ClaudeConnected, selectSavedProvider = false)
+                    refreshAi(selectSavedProvider = false)
+                    SettingsNotice.ClaudeConnected
                 }
-                ClaudeExchange.MissingCode -> failClaude(SignInError.ClaudeCodeMissing)
-                ClaudeExchange.Expired -> failClaude(SignInError.ClaudeExpired)
-                is ClaudeExchange.Failed -> failClaude(text = result.message)
+                ClaudeExchange.MissingCode -> {
+                    failClaude(SignInError.ClaudeCodeMissing)
+                    null
+                }
+                ClaudeExchange.Expired -> {
+                    failClaude(SignInError.ClaudeExpired)
+                    null
+                }
+                is ClaudeExchange.Failed -> {
+                    failClaude(text = result.message)
+                    null
+                }
             }
         }
     }
@@ -218,14 +259,20 @@ class SettingsViewModel(
     fun dismissSignIn() {
         signInJob?.cancel()
         signInJob = null
+        secrets.claudeCode.clearText()
         _state.update { it.copy(signIn = null) }
     }
 
     fun selectCleanerProvider(provider: String) {
         if (provider == _state.value.cleaner.provider) return
-        launchAction {
-            setup.saveCleaner(provider, "")
+        _state.update {
+            it.copy(cleaner = it.cleaner.copy(provider = provider, model = "", modelOptions = emptyList()))
+        }
+        save(revert = ::refreshCleaner) {
+            val cleaner = _state.value.cleaner
+            setup.saveCleaner(cleaner.provider, cleaner.model)
             refreshCleaner()
+            SettingsNotice.CleanerSaved
         }
     }
 
@@ -233,12 +280,13 @@ class SettingsViewModel(
         _state.update { it.copy(cleaner = it.cleaner.copy(model = model)) }
     }
 
-    fun saveCleanerModel(model: String) = launchAction {
+    fun saveCleanerModel(model: String) = save(revert = ::refreshCleaner) {
         setup.saveCleaner(_state.value.cleaner.provider, model)
         refreshCleaner()
+        SettingsNotice.CleanerSaved
     }
 
-    fun loadCleanerModels() {
+    private fun loadCleanerModels() {
         val source = _state.value.cleaner.provider.ifEmpty { _state.value.ai.provider }
         cleanerModelsJob?.cancel()
         cleanerModelsJob = viewModelScope.launch {
@@ -262,70 +310,68 @@ class SettingsViewModel(
         _state.update { it.copy(webSearch = it.webSearch.copy(provider = provider)) }
     }
 
-    fun updateWebSearchKey(key: String) {
-        _state.update { it.copy(webSearch = it.webSearch.copy(key = key)) }
-    }
-
-    fun saveWebSearchKey() = launchAction {
-        val web = _state.value.webSearch
-        setup.addWebSearchKey(web.provider, web.key)
+    fun saveWebSearchKey() = save(revert = {}, busy = Busy.SearchKey) {
+        val provider = _state.value.webSearch.provider
+        val key = secrets.webSearchKey.text.toString()
+        setup.addWebSearchKey(provider, key)
+        secrets.webSearchKey.clearText()
         _state.update {
             it.copy(
                 webSearch = it.webSearch.copy(
-                    savedProvider = web.provider,
-                    savedKeyMasked = maskKey(web.key.trimUnicode()),
-                    key = "",
+                    savedProvider = provider,
+                    savedKeyMasked = maskKey(key.trimUnicode()),
                 ),
-                message = SettingsMessage.Notice(SettingsNotice.SearchKeySaved),
             )
         }
+        SettingsNotice.SearchKeySaved
     }
 
-    fun removeWebSearchKey() = launchAction {
+    fun removeWebSearchKey() = save(revert = {}, busy = Busy.SearchKey) {
         setup.removeWebSearchKey()
         _state.update {
-            it.copy(
-                webSearch = it.webSearch.copy(savedProvider = "", savedKeyMasked = "", key = ""),
-                message = SettingsMessage.Notice(SettingsNotice.SearchKeyRemoved),
-            )
+            it.copy(webSearch = it.webSearch.copy(savedProvider = "", savedKeyMasked = ""))
         }
+        SettingsNotice.SearchKeyRemoved
     }
 
     fun selectMeasurement(system: MeasurementSystem) {
         if (system == _state.value.units) return
-        launchAction {
-            settings.setMeasurementSystem(system)
-            _state.update {
-                it.copy(units = system, message = SettingsMessage.Notice(SettingsNotice.UnitsSaved))
-            }
+        _state.update { it.copy(units = system) }
+        save(revert = { _state.update { it.copy(units = settings.measurementSystem()) } }) {
+            settings.setMeasurementSystem(_state.value.units)
+            SettingsNotice.UnitsSaved
         }
     }
 
     fun setChatEnabled(enabled: Boolean) {
         if (enabled == _state.value.chatEnabled) return
-        launchAction {
-            settings.setRecipeChatEnabled(enabled)
-            _state.update {
-                it.copy(chatEnabled = enabled, message = SettingsMessage.Notice(SettingsNotice.ChatSaved))
-            }
+        _state.update { it.copy(chatEnabled = enabled) }
+        save(revert = { _state.update { it.copy(chatEnabled = settings.recipeChatEnabled()) } }) {
+            settings.setRecipeChatEnabled(_state.value.chatEnabled)
+            SettingsNotice.ChatSaved
         }
     }
 
     fun selectTheme(mode: ThemeMode) {
-        val display = _state.value.display
-        if (mode != display.themeMode) applyDisplay(display.copy(themeMode = mode))
+        if (mode == _state.value.display.themeMode) return
+        _state.update { it.copy(display = it.display.copy(themeMode = mode)) }
+        saveDisplay()
     }
 
     fun setDynamicColour(enabled: Boolean) {
-        val display = _state.value.display
-        if (enabled != display.dynamicColour) applyDisplay(display.copy(dynamicColour = enabled))
+        if (enabled == _state.value.display.dynamicColour) return
+        _state.update { it.copy(display = it.display.copy(dynamicColour = enabled)) }
+        saveDisplay()
     }
 
-    private fun applyDisplay(display: DisplaySettings) = launchAction {
-        settings.setDisplaySettings(display)
-        _state.update {
-            it.copy(display = display, message = SettingsMessage.Notice(SettingsNotice.DisplaySaved))
-        }
+    private fun saveDisplay() = save(revert = ::reloadDisplay) {
+        settings.setDisplaySettings(_state.value.display)
+        SettingsNotice.DisplaySaved
+    }
+
+    private suspend fun reloadDisplay() {
+        val display = settings.displaySettings()
+        _state.update { it.copy(display = display) }
     }
 
     private fun loadAll() {
@@ -360,6 +406,7 @@ class SettingsViewModel(
                     )
                 }
                 loadModels(_state.value.ai.provider)
+                loadCleanerModels()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -369,7 +416,7 @@ class SettingsViewModel(
     }
 
     /** Refreshes the AI card after a login or endpoint change, keeping the form in place. */
-    private suspend fun refreshAi(notice: SettingsNotice, selectSavedProvider: Boolean) {
+    private suspend fun refreshAi(selectSavedProvider: Boolean) {
         val snapshot = setup.snapshot()
         val cleanerSourceChanged = _state.value.cleaner.provider != snapshot.cleanerProvider
         _state.update { current ->
@@ -395,13 +442,13 @@ class SettingsViewModel(
                 } else {
                     current.cleaner.copy(configured = snapshot.cleanerConfigured)
                 },
-                message = SettingsMessage.Notice(notice),
             )
         }
         loadModels(_state.value.ai.provider)
         if (cleanerSourceChanged) loadCleanerModels()
     }
 
+    /** Re-reads the saved cleaner setup, without a result to show. */
     private suspend fun refreshCleaner() {
         val snapshot = setup.snapshot()
         _state.update {
@@ -411,23 +458,24 @@ class SettingsViewModel(
                     model = snapshot.cleanerModel,
                     configured = snapshot.cleanerConfigured,
                 ),
-                message = SettingsMessage.Notice(SettingsNotice.CleanerSaved),
             )
         }
         loadCleanerModels()
     }
 
-    private fun AiSetupSnapshot.toCardState(newEndpoint: NewEndpoint = NewEndpoint()) = AiCardState(
-        provider = provider,
-        model = modelFor(provider),
-        effort = effort,
-        codex = codex,
-        claude = claude,
-        codexModel = codexModel,
-        claudeModel = claudeModel,
-        endpoints = endpoints,
-        newEndpoint = newEndpoint,
-    )
+    private fun AiSetupSnapshot.toCardState(newEndpoint: NewEndpoint = NewEndpoint()): AiCardState {
+        val card = AiCardState(
+            provider = provider,
+            effort = effort,
+            codex = codex,
+            claude = claude,
+            codexModel = codexModel,
+            claudeModel = claudeModel,
+            endpoints = endpoints,
+            newEndpoint = newEndpoint,
+        )
+        return card.copy(model = card.modelFor(provider))
+    }
 
     private fun loadModels(provider: String) {
         modelJob?.cancel()
@@ -459,7 +507,8 @@ class SettingsViewModel(
                 CodexPoll.Pending -> unreachable = 0
                 CodexPoll.Complete -> {
                     _state.update { it.copy(signIn = null) }
-                    refreshAi(SettingsNotice.CodexConnected, selectSavedProvider = false)
+                    refreshAi(selectSavedProvider = false)
+                    showNotice(SettingsNotice.CodexConnected)
                     return
                 }
                 CodexPoll.Expired -> {
@@ -498,15 +547,38 @@ class SettingsViewModel(
         }
     }
 
-    private fun launchAction(block: suspend () -> Unit) {
+    /**
+     * Runs one save or submit under [saves], then shows its notice; a null
+     * notice means the block reported inside its own dialog. [NonCancellable]
+     * lets a tap followed by Back still land; a write takes milliseconds.
+     */
+    private fun save(
+        revert: suspend () -> Unit,
+        busy: Busy? = null,
+        block: suspend () -> SettingsNotice?,
+    ) {
+        if (busy != null) {
+            if (_state.value.busy != null) return
+            _state.update { it.copy(busy = busy) }
+        }
         viewModelScope.launch {
             try {
-                block()
+                val notice = withContext(NonCancellable) { saves.withLock { block() } }
+                if (notice != null) showNotice(notice)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                revert()
                 fail(e)
+            } finally {
+                if (busy != null) _state.update { it.copy(busy = null) }
             }
+        }
+    }
+
+    private fun showNotice(notice: SettingsNotice) {
+        _state.update {
+            if (it.message is SettingsMessage.Failed) it else it.copy(message = SettingsMessage.Notice(notice))
         }
     }
 
