@@ -119,7 +119,10 @@ class ScreenshotTourTest {
         returnToRecipe()
 
         openRecipeMenu("Versions")
-        awaitText("Versions")
+        awaitText("Current")
+        compose.waitUntil(TIMEOUT) {
+            compose.onAllNodes(hasText("Versions") and hasClickAction()).fetchSemanticsNodes().isEmpty()
+        }
         shot("07-versions")
         compose.onNodeWithContentDescription("Back").performClick()
         returnToRecipe()

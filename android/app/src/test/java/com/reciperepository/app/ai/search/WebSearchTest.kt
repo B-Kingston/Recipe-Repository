@@ -23,6 +23,7 @@ import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -155,6 +156,26 @@ class WebSearchTest {
         MockWebServer().use { server ->
             server.start()
             val search = WebSearch(OkHttpClient(), baseUrls(server))
+            // A body that drops mid-read is a transport failure, not a reply
+            // that fails to parse.
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"web":{"results":[{"title":"x","url":"https://example.com","description":"${"x".repeat(1000)}"}]}}""",
+                    )
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+            )
+            try {
+                search.search(WebSearchConfig("brave", "k"), "q")
+                fail("a dropped response body was accepted")
+            } catch (e: AiFailure.Worker) {
+                val message = e.message.orEmpty()
+                assertTrue("unexpected message: $message", message.contains("Brave Search could not be reached"))
+                assertFalse("a dropped body must not read as malformed JSON: $message", message.contains("not JSON"))
+            }
+
             server.shutdown()
             try {
                 search.search(WebSearchConfig("brave", "k"), "q")

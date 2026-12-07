@@ -77,6 +77,30 @@ class ApiHttpTest {
     }
 
     @Test
+    fun aRefusedLoginKeepsItsStatusWhenTheErrorBodyDrops() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(401)
+                    .setBody("x".repeat(1000))
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+            )
+            server.start()
+            val http = ApiHttp(OkHttpClient())
+
+            var failure: AiFailure.Auth? = null
+            try {
+                http.postForText(server.url("/denied").toString(), emptyMap(), buildJsonObject {}, "secret")
+                fail("a refused login was accepted")
+            } catch (e: AiFailure.Auth) {
+                failure = e
+            }
+            val error = checkNotNull(failure)
+            assertTrue("unexpected message: ${error.message}", error.message.orEmpty().contains("HTTP 401"))
+        }
+    }
+
+    @Test
     fun aBodyReadTimeoutIsFinal() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(

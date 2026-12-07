@@ -4,6 +4,7 @@ import android.Manifest
 import android.security.NetworkSecurityPolicy
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.rule.GrantPermissionRule
+import androidx.work.WorkManager
 import com.reciperepository.app.ai.OPENAI_COMPATIBLE_SPEC
 import com.reciperepository.app.ai.flow.AiJobStatus
 import com.reciperepository.app.data.db.EndpointEntity
@@ -16,7 +17,6 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,10 +32,6 @@ class GenerationJobTest {
     @get:Rule
     val notifications: GrantPermissionRule = GrantPermissionRule.grant(Manifest.permission.POST_NOTIFICATIONS)
 
-    // The app sets no network security config, so Android's default cleartext
-    // policy (targetSdk 28+) refuses an OpenAI-compatible server on localhost or
-    // a LAN. Remove this once the app permits local/LAN HTTP endpoints.
-    @Ignore("bug: cleartext HTTP is blocked, so a local OpenAI-compatible endpoint cannot be reached")
     @Test
     fun generationRunsAsAForegroundWorkManagerJob() = runBlocking {
         clearDatabase()
@@ -43,7 +39,7 @@ class GenerationJobTest {
         val server = MockWebServer().also { it.start() }
         try {
             assertTrue(
-                "cleartext to localhost is blocked by the app's network security policy",
+                "cleartext to localhost is not permitted by the app's network security policy",
                 NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("localhost"),
             )
             val endpointId = newId()
@@ -78,6 +74,7 @@ class GenerationJobTest {
             assertEquals("WorkManager shakshuka", draft.recipe.title)
             assertEquals(1, server.requestCount)
         } finally {
+            WorkManager.getInstance(appContext).cancelAllWork().result.get()
             server.shutdown()
         }
     }

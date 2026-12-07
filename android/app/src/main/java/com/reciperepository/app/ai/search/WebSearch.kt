@@ -4,8 +4,11 @@ import com.reciperepository.app.ai.AiFailure
 import com.reciperepository.app.ai.array
 import com.reciperepository.app.ai.await
 import com.reciperepository.app.ai.obj
+import com.reciperepository.app.ai.readCancellable
 import com.reciperepository.app.ai.redact
 import com.reciperepository.app.ai.string
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -45,24 +48,33 @@ class WebSearch(
         }
         val baseUrl = baseUrls[config.provider]
             ?: throw AiFailure.Configuration("Unknown search provider ${config.provider}.")
-        val request = provider.request(baseUrl, query, config.apiKey, RESULT_COUNT).toHttpRequest()
-        val response = try {
-            http.await(request, SEARCH_TIMEOUT_MS, config.apiKey)
-        } catch (e: AiFailure.Worker) {
-            // A refused search key is not a refused model login, so only a
-            // transport failure reaches here.
-            val reason = e.cause?.message?.let { redact(it, config.apiKey) } ?: "timed out"
-            throw AiFailure.Worker("${provider.label} could not be reached ($reason).", cause = e)
+        // A refused search key is not a refused model login, so only a
+        // transport failure reaches this mapping.
+        fun unreachable(cause: AiFailure.Worker): AiFailure.Worker {
+            val reason = cause.cause?.message?.let { redact(it, config.apiKey) } ?: "timed out"
+            return AiFailure.Worker("${provider.label} could not be reached ($reason).", cause = cause)
         }
-        response.use {
-            if (it.code == 401 || it.code == 403) {
+        val request = provider.request(baseUrl, query, config.apiKey, RESULT_COUNT).toHttpRequest()
+        val call = http.newCall(request)
+        val response = try {
+            withContext(Dispatchers.IO) { call.await(SEARCH_TIMEOUT_MS, config.apiKey) }
+        } catch (e: AiFailure.Worker) {
+            throw unreachable(e)
+        }
+        response.use { reply ->
+            if (reply.code == 401 || reply.code == 403) {
                 throw AiFailure.Worker("${provider.label} rejected the search API key.")
             }
-            if (!it.isSuccessful) {
-                throw AiFailure.Worker("${provider.label} search failed with HTTP ${it.code}.")
+            if (!reply.isSuccessful) {
+                throw AiFailure.Worker("${provider.label} search failed with HTTP ${reply.code}.")
             }
-            val body = runCatching { it.body.string() }.getOrNull()
-                ?: throw AiFailure.Output("${provider.label} returned a response that is not JSON.")
+            val body = try {
+                withContext(Dispatchers.IO) {
+                    call.readCancellable(config.apiKey) { reply.body.string() }
+                }
+            } catch (e: AiFailure.Worker) {
+                throw unreachable(e)
+            }
             val json = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(body) }.getOrNull()
                 ?: throw AiFailure.Output("${provider.label} returned a response that is not JSON.")
             // kotlinx's element parser accepts a bare unquoted word, which an

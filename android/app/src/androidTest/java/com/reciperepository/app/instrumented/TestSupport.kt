@@ -3,6 +3,7 @@ package com.reciperepository.app.instrumented
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkManager
 import com.reciperepository.app.RecipeApp
 import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.GeneratedRecipe
@@ -27,7 +28,13 @@ internal val appContext: Context
 
 /** Deletes every row: recipes, settings, endpoints, jobs, and drafts. */
 internal suspend fun clearDatabase() {
-    withContext(Dispatchers.IO) { recipeApp.container.db.clearAllTables() }
+    // Startup reconciliation touches the same rows; wait it out, then stop any
+    // job an earlier test left in WorkManager before clearing.
+    recipeApp.container.awaitStartUp()
+    withContext(Dispatchers.IO) {
+        WorkManager.getInstance(appContext).cancelAllWork().result.get()
+        recipeApp.container.db.clearAllTables()
+    }
 }
 
 /** The fixture recipe shared by the tests; its chart labels are what the flow chart shows. */
