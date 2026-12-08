@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -240,6 +241,19 @@ internal fun DisplayCard(display: DisplaySettings, actions: SettingsActions) {
         )
         if (!supportsDynamicColour) {
             CardNote(stringResource(R.string.settings_display_dynamic_needs_api))
+        }
+    }
+}
+
+@Composable
+internal fun LibraryDataCard(actions: SettingsActions) {
+    SettingsCard(title = stringResource(R.string.settings_data_title)) {
+        CardNote(stringResource(R.string.settings_data_note))
+        OutlinedButton(
+            onClick = actions.onOpenLibraryData,
+            modifier = Modifier.testTag("settings-library-data"),
+        ) {
+            Text(stringResource(R.string.settings_data_open))
         }
     }
 }

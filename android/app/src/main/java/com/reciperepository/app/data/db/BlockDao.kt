@@ -14,6 +14,22 @@ interface BlockDao {
     @Query("SELECT * FROM recipe_blocks WHERE recipe_id = :recipeId ORDER BY section, position")
     suspend fun blocks(recipeId: String): List<BlockEntity>
 
+    /** The blocks of every recipe, or just [recipeId], grouped by recipe and in position order. */
+    @Query(
+        """SELECT * FROM recipe_blocks WHERE (:recipeId IS NULL OR recipe_id = :recipeId)
+           ORDER BY recipe_id, section, position""",
+    )
+    suspend fun forExport(recipeId: String?): List<BlockEntity>
+
+    /** The step ingredient lines of every recipe, or just [recipeId], in position order. */
+    @Query(
+        """SELECT s.step_id AS stepId, s.text AS text FROM recipe_step_ingredients s
+           JOIN recipe_blocks b ON b.id = s.step_id
+           WHERE (:recipeId IS NULL OR b.recipe_id = :recipeId)
+           ORDER BY s.step_id, s.position""",
+    )
+    suspend fun stepUsesForExport(recipeId: String?): List<StepUseRow>
+
     @Query("SELECT * FROM recipe_blocks WHERE id = :blockId AND recipe_id = :recipeId")
     suspend fun find(recipeId: String, blockId: String): BlockEntity?
 

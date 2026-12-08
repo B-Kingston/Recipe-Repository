@@ -1,6 +1,7 @@
 package com.reciperepository.app.data.db
 
 import androidx.room.Dao
+import androidx.room.Insert
 import androidx.room.Query
 import kotlinx.coroutines.flow.Flow
 
@@ -27,6 +28,17 @@ interface NoteDao {
         chatMessageId: String?,
         now: String,
     )
+
+    /** Inserts a note as given, timestamps included (an import keeps the file's). */
+    @Insert
+    suspend fun insert(note: NoteEntity)
+
+    /** The notes of every recipe, or just [recipeId], grouped by recipe and oldest first. */
+    @Query(
+        """SELECT * FROM recipe_notes WHERE (:recipeId IS NULL OR recipe_id = :recipeId)
+           ORDER BY recipe_id, created_at, rowid""",
+    )
+    suspend fun forExport(recipeId: String?): List<NoteEntity>
 
     @Query("SELECT EXISTS(SELECT 1 FROM recipe_notes WHERE recipe_id = :recipeId AND chat_message_id = :chatMessageId)")
     suspend fun hasKept(recipeId: String, chatMessageId: String): Boolean

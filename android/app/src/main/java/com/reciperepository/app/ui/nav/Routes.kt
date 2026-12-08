@@ -30,3 +30,7 @@ data class ImportRun(val id: String)
 
 @Serializable
 data object Settings
+
+/** Settings → Library data: export the library to a JSON file or import one. */
+@Serializable
+data object LibraryData

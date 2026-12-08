@@ -4,6 +4,11 @@ import androidx.room.withTransaction
 import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.db.BlockEntity
 import com.reciperepository.app.data.db.BlockWithIngredients
+import com.reciperepository.app.data.db.ChangeState
+import com.reciperepository.app.data.db.ChatMessageEntity
+import com.reciperepository.app.data.db.ChatRole
+import com.reciperepository.app.data.db.ChatStatus
+import com.reciperepository.app.data.db.NoteEntity
 import com.reciperepository.app.data.db.RecipeEntity
 import com.reciperepository.app.data.db.RecipeWithBlocks
 import com.reciperepository.app.data.db.RecipeWithContent
@@ -13,15 +18,25 @@ import com.reciperepository.app.data.db.ThumbnailCandidateEntity
 import com.reciperepository.app.data.db.VersionCounterEntity
 import com.reciperepository.app.data.db.VersionDetailRow
 import com.reciperepository.app.data.db.VersionEntity
+import com.reciperepository.app.data.db.VersionExportRow
 import com.reciperepository.app.data.db.VersionSummaryRow
 import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.ChartRecipe
 import com.reciperepository.app.domain.GeneratedRecipe
+import com.reciperepository.app.domain.ImportRecipe
+import com.reciperepository.app.domain.ImportVersion
 import com.reciperepository.app.domain.RecipeSnapshot
 import com.reciperepository.app.domain.Section
 import com.reciperepository.app.domain.SnapshotIngredient
 import com.reciperepository.app.domain.SnapshotStep
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.TransferChat
+import com.reciperepository.app.domain.TransferIngredient
+import com.reciperepository.app.domain.TransferNote
+import com.reciperepository.app.domain.TransferRecipe
+import com.reciperepository.app.domain.TransferSource
+import com.reciperepository.app.domain.TransferStep
+import com.reciperepository.app.domain.TransferVersion
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
 import com.reciperepository.app.domain.trimUnicode
@@ -29,6 +44,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.encodeToJsonElement
+import java.util.Base64
 
 /** One block of a recipe, as the edit forms and the page read it. */
 data class Block(
@@ -132,6 +149,7 @@ class RecipeRepository(
     private val versionDao = db.versionDao()
     private val thumbnailDao = db.thumbnailDao()
     private val noteDao = db.noteDao()
+    private val chatDao = db.chatDao()
 
     /** The library, filed A to Z, with added dates and ingredient lines. */
     fun observeLibrary(): Flow<List<LibraryCard>> =
@@ -185,6 +203,186 @@ class RecipeRepository(
         }
         return id
     }
+
+    /**
+     * Saves checked import entries (photos already normalised) as new recipes in one
+     * transaction: any failure saves nothing. Each gets its dish photo, its imported versions
+     * with their numbers, an "Imported from JSON" version on top, then its chat and notes.
+     * Photo files are written first and removed again if the transaction fails.
+     */
+    suspend fun importRecipes(entries: List<ImportRecipe>) {
+        val stored = ArrayList<String>()
+        try {
+            val dishPhotos = entries.map { entry -> entry.photo?.let { images.store(it).also(stored::add) } }
+            val notePhotos = entries.map { entry ->
+                entry.notes.map { note -> note.photo?.let { images.store(it).also(stored::add) } }
+            }
+            db.withTransaction {
+                entries.forEachIndexed { index, entry ->
+                    val recipeId = newId()
+                    insertRecipe(
+                        recipeId = recipeId,
+                        title = entry.title,
+                        plateName = entry.plateName,
+                        description = entry.description,
+                        servings = entry.servings,
+                        prepMinutes = entry.prepMinutes,
+                        cookMinutes = entry.cookMinutes,
+                        chartJson = "",
+                        thumbnailPath = dishPhotos[index],
+                        ingredients = entry.ingredients,
+                        steps = entry.steps,
+                        recipeSources = entry.sources,
+                        folder = entry.folder,
+                        cuisine = entry.cuisine,
+                        versionLabel = "Imported from JSON",
+                        priorVersions = entry.versions,
+                    )
+                    insertConversation(recipeId, entry, notePhotos[index])
+                }
+            }
+        } catch (error: Throwable) {
+            images.delete(stored)
+            throw error
+        }
+    }
+
+    /** An imported recipe's chat rows (file order, no proposals) and notes linked to them. */
+    private suspend fun insertConversation(recipeId: String, entry: ImportRecipe, notePhotos: List<String?>) {
+        val chatIds = entry.chat.map { message ->
+            val id = newId()
+            chatDao.insert(
+                ChatMessageEntity(
+                    id = id,
+                    recipeId = recipeId,
+                    role = ChatRole.entries.first { it.db == message.role },
+                    content = message.content,
+                    status = ChatStatus.entries.first { it.db == message.status },
+                    changeLabel = message.changeLabel,
+                    changeState = ChangeState.entries.first { it.db == message.changeState },
+                    proposalJson = "",
+                    proposalBase = "",
+                    sourcesJson = if (message.sources.isEmpty()) "" else AppJson.encodeToString(message.sources),
+                    createdAt = message.createdAt,
+                ),
+            )
+            id
+        }
+        entry.notes.forEachIndexed { position, note ->
+            noteDao.insert(
+                NoteEntity(
+                    id = newId(),
+                    recipeId = recipeId,
+                    version = note.version,
+                    body = note.body,
+                    photoPath = notePhotos[position],
+                    chatMessageId = note.chatMessage?.let { chatIds[it] },
+                    createdAt = note.createdAt,
+                    updatedAt = note.updatedAt,
+                ),
+            )
+        }
+    }
+
+    /**
+     * The recipes in the interchange shape, A to Z by title, or just [recipeId]: each with
+     * its dish photo, versions, settled chat, and notes. A fixed number of queries whatever
+     * the library size; the photo files are read after them.
+     */
+    suspend fun exportRecipes(recipeId: String? = null): List<TransferRecipe> {
+        val data = db.withTransaction {
+            val rows = recipeDao.forExport(recipeId)
+            if (recipeId != null && rows.isEmpty()) throw DataError.NotFound
+            ExportRows(
+                recipes = rows,
+                blocks = blockDao.forExport(recipeId).groupBy { it.recipeId },
+                lines = blockDao.stepUsesForExport(recipeId).groupBy({ it.stepId }, { it.text }),
+                sources = sourceDao.forExport(recipeId).groupBy { it.recipeId },
+                versions = versionDao.forExport(recipeId).groupBy { it.recipeId },
+                chat = chatDao.forExport(recipeId).groupBy { it.recipeId },
+                notes = noteDao.forExport(recipeId).groupBy { it.recipeId },
+            )
+        }
+        return data.recipes.map { recipe ->
+            val (ingredients, steps) = data.blocks[recipe.id].orEmpty().partition {
+                it.section == Section.Ingredient
+            }
+            val chat = data.chat[recipe.id].orEmpty()
+            val chatIndex = chat.withIndex().associate { (index, message) -> message.id to index.toLong() }
+            TransferRecipe(
+                title = recipe.title,
+                plateName = recipe.plateName,
+                description = recipe.description,
+                servings = recipe.servings,
+                prepMinutes = recipe.prepMinutes,
+                cookMinutes = recipe.cookMinutes,
+                folder = recipe.folder,
+                cuisine = recipe.cuisine,
+                ingredients = ingredients.map {
+                    TransferIngredient(it.text, it.quantity, it.unit, it.optional)
+                },
+                steps = steps.map { TransferStep(it.text, data.lines[it.id].orEmpty()) },
+                sources = data.sources[recipe.id].orEmpty().map { TransferSource(it.title, it.url) },
+                photo = encodedPhoto(recipe.thumbnailPath),
+                versions = data.versions[recipe.id].orEmpty().map { version ->
+                    TransferVersion(
+                        version.version,
+                        version.label,
+                        version.createdAt,
+                        AppJson.encodeToJsonElement(AppJson.decodeFromString<RecipeSnapshot>(version.snapshot)),
+                    )
+                },
+                chat = chat.map { message ->
+                    TransferChat(
+                        role = message.role.db,
+                        content = message.content,
+                        status = message.status.db,
+                        changeLabel = message.changeLabel,
+                        // A change still drafting or awaiting review travels as discarded.
+                        changeState = when (message.changeState) {
+                            ChangeState.Drafting, ChangeState.Ready -> ChangeState.Discarded.db
+                            else -> message.changeState.db
+                        },
+                        sources = chatSources(message.sourcesJson),
+                        createdAt = message.createdAt,
+                    )
+                },
+                notes = data.notes[recipe.id].orEmpty().map { note ->
+                    TransferNote(
+                        version = note.version,
+                        body = note.body,
+                        photo = encodedPhoto(note.photoPath),
+                        chatMessage = note.chatMessageId?.let { chatIndex[it] },
+                        createdAt = note.createdAt,
+                        updatedAt = note.updatedAt,
+                    )
+                },
+            )
+        }
+    }
+
+    private class ExportRows(
+        val recipes: List<RecipeEntity>,
+        val blocks: Map<String, List<BlockEntity>>,
+        val lines: Map<String, List<String>>,
+        val sources: Map<String, List<SourceEntity>>,
+        val versions: Map<String, List<VersionExportRow>>,
+        val chat: Map<String, List<ChatMessageEntity>>,
+        val notes: Map<String, List<NoteEntity>>,
+    )
+
+    /** The stored photo file as standard base64; null without one (or when the file is gone). */
+    private suspend fun encodedPhoto(path: String?): String? =
+        path?.let { images.read(it) }?.let { Base64.getEncoder().encodeToString(it) }
+
+    private fun chatSources(json: String): List<TransferSource> =
+        if (json.isEmpty()) {
+            emptyList()
+        } else {
+            runCatching { AppJson.decodeFromString<List<Source>>(json) }
+                .getOrDefault(emptyList())
+                .map { TransferSource(it.title, it.url) }
+        }
 
     /** Updates the details; an unchanged form records nothing. */
     suspend fun updateRecipe(id: String, details: RecipeDetails): Boolean {
@@ -507,8 +705,8 @@ class RecipeRepository(
     // ---- writes shared with DraftRepository and ChatRepository ----
 
     /**
-     * Inserts a whole recipe inside the caller's transaction, with its
-     * "Recipe created with AI" version and search row.
+     * Inserts a whole recipe inside the caller's transaction, with its first
+     * version ([versionLabel]) and search row.
      */
     internal suspend fun insertRecipe(
         recipeId: String,
@@ -523,6 +721,10 @@ class RecipeRepository(
         ingredients: List<SnapshotIngredient>,
         steps: List<SnapshotStep>,
         recipeSources: List<Source>,
+        folder: String = "",
+        cuisine: String = "",
+        versionLabel: String = "Recipe created with AI",
+        priorVersions: List<ImportVersion> = emptyList(),
     ) {
         val now = stamp()
         recipeDao.insert(
@@ -537,8 +739,8 @@ class RecipeRepository(
                 updatedAt = now,
                 chartJson = chartJson,
                 plateName = plateName,
-                folder = "",
-                cuisine = "",
+                folder = folder,
+                cuisine = cuisine,
                 thumbnailPath = thumbnailPath,
             ),
         )
@@ -548,7 +750,21 @@ class RecipeRepository(
                 SourceEntity(newId(), recipeId, position.toLong(), source.title, source.url),
             )
         }
-        recordVersion(recipeId, "Recipe created with AI")
+        // Imported history keeps its numbers; the first version recorded here goes on top.
+        priorVersions.forEach { prior ->
+            versionDao.insert(
+                VersionEntity(
+                    id = newId(),
+                    recipeId = recipeId,
+                    version = prior.version,
+                    label = prior.label,
+                    snapshot = AppJson.encodeToString(prior.snapshot),
+                    createdAt = prior.createdAt,
+                ),
+            )
+        }
+        priorVersions.lastOrNull()?.let { versionDao.putCounter(VersionCounterEntity(recipeId, it.version)) }
+        recordVersion(recipeId, versionLabel)
     }
 
     /** Records a version of the recipe's current content in the caller's transaction. */

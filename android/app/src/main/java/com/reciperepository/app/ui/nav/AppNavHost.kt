@@ -30,6 +30,7 @@ import com.reciperepository.app.ui.library.LibraryRoute
 import com.reciperepository.app.ui.notes.NotesScreen
 import com.reciperepository.app.ui.recipe.RecipeScreen
 import com.reciperepository.app.ui.settings.SettingsRoute
+import com.reciperepository.app.ui.transfer.TransferScreen
 import com.reciperepository.app.ui.versions.VersionsScreen
 import com.reciperepository.app.work.WorkDestination
 
@@ -200,7 +201,13 @@ fun AppNavHost(
                         SettingsRoute(
                             onBack = { navController.popBackStack() },
                             onOpenUrl = openUrl,
+                            onOpenLibraryData = { navController.navigate(LibraryData) },
                         )
+                    }
+                }
+                composable<LibraryData> {
+                    NavAnimatedDestination(this) {
+                        TransferScreen(onBack = { navController.popBackStack() })
                     }
                 }
             }

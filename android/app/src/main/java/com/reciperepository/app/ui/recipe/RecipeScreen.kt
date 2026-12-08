@@ -59,6 +59,7 @@ import com.reciperepository.app.domain.BlockLine
 import com.reciperepository.app.domain.ChartStepInput
 import com.reciperepository.app.domain.Scale
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.exportFileName
 import com.reciperepository.app.domain.buildChart
 import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.openUrl
@@ -72,6 +73,7 @@ import com.reciperepository.app.ui.components.SourceChips
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.nav.sharedPlate
 import com.reciperepository.app.ui.theme.RecipeTheme
+import com.reciperepository.app.ui.transfer.JSON_MIME
 
 /** Everything the recipe page's buttons do; the route wires them to the ViewModel. */
 internal class RecipeActions(
@@ -79,6 +81,7 @@ internal class RecipeActions(
     val onEdit: () -> Unit = {},
     val onVersions: () -> Unit = {},
     val onNotes: () -> Unit = {},
+    val onExport: () -> Unit = {},
     val onAsk: () -> Unit = {},
     val onSelectServings: (Long) -> Unit = {},
     val onShowCard: () -> Unit = {},
@@ -151,6 +154,9 @@ internal fun RecipeRoute(
         if (uri == null) return@rememberLauncherForActivityResult
         viewModel.uploadPhoto(uri)
     }
+    val exporter = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(JSON_MIME),
+    ) { uri -> if (uri != null) viewModel.exportRecipe(uri) }
     val actions = RecipeActions(
         onBack = onBack,
         onEdit = onEdit,
@@ -175,6 +181,9 @@ internal fun RecipeRoute(
         onSaveFiling = viewModel::saveFiling,
         onDelete = viewModel::deleteRecipe,
         onRetry = viewModel::retry,
+        onExport = {
+            (state as? RecipeUiState.Ready)?.let { exporter.launch(exportFileName(it.title)) }
+        },
     )
     val message = (state as? RecipeUiState.Ready)?.message
     LaunchedEffect(message) {
@@ -250,6 +259,13 @@ internal fun RecipeContent(
                                 onClick = {
                                     menuOpen = false
                                     actions.onNotes()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.recipe_export)) },
+                                onClick = {
+                                    menuOpen = false
+                                    actions.onExport()
                                 },
                             )
                             DropdownMenuItem(

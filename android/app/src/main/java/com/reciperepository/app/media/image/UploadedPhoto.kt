@@ -6,6 +6,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import com.reciperepository.app.domain.AppError
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -22,9 +23,19 @@ private const val JPEG_QUALITY = 85
  * drops every metadata block, so a camera photo's location never reaches storage.
  * Port of the server's ffmpeg upload normalisation (recipes.rs `normalize_upload_jpeg`).
  */
-suspend fun normalizedPhotoJpeg(resolver: ContentResolver, uri: Uri): ByteArray = withContext(Dispatchers.IO) {
+suspend fun normalizedPhotoJpeg(resolver: ContentResolver, uri: Uri): ByteArray =
+    withContext(Dispatchers.IO) { normalizedJpeg(ImageDecoder.createSource(resolver, uri)) }
+
+/**
+ * The same normalisation for photo bytes already in memory, such as one carried in an
+ * import file. Dish photos and note photos share it, as the app does for uploads.
+ */
+suspend fun normalizedPhotoJpeg(raw: ByteArray): ByteArray =
+    withContext(Dispatchers.IO) { normalizedJpeg(ImageDecoder.createSource(ByteBuffer.wrap(raw))) }
+
+private fun normalizedJpeg(source: ImageDecoder.Source): ByteArray {
     val bitmap = runCatching {
-        ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             val longer = max(info.size.width, info.size.height)
             if (longer > MAX_PHOTO_SIDE) {
                 val scale = MAX_PHOTO_SIDE.toFloat() / longer
@@ -36,7 +47,7 @@ suspend fun normalizedPhotoJpeg(resolver: ContentResolver, uri: Uri): ByteArray 
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
     }.getOrElse { throw AppError.BadRequest("That file is not an image this app can process.") }
-    ByteArrayOutputStream().use { out ->
+    return ByteArrayOutputStream().use { out ->
         bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
         bitmap.recycle()
         out.toByteArray()

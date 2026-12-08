@@ -59,6 +59,7 @@ import kotlinx.coroutines.flow.filterNotNull
 class SettingsActions(
     val onBack: () -> Unit = {},
     val onOpenUrl: (String) -> Unit = {},
+    val onOpenLibraryData: () -> Unit = {},
     val retry: () -> Unit = {},
     val messageShown: (SettingsMessage) -> Unit = {},
     val selectProvider: (String) -> Unit = {},
@@ -93,21 +94,26 @@ class SettingsActions(
 fun SettingsRoute(
     onBack: () -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenLibraryData: () -> Unit,
 ) {
     val viewModel = appViewModel { container, _ ->
         SettingsViewModel(container.aiSetup, container.settings)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val actions = remember(viewModel, onBack, onOpenUrl) { viewModel.actions(onBack, onOpenUrl) }
+    val actions = remember(viewModel, onBack, onOpenUrl, onOpenLibraryData) {
+        viewModel.actions(onBack, onOpenUrl, onOpenLibraryData)
+    }
     SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
 }
 
 internal fun SettingsViewModel.actions(
     onBack: () -> Unit,
     onOpenUrl: (String) -> Unit,
+    onOpenLibraryData: () -> Unit,
 ): SettingsActions = SettingsActions(
     onBack = onBack,
     onOpenUrl = onOpenUrl,
+    onOpenLibraryData = onOpenLibraryData,
     retry = ::retry,
     messageShown = ::messageShown,
     selectProvider = ::selectProvider,
@@ -217,6 +223,7 @@ fun SettingsScreen(
                         ChatCard(state.chatEnabled, actions)
                         // Settings → Video import: the import pack card belongs here, below Recipe chat.
                         DisplayCard(state.display, actions)
+                        LibraryDataCard(actions)
                         AboutCard()
                     }
                 }

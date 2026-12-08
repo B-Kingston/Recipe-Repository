@@ -21,6 +21,7 @@ import com.reciperepository.app.domain.buildChart
 import com.reciperepository.app.domain.inferStepIngredients
 import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.search.Shelf
+import com.reciperepository.app.ui.transfer.writeExport
 import com.reciperepository.app.ui.userMessage
 import com.reciperepository.app.media.image.normalizedPhotoJpeg
 import kotlinx.coroutines.CancellationException
@@ -138,6 +139,9 @@ internal class RecipeViewModel(
     fun uploadPhoto(picked: Uri) = launchAction {
         recipes.uploadThumbnail(recipeId, normalizedPhotoJpeg(resolver, picked))
     }
+
+    /** Writes this recipe, in the library export format, to the document at [uri]. */
+    fun exportRecipe(uri: Uri) = launchAction { resolver.writeExport(recipes, uri, recipeId) }
 
     fun deleteRecipe() = launchAction {
         recipes.deleteRecipe(recipeId)

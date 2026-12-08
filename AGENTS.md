@@ -19,6 +19,7 @@ Binary crate `kindle-recipes` (edition 2024, no `lib.rs`):
 | `src/chat.rs` | The recipe chat (Ask drawer): questions, answers, proposals with Accept/Deny, Keep as note. |
 | `src/notes.rs` | The cook's notes (text and/or photo, whole recipe or one version). |
 | `src/recipes.rs` | Recipe handlers and most SQL (recipes, blocks, versions, drafts, thumbnails, moments, search index, chat threads, notes); `begin_write`. |
+| `src/transfer.rs` | JSON export and import of recipes with their dish photo, notes, chat, and version history, never account data (Settings → Library data, `/recipes/{id}/export`); one format shared with the Android app's `domain/RecipeTransfer.kt`. |
 | `src/groups.rs` | Groups, invites (mail or a shown link), AI grants, the Share toggle. |
 | `src/mail.rs`, `src/recovery.rs` | The shared Resend mailer (`Mail`, `Mailer`, `mask_email`); the recovery email, its verification links, `/forgot`, and reset links. |
 | `src/scale.rs`, `src/chart.rs` | Pure servings scaling and cooking-flow chart building. |

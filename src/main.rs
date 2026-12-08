@@ -49,6 +49,7 @@ mod scale;
 mod search;
 mod settings;
 mod thumbs;
+mod transfer;
 use auth::{
     AuthUser, auth_middleware, create_account, delete_account, delete_account_page, login,
     login_page, logout, logout_all, new_account_page, reset_password, reset_password_page,
@@ -563,6 +564,16 @@ struct DisplayTemplate {
     /// The request comes from a Kindle browser, so Automatic means e-ink here.
     kindle: bool,
     saved: bool,
+}
+#[derive(Template)]
+#[template(path = "library_data.html")]
+struct LibraryDataTemplate {
+    /// How many recipes the library holds; the export link names it.
+    total: usize,
+    /// A one-time result line (empty for none).
+    notice: &'static str,
+    /// Why the import was refused, one line per problem.
+    errors: Vec<String>,
 }
 #[derive(Template)]
 #[template(path = "recipe.html")]
@@ -1558,6 +1569,14 @@ fn routes(state: Arc<AppState>) -> Router {
             "/settings/display",
             get(display::display_page).post(display::update_display),
         )
+        .route(
+            "/settings/library-data",
+            get(transfer::page)
+                .post(transfer::import)
+                .layer(DefaultBodyLimit::max(transfer::IMPORT_LIMIT)),
+        )
+        .route("/settings/library-data/export", get(transfer::export_all))
+        .route("/recipes/{id}/export", get(transfer::export_recipe))
         .route("/settings/authorise-codex", get(authorise_codex_start))
         .route(
             "/settings/authorise-codex/status/{flow_id}",

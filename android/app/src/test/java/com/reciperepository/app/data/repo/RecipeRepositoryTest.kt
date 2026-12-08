@@ -8,9 +8,18 @@ import com.reciperepository.app.data.generatedRecipe
 import com.reciperepository.app.data.testDatabase
 import com.reciperepository.app.data.testImages
 import com.reciperepository.app.data.db.AppDatabase
+import com.reciperepository.app.data.db.ChangeState
+import com.reciperepository.app.data.db.ChatMessageEntity
+import com.reciperepository.app.data.db.ChatRole
+import com.reciperepository.app.data.db.ChatStatus
 import com.reciperepository.app.domain.ChartRecipe
 import com.reciperepository.app.domain.Section
 import com.reciperepository.app.domain.Source
+import com.reciperepository.app.domain.TransferRead
+import com.reciperepository.app.domain.TransferSource
+import com.reciperepository.app.domain.newId
+import com.reciperepository.app.domain.encodeTransfer
+import com.reciperepository.app.domain.readTransfer
 import io.kotest.common.ExperimentalKotest
 import io.kotest.property.Arb
 import io.kotest.property.PropTestConfig
@@ -32,6 +41,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.time.OffsetDateTime
+import java.util.Base64
 import kotlin.random.Random
 
 @OptIn(ExperimentalKotest::class)
@@ -218,6 +228,123 @@ class RecipeRepositoryTest {
         assertTrue(recipes.versions(id).isEmpty())
         assertTrue(notes.notes(id).isEmpty())
         assertNull(images.file("/etc/passwd"))
+    }
+
+    @Test
+    fun export_then_import_into_an_empty_library_keeps_the_wire_form(): Unit = runBlocking {
+        recipes.createRecipe(
+            generatedRecipe(title = "Apple pie", plateName = "Pie"),
+            sources = listOf(Source("Reel", "https://a.example"), Source("Blog", "https://b.example")),
+        )
+        val shakshuka = recipes.createRecipe(generatedRecipe())
+        recipes.setRecipePin(shakshuka, "breakfast", "other")
+
+        val exported = recipes.exportRecipes()
+
+        assertEquals(listOf("Apple pie", "Shakshuka"), exported.map { it.title })
+        val exportedShakshuka = exported.last()
+        assertEquals(listOf(exportedShakshuka), recipes.exportRecipes(shakshuka))
+        assertEquals(listOf("eggs", "tomatoes", "olive oil"), exportedShakshuka.ingredients.map { it.name })
+        assertEquals(
+            listOf("2 tbsp olive oil", "800 g tomatoes", "6 eggs"),
+            exportedShakshuka.steps.map { it.ingredients.single() },
+        )
+        assertEquals("breakfast", exportedShakshuka.folder)
+        assertEquals(listOf("https://a.example", "https://b.example"), exported.first().sources.map { it.url })
+
+        val emptyDb = testDatabase(context)
+        try {
+            val target = RecipeRepository(emptyDb, images)
+            val read = readTransfer(encodeTransfer(exported)) as TransferRead.Recipes
+            target.importRecipes(read.recipes)
+
+            // The import records its own version on top, so versions differ.
+            assertEquals(
+                exported.map { it.copy(versions = emptyList()) },
+                target.exportRecipes().map { it.copy(versions = emptyList()) },
+            )
+            val imported = target.observeLibrary().first().first()
+            assertEquals(
+                listOf("Imported from JSON", "Recipe created with AI"),
+                target.versions(imported.id).map { it.label },
+            )
+            assertEquals("", target.recipe(imported.id).chartJson)
+        } finally {
+            emptyDb.close()
+        }
+    }
+
+    @Test
+    fun history_photo_chat_and_notes_survive_an_export_import_round_trip(): Unit = runBlocking {
+        val id = recipes.createRecipe(generatedRecipe())
+        recipes.updateRecipe(id, RecipeDetails(title = "Green shakshuka"))
+        recipes.uploadThumbnail(id, fakeJpeg(1))
+        val chatDao = db.chatDao()
+        fun row(role: ChatRole, status: ChatStatus, state: ChangeState, at: String, sources: String = "") =
+            ChatMessageEntity(
+                id = newId(),
+                recipeId = id,
+                role = role,
+                content = "$role",
+                status = status,
+                changeLabel = "",
+                changeState = state,
+                proposalJson = "{\"secret\":1}",
+                proposalBase = "base",
+                sourcesJson = sources,
+                createdAt = at,
+            )
+        val question = row(ChatRole.User, ChatStatus.Done, ChangeState.None, "2026-12-02T08:00:00.000000Z")
+        val answer = row(
+            ChatRole.Assistant,
+            ChatStatus.Done,
+            ChangeState.Ready,
+            "2026-12-02T08:01:00.000000Z",
+            sources = """[{"title":"Salt","url":"https://example.com/salt"}]""",
+        )
+        val pending = row(ChatRole.Assistant, ChatStatus.Pending, ChangeState.None, "2026-12-02T08:02:00.000000Z")
+        val divider = row(ChatRole.Change, ChatStatus.Done, ChangeState.None, "2026-12-02T08:03:00.000000Z")
+        listOf(question, answer, pending, divider).forEach { chatDao.insert(it) }
+        val notes = NoteRepository(db, images)
+        notes.insertNote(id, null, "Family loved it", photo = fakeJpeg(2))
+        notes.insertNote(id, 2, "Kept from chat", chatMessageId = answer.id)
+
+        val exported = recipes.exportRecipes()
+        val entry = exported.single()
+
+        assertEquals(listOf("user", "assistant", "change"), entry.chat.map { it.role })
+        assertEquals("discarded", entry.chat[1].changeState)
+        assertEquals(listOf(TransferSource("Salt", "https://example.com/salt")), entry.chat[1].sources)
+        assertEquals(listOf(1L, 2L), entry.versions.map { it.version })
+        assertEquals(
+            Base64.getEncoder().encodeToString(fakeJpeg(1)),
+            entry.photo,
+        )
+        assertEquals(listOf(null, 1L), entry.notes.map { it.chatMessage })
+        assertEquals(Base64.getEncoder().encodeToString(fakeJpeg(2)), entry.notes[0].photo)
+        assertFalse(encodeTransfer(exported).contains("secret"))
+
+        val emptyDb = testDatabase(context)
+        try {
+            val target = RecipeRepository(emptyDb, images)
+            val read = readTransfer(encodeTransfer(exported)) as TransferRead.Recipes
+            target.importRecipes(read.recipes)
+
+            val back = target.exportRecipes().single()
+            assertEquals(entry.photo, back.photo)
+            assertEquals(entry.chat, back.chat)
+            assertEquals(entry.notes, back.notes)
+            assertEquals(entry.versions, back.versions.take(2))
+            assertEquals("Imported from JSON", back.versions.last().label)
+            assertEquals(3L, back.versions.last().version)
+            val importedId = target.observeLibrary().first().single().id
+            assertEquals(target.recipeSnapshot(importedId), target.findVersion(importedId, 3).snapshot)
+            // The proposal never travelled.
+            assertTrue(emptyDb.chatDao().thread(importedId).all { it.proposalJson.isEmpty() && it.proposalBase.isEmpty() })
+            assertEquals(3, emptyDb.chatDao().thread(importedId).size)
+        } finally {
+            emptyDb.close()
+        }
     }
 
     @Test

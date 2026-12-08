@@ -17,6 +17,7 @@ mod scale;
 mod search;
 mod settings;
 mod thumbs;
+mod transfer;
 
 use crate::AppState;
 use sqlx::{

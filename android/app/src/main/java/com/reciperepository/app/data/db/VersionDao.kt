@@ -39,6 +39,14 @@ interface VersionDao {
     )
     suspend fun find(recipeId: String, version: Long): VersionDetailRow?
 
+    /** The versions of every recipe, or just [recipeId], grouped by recipe and ascending. */
+    @Query(
+        """SELECT recipe_id AS recipeId, version, label, created_at AS createdAt, snapshot
+           FROM recipe_versions WHERE (:recipeId IS NULL OR recipe_id = :recipeId)
+           ORDER BY recipe_id, version""",
+    )
+    suspend fun forExport(recipeId: String?): List<VersionExportRow>
+
     @Query("SELECT MAX(version) FROM recipe_versions WHERE recipe_id = :recipeId")
     suspend fun maxVersion(recipeId: String): Long?
 
@@ -47,6 +55,14 @@ interface VersionDao {
 }
 
 data class VersionSummaryRow(val version: Long, val label: String, val createdAt: String)
+
+data class VersionExportRow(
+    val recipeId: String,
+    val version: Long,
+    val label: String,
+    val createdAt: String,
+    val snapshot: String,
+)
 
 data class VersionDetailRow(
     val version: Long,

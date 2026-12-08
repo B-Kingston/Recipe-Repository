@@ -17,6 +17,17 @@ interface ChatDao {
     @Query("SELECT * FROM recipe_chat_messages WHERE recipe_id = :recipeId ORDER BY rowid")
     fun observeThread(recipeId: String): Flow<List<ChatMessageEntity>>
 
+    /**
+     * The settled rows of every recipe, or just [recipeId], grouped by recipe and in
+     * conversation order; answers still pending are left out.
+     */
+    @Query(
+        """SELECT * FROM recipe_chat_messages
+           WHERE status <> 'pending' AND (:recipeId IS NULL OR recipe_id = :recipeId)
+           ORDER BY recipe_id, rowid""",
+    )
+    suspend fun forExport(recipeId: String?): List<ChatMessageEntity>
+
     @Query(
         """SELECT EXISTS(SELECT 1 FROM recipe_chat_messages
            WHERE recipe_id = :recipeId AND status = 'pending')""",

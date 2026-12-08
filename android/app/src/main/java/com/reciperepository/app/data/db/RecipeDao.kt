@@ -24,6 +24,10 @@ interface RecipeDao {
     @Query("SELECT * FROM recipes WHERE id = :id")
     suspend fun find(id: String): RecipeEntity?
 
+    /** Every recipe, or just [id], in the order an export lists them. */
+    @Query("SELECT * FROM recipes WHERE (:id IS NULL OR id = :id) ORDER BY title, id")
+    suspend fun forExport(id: String?): List<RecipeEntity>
+
     @Insert
     suspend fun insert(recipe: RecipeEntity)
 

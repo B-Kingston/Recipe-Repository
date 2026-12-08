@@ -866,7 +866,7 @@ pub(crate) async fn update_recipe(
     Ok(redirect_recipe(&id))
 }
 
-const SNAPSHOT_SCHEMA_VERSION: u8 = 1;
+pub(crate) const SNAPSHOT_SCHEMA_VERSION: u8 = 1;
 
 /// Records the pre-change state of a recipe with no history yet, so the first
 /// edit keeps the content it replaces. Call before mutating inside the transaction.
@@ -2005,6 +2005,330 @@ pub(crate) async fn recipe_snapshot(
     })
 }
 
+/// A recipe's content and filing as the JSON file carries it. Export reads
+/// it from the library; import writes it as a new recipe.
+pub(crate) struct RecipeData {
+    pub(crate) title: String,
+    pub(crate) plate_name: String,
+    pub(crate) description: String,
+    pub(crate) servings: Option<i64>,
+    pub(crate) prep_minutes: Option<i64>,
+    pub(crate) cook_minutes: Option<i64>,
+    /// Dish folder slug, or "" for none.
+    pub(crate) folder: String,
+    /// Cuisine slug, or "" for none.
+    pub(crate) cuisine: String,
+    pub(crate) ingredients: Vec<SnapshotIngredient>,
+    pub(crate) steps: Vec<SnapshotStep>,
+    pub(crate) sources: Vec<Source>,
+    /// The dish photo, a JPEG.
+    pub(crate) photo: Option<Vec<u8>>,
+    /// Saved versions, ascending by number.
+    pub(crate) versions: Vec<VersionData>,
+    /// The chat in conversation order.
+    pub(crate) chat: Vec<ChatData>,
+    pub(crate) notes: Vec<NoteData>,
+}
+
+/// One saved version as the JSON file carries it.
+pub(crate) struct VersionData {
+    pub(crate) version: i64,
+    pub(crate) label: String,
+    pub(crate) created_at: String,
+    pub(crate) snapshot: RecipeSnapshot,
+}
+
+/// One chat row as the JSON file carries it. Proposals never travel.
+pub(crate) struct ChatData {
+    pub(crate) role: String,
+    pub(crate) content: String,
+    pub(crate) status: String,
+    pub(crate) change_label: String,
+    /// "", "applied", "discarded", or "failed".
+    pub(crate) change_state: String,
+    pub(crate) sources: Vec<Source>,
+    pub(crate) created_at: String,
+}
+
+/// One note as the JSON file carries it.
+pub(crate) struct NoteData {
+    pub(crate) version: Option<i64>,
+    pub(crate) body: String,
+    pub(crate) photo: Option<Vec<u8>>,
+    /// Index into the recipe's `chat`, for a note kept from an answer.
+    pub(crate) chat_message: Option<usize>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+/// Ids of the user's recipes, A to Z by title.
+pub(crate) async fn library_ids(db: &SqlitePool, user_id: &str) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM recipes WHERE user_id=? ORDER BY title,id")
+            .bind(user_id)
+            .fetch_all(db)
+            .await?,
+    )
+}
+
+/// One of the user's recipes as `RecipeData`; NotFound for anyone else's.
+pub(crate) async fn recipe_data(db: &SqlitePool, user_id: &str, id: &str) -> Result<RecipeData> {
+    let sources = sources(db, user_id, id).await?;
+    let mut conn = db.acquire().await?;
+    let snapshot = recipe_snapshot(&mut conn, user_id, id).await?;
+    let (folder, cuisine, photo): (String, String, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT folder,cuisine,thumbnail_jpeg FROM recipes WHERE user_id=? AND id=?",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    drop(conn);
+    let versions = export_versions(db, user_id, id).await?;
+    let (chat, chat_ids) = export_chat(db, user_id, id).await?;
+    let notes = export_notes(db, user_id, id, &chat_ids).await?;
+    Ok(RecipeData {
+        title: snapshot.title,
+        plate_name: snapshot.plate_name.unwrap_or_default(),
+        description: snapshot.description,
+        servings: snapshot.servings,
+        prep_minutes: snapshot.prep_minutes,
+        cook_minutes: snapshot.cook_minutes,
+        folder,
+        cuisine,
+        ingredients: snapshot.ingredients,
+        steps: snapshot.steps,
+        sources,
+        photo: photo.filter(|jpeg| !jpeg.is_empty()),
+        versions,
+        chat,
+        notes,
+    })
+}
+
+/// Every saved version of the user's recipe, ascending. A stored snapshot
+/// this app cannot read is an internal error, as in `find_version`.
+async fn export_versions(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+) -> Result<Vec<VersionData>> {
+    let rows = sqlx::query_as::<_, StoredVersionRow>(
+        "SELECT v.version,v.label,v.created_at,v.snapshot FROM recipe_versions v
+         JOIN recipes r ON r.id=v.recipe_id
+         WHERE v.recipe_id=? AND r.user_id=?
+         ORDER BY v.version",
+    )
+    .bind(recipe_id)
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let snapshot = serde_json::from_str(&row.snapshot).map_err(|error| {
+                AppError::Internal(format!("Stored recipe version is invalid: {error}"))
+            })?;
+            Ok(VersionData {
+                version: row.version,
+                label: row.label,
+                created_at: row.created_at,
+                snapshot,
+            })
+        })
+        .collect()
+}
+
+/// The user's chat about a recipe in conversation order, without answers
+/// still pending, and the stored id of each returned row. A change that was
+/// drafting or awaiting review is exported as discarded.
+async fn export_chat(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+) -> Result<(Vec<ChatData>, Vec<String>)> {
+    let mut chat = Vec::new();
+    let mut ids = Vec::new();
+    for row in chat_thread(db, user_id, recipe_id).await? {
+        if row.status == "pending" {
+            continue;
+        }
+        let change_state = match row.change_state.as_str() {
+            "drafting" | "ready" => "discarded".to_string(),
+            _ => row.change_state,
+        };
+        ids.push(row.id);
+        chat.push(ChatData {
+            role: row.role,
+            content: row.content,
+            status: row.status,
+            change_label: row.change_label,
+            change_state,
+            sources: serde_json::from_str(&row.sources_json).unwrap_or_default(),
+            created_at: row.created_at,
+        });
+    }
+    Ok((chat, ids))
+}
+
+#[derive(FromRow)]
+struct NoteExportRow {
+    version: Option<i64>,
+    body: String,
+    photo_jpeg: Option<Vec<u8>>,
+    chat_message_id: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+/// The user's notes on a recipe, oldest first. `chat_ids` are the stored ids
+/// of the exported chat rows, in order; a note kept from any other row is
+/// exported without the link.
+async fn export_notes(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+    chat_ids: &[String],
+) -> Result<Vec<NoteData>> {
+    let rows = sqlx::query_as::<_, NoteExportRow>(
+        "SELECT version,body,photo_jpeg,chat_message_id,created_at,updated_at
+         FROM recipe_notes WHERE user_id=? AND recipe_id=? ORDER BY created_at, rowid",
+    )
+    .bind(user_id)
+    .bind(recipe_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| NoteData {
+            version: row.version,
+            body: row.body,
+            photo: row.photo_jpeg.filter(|jpeg| !jpeg.is_empty()),
+            chat_message: row
+                .chat_message_id
+                .and_then(|id| chat_ids.iter().position(|seen| *seen == id)),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+        .collect())
+}
+
+/// Inserts a new recipe with its blocks, sources, dish photo, and imported
+/// versions (numbered as given) in the caller's transaction and returns its
+/// id. The caller then records the "Imported" version on top and inserts the
+/// chat and notes with `insert_conversation`.
+pub(crate) async fn insert_recipe(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    recipe: &RecipeData,
+) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    let now = stamp();
+    sqlx::query(
+        "INSERT INTO recipes(id,title,plate_name,description,servings,prep_minutes,cook_minutes,
+                             chart_json,folder,cuisine,user_id,created_at,updated_at,thumbnail_jpeg)
+         VALUES(?,?,?,?,?,?,?,'',?,?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(&recipe.title)
+    .bind(&recipe.plate_name)
+    .bind(&recipe.description)
+    .bind(recipe.servings)
+    .bind(recipe.prep_minutes)
+    .bind(recipe.cook_minutes)
+    .bind(&recipe.folder)
+    .bind(&recipe.cuisine)
+    .bind(user_id)
+    .bind(&now)
+    .bind(&now)
+    .bind(recipe.photo.as_deref())
+    .execute(&mut **tx)
+    .await?;
+    insert_blocks(tx, &id, &recipe.ingredients, &recipe.steps).await?;
+    for (position, source) in recipe.sources.iter().enumerate() {
+        sqlx::query("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&id)
+            .bind(position as i64)
+            .bind(&source.title)
+            .bind(&source.url)
+            .execute(&mut **tx)
+            .await?;
+    }
+    if let Some(last) = recipe.versions.last() {
+        for version in &recipe.versions {
+            let snapshot = serde_json::to_string(&version.snapshot).map_err(|error| {
+                AppError::Internal(format!("Could not encode the recipe version: {error}"))
+            })?;
+            sqlx::query("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at)VALUES(?,?,?,?,?,?)")
+                .bind(Uuid::new_v4().to_string())
+                .bind(&id)
+                .bind(version.version)
+                .bind(&version.label)
+                .bind(snapshot)
+                .bind(&version.created_at)
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query("INSERT INTO recipe_version_counters(recipe_id,last_version)VALUES(?,?)")
+            .bind(&id)
+            .bind(last.version)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(id)
+}
+
+/// Inserts an imported recipe's chat rows (new ids, file order, no
+/// proposals) and notes, with each note's chat link remapped to the new row.
+pub(crate) async fn insert_conversation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    recipe_id: &str,
+    recipe: &RecipeData,
+) -> Result<()> {
+    let mut chat_ids = Vec::with_capacity(recipe.chat.len());
+    for message in &recipe.chat {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,change_label,change_state,
+                                              proposal_json,proposal_base,sources_json,created_at)
+             VALUES(?,?,?,?,?,?,?,?,'','',?,?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(recipe_id)
+        .bind(&message.role)
+        .bind(&message.content)
+        .bind(&message.status)
+        .bind(&message.change_label)
+        .bind(&message.change_state)
+        .bind(crate::chat::sources_json(&message.sources))
+        .bind(&message.created_at)
+        .execute(&mut **tx)
+        .await?;
+        chat_ids.push(id);
+    }
+    for note in &recipe.notes {
+        sqlx::query(
+            "INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(recipe_id)
+        .bind(note.version)
+        .bind(&note.body)
+        .bind(note.photo.as_deref())
+        .bind(note.chat_message.and_then(|index| chat_ids.get(index)))
+        .bind(&note.created_at)
+        .bind(&note.updated_at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// First source URL that is a supported social-video post, if any. This is
 /// both the "came from a video" signal and the fetch target for re-picking
 /// frames.
@@ -2229,7 +2553,8 @@ pub(crate) async fn upload_thumbnail(
 }
 
 /// The dish photo: a square 600 px crop.
-const DISH_PHOTO_FILTER: &str = "scale=600:600:force_original_aspect_ratio=increase,crop=600:600";
+pub(crate) const DISH_PHOTO_FILTER: &str =
+    "scale=600:600:force_original_aspect_ratio=increase,crop=600:600";
 /// A note photo keeps its shape, at most 1280 px on the longer side (even
 /// dimensions for the JPEG encoder).
 pub(crate) const NOTE_PHOTO_FILTER: &str = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";

@@ -1,0 +1,29 @@
+{% extends "base.html" %}{% block title %}Library data · Recipe Repository{% endblock %}{% block nav_settings %} aria-current="page"{% endblock %}{% block content %}
+<div class="form-intro">
+  <p class="breadcrumb"><a href="/settings">Settings</a> / Library data</p>
+  <h1>Library data</h1>
+  <p class="deck">Move your recipes between this library and the Android app as JSON. Each recipe travels with its dish photo, notes, chat history, and version history. Account data and settings never do.</p>
+</div>
+<div class="compact-panel">
+  <div class="block" id="library-data-export">
+    <h2>Export</h2>
+    <p class="muted block-note">{{ total }} recipe{% if total != 1 %}s{% endif %} in your library. The file holds each recipe's details, ingredients, steps, sources, and filing, with its dish photo, notes (and their photos), chat history, and version history. No account data or settings are included.</p>
+    <p class="actions"><a class="button" href="/settings/library-data/export" download hx-boost="false">Download recipes as JSON</a></p>
+    <p class="muted">One recipe at a time: open a recipe and choose Export.</p>
+  </div>
+  <div class="block" id="library-data-import">
+    <h2>Import</h2>
+    {% if notice != "" %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+    {% if !errors.is_empty() %}
+    <ul class="error" role="alert">{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+    <p class="muted">Nothing was saved. Fix the file and import it again.</p>
+    {% endif %}
+    <p class="muted block-note">Choose a JSON file exported from this app or the Android app. Every recipe is added as a new one; nothing already in the library is replaced. The whole file is checked first, so one bad recipe saves nothing.</p>
+    {# A file upload posts as multipart, so this form is a plain browser post. #}
+    <form method="post" action="/settings/library-data" enctype="multipart/form-data" hx-boost="false">
+      <label>JSON file<input type="file" name="file" accept="application/json,.json"></label>
+      <p class="actions form-actions"><button class="primary" type="submit">Import recipes</button></p>
+    </form>
+  </div>
+</div>
+{% endblock %}
