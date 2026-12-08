@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,6 +23,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
@@ -32,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.tooling.preview.Preview
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.reciperepository.app.data.repo.plateInitial
 import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.domain.splitWhitespace
@@ -98,8 +101,19 @@ fun PlateGlyph(
                 modifier = Modifier.clearAndSetSemantics {},
             )
             if (photo != null) {
+                val context = LocalContext.current
+                // One cache key per photo, whatever the plate's size: the recipe hero
+                // shows the library card's bitmap while its own larger one decodes,
+                // so the shared plate never flies empty.
+                val request = remember(photo) {
+                    ImageRequest.Builder(context)
+                        .data(photo)
+                        .memoryCacheKey(photo.path)
+                        .placeholderMemoryCacheKey(photo.path)
+                        .build()
+                }
                 AsyncImage(
-                    model = photo,
+                    model = request,
                     contentDescription = "Dish photo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

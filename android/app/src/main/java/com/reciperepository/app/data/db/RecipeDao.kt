@@ -17,6 +17,9 @@ interface RecipeDao {
     @Query("SELECT * FROM recipes WHERE id = :id")
     fun observeWithContent(id: String): Flow<RecipeWithContent?>
 
+    @Query("SELECT updated_at FROM recipes WHERE id = :id")
+    fun observeUpdatedAt(id: String): Flow<String?>
+
     @Transaction
     @Query("SELECT * FROM recipes WHERE id = :id")
     suspend fun findWithContent(id: String): RecipeWithContent?

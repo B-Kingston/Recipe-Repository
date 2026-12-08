@@ -82,7 +82,7 @@ class AppContainer(context: Context) {
     val chats by lazy { ChatRepository(db, recipes) }
     val notes by lazy { NoteRepository(db, images) }
     val settings by lazy { SettingsRepository(db) }
-    val librarySearch by lazy { LibrarySearch(recipes, settings) }
+    val librarySearch by lazy { LibrarySearch(recipes, settings, appScope) }
 
     /**
      * The saved display choice, read once at startup so a recreated Activity
@@ -105,7 +105,7 @@ class AppContainer(context: Context) {
 
     /** The Add-recipe and draft-alteration flows: they become drafts, surviving the screen leaving. */
     val generationJobs by lazy {
-        GenerationJobs(db, recipeGenerator, drafts) { jobId ->
+        GenerationJobs(db, { recipeGenerator }, drafts) { jobId ->
             GenerationWorker.enqueue(appContext, jobId)
         }
     }
@@ -146,8 +146,8 @@ class AppContainer(context: Context) {
                 onScreenText = MlKitOnScreenTextLane(),
                 photos = FramePhotoLane(),
             ),
-            cleaner = mediaCleaner,
-            generator = recipeGenerator,
+            cleaner = { mediaCleaner },
+            generator = { recipeGenerator },
             drafts = drafts,
             schedule = { runId -> ImportWorker.enqueue(appContext, runId) },
         )

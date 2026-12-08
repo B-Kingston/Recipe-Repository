@@ -16,7 +16,9 @@ import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
 import com.reciperepository.app.domain.trimUnicode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -75,7 +77,9 @@ class ChatRepository(
     private val blockDao = db.blockDao()
 
     fun observeThread(recipeId: String): Flow<List<ChatMessage>> =
-        chats.observeThread(recipeId).map { rows -> rows.map { it.toChatMessage() } }
+        chats.observeThread(recipeId)
+            .map { rows -> rows.map { it.toChatMessage() } }
+            .flowOn(Dispatchers.Default)
 
     suspend fun thread(recipeId: String): List<ChatMessage> =
         chats.thread(recipeId).map { it.toChatMessage() }

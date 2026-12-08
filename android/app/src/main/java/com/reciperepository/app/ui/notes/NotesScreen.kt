@@ -136,7 +136,7 @@ internal fun NotesScreen(
     actions: NotesActions,
     modifier: Modifier = Modifier,
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbars = remember { SnackbarHostState() }
     val notice = (state as? NotesUiState.Content)?.notice
     val noticeText = notice?.let { notesNoticeText(it) }

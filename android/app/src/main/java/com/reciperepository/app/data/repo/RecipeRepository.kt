@@ -41,6 +41,7 @@ import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
 import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -165,6 +166,10 @@ class RecipeRepository(
 
     fun observeRecipe(id: String): Flow<RecipeDetail?> =
         recipeDao.observeWithContent(id).map { it?.toDetail() }
+
+    /** The recipe's last change stamp, re-emitted only when it moves; null once deleted. */
+    fun observeUpdatedAt(id: String): Flow<String?> =
+        recipeDao.observeUpdatedAt(id).distinctUntilChanged()
 
     suspend fun recipe(id: String): RecipeDetail =
         recipeDao.findWithContent(id)?.toDetail() ?: throw DataError.NotFound

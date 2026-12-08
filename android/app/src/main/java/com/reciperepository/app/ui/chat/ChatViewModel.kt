@@ -80,7 +80,7 @@ class ChatViewModel(
 
     val state: StateFlow<ChatUiState> = combine(
         chats.observeThread(recipeId),
-        recipes.observeRecipe(recipeId).map { it?.updatedAt.orEmpty() },
+        recipes.observeUpdatedAt(recipeId).map { it.orEmpty() },
         kept,
         local,
     ) { messages, recipeUpdatedAt, keptAnswers, current ->

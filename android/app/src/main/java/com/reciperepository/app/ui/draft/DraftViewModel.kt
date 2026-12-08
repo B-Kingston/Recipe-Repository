@@ -17,6 +17,7 @@ import com.reciperepository.app.media.evidence.MediaEvidence
 import com.reciperepository.app.ui.userMessage
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 
 /** What the draft review shows. */
@@ -212,10 +214,12 @@ internal class DraftViewModel(
     }
 
     /** The import's evidence, or null for a draft made from a written prompt. */
-    private fun parseEvidence(json: String): MediaEvidence? {
+    private suspend fun parseEvidence(json: String): MediaEvidence? {
         if (json.trimUnicode().isEmpty()) return null
-        return runCatching { AppJson.decodeFromString<MediaEvidence>(json) }
-            .getOrElse { throw AppError.Ai() }
+        return withContext(Dispatchers.Default) {
+            runCatching { AppJson.decodeFromString<MediaEvidence>(json) }
+                .getOrElse { throw AppError.Ai() }
+        }
     }
 
     private fun idleReady(): DraftUiState.Ready? = (_state.value as? DraftUiState.Ready)?.takeIf { it.idle() }

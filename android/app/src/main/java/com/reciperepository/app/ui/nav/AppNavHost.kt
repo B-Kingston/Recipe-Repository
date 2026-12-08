@@ -4,6 +4,9 @@ import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -13,7 +16,9 @@ import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -21,6 +26,10 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import androidx.window.core.layout.WindowSizeClass
 import com.reciperepository.app.ui.add.AddRecipeScreen
+import com.reciperepository.app.ui.components.LocalNavPillClearance
+import com.reciperepository.app.ui.components.NavPillDefaults
+import com.reciperepository.app.ui.components.glassSource
+import com.reciperepository.app.ui.components.rememberGlassBackdrop
 import com.reciperepository.app.ui.draft.DraftScreen
 import com.reciperepository.app.ui.edit.EditRecipeScreen
 import com.reciperepository.app.ui.importrun.ImportRunScreen
@@ -51,12 +60,22 @@ fun AppNavHost(
     val openUrl = rememberOpenUrl()
     val listDetail = currentWindowAdaptiveInfoV2().windowSizeClass
         .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_EXPANDED_LOWER_BOUND)
-    val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<IntOffset>()
+    // A short shared-axis move without bounce: a full-width spring that overshoots
+    // reads as a stutter at the end of every screen change.
+    val spatial = spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntOffset.VisibilityThreshold,
+    )
+    val nudge = { width: Int -> width / SLIDE_FRACTION }
     val effects = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
+    val backdrop = rememberGlassBackdrop()
 
     LaunchedEffect(sharedText) {
         val text = sharedText ?: return@LaunchedEffect
         navController.navigate(AddRecipe(sharedText = text)) {
+            // Add is a tab: it sits straight on the library, whichever tab was open.
+            popUpTo<Library>()
             launchSingleTop = true
         }
         onSharedTextHandled()
@@ -73,40 +92,44 @@ fun AppNavHost(
             NavHost(
                 navController = navController,
                 startDestination = Library,
+                modifier = Modifier.glassSource(backdrop),
                 enterTransition = {
-                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, spatial) +
+                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, spatial, nudge) +
                         fadeIn(effects)
                 },
                 exitTransition = {
-                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, spatial) +
+                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, spatial, nudge) +
                         fadeOut(effects)
                 },
                 popEnterTransition = {
-                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, spatial) +
+                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, spatial, nudge) +
                         fadeIn(effects)
                 },
                 popExitTransition = {
-                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, spatial) +
+                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, spatial, nudge) +
                         fadeOut(effects)
                 },
             ) {
                 composable<Library> {
                     val openWork: (WorkDestination) -> Unit = { target -> navController.openWork(target) }
                     if (listDetail) {
-                        LibraryListDetailRoute(
-                            onAddRecipe = { navController.navigate(AddRecipe()) },
-                            onOpenSettings = { navController.navigate(Settings) },
-                            onEditRecipe = { id -> navController.navigate(EditRecipe(id)) },
-                            onOpenVersions = { id -> navController.navigate(Versions(id)) },
-                            onOpenNotes = { id -> navController.navigate(Notes(id)) },
-                            onOpenWork = openWork,
-                        )
-                    } else {
-                        NavAnimatedDestination(this) {
-                            LibraryRoute(
-                                onAddRecipe = { navController.navigate(AddRecipe()) },
+                        CompositionLocalProvider(LocalNavPillClearance provides NavPillDefaults.Clearance) {
+                            LibraryListDetailRoute(
+                                onAddRecipe = { navController.openTab(Tab.Add) },
                                 onOpenSettings = { navController.navigate(Settings) },
-                                onOpenRecipe = { id -> navController.navigate(Recipe(id)) },
+                                onEditRecipe = { id -> navController.navigate(EditRecipe(id)) },
+                                onOpenVersions = { id -> navController.navigate(Versions(id)) },
+                                onOpenNotes = { id -> navController.navigate(Notes(id)) },
+                                onOpenWork = openWork,
+                            )
+                        }
+                    } else {
+                        NavAnimatedDestination(this, tab = true) {
+                            LibraryRoute(
+                                onAddRecipe = { navController.openTab(Tab.Add) },
+                                onOpenRecipe = { card ->
+                                    navController.navigate(Recipe(card.id, card.title, card.thumbnailPath))
+                                },
                                 onOpenWork = openWork,
                             )
                         }
@@ -118,6 +141,8 @@ fun AppNavHost(
                         RecipeWithChat(route.id, onOpenSettings = { navController.navigate(Settings) }) { ask ->
                             RecipeScreen(
                                 recipeId = route.id,
+                                loadingTitle = route.title,
+                                loadingPhoto = route.photo,
                                 onBack = { navController.popBackStack() },
                                 onEdit = { navController.navigate(EditRecipe(route.id)) },
                                 onVersions = { navController.navigate(Versions(route.id)) },
@@ -147,7 +172,7 @@ fun AppNavHost(
                     }
                 }
                 composable<AddRecipe> { entry ->
-                    NavAnimatedDestination(this) {
+                    NavAnimatedDestination(this, tab = true) {
                         val route = entry.toRoute<AddRecipe>()
                         AddRecipeScreen(
                             sharedText = route.sharedText,
@@ -197,9 +222,8 @@ fun AppNavHost(
                     }
                 }
                 composable<Settings> {
-                    NavAnimatedDestination(this) {
+                    NavAnimatedDestination(this, tab = true) {
                         SettingsRoute(
-                            onBack = { navController.popBackStack() },
                             onOpenUrl = openUrl,
                             onOpenLibraryData = { navController.navigate(LibraryData) },
                         )
@@ -211,17 +235,29 @@ fun AppNavHost(
                     }
                 }
             }
+            TabPill(navController, backdrop)
         }
     }
 }
 
-/** Gives a destination the animated scope `Modifier.sharedPlate` flies inside. */
+/** Screens move a tenth of the width while they cross-fade. */
+private const val SLIDE_FRACTION = 10
+
+/**
+ * Gives a destination the animated scope `Modifier.sharedPlate` flies inside; a
+ * [tab] destination also leaves room at the bottom for the floating nav pill.
+ */
 @Composable
 private fun NavAnimatedDestination(
     scope: AnimatedVisibilityScope,
+    tab: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    CompositionLocalProvider(LocalNavAnimatedScope provides scope, content = content)
+    CompositionLocalProvider(
+        LocalNavAnimatedScope provides scope,
+        LocalNavPillClearance provides if (tab) NavPillDefaults.Clearance else 0.dp,
+        content = content,
+    )
 }
 
 /**
@@ -233,6 +269,9 @@ private fun NavHostController.openWork(destination: WorkDestination) {
     when (destination) {
         is WorkDestination.ImportRun -> navigate(ImportRun(destination.runId)) { launchSingleTop = true }
         is WorkDestination.Draft -> navigate(Draft(destination.draftId)) { launchSingleTop = true }
-        is WorkDestination.AddRecipe -> navigate(AddRecipe()) { launchSingleTop = true }
+        is WorkDestination.AddRecipe -> navigate(AddRecipe()) {
+            popUpTo<Library>()
+            launchSingleTop = true
+        }
     }
 }

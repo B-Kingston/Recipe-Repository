@@ -136,7 +136,7 @@ internal fun EditScreen(
     actions: EditActions,
     modifier: Modifier = Modifier,
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbars = remember { SnackbarHostState() }
     val notice = (state as? EditUiState.Content)?.notice
     val noticeText = notice?.let { editNoticeText(it) }

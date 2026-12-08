@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +36,7 @@ import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,6 +63,7 @@ import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.media.importer.ImportOptions
 import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.LoadingState
+import com.reciperepository.app.ui.components.navPillContentBottom
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.theme.RecipeTheme
 
@@ -148,6 +152,9 @@ internal fun AddContent(
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.background,
+        // The card scrolls under the navigation bar and the nav pill; the column pads its end.
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
     ) { innerPadding ->
         BoxWithConstraints(
             modifier = Modifier
@@ -163,8 +170,10 @@ internal fun AddContent(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .padding(
-                        horizontal = if (wide) 24.dp else 16.dp,
-                        vertical = 24.dp,
+                        start = if (wide) 24.dp else 16.dp,
+                        end = if (wide) 24.dp else 16.dp,
+                        top = 24.dp,
+                        bottom = 24.dp + navPillContentBottom(),
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {

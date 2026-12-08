@@ -140,7 +140,7 @@ class AiFlowTest {
         val backends = AiBackends(http, settings, db.endpointDao(), secrets, CodexAuth(http, secrets), ClaudeAuth(http, secrets))
         val calls = AiCalls(db.endpointDao(), db.loginHealthDao())
         generator = RecipeGenerator(backends, calls, settings, drafts, images)
-        jobs = GenerationJobs(db, generator, drafts) { _ -> }
+        jobs = GenerationJobs(db, { generator }, drafts) { _ -> }
         chat = RecipeChat(
             CoroutineScope(SupervisorJob() + Dispatchers.Default),
             backends,

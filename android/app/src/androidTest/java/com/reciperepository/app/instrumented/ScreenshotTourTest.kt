@@ -4,11 +4,14 @@ import android.graphics.Bitmap
 import android.view.KeyEvent
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -21,6 +24,7 @@ import com.reciperepository.app.MainActivity
 import com.reciperepository.app.data.repo.RecipeDetails
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.media.engine.frames.DishPhotoCandidates
+import com.reciperepository.app.ui.components.NavPillDefaults
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Before
@@ -128,15 +132,17 @@ class ScreenshotTourTest {
         returnToRecipe()
 
         // On a phone the recipe is still open; on a tablet the library and its
-        // detail pane are back. Only the compact width must return to the list.
-        if (compose.onAllNodesWithContentDescription("Settings").fetchSemanticsNodes().isEmpty()) {
+        // detail pane are back. Only the compact width must return to the list,
+        // where the nav pill shows again.
+        if (compose.onAllNodesWithTag(NavPillDefaults.TAG).fetchSemanticsNodes().isEmpty()) {
             compose.onNodeWithContentDescription("Back").performClick()
         }
+        val settingsTab = hasText("Settings") and hasClickAction() and hasAnyAncestor(hasTestTag(NavPillDefaults.TAG))
         compose.waitUntil(TIMEOUT) {
-            compose.onAllNodesWithContentDescription("Settings").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodes(settingsTab).fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithContentDescription("Settings").performClick()
-        awaitText("Settings")
+        compose.onNode(settingsTab).performClick()
+        awaitText("AI provider")
         shot("08-settings")
     }
 

@@ -36,8 +36,8 @@ internal class ImportPipeline(
     private val store: ImportRunStore,
     private val cacheDir: File,
     private val lanes: ImportLanes,
-    private val cleaner: MediaCleaner,
-    private val generator: RecipeGenerator,
+    private val cleaner: () -> MediaCleaner,
+    private val generator: () -> RecipeGenerator,
     private val drafts: DraftRepository,
     private val analysisTimeoutMillis: Long = LOCAL_ANALYSIS_TIMEOUT_MILLIS,
 ) {
@@ -72,11 +72,11 @@ internal class ImportPipeline(
         }
 
         state.update { it.copy(stage = ImportStage.Clean) }
-        val cleaned = cleaner.clean(extracted.evidence)
+        val cleaned = cleaner().clean(extracted.evidence)
         state.update { it.copy(details = it.details.copy(cleanedRecipeText = cleaned.cleanedRecipeText)) }
 
         state.update { it.copy(stage = ImportStage.Generate) }
-        val draftId = generator.generate(prompt = "", evidence = cleaned, notes = state.current.notes)
+        val draftId = generator().generate(prompt = "", evidence = cleaned, notes = state.current.notes)
         // The run must not point at the draft before its dish photos are there:
         // the draft screen loads once and would never show them.
         storePhotos(draftId, extracted.photos, state)

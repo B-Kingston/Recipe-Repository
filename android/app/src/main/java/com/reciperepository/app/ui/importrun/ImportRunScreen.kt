@@ -140,7 +140,7 @@ internal fun ImportRunContent(
         is ImportRunUiState.Unavailable -> ImportHeader.Stopped
         is ImportRunUiState.Content -> state.run.header()
     }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {

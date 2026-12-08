@@ -46,6 +46,15 @@ adb shell am start -n com.reciperepository.app/.MainActivity
 
 Or open the APK on the device.
 
+For daily use, install the release build instead: a debuggable build runs
+Compose much slower, so screen changes and scrolling stutter. It is signed with
+the same debug key, so it installs over the debug app and keeps its data:
+
+```sh
+android/build.sh assembleRelease
+adb install -r android/app/build/outputs/apk/release/app-release.apk
+```
+
 ## Notes
 
 - `minSdk` is 29, `compileSdk` is 37.2 and `targetSdk` is 37 (the newest API

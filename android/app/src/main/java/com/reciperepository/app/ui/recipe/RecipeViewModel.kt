@@ -25,6 +25,7 @@ import com.reciperepository.app.ui.transfer.writeExport
 import com.reciperepository.app.ui.userMessage
 import com.reciperepository.app.media.image.normalizedPhotoJpeg
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,11 +34,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
+import java.io.File
 
 /**
  * The recipe page: the stored recipe, its dish photo candidates, and the
@@ -97,6 +100,7 @@ internal class RecipeViewModel(
             }
         }
     }
+        .flowOn(Dispatchers.Default)
         .catch { emit(RecipeUiState.Failed(it.userMessage())) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), RecipeUiState.Loading)
 
@@ -149,6 +153,9 @@ internal class RecipeViewModel(
     }
 
     fun dismissMessage() = controls.update { it.copy(message = null) }
+
+    /** A dish photo by its bare file name, for the hero shown while the recipe loads. */
+    fun photo(name: String): File? = images.file(name)
 
     private fun launchAction(action: suspend () -> Unit) {
         viewModelScope.launch {

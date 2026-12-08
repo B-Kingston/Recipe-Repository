@@ -32,9 +32,11 @@ fun RecipeWithChat(
         .isWidthAtLeastBreakpoint(WindowSizeClass.WIDTH_DP_LARGE_LOWER_BOUND)
     val ask = { chatOpen = true }
 
-    if (sidePane && chatOpen) {
-        Row {
-            Box(Modifier.weight(1f)) { recipe(ask) }
+    // One layout whether or not the pane is open, so opening the chat never
+    // moves the recipe to another parent and rebuilds its composition.
+    Row {
+        Box(Modifier.weight(1f)) { recipe(ask) }
+        if (sidePane && chatOpen) {
             ChatPane(
                 recipeId = recipeId,
                 onClose = { chatOpen = false },
@@ -43,15 +45,13 @@ fun RecipeWithChat(
                 modifier = Modifier.padding(8.dp),
             )
         }
-    } else {
-        recipe(ask)
-        if (chatOpen) {
-            ChatSheet(
-                recipeId = recipeId,
-                onDismiss = { chatOpen = false },
-                onOpenSettings = onOpenSettings,
-                onOpenUrl = openUrl,
-            )
-        }
+    }
+    if (!sidePane && chatOpen) {
+        ChatSheet(
+            recipeId = recipeId,
+            onDismiss = { chatOpen = false },
+            onOpenSettings = onOpenSettings,
+            onOpenUrl = openUrl,
+        )
     }
 }

@@ -6,9 +6,17 @@ import com.reciperepository.app.data.repo.RecipeSource
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.data.repo.fileAToZ
 import com.reciperepository.app.data.repo.stampAdded
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 
 /** What the library shows below its search field. */
 sealed interface LibraryResult {
@@ -49,23 +57,38 @@ sealed interface LibraryResult {
  * groups, embeddings or an open-folder URL parameter.
  */
 class LibrarySearch(
-    private val recipes: RecipeRepository,
+    recipes: RecipeRepository,
     private val settings: SettingsRepository,
+    /** Holds the one shared index while anything observes it. */
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
-    private val index: Flow<LibraryIndex> = recipes.observeSearchSources().map { sources ->
-        LibraryIndex(
-            sources = sources,
-            documents = sources.map {
-                KeywordDocument(
-                    id = it.card.id,
-                    terms = keywordTerms(it.card.title, it.card.description, it.blocks),
-                )
-            },
-        )
-    }
+    /**
+     * Built off the main thread once per library change and shared by every
+     * page. A failure is carried as a value so each observer sees it; the
+     * observers then stop, which drops the failure and lets a retry rebuild.
+     */
+    private val index: Flow<LibraryIndex> = recipes.observeSearchSources()
+        .map { sources ->
+            Result.success(
+                LibraryIndex(
+                    sources = sources,
+                    documents = sources.map {
+                        KeywordDocument(
+                            id = it.card.id,
+                            terms = keywordTerms(it.card.title, it.card.description, it.blocks),
+                        )
+                    },
+                ),
+            )
+        }
+        .catch { emit(Result.failure(it)) }
+        .flowOn(Dispatchers.Default)
+        .shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
+        .map { it.getOrThrow() }
 
     /** The saved library view; an absent or unknown value files A to Z. */
-    fun observeShelf(): Flow<Shelf> = settings.observe(KEY_LIBRARY_VIEW).map(Shelf::fromKey)
+    fun observeShelf(): Flow<Shelf> =
+        settings.observe(KEY_LIBRARY_VIEW).map(Shelf::fromKey).distinctUntilChanged()
 
     suspend fun setShelf(shelf: Shelf) {
         settings.set(KEY_LIBRARY_VIEW, shelf.key)
@@ -78,11 +101,11 @@ class LibrarySearch(
     fun results(query: Flow<String>): Flow<LibraryResult> =
         combine(query, observeShelf(), index) { raw, shelf, index ->
             evaluate(raw, shelf, index)
-        }
+        }.flowOn(Dispatchers.Default)
 
     /** The folder stacks of the Folders or Cuisines view. */
     fun observeStacks(shelf: Shelf): Flow<List<Stack>> =
-        index.map { stacks(shelf, it.sources.map(RecipeSource::card)) }
+        index.map { stacks(shelf, it.sources.map(RecipeSource::card)) }.flowOn(Dispatchers.Default)
 
     /** The tickets of one open folder, A to Z, or "Nothing in this folder." */
     fun folder(ref: FolderRef): Flow<LibraryResult> = index.map {
@@ -93,7 +116,7 @@ class LibrarySearch(
         } else {
             LibraryResult.Listing(ref.shelf, ref, stampAdded(members), cards.size)
         }
-    }
+    }.flowOn(Dispatchers.Default)
 
     private fun evaluate(raw: String, shelf: Shelf, index: LibraryIndex): LibraryResult {
         val query = normalizeQuery(raw)

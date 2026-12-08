@@ -60,7 +60,8 @@ private const val INTERRUPTED_MESSAGE = "The recipe generation was interrupted. 
  */
 class GenerationJobs internal constructor(
     db: AppDatabase,
-    private val generator: RecipeGenerator,
+    /** Built on first run, so startup reconciliation never builds the AI clients or secrets. */
+    private val generator: () -> RecipeGenerator,
     private val drafts: DraftRepository,
     private val schedule: suspend (jobId: String) -> Unit,
 ) {
@@ -88,8 +89,8 @@ class GenerationJobs internal constructor(
         if (job.status != AiJobStatus.Pending.db) return null
         try {
             val completed = when (job.kind) {
-                KIND_ALTER -> generator.alter(job.sourceDraftId.orEmpty(), job.prompt)
-                KIND_GENERATE -> generator.generate(job.prompt)
+                KIND_ALTER -> generator().alter(job.sourceDraftId.orEmpty(), job.prompt)
+                KIND_GENERATE -> generator().generate(job.prompt)
                 else -> throw AppError.Internal("Unknown AI job kind.")
             }
             finish(jobId, AiJobStatus.Done, completed)

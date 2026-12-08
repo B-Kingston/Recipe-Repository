@@ -25,8 +25,9 @@ class VideoImporter internal constructor(
     db: AppDatabase,
     cacheDir: File,
     lanes: ImportLanes,
-    cleaner: MediaCleaner,
-    generator: RecipeGenerator,
+    /** Built on first use, so startup reconciliation never builds the AI clients or secrets. */
+    cleaner: () -> MediaCleaner,
+    generator: () -> RecipeGenerator,
     drafts: DraftRepository,
     private val schedule: suspend (runId: String) -> Unit,
     analysisTimeoutMillis: Long = LOCAL_ANALYSIS_TIMEOUT_MILLIS,

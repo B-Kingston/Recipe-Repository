@@ -91,8 +91,8 @@ class ImportRunScreenTest {
             db = db,
             cacheDir = context.cacheDir,
             lanes = unusedImportLanes(),
-            cleaner = cleaner,
-            generator = generator,
+            cleaner = { cleaner },
+            generator = { generator },
             drafts = drafts,
             schedule = { _ -> },
         )

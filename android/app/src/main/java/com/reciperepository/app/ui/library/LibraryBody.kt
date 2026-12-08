@@ -48,6 +48,7 @@ import com.reciperepository.app.search.Stack
 import com.reciperepository.app.ui.components.EmptyState
 import com.reciperepository.app.ui.components.ErrorState
 import com.reciperepository.app.ui.components.LoadingState
+import com.reciperepository.app.ui.components.navPillContentBottom
 import com.reciperepository.app.ui.components.RecipeCard
 import com.reciperepository.app.ui.components.SectionHeader
 import com.reciperepository.app.ui.nav.sharedPlate
@@ -91,7 +92,7 @@ private fun LibraryBoard(
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 96.dp),
+        contentPadding = PaddingValues(bottom = 16.dp + navPillContentBottom()),
     ) {
         when (result) {
             is LibraryResult.Listing -> {
@@ -166,7 +167,7 @@ private fun LazyListScope.letterSections(
     recipes: List<LibraryCard>,
     twoColumns: Boolean,
     photoFor: (LibraryCard) -> File?,
-    onOpenRecipe: (String) -> Unit,
+    onOpenRecipe: (LibraryCard) -> Unit,
 ) {
     recipes.groupBy { fileLetter(it.title) }.forEach { (letter, cards) ->
         stickyHeader(key = "letter-$letter") { LetterHeader(letter) }
@@ -183,7 +184,7 @@ private fun LazyListScope.letterSections(
                     LibraryTicket(
                         card = card,
                         photoFor = photoFor,
-                        onClick = { onOpenRecipe(card.id) },
+                        onClick = { onOpenRecipe(card) },
                         modifier = Modifier.weight(1f),
                     )
                 }

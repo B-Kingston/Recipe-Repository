@@ -123,7 +123,7 @@ class WorkResumeTest {
         val calls = AiCalls(db.endpointDao(), db.loginHealthDao())
         val cleaner = MediaCleaner(backends, calls, settings)
         val generator = RecipeGenerator(backends, calls, settings, drafts, images)
-        jobs = GenerationJobs(db, generator, drafts) { jobId ->
+        jobs = GenerationJobs(db, { generator }, drafts) { jobId ->
             enqueueMarker(generationWorkName(jobId))
         }
         importer = VideoImporter(
@@ -135,8 +135,8 @@ class WorkResumeTest {
                 onScreenText = FakeOnScreenTextLane(),
                 photos = EmptyPhotoLane(),
             ),
-            cleaner = cleaner,
-            generator = generator,
+            cleaner = { cleaner },
+            generator = { generator },
             drafts = drafts,
             schedule = { runId -> enqueueMarker(importWorkName(runId)) },
         )

@@ -116,7 +116,7 @@ internal fun VersionsContent(
     var confirmRestore by remember { mutableStateOf<Long?>(null) }
     var confirmDelete by remember { mutableStateOf<Long?>(null) }
     val scrollBehavior =
-        TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+        TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.background,

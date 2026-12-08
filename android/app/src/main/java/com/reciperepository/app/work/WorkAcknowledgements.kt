@@ -1,10 +1,14 @@
 package com.reciperepository.app.work
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.withContext
 
 internal const val WORK_PREFS = "active_work"
 private const val SEEN_KEY = "seen"
@@ -15,12 +19,15 @@ private const val SEEN_KEY = "seen"
  * key names the row and the state that was seen, so a later retry shows again.
  */
 class WorkAcknowledgements(context: Context) {
-    private val prefs = context.getSharedPreferences(WORK_PREFS, Context.MODE_PRIVATE)
-    private val ids = MutableStateFlow(load())
+    private val appContext = context.applicationContext
 
-    val seen: StateFlow<List<String>> = ids.asStateFlow()
+    /* Read on first use, which is always off the main thread: see [seen] and [markSeen]. */
+    private val prefs by lazy { appContext.getSharedPreferences(WORK_PREFS, Context.MODE_PRIVATE) }
+    private val ids by lazy { MutableStateFlow(load()) }
 
-    fun markSeen(id: String) {
+    val seen: Flow<List<String>> = flow { emitAll(ids) }.flowOn(Dispatchers.IO)
+
+    suspend fun markSeen(id: String) = withContext(Dispatchers.IO) {
         val next = ids.updateAndGet { current -> (listOf(id) + current).distinct().take(MAX_SEEN) }
         prefs.edit().putString(SEEN_KEY, next.joinToString("\n")).apply()
     }

@@ -12,8 +12,11 @@ import com.reciperepository.app.media.importer.ImportStatus
 import com.reciperepository.app.media.importer.toRun
 import java.time.Duration
 import java.time.Instant
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 
 /** Work the cook can see from the library: what is running, and what landed unseen. */
 sealed interface ActiveItem {
@@ -82,7 +85,7 @@ class ActiveWork(
             (jobs.map { it.toJob().toActive() } + runs.map { it.toRun().toActive() })
                 .filter { !it.finished || it.ackKey !in seen }
                 .sortedByDescending { it.createdAt }
-        }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     /** Opening a finished item settles it; a running one keeps running. */
@@ -100,7 +103,7 @@ class ActiveWork(
         }
     }
 
-    private fun acknowledge(key: String, workId: String) {
+    private suspend fun acknowledge(key: String, workId: String) {
         acknowledgements.markSeen(key)
         notifications.clearFinished(workId)
     }

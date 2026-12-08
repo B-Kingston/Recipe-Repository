@@ -81,7 +81,7 @@ internal const val JSON_MIME = "application/json"
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TransferContent(state: TransferUiState, actions: TransferActions) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {

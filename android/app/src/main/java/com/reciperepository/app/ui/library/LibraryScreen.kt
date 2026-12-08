@@ -4,18 +4,18 @@ import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -25,10 +25,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -50,7 +52,6 @@ import com.reciperepository.app.search.Shelf
 import com.reciperepository.app.search.Stack
 import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.AppTopBar
-import com.reciperepository.app.ui.components.ExpressiveFab
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.theme.RecipeTheme
 import com.reciperepository.app.work.ActiveItem
@@ -60,8 +61,7 @@ import java.io.File
 /** The library's user actions, passed down from the navigation host. */
 class LibraryActions(
     val addRecipe: () -> Unit = {},
-    val openSettings: () -> Unit = {},
-    val openRecipe: (String) -> Unit = {},
+    val openRecipe: (LibraryCard) -> Unit = {},
     val setQuery: (String) -> Unit = {},
     val clearQuery: () -> Unit = {},
     val setShelf: (Shelf) -> Unit = {},
@@ -76,8 +76,7 @@ class LibraryActions(
 @Composable
 fun LibraryRoute(
     onAddRecipe: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenRecipe: (String) -> Unit,
+    onOpenRecipe: (LibraryCard) -> Unit,
     onOpenWork: (WorkDestination) -> Unit,
 ) {
     val viewModel = appViewModel { container, _ ->
@@ -87,7 +86,9 @@ fun LibraryRoute(
     BackHandler(enabled = state.inFolder) { viewModel.closeFolder() }
     LibraryScreen(
         state = state,
-        actions = viewModel.actions(onAddRecipe, onOpenSettings, onOpenRecipe, onOpenWork),
+        actions = remember(viewModel, onAddRecipe, onOpenRecipe, onOpenWork) {
+            viewModel.actions(onAddRecipe, onOpenRecipe, onOpenWork)
+        },
         photoFor = viewModel::photo,
     )
 }
@@ -95,12 +96,10 @@ fun LibraryRoute(
 /** The library's actions: the ViewModel's own, plus the navigation the host supplies. */
 internal fun LibraryViewModel.actions(
     addRecipe: () -> Unit,
-    openSettings: () -> Unit,
-    openRecipe: (String) -> Unit,
+    openRecipe: (LibraryCard) -> Unit,
     openWork: (WorkDestination) -> Unit,
 ): LibraryActions = LibraryActions(
     addRecipe = addRecipe,
-    openSettings = openSettings,
     openRecipe = openRecipe,
     setQuery = ::setQuery,
     clearQuery = ::clearQuery,
@@ -124,7 +123,7 @@ fun LibraryScreen(
     modifier: Modifier = Modifier,
     photoFor: (LibraryCard) -> File? = { null },
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val result = (state.content as? LibraryContent.Ready)?.result
     val showShelf = result != null && result !is LibraryResult.EmptyLibrary
     Scaffold(
@@ -135,23 +134,11 @@ fun LibraryScreen(
                 title = stringResource(R.string.library_title),
                 subtitle = librarySubtitle(state.content),
                 scrollBehavior = scrollBehavior,
-                actions = {
-                    IconButton(onClick = actions.openSettings) {
-                        Icon(
-                            imageVector = Icons.Filled.Settings,
-                            contentDescription = stringResource(R.string.library_settings),
-                        )
-                    }
-                },
             )
         },
-        floatingActionButton = {
-            ExpressiveFab(
-                text = stringResource(R.string.library_add_recipe),
-                icon = Icons.Filled.Add,
-                onClick = actions.addRecipe,
-            )
-        },
+        // The list runs under the navigation bar and the nav pill; LibraryBody pads its end.
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
     ) { innerPadding ->
         BoxWithConstraints(
             modifier = Modifier

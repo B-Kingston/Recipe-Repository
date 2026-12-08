@@ -98,13 +98,13 @@ class AddRecipeScreenTest {
         val calls = AiCalls(db.endpointDao(), db.loginHealthDao())
         val generator = RecipeGenerator(backends, calls, settings, drafts, images)
         cleaner = MediaCleaner(backends, calls, settings)
-        jobs = GenerationJobs(db, generator, drafts) { jobId -> scheduledJob = jobId }
+        jobs = GenerationJobs(db, { generator }, drafts) { jobId -> scheduledJob = jobId }
         importer = VideoImporter(
             db = db,
             cacheDir = context.cacheDir,
             lanes = unusedImportLanes(),
-            cleaner = cleaner,
-            generator = generator,
+            cleaner = { cleaner },
+            generator = { generator },
             drafts = drafts,
             schedule = { _ -> },
         )

@@ -19,6 +19,7 @@ import com.reciperepository.app.data.db.AppDatabase
 import com.reciperepository.app.data.db.ImportRunEntity
 import com.reciperepository.app.data.generatedRecipe
 import com.reciperepository.app.data.repo.ImageStore
+import com.reciperepository.app.data.repo.LibraryCard
 import com.reciperepository.app.data.repo.RecipeRepository
 import com.reciperepository.app.data.repo.SettingsRepository
 import com.reciperepository.app.data.testDatabase
@@ -101,7 +102,7 @@ class LibraryScreenTest {
         runBlocking { recipes.setRecipePin(thai, "", "thai") }
 
         val opened = mutableListOf<String>()
-        showLibrary(onOpenRecipe = { opened += it })
+        showLibrary(onOpenRecipe = { opened += it.id })
 
         awaitText("Banana bread")
         compose.onNodeWithText("B").assertIsDisplayed()
@@ -183,7 +184,7 @@ class LibraryScreenTest {
 
     private fun showLibrary(
         onAddRecipe: () -> Unit = {},
-        onOpenRecipe: (String) -> Unit = {},
+        onOpenRecipe: (LibraryCard) -> Unit = {},
         onOpenWork: (WorkDestination) -> Unit = {},
     ) {
         compose.setContent {
@@ -193,7 +194,6 @@ class LibraryScreenTest {
                     state = state,
                     actions = viewModel.actions(
                         addRecipe = onAddRecipe,
-                        openSettings = {},
                         openRecipe = onOpenRecipe,
                         openWork = onOpenWork,
                     ),

@@ -109,7 +109,7 @@ class DraftScreenTest {
             images,
         )
         // Alterations run inline so the test follows the job without WorkManager.
-        jobs = GenerationJobs(db, generator, drafts) { jobId -> jobs.run(jobId) }
+        jobs = GenerationJobs(db, { generator }, drafts) { jobId -> jobs.run(jobId) }
     }
 
     @After

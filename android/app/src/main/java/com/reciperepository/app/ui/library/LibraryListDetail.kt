@@ -14,6 +14,7 @@ import androidx.compose.material3.adaptive.navigation.ThreePaneScaffoldPredictiv
 import androidx.compose.material3.adaptive.navigation.rememberListDetailPaneScaffoldNavigator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,20 +57,23 @@ fun LibraryListDetailRoute(
     )
     BackHandler(enabled = selected == null && state.inFolder) { viewModel.closeFolder() }
 
+    val actions = remember(viewModel, navigator, onAddRecipe, onOpenWork) {
+        viewModel.actions(
+            addRecipe = onAddRecipe,
+            openRecipe = { card ->
+                scope.launch { navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, card.id) }
+            },
+            openWork = onOpenWork,
+        )
+    }
+
     ListDetailPaneScaffold(
         directive = navigator.scaffoldDirective,
         scaffoldState = navigator.scaffoldState,
         listPane = {
             LibraryScreen(
                 state = state,
-                actions = viewModel.actions(
-                    addRecipe = onAddRecipe,
-                    openSettings = onOpenSettings,
-                    openRecipe = { id ->
-                        scope.launch { navigator.navigateTo(ListDetailPaneScaffoldRole.Detail, id) }
-                    },
-                    openWork = onOpenWork,
-                ),
+                actions = actions,
                 photoFor = viewModel::photo,
             )
         },

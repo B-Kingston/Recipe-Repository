@@ -5,19 +5,18 @@ import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -50,6 +49,7 @@ import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.AppTopBar
 import com.reciperepository.app.ui.components.ErrorState
 import com.reciperepository.app.ui.components.LoadingState
+import com.reciperepository.app.ui.components.navPillContentBottom
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.theme.RecipeTheme
 import kotlinx.coroutines.flow.collectLatest
@@ -57,7 +57,6 @@ import kotlinx.coroutines.flow.filterNotNull
 
 /** The settings' user actions, passed down from the navigation host. */
 class SettingsActions(
-    val onBack: () -> Unit = {},
     val onOpenUrl: (String) -> Unit = {},
     val onOpenLibraryData: () -> Unit = {},
     val retry: () -> Unit = {},
@@ -92,7 +91,6 @@ class SettingsActions(
 
 @Composable
 fun SettingsRoute(
-    onBack: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenLibraryData: () -> Unit,
 ) {
@@ -100,18 +98,16 @@ fun SettingsRoute(
         SettingsViewModel(container.aiSetup, container.settings)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val actions = remember(viewModel, onBack, onOpenUrl, onOpenLibraryData) {
-        viewModel.actions(onBack, onOpenUrl, onOpenLibraryData)
+    val actions = remember(viewModel, onOpenUrl, onOpenLibraryData) {
+        viewModel.actions(onOpenUrl, onOpenLibraryData)
     }
     SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
 }
 
 internal fun SettingsViewModel.actions(
-    onBack: () -> Unit,
     onOpenUrl: (String) -> Unit,
     onOpenLibraryData: () -> Unit,
 ): SettingsActions = SettingsActions(
-    onBack = onBack,
     onOpenUrl = onOpenUrl,
     onOpenLibraryData = onOpenLibraryData,
     retry = ::retry,
@@ -153,7 +149,7 @@ fun SettingsScreen(
     secrets: SecretInputs = remember { SecretInputs() },
     modifier: Modifier = Modifier,
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbars = remember { SnackbarHostState() }
     val context = LocalContext.current
     val message by rememberUpdatedState(state.message)
@@ -173,21 +169,16 @@ fun SettingsScreen(
             AppTopBar(
                 title = stringResource(R.string.settings_title),
                 scrollBehavior = scrollBehavior,
-                navigationIcon = {
-                    IconButton(onClick = actions.onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.settings_back),
-                        )
-                    }
-                },
             )
         },
         snackbarHost = {
-            SnackbarHost(snackbars) { data ->
+            SnackbarHost(snackbars, modifier = Modifier.padding(bottom = navPillContentBottom())) { data ->
                 Snackbar(data, modifier = Modifier.testTag("settings-snackbar"))
             }
         },
+        // The cards scroll under the navigation bar and the nav pill; the column pads its end.
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets
+            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
     ) { innerPadding ->
         BoxWithConstraints(
             modifier = Modifier
@@ -204,8 +195,10 @@ fun SettingsScreen(
                     .nestedScroll(scrollBehavior.nestedScrollConnection)
                     .verticalScroll(rememberScrollState())
                     .padding(
-                        horizontal = if (wide) 24.dp else 16.dp,
-                        vertical = 16.dp,
+                        start = if (wide) 24.dp else 16.dp,
+                        end = if (wide) 24.dp else 16.dp,
+                        top = 16.dp,
+                        bottom = 16.dp + navPillContentBottom(),
                     ),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {

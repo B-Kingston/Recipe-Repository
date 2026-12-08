@@ -64,8 +64,8 @@ android {
         applicationId = "com.reciperepository.app"
         minSdk = 29
         targetSdk = 37
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -77,6 +77,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Sideloaded only: sign with the debug key so a release build, which runs
+            // Compose far smoother than a debuggable one, installs over the debug app.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

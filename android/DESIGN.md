@@ -14,8 +14,9 @@ enamel-red accents. Material 3 Expressive supplies components and motion.
   not invent a second dark palette.
 - Cards are flat white trays: 26 dp corners, 1 dp `outlineVariant` rim, no
   elevation. Sheets and dialogs use `surfaceContainerLow` and large shapes.
-- `Modifier.speckleBackground()` is the enamel fleck ground: on in light, off in
-  dark by default. Never put it on a card or a scroll row.
+- `Modifier.speckleBackground()` is the enamel fleck ground: the web's two
+  coprime speckle tiles (`static/speckle*.svg`, fleck for fleck), dimmed to half
+  strength in light and 30 % in dark. Never put it on a card or a scroll row.
 - Edge-to-edge. Content padding: 16 dp compact, 24 dp medium, centred at a
   maximum 1160 dp on expanded screens.
 
@@ -76,9 +77,9 @@ for size and position. `fastSpatialSpec` for press/selection feedback,
   `LoadingState`'s `LoadingIndicator` may loop forever.
 - Respect `LocalMotionDurationScale`; use no animation when it is zero.
 ## 2. Navigation and adaptive layout
-- **Compact (<600 dp)**: one pane. Library is the root; Add is a wide FAB;
-  Settings is a top-bar action. Recipe, Edit, Versions, Notes, Chat, Draft, and
-  Import are full routes pushed on top.
+- **Compact (<600 dp)**: one pane. Library is the root; Library, Add, and
+  Settings are tabs in the floating nav pill. Recipe, Edit, Versions, Notes,
+  Chat, Draft, and Import are full routes pushed on top.
 - **Medium (600–839 dp)**: one pane, wider margins; library cards in two columns;
   recipe content capped at 720 dp and centred.
 - **Expanded (≥840 dp)**: list-detail. Library list (360–420 dp) beside the
@@ -86,9 +87,17 @@ for size and position. `fastSpatialSpec` for press/selection feedback,
   push. Edit, Versions, and Notes open in the detail pane.
 - **Large (≥1200 dp)**: recipe chat is a side pane; below that it is a modal
   bottom sheet. Add and Settings stay full routes.
-- No bottom navigation: the server's Recipes / Add / Settings map to the library
-  root, the Add FAB, and the top-bar Settings icon. Back is predictive everywhere;
-  shared text opens Add prefilled.
+- The nav pill (`NavPill`, wired in `ui/nav/TabPill.kt`) floats centred above the
+  navigation bar on Library, Add, and Settings and slides away on deeper screens.
+  It is frosted glass: on Android 12+ the content under it is blurred and
+  saturated through a `RenderEffect`, under a translucent tint, a top sheen, and
+  a white hairline rim; earlier versions get a denser tint. The selected tab sits
+  on a cobalt indicator whose edges spring to the new tab (fast spatial spec
+  leading, default trailing); a press squeezes the tab. Tabs pop to the library
+  and save/restore their stacks, so Back from Add or Settings returns there.
+  Tab screens let content scroll under the pill and pad their end with
+  `navPillContentBottom()`. Back is predictive everywhere; shared text opens Add
+  prefilled.
 ## 3. The kit
 Every composable is stateless and previewed in light and dark. Screens own state
 and effects; previews use real domain types.
@@ -108,7 +117,7 @@ and effects; previews use real domain types.
 | `ErrorState(message, onRetry, modifier)` | failed request, server message, retry |
 | `LoadingState(modifier, label)` | indeterminate work |
 | `ConfirmDialog(title, message, confirmLabel, onConfirm, onDismissRequest, modifier, dismissLabel, destructive)` | every destructive confirmation |
-| `ExpressiveFab(text, icon, onClick, modifier)` | Add recipe |
+| `NavPill(items, selectedIndex, onSelect, modifier, backdrop)` | Library / Add / Settings tabs over `Modifier.glassSource` |
 | `Modifier.speckleBackground(enabled, color)` | enamel ground |
 | `AppTopBar(title, modifier, subtitle, scrollBehavior, navigationIcon, actions)` | large flexible screen bar |
 ## 4. Screens
@@ -118,7 +127,7 @@ server's wording, including "… more" only where content is actually clipped.
 ### Library
 Find or add a recipe. Compact: `AppTopBar("Recipes")`, live search, a
 `ButtonGroup` for A–Z / Folders / Cuisines, then `RecipeCard`s (one column;
-two from 600 dp), `ExpressiveFab` "Add recipe", Settings in the app bar.
+two from 600 dp); Add and Settings are in the nav pill.
 Expanded: the list is the left pane of list-detail, selected recipe right.
 A–Z sections by `fileLetter`; Folders and Cuisines group cards under
 `SectionHeader`s (pinned only; no embeddings). Search matches title,

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,6 +42,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +69,7 @@ import com.reciperepository.app.ui.components.AppTopBar
 import com.reciperepository.app.ui.components.ConfirmDialog
 import com.reciperepository.app.ui.components.ErrorState
 import com.reciperepository.app.ui.components.LoadingState
+import com.reciperepository.app.ui.components.LocalNavPillClearance
 import com.reciperepository.app.ui.components.RecipeHero
 import com.reciperepository.app.ui.components.ServingsSelector
 import com.reciperepository.app.ui.components.SourceChips
@@ -74,6 +77,7 @@ import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.nav.sharedPlate
 import com.reciperepository.app.ui.theme.RecipeTheme
 import com.reciperepository.app.ui.transfer.JSON_MIME
+import java.io.File
 
 /** Everything the recipe page's buttons do; the route wires them to the ViewModel. */
 internal class RecipeActions(
@@ -108,6 +112,10 @@ internal class RecipeActions(
 fun RecipeScreen(
     recipeId: String,
     onBack: () -> Unit,
+    /** The library card's title, shown in the hero until the recipe loads. */
+    loadingTitle: String = "",
+    /** The library card's dish photo file name, shown with [loadingTitle]. */
+    loadingPhoto: String? = null,
     onEdit: () -> Unit = {},
     onVersions: () -> Unit = {},
     onNotes: () -> Unit = {},
@@ -124,9 +132,13 @@ fun RecipeScreen(
             recipeId = recipeId,
         )
     }
+    val loadingHero = remember(loadingTitle, loadingPhoto) {
+        loadingTitle.takeIf { it.isNotEmpty() }?.let { LoadingHero(it, loadingPhoto?.let(viewModel::photo)) }
+    }
     RecipeRoute(
         viewModel = viewModel,
         recipeId = recipeId,
+        loadingHero = loadingHero,
         onBack = onBack,
         onEdit = onEdit,
         onVersions = onVersions,
@@ -141,6 +153,7 @@ internal fun RecipeRoute(
     viewModel: RecipeViewModel,
     recipeId: String,
     onBack: () -> Unit,
+    loadingHero: LoadingHero? = null,
     onEdit: () -> Unit = {},
     onVersions: () -> Unit = {},
     onNotes: () -> Unit = {},
@@ -201,6 +214,7 @@ internal fun RecipeRoute(
         state = state,
         actions = actions,
         snackbarHostState = snackbar,
+        loadingHero = loadingHero,
     )
 }
 
@@ -211,10 +225,11 @@ internal fun RecipeContent(
     state: RecipeUiState,
     actions: RecipeActions,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    loadingHero: LoadingHero? = null,
 ) {
     var menuOpen by remember(recipeId) { mutableStateOf(false) }
     var confirmDelete by remember(recipeId) { mutableStateOf(false) }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
     val title = stringResource(R.string.recipe_title)
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -295,10 +310,21 @@ internal fun RecipeContent(
                 .speckleBackground(),
         ) {
             when (state) {
-                RecipeUiState.Loading -> LoadingState(
-                    modifier = Modifier.align(Alignment.Center),
-                    label = stringResource(R.string.recipe_loading),
-                )
+                RecipeUiState.Loading -> if (loadingHero != null) {
+                    SheetColumn {
+                        RecipeHero(
+                            title = loadingHero.title,
+                            description = "",
+                            photo = loadingHero.photo,
+                            plateModifier = Modifier.sharedPlate(recipeId),
+                        )
+                    }
+                } else {
+                    LoadingState(
+                        modifier = Modifier.align(Alignment.Center),
+                        label = stringResource(R.string.recipe_loading),
+                    )
+                }
 
                 RecipeUiState.Deleted -> LoadingState(modifier = Modifier.align(Alignment.Center))
 
@@ -333,12 +359,13 @@ internal fun RecipeContent(
     }
 }
 
+/** What a library card already knows about the recipe it opens. */
+@Immutable
+internal class LoadingHero(val title: String, val photo: File?)
+
+/** The recipe page's scrolling column, centred and capped as wide screens read best. */
 @Composable
-private fun RecipeSheet(
-    recipeId: String,
-    recipe: RecipeUiState.Ready,
-    actions: RecipeActions,
-) {
+private fun SheetColumn(content: @Composable ColumnScope.(expanded: Boolean) -> Unit) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val expanded = maxWidth >= 840.dp
         val edge = if (maxWidth >= 600.dp) 24.dp else 16.dp
@@ -348,80 +375,92 @@ private fun RecipeSheet(
                     .widthIn(max = if (expanded) 1160.dp else 720.dp)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = edge, vertical = 16.dp),
+                    // In the library's detail pane the nav pill floats over the end.
+                    .padding(start = edge, end = edge, top = 16.dp, bottom = 16.dp + LocalNavPillClearance.current),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                RecipeHero(
-                    title = recipe.title,
-                    description = recipe.description,
-                    plateName = recipe.plateName,
-                    photo = recipe.photo,
-                    servings = recipe.servings,
-                    prepMinutes = recipe.prepMinutes,
-                    cookMinutes = recipe.cookMinutes,
-                    plateModifier = Modifier.sharedPlate(recipeId),
-                )
-                if (recipe.scaledFrom != null) {
-                    Text(
-                        text = stringResource(R.string.recipe_scaled_note, recipe.scaledFrom),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                ServingsSelector(
-                    choices = recipe.servingsLinks,
-                    onSelect = actions.onSelectServings,
-                )
-                RecipeActionBar(
-                    view = recipe.view,
-                    hasSteps = recipe.steps.isNotEmpty(),
-                    actions = actions,
-                )
-                SourceChips(sources = recipe.sources, onOpen = actions.onOpenSource)
-                if (recipe.view == RecipeView.Chart) {
-                    FlowChartSection(
-                        chart = recipe.chart,
-                        onFocusStep = actions.onFocusStep,
-                        onPrevious = {
-                            recipe.chart.detail?.let { actions.onFocusStep(it.step - 1) }
-                        },
-                        onNext = {
-                            recipe.chart.detail?.let { actions.onFocusStep(it.step + 1) }
-                        },
-                        onExit = actions.onExitStep,
-                    )
-                } else {
-                    if (expanded) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(24.dp),
-                        ) {
-                            IngredientsSection(
-                                ingredients = recipe.ingredients,
-                                modifier = Modifier.width(360.dp),
-                            )
-                            MethodSection(steps = recipe.steps, modifier = Modifier.weight(1f))
-                        }
-                    } else {
-                        IngredientsSection(ingredients = recipe.ingredients)
-                        MethodSection(steps = recipe.steps)
-                    }
-                    NotesPreview(note = recipe.latestNote, onOpenNotes = actions.onNotes)
-                    DishPhotoSection(
-                        photoAvailable = recipe.photo != null,
-                        thumbnails = recipe.thumbnails,
-                        onPickPhoto = actions.onPickPhoto,
-                        onRemovePhoto = actions.onRemovePhoto,
-                        onChooseThumbnail = actions.onChooseThumbnail,
-                        onDiscardThumbnails = actions.onDiscardThumbnails,
-                    )
-                    FilingSection(
-                        folder = recipe.folder,
-                        cuisine = recipe.cuisine,
-                        onSave = actions.onSaveFiling,
-                    )
-                }
+                content(expanded)
             }
+        }
+    }
+}
+
+@Composable
+private fun RecipeSheet(
+    recipeId: String,
+    recipe: RecipeUiState.Ready,
+    actions: RecipeActions,
+) {
+    SheetColumn { expanded ->
+        RecipeHero(
+            title = recipe.title,
+            description = recipe.description,
+            plateName = recipe.plateName,
+            photo = recipe.photo,
+            servings = recipe.servings,
+            prepMinutes = recipe.prepMinutes,
+            cookMinutes = recipe.cookMinutes,
+            plateModifier = Modifier.sharedPlate(recipeId),
+        )
+        if (recipe.scaledFrom != null) {
+            Text(
+                text = stringResource(R.string.recipe_scaled_note, recipe.scaledFrom),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        ServingsSelector(
+            choices = recipe.servingsLinks,
+            onSelect = actions.onSelectServings,
+        )
+        RecipeActionBar(
+            view = recipe.view,
+            hasSteps = recipe.steps.isNotEmpty(),
+            actions = actions,
+        )
+        SourceChips(sources = recipe.sources, onOpen = actions.onOpenSource)
+        if (recipe.view == RecipeView.Chart) {
+            FlowChartSection(
+                chart = recipe.chart,
+                onFocusStep = actions.onFocusStep,
+                onPrevious = {
+                    recipe.chart.detail?.let { actions.onFocusStep(it.step - 1) }
+                },
+                onNext = {
+                    recipe.chart.detail?.let { actions.onFocusStep(it.step + 1) }
+                },
+                onExit = actions.onExitStep,
+            )
+        } else {
+            if (expanded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                ) {
+                    IngredientsSection(
+                        ingredients = recipe.ingredients,
+                        modifier = Modifier.width(360.dp),
+                    )
+                    MethodSection(steps = recipe.steps, modifier = Modifier.weight(1f))
+                }
+            } else {
+                IngredientsSection(ingredients = recipe.ingredients)
+                MethodSection(steps = recipe.steps)
+            }
+            NotesPreview(note = recipe.latestNote, onOpenNotes = actions.onNotes)
+            DishPhotoSection(
+                photoAvailable = recipe.photo != null,
+                thumbnails = recipe.thumbnails,
+                onPickPhoto = actions.onPickPhoto,
+                onRemovePhoto = actions.onRemovePhoto,
+                onChooseThumbnail = actions.onChooseThumbnail,
+                onDiscardThumbnails = actions.onDiscardThumbnails,
+            )
+            FilingSection(
+                folder = recipe.folder,
+                cuisine = recipe.cuisine,
+                onSave = actions.onSaveFiling,
+            )
         }
     }
 }

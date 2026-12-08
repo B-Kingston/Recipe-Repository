@@ -32,9 +32,7 @@ class ImageStore(context: Context) {
     /** The file named [name], or null for anything that is not a bare file name in this store. */
     fun file(name: String): File? {
         if (name.isEmpty() || name == "." || name == ".." || name != File(name).name) return null
-        val file = File(root, name)
-        val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: return null
-        return file.takeIf { runCatching { it.canonicalFile.parentFile }.getOrNull() == canonicalRoot }
+        return File(root, name)
     }
 
     suspend fun read(name: String): ByteArray? = withContext(Dispatchers.IO) {

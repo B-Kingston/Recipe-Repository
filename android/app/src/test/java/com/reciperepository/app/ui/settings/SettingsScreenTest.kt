@@ -261,7 +261,7 @@ class SettingsScreenTest {
         compose.setContent {
             RecipeTheme(dynamicColor = false) {
                 val state by viewModel.state.collectAsStateWithLifecycle()
-                val actions = remember(viewModel) { viewModel.actions({}, {}, {}) }
+                val actions = remember(viewModel) { viewModel.actions({}, {}) }
                 SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
             }
         }

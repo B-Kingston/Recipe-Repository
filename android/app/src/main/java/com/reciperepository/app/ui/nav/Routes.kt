@@ -6,8 +6,12 @@ import kotlinx.serialization.Serializable
 @Serializable
 data object Library
 
+/**
+ * A recipe page. A library card also passes its [title] and dish [photo] file
+ * name, so the page shows its hero (the shared plate's target) before Room answers.
+ */
 @Serializable
-data class Recipe(val id: String)
+data class Recipe(val id: String, val title: String = "", val photo: String? = null)
 
 @Serializable
 data class EditRecipe(val id: String)
