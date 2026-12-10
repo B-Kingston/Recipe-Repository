@@ -68,7 +68,14 @@ internal fun AiProviderCard(state: AiCardState, busy: Busy?, endpointKey: TextFi
                 selected = state.provider == PROVIDER_CLAUDE,
                 connected = state.claude.configured,
                 refused = state.claude.refused,
-                onSelect = { actions.selectProvider(PROVIDER_CLAUDE) },
+                // Claude cannot be saved until it is connected, so tapping it signs in.
+                onSelect = {
+                    if (state.claude.configured) {
+                        actions.selectProvider(PROVIDER_CLAUDE)
+                    } else {
+                        actions.startClaude()
+                    }
+                },
                 actions = actions,
                 provider = PROVIDER_CLAUDE,
                 busy = busy,

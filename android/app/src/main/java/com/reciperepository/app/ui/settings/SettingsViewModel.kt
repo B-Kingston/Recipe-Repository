@@ -237,7 +237,10 @@ class SettingsViewModel(
                 ClaudeExchange.Complete -> {
                     secrets.claudeCode.clearText()
                     _state.update { it.copy(signIn = null) }
-                    refreshAi(selectSavedProvider = false)
+                    // A first connection also selects Claude; reconnecting leaves the choice alone.
+                    val first = !_state.value.ai.claude.configured
+                    if (first) setup.saveAiSettings(PROVIDER_CLAUDE, "", _state.value.ai.effort)
+                    refreshAi(selectSavedProvider = first)
                     SettingsNotice.ClaudeConnected
                 }
                 ClaudeExchange.MissingCode -> {
