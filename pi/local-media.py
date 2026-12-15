@@ -5,7 +5,8 @@
 app extracted with ffmpeg:
 
 * `transcribe` runs faster-whisper over a mono 16 kHz WAV.
-* `ocr` runs PaddleOCR PP-OCRv6 small over screenshots.
+* `ocr` runs the lightweight RapidOCR ONNX detector/recognizer over
+  screenshots.
 
 Both run entirely on this machine; no audio or frame is sent to an AI API.
 The worker stays alive between imports, so the interpreter, the imports, and
@@ -52,61 +53,29 @@ _LONE_WORD_MIN_SCORE = 0.95
 _ROW_OVERLAP = 0.5
 
 
-# Speech chunks Whisper decodes at once, and frames per PaddleOCR batch.
+# Speech chunks Whisper decodes at once.
 _WHISPER_BATCH_SIZE = 8
-_OCR_BATCH_SIZE = 8
+# The lightweight ONNX detector/recognizer pair. Two CPU threads keeps the
+# per-frame wall time of four threads while using roughly half the CPU (the
+# single-pair model does not scale past two threads on a short frame batch),
+# leaving cores for the audio lane running alongside it.
+_OCR_MODEL = "tiny"
+_OCR_THREADS = 2
 # A worker exits after this many seconds without a request.
 _IDLE_SECONDS = 600.0
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return max(1, int(os.environ.get(name, str(default))))
-    except ValueError:
-        return default
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.environ.get(name, "").strip().lower()
-    if not value:
-        return default
-    return value not in {"0", "false", "off", "no"}
 
 
 def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _configure_paddle_cache() -> None:
-    # PaddleX reads this variable while it is imported, so configure the
-    # persistent media cache before importing PaddleOCR. Keeping the models
-    # beside Whisper means the Docker volume survives container rebuilds.
-    cache_dir = os.environ.get("MEDIA_MODEL_CACHE", "").strip()
-    if cache_dir:
-        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", cache_dir)
-        os.environ.setdefault("PADDLE_HOME", cache_dir)
-
-
-def _paddle_result_payload(result: object) -> dict[str, object]:
-    """Return the JSON-safe result payload across PaddleOCR 3.x releases."""
-    value = getattr(result, "json", None)
-    if callable(value):
-        value = value()
-    if isinstance(value, str):
-        value = json.loads(value)
-    if not isinstance(value, dict):
-        return {}
-    payload = value.get("res", value)
-    return payload if isinstance(payload, dict) else {}
-
-
 def _box_extent(box: object, fallback: int) -> tuple[float, float, float, float]:
-    """Return (left, top, right, bottom) of a Paddle box.
+    """Return (left, top, right, bottom) of an OCR box.
 
-    `rec_boxes` rows are `[x1, y1, x2, y2]`; `rec_polys` rows are corner
-    lists. A missing or unreadable box gets a synthetic zero-height slot at
-    its index, so such boxes keep their input order and never merge into a
-    row (the overlap test needs a positive height on both boxes).
+    A box is usually a four-corner polygon; a missing or unreadable box gets
+    a synthetic zero-height slot at its index, so such boxes keep their input
+    order and never merge into a row (the overlap test needs a positive height
+    on both boxes).
     """
     try:
         points = list(box)  # type: ignore[call-overload]
@@ -136,8 +105,8 @@ def _is_cjk(character: str) -> bool:
 def _text_matches_language(text: str, lang: str) -> bool:
     """Reject confident-looking output in a script the selected model cannot read.
 
-    PP-OCR can occasionally interpret food texture as repeated CJK glyphs even
-    when the explicit English recognizer is loaded. Confidence alone cannot
+    An OCR recognizer can occasionally interpret food texture as repeated CJK
+    glyphs even when an English recipe is expected. Confidence alone cannot
     remove that failure because the recognizer is highly certain. Keep CJK for
     the language families that support it and reject CJK-majority lines for
     the normal English/Arabic recipe configurations. Kana and Hangul count as
@@ -189,21 +158,20 @@ def _merge_rows(
     return merged
 
 
-def _paddle_frame_reading(
+def _rapid_frame_reading(
     result: object, score_threshold: float, lang: str
 ) -> dict[str, object]:
-    """Turn one Paddle result into Contract A's frame entry.
+    """Turn one RapidOCR result into Contract A's frame entry.
 
     Order matters: a box is dropped for low confidence or a wrong script first;
     the survivors are merged into visual rows; only then does the lone-word
     gate look at a row, so a quantity next to its ingredient keeps both.
     """
-    payload = _paddle_result_payload(result)
-    texts = payload.get("rec_texts") or []
-    scores = payload.get("rec_scores") or []
-    geometry = payload.get("rec_boxes")
-    if geometry is None or len(geometry) == 0:
-        geometry = payload.get("rec_polys") or []
+    texts = list(getattr(result, "txts", None) or [])
+    scores = list(getattr(result, "scores", None) or [])
+    geometry = getattr(result, "boxes", None)
+    if geometry is None:
+        geometry = []
     kept: list[tuple[tuple[float, float, float, float], str, float]] = []
     for index, raw_text in enumerate(texts):
         text = " ".join(str(raw_text).split())
@@ -232,9 +200,11 @@ def _paddle_frame_reading(
             continue
         lines.append({"text": text, "score": round(score, 4)})
         all_scores.extend(row_scores)
+    if not lines:
+        return _skipped_frame()
     return {
         "text": "\n".join(str(line["text"]) for line in lines),
-        "score": round(sum(all_scores) / len(all_scores), 4) if all_scores else 0.0,
+        "score": round(sum(all_scores) / len(all_scores), 4),
         "lines": lines,
         "skipped": False,
     }
@@ -244,84 +214,43 @@ def _skipped_frame() -> dict[str, object]:
     return {"text": "", "score": 0.0, "lines": [], "skipped": True}
 
 
-def _ocr_model(batch_size: int) -> object:
-    key = ("ocr", batch_size)
+def _ocr_model() -> object:
+    key = ("ocr", _OCR_MODEL, _OCR_THREADS)
     model = _MODELS.get(key)
     if model is None:
         started_build = time.perf_counter()
         try:
-            from paddleocr import PaddleOCR
-            from paddlex.inference import load_pipeline_config
+            from rapidocr import ModelType, RapidOCR
         except ImportError as error:  # pragma: no cover - exercised in deployments
             raise RuntimeError(
-                "PaddleOCR is not installed; install paddlepaddle==3.2.0 and paddleocr"
+                "RapidOCR is not installed; install rapidocr and onnxruntime"
             ) from error
-        # PaddleOCR owns exactly one small detector/recognizer pair per
-        # process. The pipeline config batches both screenshots and
-        # recognition crops; `predict_iter` streams results without retaining
-        # tensors for the whole video. Benchmarks established small as the
-        # production accuracy/speed point, so alternative model sizes are
-        # intentionally not exposed.
-        pipeline_config = load_pipeline_config("OCR")
-        pipeline_config["batch_size"] = batch_size
-        model = PaddleOCR(
-            text_detection_model_name="PP-OCRv6_small_det",
-            text_recognition_model_name="PP-OCRv6_small_rec",
-            device="cpu",
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-            text_recognition_batch_size=batch_size,
-            paddlex_config=pipeline_config,
+        # One lightweight ONNX detector/recognizer pair per process. The tiny
+        # models are bundled with rapidocr, so no model download is needed.
+        model_type = ModelType(_OCR_MODEL)
+        model = RapidOCR(
+            params={
+                "Global.use_cls": False,
+                "Global.text_score": 0.0,
+                "Global.log_level": "error",
+                "Det.model_type": model_type,
+                "Rec.model_type": model_type,
+                "Det.limit_type": "max",
+                "Det.limit_side_len": 2000,
+                # Reuse the ONNX Runtime CPU arena between frames. Without it
+                # the two sessions repeated allocator growth and spiked near
+                # 420 MB RSS; the arena holds the same results around 200 MB.
+                "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
+                "EngineConfig.onnxruntime.intra_op_num_threads": _OCR_THREADS,
+            }
         )
         _remember(key, model, started_build)
     return model
-
-
-def _detector(side: int) -> object:
-    """The detection-only model behind the text-presence gate.
-
-    It shares the recognizer's detector weights but resizes the longer side to
-    `side` px, which costs a fraction of the full pipeline's detection.
-    """
-    key = ("det", side)
-    model = _MODELS.get(key)
-    if model is None:
-        started_build = time.perf_counter()
-        try:
-            from paddleocr import TextDetection
-        except ImportError as error:  # pragma: no cover - exercised in deployments
-            raise RuntimeError(
-                "PaddleOCR is not installed; install paddlepaddle==3.2.0 and paddleocr"
-            ) from error
-        model = TextDetection(
-            model_name="PP-OCRv6_small_det",
-            device="cpu",
-            limit_type="max",
-            limit_side_len=side,
-        )
-        _remember(key, model, started_build)
-    return model
-
-
-def _frames_with_text(frame_paths: list[Path], batch_size: int, side: int) -> list[bool]:
-    """Detection only: True for each frame where the detector finds a box."""
-    detector = _detector(side)
-    results = detector.predict([str(path) for path in frame_paths], batch_size=batch_size)  # type: ignore[attr-defined]
-    has_text = [
-        bool(_paddle_result_payload(result).get("dt_polys")) for result in results
-    ]
-    if len(has_text) != len(frame_paths):
-        raise RuntimeError(
-            f"text detection returned {len(has_text)} frame results for {len(frame_paths)} inputs"
-        )
-    return has_text
 
 
 def ocr_frames(
     frame_paths: list[Path],
     lang: str,
-    batch_size: int,
     score_threshold: float,
 ) -> dict[str, object]:
     if not frame_paths:
@@ -331,43 +260,22 @@ def ocr_frames(
         raise RuntimeError(f"OCR frame does not exist: {missing[0]}")
     if not 0.0 <= score_threshold <= 1.0:
         raise RuntimeError("score threshold must be between 0 and 1")
-    batch_size = max(1, batch_size)
-    # The text gate and its detection size are benchmark knobs (bench/ocr).
-    gate = _env_bool("MEDIA_OCR_TEXT_GATE", True)
-    gate_side = _env_int("MEDIA_OCR_GATE_SIDE", 640)
+    import cv2  # only the OCR worker needs OpenCV
 
-    _configure_paddle_cache()
-    has_text = (
-        _frames_with_text(frame_paths, batch_size, gate_side)
-        if gate
-        else [True] * len(frame_paths)
-    )
-    pending = [path for path, found in zip(frame_paths, has_text) if found]
-    readings: list[dict[str, object]] = []
-    if pending:
-        # Frames the gate rejected never reach the recognizer; the stream
-        # below yields exactly one result per pending path, in order.
-        results = _ocr_model(batch_size).predict_iter([str(path) for path in pending])  # type: ignore[attr-defined]
-        readings = [
-            _paddle_frame_reading(result, score_threshold, lang) for result in results
-        ]
-    if len(readings) != len(pending):
-        raise RuntimeError(
-            f"PaddleOCR returned {len(readings)} frame results for {len(pending)} inputs"
+    engine = _ocr_model()
+    frames: list[dict[str, object]] = []
+    for frame_path in frame_paths:
+        image = cv2.imread(str(frame_path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"OCR frame could not be read: {frame_path}")
+        frames.append(
+            _rapid_frame_reading(engine(image), score_threshold, lang)  # type: ignore[operator]
         )
-    stream = iter(readings)
-    frames = [next(stream) if found else _skipped_frame() for found in has_text]
     return {
-        "engine": "paddleocr",
-        "model": "PP-OCRv6_small",
-        "model_size": "small",
+        "engine": "rapidocr",
+        "model": _OCR_MODEL,
+        "model_size": _OCR_MODEL,
         "lang": lang,
-        "batch_size": batch_size,
-        "gate": {
-            "enabled": gate,
-            "checked": len(frame_paths) if gate else 0,
-            "skipped": has_text.count(False),
-        },
         "frames": frames,
     }
 
@@ -494,7 +402,7 @@ def _sentence_segments(segment: object, text: str) -> list[dict[str, object]]:
 def _protect_stdout() -> IO[str]:
     """Reserve the real stdout for JSON and point fd 1 at stderr.
 
-    PaddlePaddle's C++ runtime writes diagnostics straight to fd 1, bypassing
+    Native inference runtimes can write diagnostics straight to fd 1, bypassing
     `sys.stdout`; any such line inside a response would corrupt it. A private
     duplicate of the original stdout carries the output; everything else that
     reaches fd 1 lands in the log stream instead.
@@ -508,10 +416,9 @@ def _protect_stdout() -> IO[str]:
 def _handle(request: dict[str, object]) -> dict[str, object]:
     command = request.get("command")
     started = time.perf_counter()
-    # CTranslate2 (Whisper) and PaddlePaddle crash the interpreter when both
-    # are loaded in one process (seen: Whisper first, then Paddle: SIGSEGV
-    # with no response). The Rust client runs one worker per kind, so a worker
-    # refuses the other kind instead of dying mid-request.
+    # The Rust client runs one worker per kind, keeping the Whisper and OCR
+    # runtimes in separate interpreters; a worker refuses the other kind
+    # instead of mixing both model stacks in one process.
     if command in {"transcribe", "ocr"}:
         if _KIND[0] not in (None, command):
             raise RuntimeError(
@@ -545,11 +452,10 @@ def _handle(request: dict[str, object]) -> dict[str, object]:
             raise RuntimeError("ocr needs a non-empty list of frame paths")
         built = _BUILD_SECONDS[0]
         result = ocr_frames(
-            [Path(frame) for frame in frames], "en", _OCR_BATCH_SIZE, _score_threshold()
+            [Path(frame) for frame in frames], "en", _score_threshold()
         )
-        gate = result["gate"]
         _log(
-            f"ocr: {len(frames)} frames, gate skipped {gate['skipped']}/{gate['checked']}, "  # type: ignore[index]
+            f"ocr: {len(frames)} frames, "
             f"{time.perf_counter() - started:.2f}s "
             f"(import and model build {_BUILD_SECONDS[0] - built:.2f}s)"
         )
@@ -623,7 +529,6 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
     ocr_parser = subparsers.add_parser("ocr")
     ocr_parser.add_argument("--lang", default="en")
-    ocr_parser.add_argument("--batch-size", type=int, default=_OCR_BATCH_SIZE)
     ocr_parser.add_argument("--score-threshold", type=float, default=_score_threshold())
     ocr_parser.add_argument("frames", nargs="+", type=Path)
 
@@ -634,7 +539,7 @@ def main() -> None:
     if args.command == "serve":
         serve(channel)
         return
-    result = ocr_frames(args.frames, args.lang, args.batch_size, args.score_threshold)
+    result = ocr_frames(args.frames, args.lang, args.score_threshold)
     channel.write(json.dumps(result, ensure_ascii=False) + "\n")
     channel.flush()
 

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 use std::{
-    collections::HashSet,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -37,33 +36,18 @@ pub(crate) const COMMAND_OUTPUT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DESCRIPTION_MAX_CHARS: usize = 20_000;
 const TRANSCRIPT_MAX_CHARS: usize = 24_000;
 const OCR_MAX_CHARS: usize = 60_000;
-/// Upper bound on PaddleOCR frame jobs per extraction, so the stage stays well
-/// within the media deadline. An oversized plan loses steady-grid samples
-/// first, evenly over the video; shot-change onsets are thinned only when
-/// they alone exceed the budget.
+/// Upper bound on OCR frame jobs per extraction, so the stage stays well
+/// within the media deadline. A 300 s video is sampled at 1 Hz and thinned
+/// evenly over time when the plan exceeds this budget.
 const OCR_MAX_FRAME_JOBS: usize = 160;
-/// Cadence at which frames are extracted as cheap OCR candidates. Keep this
-/// higher than the inference cadence: a short card must exist in the candidate
-/// timeline before the planner can pick it.
-const OCR_SCAN_HZ: f64 = 4.0;
-/// OCR cadence of the steady grid. Caption cards held for a second or more are
-/// found at 1 Hz; shorter ones depend on the shot-change onsets below.
-const OCR_BASE_HZ: f64 = 1.0;
-/// A sample is a shot-change onset when its luma-change score (ffmpeg
-/// signalstats YDIF) is a local peak and at least this multiple of the median
-/// score around it. Handheld footage never goes quiet, so an absolute YDIF
-/// threshold marks nearly every sample (125/128 and 159/160 at 1.0) and a
-/// fixed cut threshold of 20 found 47 cuts on one reel and 93 on another;
-/// the ratio follows each video's own level of motion.
-const OCR_CUT_RATIO: f64 = 2.0;
-/// Half-width of the median window, in seconds of video.
-const OCR_CUT_WINDOW_SECONDS: f64 = 1.0;
-/// A peak below this YDIF is sensor noise on static footage, whatever the
-/// median says. Small text overlays popping onto a still scene score above it.
-const OCR_CUT_MIN_YDIF: f64 = 1.0;
-/// Width of each sampled screenshot before OCR. This preserves small overlay
-/// text while keeping PP-OCRv6 CPU inference inside the media deadline.
-const OCR_FRAME_WIDTH: usize = 768;
+/// Cadence at which OCR frames are extracted. Caption cards held for a second
+/// or more are found at 1 Hz; extracting four times as often for shot-change
+/// onsets spent several times the CPU for little recipe-fact gain.
+const OCR_SAMPLE_HZ: f64 = 1.0;
+/// Width of each sampled screenshot before OCR. 384 px keeps overlay text
+/// legible for the lightweight ONNX recognizer while cutting frame extraction
+/// CPU and disk use to roughly a third of 768 px.
+const OCR_FRAME_WIDTH: usize = 384;
 /// Local analysis (audio, OCR frames, dish photos, step moments) never looks
 /// past this many seconds of a video, so every channel covers the same span.
 pub(crate) const MAX_MEDIA_SECONDS: u64 = 300;
@@ -963,11 +947,12 @@ fn run_audio_lane(
     }
 }
 
-/// Lane 2: frame ffmpeg pass, then PaddleOCR.
+/// Lane 2: frame ffmpeg pass, then RapidOCR.
 fn run_ocr_lane(
     video_path: &Path,
     workdir: &Path,
     frame_rate: f64,
+    duration_seconds: Option<f64>,
     debug: &MediaDebug,
     deadline: Instant,
 ) -> OcrLane {
@@ -977,7 +962,14 @@ fn run_ocr_lane(
         "phase",
         json!({ "phase": "ocr", "state": "sampling frames" }),
     );
-    let sample = extract_frames(video_path, workdir, frame_rate, &mut warnings, deadline);
+    let sample = extract_frames(
+        video_path,
+        workdir,
+        frame_rate,
+        duration_seconds,
+        &mut warnings,
+        deadline,
+    );
     flush_new_warnings(&warnings, &mut seen_warnings, debug);
     debug.event("phase", json!({ "phase": "ocr", "state": "running" }));
     let snippets = sample
@@ -1111,9 +1103,17 @@ fn extract_in_directory(
             flush_new_warnings(&warnings, &mut seen_warnings, observer);
             announce_description(duration_seconds);
             let frame_rate = probe.as_ref().map_or(30.0, |probe| probe.frame_rate);
+            let probe_duration = probe.as_ref().and_then(|probe| probe.duration_seconds);
             let ocr_lane = channels.ocr.then(|| {
                 scope.spawn(move || {
-                    run_ocr_lane(video_path, workdir, frame_rate, observer, deadline)
+                    run_ocr_lane(
+                        video_path,
+                        workdir,
+                        frame_rate,
+                        probe_duration,
+                        observer,
+                        deadline,
+                    )
                 })
             });
             (
@@ -1533,12 +1533,29 @@ fn extract_audio(
     Some(audio_path)
 }
 
-/// Samples the OCR candidate frames and their change signal into
-/// `workdir/frames`.
+/// Chooses the ffmpeg extraction stride for the OCR frame budget.
+///
+/// A clip longer than `OCR_MAX_FRAME_JOBS` seconds is sampled directly on the
+/// same evenly thinned grid the planner would keep afterwards: selecting every
+/// `stride`-th 1 Hz frame yields byte-identical frames while skipping the
+/// JPEG encodes and writes the planner would discard. `floor` is deliberate:
+/// underestimating the frame count only extracts a few extra frames, which the
+/// planner still thins identically, whereas overestimating could drop samples.
+fn ocr_extract_stride(duration_seconds: Option<f64>) -> usize {
+    let Some(seconds) = duration_seconds.filter(|value| value.is_finite() && *value > 0.0) else {
+        return 1;
+    };
+    let capped = seconds.min(MAX_MEDIA_SECONDS as f64);
+    let expected = (capped * OCR_SAMPLE_HZ).floor().max(1.0) as usize;
+    expected.div_ceil(OCR_MAX_FRAME_JOBS).max(1)
+}
+
+/// Samples OCR frames into `workdir/frames` at the 1 Hz analysis cadence.
 fn extract_frames(
     video_path: &Path,
     workdir: &Path,
     frame_rate: f64,
+    duration_seconds: Option<f64>,
     warnings: &mut Vec<String>,
     deadline: Instant,
 ) -> Option<FrameSample> {
@@ -1548,13 +1565,8 @@ fn extract_frames(
         return None;
     }
     let frames_pattern = frames_dir.join("frame-%04d.jpg");
-    // signalstats YDIF measures how much luma changed since the previous
-    // surviving sample, i.e. exactly "did the on-screen text move" at the
-    // scan cadence. The metadata filter writes one small text file next to
-    // the frames; a missing or unreadable file only degrades sampling back
-    // to the uniform grid.
-    let signals_path = workdir.join("ocr-signals.txt");
-    let interval = ((frame_rate.max(1.0) / OCR_SCAN_HZ).round() as usize).max(1);
+    let interval = ((frame_rate.max(1.0) / OCR_SAMPLE_HZ).round() as usize).max(1);
+    let interval = interval.saturating_mul(ocr_extract_stride(duration_seconds));
     let frame_args = vec![
         "-i".into(),
         video_path.to_string_lossy().to_string(),
@@ -1562,17 +1574,11 @@ fn extract_frames(
         MAX_MEDIA_SECONDS.to_string(),
         "-vf".into(),
         format!(
-            // Keep the screenshots frequent, but resize them before the
-            // detector. Grayscale plus a mild unsharp mask gives PaddleOCR
-            // higher-contrast text edges while
-            // keeping CPU inference inside the media deadline. The change
-            // probe runs while frames still carry their original timestamps,
-            // so reported seconds stay true wall-clock positions;
-            // setpts only renumbers afterwards for the JPEG muxer.
-            "select='not(mod(n\\,{0}))',scale={1}:-2:force_original_aspect_ratio=decrease,format=gray,unsharp=5:5:0.8,signalstats,metadata=mode=print:key=lavfi.signalstats.YDIF:file={2},setpts=N/FRAME_RATE/TB",
-            interval,
-            OCR_FRAME_WIDTH,
-            signals_path.to_string_lossy().to_string(),
+            // Resize before the detector. Grayscale plus a mild unsharp mask
+            // gives the OCR recognizer higher-contrast text edges; setpts
+            // renumbers the sampled frames for the JPEG muxer.
+            "select='not(mod(n\\,{0}))',scale={1}:-2:force_original_aspect_ratio=decrease,format=gray,unsharp=5:5:0.8,setpts=N/FRAME_RATE/TB",
+            interval, OCR_FRAME_WIDTH,
         ),
         "-frames:v".into(),
         "2000".into(),
@@ -1602,13 +1608,9 @@ fn extract_frames(
         let _ = fs::remove_dir_all(&frames_dir);
         return None;
     }
-    let signals = fs::read(&signals_path)
-        .map(|bytes| parse_frame_signals(&bytes))
-        .unwrap_or_default();
     Some(FrameSample {
         dir: frames_dir,
         interval,
-        signals,
     })
 }
 
@@ -1703,8 +1705,8 @@ fn transcribe_audio(
     }
 }
 
-/// Applies the same frame gate and temporal collapse used by production to a
-/// JSON engine envelope (Contract A: per-frame `lines` with scores, or plain
+/// Applies the same temporal collapse used by production to a JSON engine
+/// envelope (Contract A: per-frame `lines` with scores, or plain
 /// `text` with newline-separated rows). The benchmark CLI calls this instead
 /// of maintaining a second, subtly different OCR cleaner in Python. Frames
 /// carry their own `seconds`; otherwise they sit `default_step_seconds` apart.
@@ -1725,14 +1727,13 @@ pub(crate) fn clean_ocr_batch(value: &Value, default_step_seconds: f64) -> Vec<O
         jobs.push(OcrFrame {
             seconds,
             path: PathBuf::from(format!("benchmark-frame-{index:04}.jpg")),
-            priority: 0,
         });
         readings.push(Some(reading));
     }
     collapse_ocr_readings(&jobs, readings).snippets
 }
 
-/// Plans the OCR frames, reads them with the PaddleOCR worker, and collapses
+/// Plans the OCR frames, reads them with the RapidOCR worker, and collapses
 /// the cleaned readings into caption chains, reporting every frame capture
 /// and chain to the debugger.
 fn read_video_text(
@@ -1788,58 +1789,19 @@ fn read_video_text(
     outcome.snippets
 }
 
-/// One frame selected for OCR, with the wall-clock second it appeared on and
-/// a priority tier used when the global job budget must trim the plan:
-/// 0 = shot-change onset or first sample (thinned only when these alone
-/// exceed the budget), 1 = steady-grid sample (thinned first).
+/// One frame selected for OCR, with the wall-clock second it appeared on.
 #[derive(Debug, Clone)]
 struct OcrFrame {
     seconds: f64,
     path: PathBuf,
-    priority: u8,
 }
 
-/// Per-sample change evidence emitted by ffmpeg's signalstats during the
-/// frame-extraction pass.
-#[derive(Debug, Clone)]
-struct FrameSignal {
-    seconds: f64,
-    ydif: f64,
-}
-
-/// The extracted OCR candidate frames plus their change timeline.
+/// The extracted OCR frames plus the decoded-frame interval between them.
 #[derive(Debug)]
 struct FrameSample {
     dir: PathBuf,
     /// Decoded frames between extracted samples (the extraction grid).
     interval: usize,
-    signals: Vec<FrameSignal>,
-}
-
-/// Parses ffmpeg metadata=mode=print output: alternating
-/// `frame:N pts:P pts_time:T` and `lavfi.signalstats.YDIF=V` lines. Unpaired
-/// or malformed entries are skipped.
-fn parse_frame_signals(bytes: &[u8]) -> Vec<FrameSignal> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut signals = Vec::new();
-    let mut pending_seconds: Option<f64> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("frame:") {
-            if let Some(position) = line.find("pts_time:") {
-                pending_seconds = line[position + "pts_time:".len()..]
-                    .trim()
-                    .parse::<f64>()
-                    .ok();
-            }
-        } else if let Some(value) = line.strip_prefix("lavfi.signalstats.YDIF=") {
-            if let (Some(seconds), Ok(ydif)) = (pending_seconds.take(), value.trim().parse::<f64>())
-            {
-                signals.push(FrameSignal { seconds, ydif });
-            }
-        }
-    }
-    signals
 }
 
 fn list_ocr_frames(frames_dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
@@ -1858,49 +1820,9 @@ fn list_ocr_frames(frames_dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf
     frames
 }
 
-/// Flags the samples that look like a shot change: a local peak of the
-/// luma-change score that stands at least `ratio` times above the median of
-/// the `half_window` samples on either side (and above `OCR_CUT_MIN_YDIF`).
-/// A cut spikes for one sample and falls back, so the peak rule keeps one
-/// onset per cut, while steady camera motion raises the median and stays
-/// unflagged. The first sample never counts: its score is always zero.
-fn cut_onsets(ydif: &[f64], ratio: f64, half_window: usize) -> Vec<bool> {
-    let mut onsets = vec![false; ydif.len()];
-    let mut window: Vec<f64> = Vec::with_capacity(half_window * 2 + 1);
-    for index in 1..ydif.len() {
-        let value = ydif[index];
-        if value < OCR_CUT_MIN_YDIF
-            || value < ydif[index - 1]
-            || ydif.get(index + 1).is_some_and(|next| value <= *next)
-        {
-            continue;
-        }
-        window.clear();
-        window.extend_from_slice(
-            &ydif[index.saturating_sub(half_window)..(index + half_window + 1).min(ydif.len())],
-        );
-        window.sort_by(f64::total_cmp);
-        let middle = window.len() / 2;
-        let median = if window.len() % 2 == 1 {
-            window[middle]
-        } else {
-            (window[middle - 1] + window[middle]) / 2.0
-        };
-        onsets[index] = value >= ratio * median;
-    }
-    onsets
-}
-
-/// Plans which extracted frames are worth an OCR pass: a steady grid at
-/// `base_hz` plus every shot-change onset. Cards usually appear with or just
-/// after a cut, and the cut score is the only signal that survives handheld
-/// footage, where a luma threshold calls nearly every sample active. Onsets
-/// are extra samples on top of the grid, not replacements, so a card held a
-/// second or more is still found wherever the cuts fall. The global job
-/// budget is enforced last by thinning the grid evenly over time; onsets go
-/// only when they alone exceed it. Strides and windows follow the cadence the
-/// frames were actually extracted at, which is lower than the configured
-/// scan rate on a video with fewer frames per second than that.
+/// Plans the OCR pass over the 1 Hz frames extracted by `extract_frames`.
+/// When a clip yields more than `OCR_MAX_FRAME_JOBS` frames, every `stride`-th
+/// frame is kept so the budget is spread evenly over the timeline.
 fn plan_ocr_jobs(
     sample: &FrameSample,
     frame_rate: f64,
@@ -1910,135 +1832,21 @@ fn plan_ocr_jobs(
     if frames.is_empty() {
         return Vec::new();
     }
-    let sample_hz = frame_rate.max(1.0) / sample.interval.max(1) as f64;
-    let stride = ((sample_hz / OCR_BASE_HZ.min(sample_hz)).round() as usize).max(1);
-    if sample.signals.is_empty() {
-        return uniform_jobs(frames, sample.interval, frame_rate, stride);
-    }
-    if sample.signals.len() < frames.len() {
-        warnings.push(
-            "The OCR change timeline ended before the frames did; later frames use the uniform fallback."
-                .into(),
-        );
-    }
-    let count = frames.len().min(sample.signals.len());
-    let ydif: Vec<f64> = sample
-        .signals
-        .iter()
-        .take(count)
-        .map(|signal| {
-            if signal.ydif.is_finite() {
-                signal.ydif
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    let half_window = ((sample_hz * OCR_CUT_WINDOW_SECONDS).round() as usize).max(1);
-    let onsets = cut_onsets(&ydif, OCR_CUT_RATIO, half_window);
-    let mut jobs: Vec<OcrFrame> = Vec::with_capacity(count / stride + onsets.len());
-    for (index, signal) in sample.signals.iter().enumerate().take(count) {
-        let priority = if index == 0 || onsets[index] {
-            0
-        } else if index % stride == 0 {
-            1
-        } else {
-            continue;
-        };
-        jobs.push(OcrFrame {
-            seconds: signal.seconds,
-            path: frames[index].clone(),
-            priority,
-        });
-    }
-    // Metadata output can be truncated independently of JPEG extraction. Do
-    // not turn that observability failure into lost OCR coverage: keep the
-    // unmatched tail on the steady grid.
-    for index in (count..frames.len()).filter(|index| index % stride == 0) {
-        jobs.push(OcrFrame {
-            seconds: (index * sample.interval) as f64 / frame_rate.max(1.0),
-            path: frames[index].clone(),
-            priority: 1,
-        });
-    }
-    let planned = enforce_job_cap(jobs);
-    info!(
-        candidates = count,
-        onsets = onsets.iter().filter(|onset| **onset).count(),
-        planned = planned.len(),
-        adaptive = true,
-        "OCR sampling plan"
-    );
-    planned
-}
-
-/// Trims an oversized plan down to `OCR_MAX_FRAME_JOBS` by dropping steady-grid
-/// samples (priority 1) evenly across time, keeping the onsets unless they
-/// alone exceed the budget.
-fn enforce_job_cap(mut jobs: Vec<OcrFrame>) -> Vec<OcrFrame> {
-    if jobs.len() <= OCR_MAX_FRAME_JOBS {
-        return jobs;
-    }
-    let overflow = jobs.len() - OCR_MAX_FRAME_JOBS;
-    let removable: Vec<usize> = (0..jobs.len())
-        .filter(|&index| jobs[index].priority == 1)
-        .collect();
-    let drop = removable.len().min(overflow);
-    if drop > 0 {
-        let doomed: HashSet<usize> = (0..drop)
-            .map(|step| {
-                (((step as f64 + 0.5) * removable.len() as f64 / drop as f64) as usize)
-                    .min(removable.len() - 1)
-            })
-            .map(|position| removable[position])
-            .collect();
-        let mut cursor = 0usize;
-        jobs.retain(|_| {
-            let keep = !doomed.contains(&cursor);
-            cursor += 1;
-            keep
-        });
-    }
-    // Pathological fallback (more onsets than the budget): keep exactly the
-    // budget, spread evenly over the remaining jobs from the first, in order.
-    let total = jobs.len();
-    if total > OCR_MAX_FRAME_JOBS {
-        let kept: HashSet<usize> = (0..OCR_MAX_FRAME_JOBS)
-            .map(|step| step * total / OCR_MAX_FRAME_JOBS)
-            .collect();
-        let mut cursor = 0usize;
-        jobs.retain(|_| {
-            let keep = kept.contains(&cursor);
-            cursor += 1;
-            keep
-        });
-    }
-    jobs
-}
-
-/// The plain steady grid, used as the explicit off-switch and as the fallback
-/// when the change signal is unavailable: every `stride`-th candidate, thinned
-/// to at most OCR_MAX_FRAME_JOBS evenly over the video.
-fn uniform_jobs(
-    frames: Vec<PathBuf>,
-    interval: usize,
-    frame_rate: f64,
-    stride: usize,
-) -> Vec<OcrFrame> {
-    let stride = stride.max(frames.len().div_ceil(OCR_MAX_FRAME_JOBS)).max(1);
+    let candidates = frames.len();
+    let stride = candidates.div_ceil(OCR_MAX_FRAME_JOBS).max(1);
     let planned = frames
         .into_iter()
         .enumerate()
         .filter(|(index, _)| index % stride == 0)
         .map(|(index, path)| OcrFrame {
-            seconds: (index * interval) as f64 / frame_rate.max(1.0),
+            seconds: (index * sample.interval) as f64 / frame_rate.max(1.0),
             path,
-            priority: 1,
         })
         .collect::<Vec<_>>();
     info!(
+        candidates,
         planned = planned.len(),
-        adaptive = false,
+        stride,
         "OCR sampling plan"
     );
     planned
@@ -2155,7 +1963,7 @@ fn frame_rows(frame: &Value) -> Vec<OcrRow> {
 }
 
 /// Reads one engine frame result. `None` when the frame carries no text at
-/// all (blank, gate-skipped, or malformed); otherwise the raw reading is
+/// all (blank, skipped by the engine, or malformed); otherwise the raw reading is
 /// kept for review next to the cleaned one, which is `None` when the cleaner
 /// rejected it.
 fn frame_capture(frame: &Value) -> Option<SlotCapture> {
@@ -2175,19 +1983,19 @@ fn frame_capture(frame: &Value) -> Option<SlotCapture> {
     })
 }
 
-/// Reads the planned frames in one request to the persistent PaddleOCR
-/// worker, which feeds the screenshots to PP-OCRv6 as a batch. Returns one
-/// capture per frame slot (`None` for a frame without text), keeping the raw
-/// engine output next to the cleaned reading so the debugger can show what
-/// the engine saw before the noise filter decided; `None` when the worker
-/// gave no usable answer.
+/// Reads the planned frames in one request to the persistent RapidOCR
+/// worker, which runs the lightweight ONNX detector and recognizer over the
+/// screenshots. Returns one capture per frame slot (`None` for a frame without
+/// text), keeping the raw engine output next to the cleaned reading so the
+/// debugger can show what the engine saw before the noise filter decided;
+/// `None` when the worker gave no usable answer.
 fn read_frames(
     sampled: &[OcrFrame],
     warnings: &mut Vec<String>,
     deadline: Instant,
 ) -> Option<Vec<Option<SlotCapture>>> {
-    // The persistent OCR worker keeps PaddleOCR loaded between imports. It
-    // fixes the language, batch size, score threshold, and text gate itself.
+    // The persistent OCR worker keeps RapidOCR loaded between imports. It
+    // fixes the language, model, and score threshold itself.
     let request = json!({
         "command": "ocr",
         "frames": sampled
@@ -2207,13 +2015,6 @@ fn read_frames(
             return None;
         }
     };
-    if let Some(gate) = value.get("gate").filter(|gate| gate["enabled"] == true) {
-        info!(
-            checked = gate["checked"].as_u64().unwrap_or(0),
-            skipped = gate["skipped"].as_u64().unwrap_or(0),
-            "OCR text gate removed frames without text"
-        );
-    }
     let Some(frame_results) = value.get("frames").and_then(Value::as_array) else {
         warnings.push("On-screen text reading returned no frame results.".into());
         return None;
@@ -3178,7 +2979,7 @@ fn alphabetic_count(value: &str) -> usize {
 }
 
 /// True for bidi controls, zero-width characters, and soft hyphens that
-/// PaddleOCR sometimes emits around Arabic/Latin transitions.
+/// OCR engines sometimes emit around Arabic/Latin transitions.
 fn is_invisible_mark(character: char) -> bool {
     matches!(character, '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{00ad}')
 }
@@ -4054,11 +3855,11 @@ fn decode_reference(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameSample, FrameSignal, MAX_IMPORT_URL_CHARS, MediaEvidence, OCR_MAX_FRAME_JOBS,
-        OcrSnippet, PageHtml, canonical_social_url, clean_ocr_batch, clean_ocr_rows,
-        cleaner_prompt, decode_entities, frame_capture, frame_rows, has_real_words,
-        is_numeric_ocr_token, oriented_dimensions, parse_frame_signals, plan_ocr_jobs,
-        reading_is_useful, recipe_prompt, standalone_reading_is_strong, string_field,
+        FrameSample, MAX_IMPORT_URL_CHARS, MediaEvidence, OCR_MAX_FRAME_JOBS, OcrSnippet, PageHtml,
+        canonical_social_url, clean_ocr_batch, clean_ocr_rows, cleaner_prompt, decode_entities,
+        frame_capture, frame_rows, has_real_words, is_numeric_ocr_token, ocr_extract_stride,
+        oriented_dimensions, plan_ocr_jobs, reading_is_useful, recipe_prompt,
+        standalone_reading_is_strong, string_field,
     };
     use std::{fs, path::PathBuf};
 
@@ -4218,17 +4019,9 @@ mod tests {
         assert!(!prompt.contains("recipe description"));
     }
 
-    fn signal(seconds: f64, ydif: f64) -> FrameSignal {
-        FrameSignal { seconds, ydif }
-    }
-
-    /// Video frame rate of the planner fixtures: one candidate every 15
-    /// frames (`sample_with`) is the 4 Hz scan cadence of `timeline`.
-    const FPS: f64 = 60.0;
-
-    /// Writes `frames` empty placeholder JPEGs into a temp directory and
-    /// pairs them with the given change timeline.
-    fn sample_with(frames: usize, signals: Vec<FrameSignal>) -> (PathBuf, FrameSample) {
+    /// Writes `frames` placeholder JPEGs sampled every `interval` decoded
+    /// frames into a temp directory.
+    fn sample_with(frames: usize, interval: usize) -> (PathBuf, FrameSample) {
         let dir = std::env::temp_dir().join(format!("kindle-ocr-plan-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         for index in 1..=frames {
@@ -4236,278 +4029,98 @@ mod tests {
         }
         let sample = FrameSample {
             dir: dir.clone(),
-            interval: 15,
-            signals,
+            interval,
         };
         (dir, sample)
     }
 
-    /// Change timeline at 4 Hz: `level` everywhere, with the given
-    /// `(index, value)` overrides. The first sample always scores zero, as
-    /// in ffmpeg's output.
-    fn footage(len: usize, level: f64, overrides: &[(usize, f64)]) -> Vec<f64> {
-        let mut ydif = vec![level; len];
-        ydif[0] = 0.0;
-        for (index, value) in overrides {
-            ydif[*index] = *value;
-        }
-        ydif
-    }
-
-    fn timeline(ydif: &[f64]) -> Vec<FrameSignal> {
-        ydif.iter()
-            .enumerate()
-            .map(|(index, value)| signal(index as f64 * 0.25, *value))
-            .collect()
-    }
-
-    /// Plans `frames` candidates over a change timeline and returns each kept
-    /// frame as `(candidate index, priority)` plus the planner warnings.
-    fn plan_picks(frames: usize, signals: Vec<FrameSignal>) -> (Vec<(usize, u8)>, Vec<String>) {
-        let (dir, sample) = sample_with(frames, signals);
+    /// Plans `frames` extracted frames and returns the kept candidate indexes
+    /// plus the planner warnings.
+    fn plan_picks(frames: usize, interval: usize, frame_rate: f64) -> (Vec<usize>, Vec<String>) {
+        let (dir, sample) = sample_with(frames, interval);
         let mut warnings = Vec::new();
-        let jobs = plan_ocr_jobs(&sample, FPS, &mut warnings);
+        let jobs = plan_ocr_jobs(&sample, frame_rate, &mut warnings);
         fs::remove_dir_all(dir).unwrap();
         let picks = jobs
             .iter()
             .map(|job| {
                 let name = job.path.file_stem().unwrap().to_string_lossy();
                 let number: usize = name.trim_start_matches("frame-").parse().unwrap();
-                (number - 1, job.priority)
+                number - 1
             })
             .collect();
         (picks, warnings)
     }
 
-    fn indices(picks: &[(usize, u8)]) -> Vec<usize> {
-        picks.iter().map(|(index, _)| *index).collect()
-    }
-
-    fn grid(len: usize) -> Vec<usize> {
-        (0..len).step_by(4).collect()
-    }
-
     #[test]
-    fn parses_signalstats_output_into_a_change_timeline() {
-        let raw = b"frame:0    pts:0      pts_time:0\n\
-                     lavfi.signalstats.YDIF=0.000000\n\
-                     frame:15   pts:500    pts_time:0.5\n\
-                     lavfi.signalstats.YDIF=12.500000\n\
-                     garbage noise\n\
-                     frame:x pts_time:notanumber\n\
-                     lavfi.signalstats.YDIF=3.0\n\
-                     frame:45 pts_time:1.5\n\
-                     lavfi.signalstats.YDIF=notanumber\n";
-        let signals = parse_frame_signals(raw);
-        assert_eq!(signals.len(), 2);
-        assert_eq!(signals[0].seconds, 0.0);
-        assert_eq!(signals[0].ydif, 0.0);
-        assert_eq!(signals[1].seconds, 0.5);
-        assert_eq!(signals[1].ydif, 12.5);
-    }
-
-    #[test]
-    fn planner_keeps_a_shot_change_that_falls_between_grid_samples() {
-        let ydif = footage(40, 8.0, &[(5, 60.0), (14, 60.0)]);
-        let (picks, warnings) = plan_picks(40, timeline(&ydif));
-
-        // Cuts at 5 and 14 are extra samples on top of the 1 Hz grid; the
-        // sample after each cut is not.
-        let mut expected = grid(40);
-        expected.extend([5, 14]);
-        expected.sort_unstable();
-        assert_eq!(indices(&picks), expected);
-        assert!(warnings.is_empty());
-        // Onsets are never droppable filler; the grid is.
-        assert!(picks.contains(&(5, 0)));
-        assert!(picks.contains(&(14, 0)));
-        assert!(picks.contains(&(8, 1)));
-        assert_eq!(picks[0], (0, 0));
-    }
-
-    #[test]
-    fn planner_samples_steady_handheld_footage_at_the_baseline_cadence() {
-        // Constant camera shake scores 10 to 11 on every sample: far above
-        // any fixed "something changed" threshold, but no sample stands out
-        // from its neighbours, so only the 1 Hz grid is read.
-        let ydif: Vec<f64> = (0..40)
-            .map(|index| match index {
-                0 => 0.0,
-                _ if index % 2 == 0 => 11.0,
-                _ => 10.0,
-            })
-            .collect();
-        let (picks, _) = plan_picks(40, timeline(&ydif));
-
-        assert_eq!(indices(&picks), grid(40));
-    }
-
-    #[test]
-    fn planner_judges_a_spike_against_the_footage_around_it() {
-        let calm = footage(40, 2.0, &[(6, 30.0)]);
-        let shaky = footage(40, 20.0, &[(6, 30.0)]);
-        let (calm_picks, _) = plan_picks(40, timeline(&calm));
-        let (shaky_picks, _) = plan_picks(40, timeline(&shaky));
-
-        // The same score is a cut on a tripod and ordinary motion handheld.
-        assert!(calm_picks.contains(&(6, 0)));
-        assert_eq!(indices(&shaky_picks), grid(40));
-    }
-
-    #[test]
-    fn planner_ignores_sensor_noise_but_keeps_an_overlay_appearing_on_still_footage() {
-        // Static scene: noise flickers between 0.05 and 0.1 (a 2x "peak"
-        // against the median), and a small caption pops in at sample 6.
-        let mut ydif: Vec<f64> = (0..40)
-            .map(|index| if index % 2 == 0 { 0.1 } else { 0.05 })
-            .collect();
-        ydif[0] = 0.0;
-        ydif[6] = 2.5;
-        let (picks, _) = plan_picks(40, timeline(&ydif));
-
-        let mut expected = grid(40);
-        expected.push(6);
-        expected.sort_unstable();
-        assert_eq!(indices(&picks), expected);
-    }
-
-    #[test]
-    fn planner_counts_a_two_sample_spike_as_one_shot_change() {
-        let ydif = footage(40, 8.0, &[(10, 60.0), (11, 60.0)]);
-        let (picks, _) = plan_picks(40, timeline(&ydif));
-
-        let onsets = picks
-            .iter()
-            .filter(|(index, priority)| *index > 0 && *priority == 0)
-            .count();
-        assert_eq!(onsets, 1);
-    }
-
-    #[test]
-    fn planner_uses_grid_for_the_tail_when_signal_metadata_is_truncated() {
-        let signals = timeline(&footage(4, 0.0, &[]));
-        let (dir, sample) = sample_with(12, signals);
+    fn planner_keeps_every_frame_extracted_at_the_one_hertz_cadence() {
+        // 43 s at 30 fps samples one frame every 30 decoded frames.
+        let (dir, sample) = sample_with(43, 30);
         let mut warnings = Vec::new();
-        let jobs = plan_ocr_jobs(&sample, FPS, &mut warnings);
+        let jobs = plan_ocr_jobs(&sample, 30.0, &mut warnings);
         fs::remove_dir_all(dir).unwrap();
-
-        // Frames 5 and 9 are grid samples beyond the timeline; their seconds
-        // come from the extraction interval (15 frames at 60 fps).
-        let tail: Vec<(String, f64)> = jobs
-            .iter()
-            .skip(1)
-            .map(|job| {
-                (
-                    job.path.file_name().unwrap().to_string_lossy().into_owned(),
-                    job.seconds,
-                )
-            })
-            .collect();
-        assert_eq!(
-            tail,
-            vec![
-                ("frame-0005.jpg".into(), 1.0),
-                ("frame-0009.jpg".into(), 2.0)
-            ]
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("uniform fallback"))
-        );
-    }
-
-    #[test]
-    fn planner_trims_the_grid_but_never_the_onsets_when_over_budget() {
-        // A cut on every third sample of a 100 s reel: 133 onsets plus the
-        // first sample, with the grid pushing the plan past the budget.
-        let spikes: Vec<(usize, f64)> = (3..400).step_by(3).map(|index| (index, 20.0)).collect();
-        let ydif = footage(400, 0.1, &spikes);
-        let (picks, warnings) = plan_picks(400, timeline(&ydif));
-
-        assert_eq!(picks.len(), OCR_MAX_FRAME_JOBS);
         assert!(warnings.is_empty());
-        let onsets = picks.iter().filter(|(_, priority)| *priority == 0).count();
-        assert_eq!(onsets, spikes.len() + 1);
-        assert!(picks.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(jobs.len(), 43);
+        let seconds: Vec<f64> = jobs.iter().map(|job| job.seconds).collect();
+        assert_eq!(seconds, (0..43).map(f64::from).collect::<Vec<_>>());
     }
 
     #[test]
-    fn planner_thins_onsets_uniformly_only_when_they_alone_exceed_the_budget() {
-        // A cut on every third sample of a 150 s reel: 199 onsets plus the
-        // first sample against a budget of 160.
-        let spikes: Vec<(usize, f64)> = (3..600).step_by(3).map(|index| (index, 20.0)).collect();
-        let ydif = footage(600, 0.1, &spikes);
-        let (picks, _) = plan_picks(600, timeline(&ydif));
-
-        // The whole budget is used, not half of it, and only onsets remain.
-        assert_eq!(picks.len(), OCR_MAX_FRAME_JOBS);
-        assert!(picks.iter().all(|(_, priority)| *priority == 0));
-        assert_eq!(picks[0].0, 0);
-        assert!(picks.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        // Spread over the whole reel, not bunched at its start.
-        assert!(picks.last().unwrap().0 >= 590);
-    }
-
-    #[test]
-    fn planner_grid_follows_the_cadence_the_frames_were_extracted_at() {
-        // A 2 fps video yields one candidate per decoded frame, 2 Hz however
-        // high the configured scan rate, so the 1 Hz grid is every other
-        // candidate rather than every fourth.
-        let signals = (0..20)
-            .map(|index| signal(index as f64 * 0.5, if index == 0 { 0.0 } else { 8.0 }))
-            .collect();
-        let (dir, mut sample) = sample_with(20, signals);
-        sample.interval = 1;
+    fn planner_reports_seconds_from_a_lower_extraction_cadence() {
+        // A 2 fps clip samples every second decoded frame, still 1 Hz.
+        let (dir, sample) = sample_with(10, 2);
         let mut warnings = Vec::new();
         let jobs = plan_ocr_jobs(&sample, 2.0, &mut warnings);
         fs::remove_dir_all(dir).unwrap();
-
         let seconds: Vec<f64> = jobs.iter().map(|job| job.seconds).collect();
         assert_eq!(seconds, (0..10).map(f64::from).collect::<Vec<_>>());
         assert!(warnings.is_empty());
     }
 
     #[test]
-    fn planner_falls_back_to_the_baseline_grid_without_signals() {
-        let (without_signals, _) = plan_picks(40, Vec::new());
-        assert_eq!(indices(&without_signals), grid(40));
-
-        // The budget still applies: 800 candidates thin to a stride of 5.
-        let (long, _) = plan_picks(800, Vec::new());
-        assert_eq!(long.len(), OCR_MAX_FRAME_JOBS);
-        assert!(long.windows(2).all(|pair| pair[0].0 < pair[1].0));
-    }
-
-    /// Real signalstats output of three social reels (4 Hz candidates, 7 or
-    /// 8 frames apart): two handheld reels, where a luma threshold marks
-    /// 125/128 and 159/160 samples active, and a caption-free one.
-    fn reel_picks(raw: &str) -> Vec<usize> {
-        let signals = parse_frame_signals(raw.as_bytes());
-        let (picks, warnings) = plan_picks(signals.len(), signals);
-        assert!(warnings.is_empty());
-        indices(&picks)
+    fn extract_stride_matches_the_planner_budget_without_over_thinning() {
+        assert_eq!(ocr_extract_stride(None), 1);
+        assert_eq!(ocr_extract_stride(Some(0.0)), 1);
+        assert_eq!(ocr_extract_stride(Some(f64::NAN)), 1);
+        // Short clips and the exact 160 s budget keep the 1 Hz grid.
+        assert_eq!(ocr_extract_stride(Some(43.0)), 1);
+        assert_eq!(ocr_extract_stride(Some(160.0)), 1);
+        // Floor means a fractional boundary extracts the extra frame and lets
+        // the planner thin it, rather than dropping coverage.
+        assert_eq!(ocr_extract_stride(Some(160.5)), 1);
+        assert_eq!(ocr_extract_stride(Some(161.0)), 2);
+        // Long clips cap at MAX_MEDIA_SECONDS (300 s -> stride 2, 480 s too).
+        assert_eq!(ocr_extract_stride(Some(300.0)), 2);
+        assert_eq!(ocr_extract_stride(Some(480.0)), 2);
     }
 
     #[test]
-    fn planner_reads_real_handheld_reels_far_below_the_old_two_hertz_grid() {
-        // Jump-cut packaging shots: 128 samples, 36 cuts. Sample 34 is the
-        // brief "Engevita Nutritional Yeast Flakes" label, between grid
-        // ticks, and only an onset reaches it.
-        let reel_1 = reel_picks(include_str!("../bench/planner/reel-1-ocr-signals.txt"));
-        assert_eq!(reel_1.len(), 60);
-        assert!(reel_1.contains(&34));
+    fn planner_thins_a_long_clip_evenly_to_the_job_budget() {
+        // A 300 s clip yields 300 one-second frames; stride 2 keeps 150.
+        let (picks, warnings) = plan_picks(300, 30, 30.0);
+        assert!(warnings.is_empty());
+        assert_eq!(picks.len(), 150);
+        assert_eq!(picks[..3], [0, 2, 4]);
+        assert!(picks.windows(2).all(|pair| pair[0] < pair[1]));
 
-        // Caption cards over moving footage: 160 samples, 12 cuts. The
-        // shortest cards (samples 99-100 and 135-136, half a second each) are
-        // reached by a cut onset and by the grid.
-        let reel_2 = reel_picks(include_str!("../bench/planner/reel-2-ocr-signals.txt"));
-        assert_eq!(reel_2.len(), 50);
-        assert!(reel_2.contains(&99) && reel_2.contains(&136));
+        // 800 candidates thin to a stride of 5 and hit the 160 cap.
+        let (long, _) = plan_picks(800, 30, 30.0);
+        assert_eq!(long.len(), OCR_MAX_FRAME_JOBS);
+        assert_eq!(long[1], 5);
+        assert!(long.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 
-        // Caption-free reel: 147 samples.
-        let reel_3 = reel_picks(include_str!("../bench/planner/reel-3-ocr-signals.txt"));
-        assert_eq!(reel_3.len(), 49);
+    #[test]
+    fn planner_warns_when_the_frame_directory_cannot_be_read() {
+        let sample = FrameSample {
+            dir: std::env::temp_dir().join(format!("missing-ocr-{}", uuid::Uuid::new_v4())),
+            interval: 30,
+        };
+        let mut warnings = Vec::new();
+        let jobs = plan_ocr_jobs(&sample, 30.0, &mut warnings);
+        assert!(jobs.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("OCR frames could not be read"));
     }
 
     /// One Contract A frame: rows with engine scores, as the Python helper
@@ -4590,7 +4203,7 @@ mod tests {
             "Add 2 tbsp oil / Cook on low"
         );
 
-        // A frame skipped by the text gate carries no capture at all.
+        // A frame the OCR engine found no text on carries no capture at all.
         let skipped = serde_json::json!({ "text": "", "score": 0, "lines": [], "skipped": true });
         assert!(frame_capture(&skipped).is_none());
     }

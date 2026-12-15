@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Benchmark production PP-OCRv6-small on one frame set.
+"""Benchmark production RapidOCR on one frame set.
 
 The screenshots are selected by src/media.rs and uniformly thinned to at most
-160 frames. PaddleOCR small is run once for the complete set.
+160 frames. RapidOCR's tiny ONNX models are run once for the complete set.
 
 Example (inside the media Docker image):
     /opt/media-venv/bin/python bench/ocr/benchmark.py \
@@ -67,9 +67,7 @@ def run_checked(
     return completed.stdout
 
 
-def run_paddle(
-    frames: list[Path], batch_size: int
-) -> tuple[float, dict[str, object]]:
+def run_ocr(frames: list[Path]) -> tuple[float, dict[str, object]]:
     python = sys.executable
     script = Path(__file__).resolve().parents[2] / "pi" / "local-media.py"
     command = [
@@ -78,8 +76,6 @@ def run_paddle(
         "ocr",
         "--lang",
         os.environ.get("MEDIA_OCR_LANG", "en"),
-        "--batch-size",
-        str(batch_size),
         *[str(path) for path in frames],
     ]
     started = time.perf_counter()
@@ -88,7 +84,7 @@ def run_paddle(
     try:
         result = json.loads(raw)
     except json.JSONDecodeError as error:
-        raise RuntimeError(f"PaddleOCR returned invalid JSON: {error}") from error
+        raise RuntimeError(f"RapidOCR returned invalid JSON: {error}") from error
     return elapsed_ms, result
 
 
@@ -197,7 +193,6 @@ def main() -> None:
         type=Path,
         help="optional JSON array of source seconds, one per input JPEG",
     )
-    parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument(
         "--app-path",
         default=os.environ.get("MEDIA_APP_PATH", "kindle-recipes"),
@@ -205,8 +200,8 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if args.max_frames < 1 or args.batch_size < 1 or args.frame_step_seconds <= 0:
-        raise RuntimeError("frame step, --max-frames, and --batch-size must be positive")
+    if args.max_frames < 1 or args.frame_step_seconds <= 0:
+        raise RuntimeError("frame step and --max-frames must be positive")
 
     frames, source_indexes = selected_frames(
         args.frames_dir, min(args.max_frames, OCR_MAX_FRAME_JOBS)
@@ -224,42 +219,40 @@ def main() -> None:
     else:
         frame_seconds = [index * args.frame_step_seconds for index in source_indexes]
     reference = args.expected_file.read_text(encoding="utf-8") if args.expected_file else ""
-    paddle_ms, paddle_result = run_paddle(frames, args.batch_size)
-    paddle_readings = [
+    ocr_ms, ocr_result = run_ocr(frames)
+    ocr_readings = [
         str(frame.get("text", ""))
-        for frame in paddle_result.get("frames", [])
+        for frame in ocr_result.get("frames", [])
         if isinstance(frame, dict)
     ]
-    if len(paddle_readings) != len(frames):
+    if len(ocr_readings) != len(frames):
         raise RuntimeError(
-            f"PaddleOCR returned {len(paddle_readings)} readings for {len(frames)} frames"
+            f"RapidOCR returned {len(ocr_readings)} readings for {len(frames)} frames"
         )
     # The engine preserves input order but does not know the source timeline.
     # Attach real pre-thinning timestamps before invoking production cleanup.
-    for frame, seconds in zip(paddle_result.get("frames", []), frame_seconds):
+    for frame, seconds in zip(ocr_result.get("frames", []), frame_seconds):
         if isinstance(frame, dict):
             frame["seconds"] = seconds
-    paddle_snippets = clean_with_production(args.app_path, paddle_result)
+    ocr_snippets = clean_with_production(args.app_path, ocr_result)
     report = {
         "frames_dir": str(args.frames_dir),
         "frame_count": len(frames),
         "frame_step_seconds": None if args.timestamps_file else args.frame_step_seconds,
         "timestamps_file": str(args.timestamps_file) if args.timestamps_file else None,
         "frame_seconds": frame_seconds,
-        "model_size": "small",
-        "batch_size": args.batch_size,
+        "model_size": "tiny",
         "reference_file": str(args.expected_file) if args.expected_file else None,
         "production_cleaner": args.app_path,
-        "paddleocr": engine_summary(
-            "PP-OCRv6-small",
-            paddle_ms,
-            paddle_readings,
+        "rapidocr": engine_summary(
+            "RapidOCR-ONNX-tiny",
+            ocr_ms,
+            ocr_readings,
             reference,
-            paddle_snippets,
+            ocr_snippets,
             {
-                "model": paddle_result.get("model", "PP-OCRv6_small"),
-                "lang": paddle_result.get("lang", os.environ.get("MEDIA_OCR_LANG", "en")),
-                "gate": paddle_result.get("gate"),
+                "model": ocr_result.get("model", "tiny"),
+                "lang": ocr_result.get("lang", os.environ.get("MEDIA_OCR_LANG", "en")),
             },
         ),
     }

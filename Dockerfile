@@ -38,6 +38,9 @@ RUN --mount=type=cache,id=kindle-recipes-cargo-registry,target=/usr/local/cargo/
     cp target/release/kindle-recipes /app/kindle-recipes
 
 FROM node:22.23.4-bookworm-slim
+# The bundled small/cls OCR models (31 MB) are unused by the tiny pair, and
+# pip/setuptools are build-only; remove them in the install layer so the image
+# does not carry them. The warmup step below bakes only the tiny ONNX pair.
 RUN --mount=type=cache,id=kindle-recipes-apt-archives,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=kindle-recipes-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,id=kindle-recipes-pip,target=/root/.cache/pip,sharing=locked \
@@ -49,11 +52,18 @@ RUN --mount=type=cache,id=kindle-recipes-apt-archives,target=/var/cache/apt,shar
     && python3 -m venv /opt/media-venv \
     && /opt/media-venv/bin/pip install --disable-pip-version-check \
         --cache-dir=/root/.cache/pip \
-        paddlepaddle==3.2.0 \
-        -i https://www.paddlepaddle.org.cn/packages/stable/cpu/ \
-    && /opt/media-venv/bin/pip install --disable-pip-version-check \
-        --cache-dir=/root/.cache/pip \
-        paddleocr==3.7.0 faster-whisper==1.2.1 yt-dlp==2026.8.19 \
+        rapidocr==3.10.1 onnxruntime==1.32.0 faster-whisper==1.2.1 yt-dlp==2026.8.19 \
+    && rm -rf /opt/media-venv/lib/python3*/site-packages/pip \
+        /opt/media-venv/lib/python3*/site-packages/pip-*.dist-info \
+        /opt/media-venv/lib/python3*/site-packages/setuptools \
+        /opt/media-venv/lib/python3*/site-packages/setuptools-*.dist-info \
+        /opt/media-venv/lib/python3*/site-packages/pkg_resources \
+        /opt/media-venv/lib/python3*/site-packages/_distutils_hack \
+        /opt/media-venv/lib/python3*/site-packages/distutils-precedence.pth \
+        /opt/media-venv/lib/python3*/site-packages/rapidocr/models/PP-OCRv6_det_small.onnx \
+        /opt/media-venv/lib/python3*/site-packages/rapidocr/models/PP-OCRv6_rec_small.onnx \
+        /opt/media-venv/lib/python3*/site-packages/rapidocr/models/ch_ppocr_mobile_v2.0_cls_mobile.onnx \
+        /opt/media-venv/lib/python3*/site-packages/onnxruntime/datasets \
     && useradd --system --uid 10001 app \
     && mkdir -p /data/media-models \
     && chown -R app:app /data /opt/media-venv
@@ -62,6 +72,14 @@ COPY --from=builder /app/kindle-recipes /usr/local/bin/kindle-recipes
 COPY static /app/static
 COPY --from=web /app/static/app.js /app/static/htmx.js /app/static/
 COPY pi /app/pi
+# Bake RapidOCR's tiny ONNX detector and recognizer into the image by running
+# the exact production OCR entrypoint on a text frame during the build; the
+# recognizer is loaded lazily, so the frame must contain readable text.
+# Runtime then needs no model download and pays only model loading on a cold
+# worker.
+RUN /opt/media-venv/bin/python -c 'from PIL import Image, ImageDraw; img = Image.new("RGB", (360, 120), "white"); ImageDraw.Draw(img).text((12, 24), "RECIPE 123", fill="black", font_size=48); img.save("/tmp/ocr-warmup.jpg", quality=95)' \
+    && /opt/media-venv/bin/python /app/pi/local-media.py ocr --lang en /tmp/ocr-warmup.jpg > /dev/null \
+    && rm /tmp/ocr-warmup.jpg
 COPY --from=pi-deps /app/package.json /app/package.json
 COPY --from=pi-deps /app/node_modules /app/node_modules
 USER app
@@ -70,7 +88,6 @@ ENV PATH=/opt/media-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/
     APP_BIND=0.0.0.0:3000 \
     PI_CODING_AGENT_DIR=/data/pi-agent \
     MEDIA_MODEL_CACHE=/data/media-models \
-    PADDLE_PDX_CACHE_HOME=/data/media-models \
     HF_HOME=/data/media-models \
     XDG_CACHE_HOME=/data/media-models
 EXPOSE 3000

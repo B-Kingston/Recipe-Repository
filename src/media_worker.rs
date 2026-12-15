@@ -1,7 +1,7 @@
 //! Persistent Python workers for local speech-to-text and OCR.
 //!
-//! Importing Whisper/PaddleOCR, building their models, and starting the
-//! interpreter cost seconds per import, so `pi/local-media.py serve` stays
+//! Importing Whisper/RapidOCR, building their models, and starting the
+//! interpreter costs seconds per import, so `pi/local-media.py serve` stays
 //! alive between imports and this module keeps one worker per kind
 //! (transcribe, OCR) in a process-wide slot. A kind serialises its own
 //! requests; the two kinds run side by side, which lets the pipeline
