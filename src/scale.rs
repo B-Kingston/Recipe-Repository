@@ -6,8 +6,8 @@
 //! kitchen fractions. Text without an amount it can read whole ("to taste",
 //! "a pinch", "1,5 kg") stays as it is. Pure functions, no I/O.
 
-/// The servings links the recipe page offers, besides the recipe's own.
-pub(crate) const SERVING_CHOICES: std::ops::RangeInclusive<i64> = 1..=6;
+/// Up to this many serving choices are kept on each side of the default.
+const SERVING_CHOICES_PER_SIDE: usize = 2;
 /// The largest `?serves=` the page accepts.
 pub(crate) const MAX_SERVINGS: i64 = 48;
 
@@ -20,6 +20,8 @@ pub(crate) struct Scale {
     pub(crate) factor: f64,
     /// `&serves=N` when scaled, else empty.
     pub(crate) query: String,
+    /// The centered serving choices for the picker.
+    options: Vec<i64>,
 }
 
 /// One servings link: its count, whether it is the one shown, and whether
@@ -39,13 +41,19 @@ impl Scale {
             serves: None,
             factor: 1.0,
             query: String::new(),
+            options: Vec::new(),
         }
     }
 
     /// The scale for a recipe written for `original` servings when the page
-    /// asks for `requested`. A recipe without servings never scales; an
-    /// out-of-range request shows the recipe as written.
-    pub(crate) fn new(original: Option<i64>, requested: Option<i64>) -> Self {
+    /// asks for `requested`, with the recipe's stored serving choices (or the
+    /// centered fallback when it has none). A recipe without servings never
+    /// scales; an out-of-range request shows the recipe as written.
+    pub(crate) fn for_recipe(
+        original: Option<i64>,
+        requested: Option<i64>,
+        proposed: &[i64],
+    ) -> Self {
         let Some(original) = original.filter(|servings| *servings > 0) else {
             return Self::none();
         };
@@ -61,6 +69,7 @@ impl Scale {
             } else {
                 format!("&serves={serves}")
             },
+            options: serving_choices(Some(original), proposed),
         }
     }
 
@@ -76,9 +85,10 @@ impl Scale {
         }
     }
 
-    /// The servings links: 1 to 6, plus the recipe's own count when larger.
+    /// The servings links: the recipe's centered choices, plus the recipe's
+    /// own count or the requested count when a hand-edited URL named another.
     pub(crate) fn choices(&self) -> Vec<i64> {
-        let mut choices: Vec<i64> = SERVING_CHOICES.collect();
+        let mut choices = self.options.clone();
         for extra in [self.original, self.serves].into_iter().flatten() {
             if !choices.contains(&extra) {
                 choices.push(extra);
@@ -110,6 +120,101 @@ impl Scale {
     pub(crate) fn line(&self, line: &str) -> String {
         scale_text(line, "", self.factor)
     }
+}
+
+/// The serving choices stored on a recipe, from its JSON column.
+pub(crate) fn parse_choices(json: &str) -> Vec<i64> {
+    if json.trim().is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// A recipe's serving choices as the JSON column stores them.
+pub(crate) fn encode_choices(choices: &[i64]) -> String {
+    serde_json::to_string(choices).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// The picker's choices for a recipe written for `original` servings: the
+/// model's proposed amounts on either side of the default, kept balanced so
+/// `original` is the exact middle option. Missing or unusable proposals fall
+/// back to realistic scaled amounts around the default.
+pub(crate) fn serving_choices(original: Option<i64>, proposed: &[i64]) -> Vec<i64> {
+    let Some(original) = original.filter(|servings| *servings > 0) else {
+        return Vec::new();
+    };
+    let mut below = nearest_below(proposed, original);
+    let mut above = nearest_above(proposed, original);
+    if original > 1 && (below.is_empty() || above.is_empty()) {
+        below = fallback_below(original);
+        above = fallback_above(original);
+    }
+    if below.is_empty() && above.is_empty() {
+        below = fallback_below(original);
+        above = fallback_above(original);
+    }
+    if below.is_empty() {
+        let mut choices = vec![original];
+        choices.extend(above.into_iter().take(SERVING_CHOICES_PER_SIDE));
+        return choices;
+    }
+    if above.is_empty() {
+        let skip = below.len().saturating_sub(SERVING_CHOICES_PER_SIDE);
+        let mut choices: Vec<i64> = below.into_iter().skip(skip).collect();
+        choices.push(original);
+        return choices;
+    }
+    let count = below.len().min(above.len()).min(SERVING_CHOICES_PER_SIDE);
+    let below: Vec<i64> = below.split_off(below.len() - count);
+    let above: Vec<i64> = above.into_iter().take(count).collect();
+    let mut choices = below;
+    choices.push(original);
+    choices.extend(above);
+    choices
+}
+
+fn nearest_below(proposed: &[i64], original: i64) -> Vec<i64> {
+    let mut values: Vec<i64> = proposed
+        .iter()
+        .copied()
+        .filter(|&value| value > 0 && value < original && value <= MAX_SERVINGS)
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    let skip = values.len().saturating_sub(SERVING_CHOICES_PER_SIDE);
+    values.into_iter().skip(skip).collect()
+}
+
+fn nearest_above(proposed: &[i64], original: i64) -> Vec<i64> {
+    let mut values: Vec<i64> = proposed
+        .iter()
+        .copied()
+        .filter(|&value| value > original && value <= MAX_SERVINGS)
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    values.truncate(SERVING_CHOICES_PER_SIDE);
+    values
+}
+
+fn fallback_below(original: i64) -> Vec<i64> {
+    let mut values = vec![(original + 2) / 4, (original + 1) / 2];
+    values.retain(|&value| value >= 1 && value < original && value <= MAX_SERVINGS);
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+fn fallback_above(original: i64) -> Vec<i64> {
+    let mut values = if original == 1 {
+        vec![2, 4]
+    } else {
+        vec![(original * 3 + 1) / 2, original * 2]
+    };
+    values.retain(|&value| value > original && value <= MAX_SERVINGS);
+    values.sort_unstable();
+    values.dedup();
+    values
 }
 
 /// Scales the amount at the start of `text` by `factor`, keeping the rest of

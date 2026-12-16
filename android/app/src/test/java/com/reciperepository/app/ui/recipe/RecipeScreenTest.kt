@@ -2,6 +2,7 @@ package com.reciperepository.app.ui.recipe
 
 import android.content.Context
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import com.reciperepository.app.data.clearImages
 import com.reciperepository.app.data.repo.DataError
@@ -95,11 +97,11 @@ class RecipeScreenTest {
         compose.onNodeWithText("tomatoes").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("200 g").performScrollTo().assertIsDisplayed()
 
-        compose.onAllNodesWithText("4").filterToOne(hasClickAction())
+        compose.onAllNodesWithText("3").filterToOne(hasClickAction())
             .performScrollTo().performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithText("400 g").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("300 g").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(
             "Amounts scaled from 2 servings. Pan size and cooking times may need adjusting.",
         ).performScrollTo().assertIsDisplayed()
@@ -142,6 +144,49 @@ class RecipeScreenTest {
         }
         compose.onNodeWithText("Choose any segment above, or start at step 1.")
             .performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun tapping_the_plate_offers_upload_or_camera() {
+        val (id, viewModel) = openRecipe()
+        setContent(viewModel, id)
+        compose.waitForReady(viewModel)
+
+        compose.onNodeWithContentDescription("Add dish photo").performClick()
+        compose.onNodeWithText("Upload image").assertIsDisplayed()
+        compose.onNodeWithText("Take photo").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Upload image").assertDoesNotExist()
+    }
+
+    @Test
+    fun photo_prompt_buttons_choose_gallery_or_camera() {
+        val (id, viewModel) = openRecipe()
+        var picked = 0
+        var taken = 0
+        val actions = RecipeActions(
+            onPickPhoto = { picked += 1 },
+            onTakePhoto = { taken += 1 },
+        )
+        compose.setContent {
+            RecipeTheme(dynamicColor = false) {
+                val state by viewModel.state.collectAsStateWithLifecycle()
+                RecipeContent(recipeId = id, state = state, actions = actions)
+            }
+        }
+        compose.waitForReady(viewModel)
+
+        compose.onNodeWithContentDescription("Add dish photo").performClick()
+        compose.onNodeWithText("Upload image").performClick()
+        compose.waitForIdle()
+        assertEquals(1, picked)
+
+        compose.onNodeWithContentDescription("Add dish photo").performClick()
+        compose.onNodeWithText("Take photo").performClick()
+        compose.waitForIdle()
+        assertEquals(1, taken)
+        assertEquals(1, picked)
     }
 
     @Test

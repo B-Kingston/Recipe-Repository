@@ -17,6 +17,7 @@ class RecipeTransferTest {
         plateName = "Shakshuka",
         description = "Eggs poached in tomato sauce.",
         servings = 4,
+        servingChoices = listOf(2, 4, 6),
         prepMinutes = 10,
         cookMinutes = 25,
         folder = "breakfast",
@@ -52,6 +53,7 @@ class RecipeTransferTest {
                 plateName = "Shakshuka",
                 description = "Eggs poached in tomato sauce.",
                 servings = 4,
+                servingChoices = listOf(2, 4, 6),
                 prepMinutes = 10,
                 cookMinutes = 25,
                 folder = "breakfast",
@@ -180,6 +182,12 @@ class RecipeTransferTest {
         assertEquals(SnapshotIngredient("lentils", "1", "cup", false), recipe.ingredients.single())
         assertEquals(SnapshotStep("Boil.", listOf("1 cup lentils")), recipe.steps.single())
         assertEquals(listOf(Source("A", "https://x"), Source("C", "https://y")), recipe.sources)
+    }
+
+    @Test
+    fun missingServingChoicesFallBackToCenteredChoicesAroundTheDefault() {
+        val recipe = recipes(wrap("""{"title":"Soup","servings":4}""")).single()
+        assertEquals(listOf(1L, 2L, 4L, 6L, 8L), recipe.servingChoices)
     }
 
     @Test

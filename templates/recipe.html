@@ -7,7 +7,14 @@
      the title's initial, shows without one, and in e-ink mode), and the rim
      carries the title, when it is short enough to fit, and the servings and
      time. #}
+  {% if read_only() %}
   <div class="hero-plate">
+  {% else %}
+  {# The plate is the dish-photo control: a click opens the photo prompt for
+     uploading an image or taking a photo; without JavaScript it goes to the
+     dish-photo panel, whose forms still work on their own. #}
+  <a class="hero-plate photo-plate-trigger" href="/recipes/{{ recipe.id }}#dish-photo" data-photo-trigger aria-label="{% if has_photo %}Change dish photo{% else %}Add dish photo{% endif %}">
+  {% endif %}
     <div class="plate-disc">
       <div class="plate-well">
         <span class="plate-initial" aria-hidden="true" style="font-size: {{ plate_text_scale() }}em">{{ plate_text() }}</span>
@@ -24,7 +31,11 @@
       {% if rim_facts() != "" %}<text class="rim-facts" font-size="11"><textPath href="#rim-bottom" xlink:href="#rim-bottom" startOffset="50%" text-anchor="middle">{{ rim_facts() }}</textPath></text>{% endif %}
     </svg>
     {% endif %}
+  {% if read_only() %}
   </div>
+  {% else %}
+  </a>
+  {% endif %}
   <div class="page-header-copy">
     <h1>{{ recipe.title }}</h1>
     {% if recipe.description != "" %}<p class="deck">{{ recipe.description }}</p>{% endif %}
@@ -234,7 +245,7 @@
 {% if let Some(notes) = notes %}{% include "recipe_notes.html" %}{% endif %}
 
 {% if !read_only() %}
-<section class="thumb-manage"{% if thumb_state == "pending" %} data-thumb-pending="{{ recipe.id }}"{% endif %}>
+<section class="thumb-manage" id="dish-photo"{% if thumb_state == "pending" %} data-thumb-pending="{{ recipe.id }}"{% endif %}>
   <h2 class="section-label">Dish photo</h2>
   {% if thumb_state == "pending" %}
   {# Polls only this panel and swaps it in once the frames are ready (the
@@ -327,4 +338,28 @@
   <ol>{% for step in steps %}<li>{{ step.block.text }}</li>{% endfor %}</ol>
 </section>
 </article>
+{% if !read_only() %}
+{# The plate's photo prompt (recipe.ts): two file forms, one for an existing
+   image and one that opens the camera on a phone. Selecting a file submits
+   that form as a normal page load, like the upload form below. #}
+<div class="photo-prompt" data-photo-prompt role="dialog" aria-modal="true" aria-labelledby="photo-prompt-title" hidden>
+  <div class="photo-prompt-card">
+    <h2 id="photo-prompt-title">{% if has_photo %}Change dish photo{% else %}Add dish photo{% endif %}</h2>
+    <p class="muted">Choose an image from your device, or take a new photo.</p>
+    <form method="post" action="/recipes/{{ recipe.id }}/thumbnail/upload" enctype="multipart/form-data" hx-boost="false">
+      <label class="button primary photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/jpeg,image/png,image/webp" data-photo-file>
+        <span>Upload image</span>
+      </label>
+    </form>
+    <form method="post" action="/recipes/{{ recipe.id }}/thumbnail/upload" enctype="multipart/form-data" hx-boost="false">
+      <label class="button photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/*" capture="environment" data-photo-file>
+        <span>Take photo</span>
+      </label>
+    </form>
+    <button class="quiet photo-prompt-cancel" type="button" data-photo-close>Cancel</button>
+  </div>
+</div>
+{% endif %}
 {% endblock %}

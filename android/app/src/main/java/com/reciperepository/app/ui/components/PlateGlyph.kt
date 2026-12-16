@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -25,7 +26,10 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +63,8 @@ fun PlateGlyph(
     plateName: String = "",
     photo: File? = null,
     size: Dp = 240.dp,
+    onClick: (() -> Unit)? = null,
+    contentDescription: String? = "Dish photo",
 ) {
     val plateText = plateName.trimUnicode().ifEmpty { plateInitial(title) }
     val textScale = plateNameScale(plateText)
@@ -73,8 +79,25 @@ fun PlateGlyph(
             MaterialTheme.colorScheme.surfaceContainerHigh,
         ),
     )
+    val clickableModifier = if (onClick == null) {
+        Modifier
+    } else {
+        Modifier
+            .clip(plate)
+            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (contentDescription == null) {
+                    Modifier
+                } else {
+                    Modifier.semantics { this.contentDescription = contentDescription }
+                },
+            )
+    }
     Box(
-        modifier = modifier.size(size).shadow(elevation = 4.dp, shape = plate),
+        modifier = modifier
+            .size(size)
+            .shadow(elevation = 4.dp, shape = plate)
+            .then(clickableModifier),
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.fillMaxSize()) {
@@ -114,7 +137,7 @@ fun PlateGlyph(
                 }
                 AsyncImage(
                     model = request,
-                    contentDescription = "Dish photo",
+                    contentDescription = if (onClick == null) contentDescription else null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )

@@ -1,9 +1,9 @@
 /* Recipe page: the cooking-step timer counts down and announces its end once,
  * the arrow keys step through the chart, an ingredient or step link opens its
- * edit form without a reload (and the form's Cancel closes it again), and a
- * refreshed dish-photo panel above the viewport keeps the page from jumping.
- * The chart links and the pending photo and moment polls are plain htmx
- * attributes in recipe.html. */
+ * edit form without a reload (and the form's Cancel closes it again), clicking
+ * the plate opens the dish-photo prompt, and a refreshed dish-photo panel above
+ * the viewport keeps the page from jumping. The chart links and the pending
+ * photo and moment polls are plain htmx attributes in recipe.html. */
 namespace Recipes {
   let timerId: number | null = null;
 
@@ -77,10 +77,105 @@ namespace Recipes {
     if (link) link.focus();
   }
 
+  let photoPromptOpener: HTMLElement | null = null;
+
+  function photoPrompt(): HTMLElement | null {
+    return document.querySelector("[data-photo-prompt]") as HTMLElement | null;
+  }
+
+  function resetPhotoForms(prompt: HTMLElement): void {
+    each(within(prompt, "form"), (form) => { (form as HTMLFormElement).reset(); });
+  }
+
+  function openPhotoPrompt(trigger: HTMLElement): void {
+    const prompt = photoPrompt();
+    if (!prompt) return;
+    // Capture-phase stopPropagation below skips the account menu's outside-click
+    // listener, so close it here before the modal covers the page.
+    const menu = document.querySelector("[data-account-menu]");
+    if (menu && menu.hasAttribute("open")) menu.removeAttribute("open");
+    photoPromptOpener = trigger;
+    resetPhotoForms(prompt);
+    prompt.hidden = false;
+    document.body.classList.add("photo-prompt-open");
+    const first = prompt.querySelector("[data-photo-file]") as HTMLElement | null;
+    if (first) first.focus();
+  }
+
+  function closePhotoPrompt(): void {
+    document.body.classList.remove("photo-prompt-open");
+    const prompt = photoPrompt();
+    // The body's class outlives a page swap, so it is cleared even when the
+    // prompt itself has gone.
+    if (!prompt || prompt.hidden) return;
+    prompt.hidden = true;
+    resetPhotoForms(prompt);
+    if (photoPromptOpener && attached(photoPromptOpener)) photoPromptOpener.focus();
+    photoPromptOpener = null;
+  }
+
+  onPage(() => {
+    const prompt = photoPrompt();
+    if (!prompt || prompt.hidden) {
+      photoPromptOpener = null;
+      document.body.classList.remove("photo-prompt-open");
+    }
+  });
+
+  // The plate is an ordinary link to the photo panel without JavaScript; with
+  // it, a plain click opens the prompt. Capture phase keeps htmx's boost from
+  // treating the link as a page load.
+  document.addEventListener("click", (event) => {
+    const prompt = photoPrompt();
+    if (prompt && !prompt.hidden) {
+      if (event.target === prompt) {
+        event.preventDefault();
+        closePhotoPrompt();
+        return;
+      }
+      const close = closest(event.target, "[data-photo-close]");
+      if (close && prompt.contains(close)) {
+        event.preventDefault();
+        event.stopPropagation();
+        closePhotoPrompt();
+        return;
+      }
+    }
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const trigger = closest(event.target, "[data-photo-trigger]");
+    if (!trigger) return;
+    const dialog = photoPrompt();
+    if (!dialog) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openPhotoPrompt(trigger);
+  }, true);
+
+  // Picking a file uploads it at once, as the panel's own upload form does.
+  document.addEventListener("change", (event) => {
+    const input = closest(event.target, "[data-photo-file]") as HTMLInputElement | null;
+    if (!input || !input.value) return;
+    const form = closest(input, "form") as HTMLFormElement | null;
+    if (form) form.submit();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const prompt = photoPrompt();
+    if (!prompt || prompt.hidden) return;
+    if (event.key === "Escape" || event.key === "Esc" || event.keyCode === 27) {
+      event.preventDefault();
+      closePhotoPrompt();
+      return;
+    }
+    keepTabWithin(event, prompt);
+  });
+
   document.addEventListener("keydown", (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey || isTyping(event.target)) return;
     // The still viewer has the arrow keys while it is open.
     if (document.body.classList.contains("still-viewer-open")) return;
+    // The dish-photo prompt holds focus while it is open.
+    if (document.body.classList.contains("photo-prompt-open")) return;
     const selector = event.keyCode === 37 ? "[data-chart-back]" : event.keyCode === 39 ? "[data-chart-next]" : null;
     const link = selector ? document.querySelector(selector) as HTMLElement | null : null;
     if (!link) return;

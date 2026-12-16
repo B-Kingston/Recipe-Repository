@@ -15,9 +15,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.reciperepository.app.R
 import java.io.File
 
 /**
@@ -39,7 +41,11 @@ fun RecipeHero(
     prepMinutes: Long? = null,
     cookMinutes: Long? = null,
     plateModifier: Modifier = Modifier,
+    onPlateClick: (() -> Unit)? = null,
 ) {
+    val plateLabel = stringResource(
+        if (photo == null) R.string.recipe_add_photo else R.string.recipe_change_photo,
+    )
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val wide = maxWidth >= 560.dp
         val copy: @Composable (Modifier) -> Unit = { copyModifier ->
@@ -76,6 +82,8 @@ fun RecipeHero(
                     photo = photo,
                     size = 220.dp,
                     modifier = plateModifier,
+                    onClick = onPlateClick,
+                    contentDescription = if (onPlateClick == null) "Dish photo" else plateLabel,
                 )
                 copy(Modifier.weight(1f))
             }
@@ -90,6 +98,8 @@ fun RecipeHero(
                     photo = photo,
                     size = 170.dp,
                     modifier = plateModifier,
+                    onClick = onPlateClick,
+                    contentDescription = if (onPlateClick == null) "Dish photo" else plateLabel,
                 )
                 copy(Modifier)
             }

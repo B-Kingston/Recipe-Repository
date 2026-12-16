@@ -23,7 +23,8 @@ import java.util.Base64
  * JSON" version recorded on top of the imported history.
  *
  *   {"format":"recipe-repository","version":1,"exportedAt":"2026-12-08T10:00:00+00:00",
- *    "recipes":[{"title":"Shakshuka", "ingredients":[...], "steps":[...], "sources":[...],
+ *    "recipes":[{"title":"Shakshuka", "servings":4, "servingChoices":[1,2,4,6,8],
+ *      "ingredients":[...], "steps":[...], "sources":[...],
  *      "photo":"<base64 of a JPEG>",
  *      "versions":[{"version":1,"label":"Recipe created with AI","createdAt":"<RFC3339>",
  *                   "snapshot":{"schemaVersion":1,"title":"Shakshuka", ...}}],
@@ -62,6 +63,7 @@ data class TransferRecipe(
     val plateName: String = "",
     val description: String = "",
     val servings: Long? = null,
+    val servingChoices: List<Long> = emptyList(),
     val prepMinutes: Long? = null,
     val cookMinutes: Long? = null,
     val folder: String = "",
@@ -128,6 +130,7 @@ data class ImportRecipe(
     val plateName: String,
     val description: String,
     val servings: Long?,
+    val servingChoices: List<Long>,
     val prepMinutes: Long?,
     val cookMinutes: Long?,
     /** A dish folder slug the library knows, or "" to file the recipe automatically. */
@@ -330,11 +333,13 @@ private fun checked(recipe: TransferRecipe): ImportRecipe {
     // The "Imported from JSON" version goes on top of the imported ones.
     val newestVersion = (versions.lastOrNull()?.version ?: 0L) + 1
     val notes = checkedNotes(recipe.notes, newestVersion, chat.size)
+    val servings = nonNegative(recipe.servings, "servings")
     return ImportRecipe(
         title = title,
         plateName = cleanPlateName(recipe.plateName),
         description = recipe.description.trimUnicode(),
-        servings = nonNegative(recipe.servings, "servings"),
+        servings = servings,
+        servingChoices = servingChoices(servings, recipe.servingChoices),
         prepMinutes = nonNegative(recipe.prepMinutes, "prep time"),
         cookMinutes = nonNegative(recipe.cookMinutes, "cook time"),
         folder = Shelf.Folders.pinnable(recipe.folder.trimUnicode())?.slug.orEmpty(),

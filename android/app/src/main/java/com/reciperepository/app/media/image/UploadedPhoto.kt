@@ -6,6 +6,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import com.reciperepository.app.domain.AppError
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -32,6 +33,10 @@ suspend fun normalizedPhotoJpeg(resolver: ContentResolver, uri: Uri): ByteArray 
  */
 suspend fun normalizedPhotoJpeg(raw: ByteArray): ByteArray =
     withContext(Dispatchers.IO) { normalizedJpeg(ImageDecoder.createSource(ByteBuffer.wrap(raw))) }
+
+/** A camera photo written to a private file, decoded and re-encoded like a picked one. */
+suspend fun normalizedPhotoJpeg(file: File): ByteArray =
+    withContext(Dispatchers.IO) { normalizedJpeg(ImageDecoder.createSource(file)) }
 
 private fun normalizedJpeg(source: ImageDecoder.Source): ByteArray {
     val bitmap = runCatching {

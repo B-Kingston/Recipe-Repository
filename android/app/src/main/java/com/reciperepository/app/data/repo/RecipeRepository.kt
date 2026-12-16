@@ -37,7 +37,10 @@ import com.reciperepository.app.domain.TransferRecipe
 import com.reciperepository.app.domain.TransferSource
 import com.reciperepository.app.domain.TransferStep
 import com.reciperepository.app.domain.TransferVersion
+import com.reciperepository.app.domain.encodeServingChoices
 import com.reciperepository.app.domain.newId
+import com.reciperepository.app.domain.parseServingChoices
+import com.reciperepository.app.domain.servingChoices
 import com.reciperepository.app.domain.stamp
 import com.reciperepository.app.domain.trimUnicode
 import kotlinx.coroutines.flow.Flow
@@ -73,6 +76,7 @@ data class RecipeDetail(
     val title: String,
     val description: String,
     val servings: Long?,
+    val servingChoices: List<Long>,
     val prepMinutes: Long?,
     val cookMinutes: Long?,
     val chartJson: String,
@@ -195,6 +199,7 @@ class RecipeRepository(
                 plateName = recipe.plateName,
                 description = recipe.description,
                 servings = recipe.servings,
+                servingChoices = recipe.servingChoices,
                 prepMinutes = recipe.prepMinutes,
                 cookMinutes = recipe.cookMinutes,
                 chartJson = AppJson.encodeToString(chart),
@@ -231,6 +236,7 @@ class RecipeRepository(
                         plateName = entry.plateName,
                         description = entry.description,
                         servings = entry.servings,
+                        servingChoices = entry.servingChoices,
                         prepMinutes = entry.prepMinutes,
                         cookMinutes = entry.cookMinutes,
                         chartJson = "",
@@ -319,6 +325,10 @@ class RecipeRepository(
                 plateName = recipe.plateName,
                 description = recipe.description,
                 servings = recipe.servings,
+                servingChoices = servingChoices(
+                    recipe.servings,
+                    parseServingChoices(recipe.servingChoicesJson),
+                ),
                 prepMinutes = recipe.prepMinutes,
                 cookMinutes = recipe.cookMinutes,
                 folder = recipe.folder,
@@ -719,6 +729,7 @@ class RecipeRepository(
         plateName: String,
         description: String,
         servings: Long?,
+        servingChoices: List<Long>,
         prepMinutes: Long?,
         cookMinutes: Long?,
         chartJson: String,
@@ -747,6 +758,9 @@ class RecipeRepository(
                 folder = folder,
                 cuisine = cuisine,
                 thumbnailPath = thumbnailPath,
+                servingChoicesJson = encodeServingChoices(
+                    com.reciperepository.app.domain.servingChoices(servings, servingChoices),
+                ),
             ),
         )
         insertBlocks(recipeId, ingredients, steps)
@@ -954,6 +968,7 @@ class RecipeRepository(
             title = recipe.title,
             description = recipe.description,
             servings = recipe.servings,
+            servingChoices = parseServingChoices(recipe.servingChoicesJson),
             prepMinutes = recipe.prepMinutes,
             cookMinutes = recipe.cookMinutes,
             chartJson = recipe.chartJson,

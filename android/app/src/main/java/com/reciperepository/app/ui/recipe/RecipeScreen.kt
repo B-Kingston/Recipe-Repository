@@ -1,5 +1,7 @@
 package com.reciperepository.app.ui.recipe
 
+import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.res.Configuration
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -15,14 +17,19 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.ZeroCornerSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
@@ -33,11 +40,13 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
@@ -47,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +65,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.reciperepository.app.R
 import com.reciperepository.app.domain.BlockLine
@@ -95,6 +106,7 @@ internal class RecipeActions(
     val onExitStep: () -> Unit = {},
     val onOpenSource: (String) -> Unit = {},
     val onPickPhoto: () -> Unit = {},
+    val onTakePhoto: () -> Unit = {},
     val onRemovePhoto: () -> Unit = {},
     val onChooseThumbnail: (Int) -> Unit = {},
     val onDiscardThumbnails: () -> Unit = {},
@@ -162,10 +174,18 @@ internal fun RecipeRoute(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val cameraUnavailable = stringResource(R.string.recipe_photo_camera_unavailable)
+    val cameraFailed = stringResource(R.string.recipe_photo_camera_failed)
     val snackbar = remember { SnackbarHostState() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         viewModel.uploadPhoto(uri)
+    }
+    var cameraPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        val file = cameraPath?.let(::File)
+        cameraPath = null
+        if (saved && file != null) viewModel.uploadCameraPhoto(file) else file?.delete()
     }
     val exporter = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(JSON_MIME),
@@ -187,6 +207,27 @@ internal fun RecipeRoute(
             picker.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
             )
+        },
+        onTakePhoto = {
+            val file = runCatching { newCameraPhotoFile(context) }.getOrNull()
+            if (file == null) {
+                viewModel.showMessage(cameraFailed)
+            } else {
+                cameraPath = file.absolutePath
+                try {
+                    camera.launch(
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file),
+                    )
+                } catch (error: ActivityNotFoundException) {
+                    cameraPath = null
+                    file.delete()
+                    viewModel.showMessage(cameraUnavailable)
+                } catch (error: Exception) {
+                    cameraPath = null
+                    file.delete()
+                    viewModel.showMessage(cameraFailed)
+                }
+            }
         },
         onRemovePhoto = viewModel::removeThumbnail,
         onChooseThumbnail = viewModel::chooseThumbnail,
@@ -229,6 +270,11 @@ internal fun RecipeContent(
 ) {
     var menuOpen by remember(recipeId) { mutableStateOf(false) }
     var confirmDelete by remember(recipeId) { mutableStateOf(false) }
+    var showPhotoPrompt by remember(recipeId) { mutableStateOf(false) }
+    val ready = state as? RecipeUiState.Ready
+    LaunchedEffect(ready == null) {
+        if (ready == null) showPhotoPrompt = false
+    }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
     val title = stringResource(R.string.recipe_title)
     Scaffold(
@@ -338,11 +384,11 @@ internal fun RecipeContent(
                     recipeId = recipeId,
                     recipe = state,
                     actions = actions,
+                    onPlateClick = { showPhotoPrompt = true },
                 )
             }
         }
     }
-    val ready = state as? RecipeUiState.Ready
     if (confirmDelete && ready != null) {
         ConfirmDialog(
             title = stringResource(R.string.recipe_delete_title),
@@ -355,6 +401,20 @@ internal fun RecipeContent(
                 actions.onDelete()
             },
             onDismissRequest = { confirmDelete = false },
+        )
+    }
+    if (showPhotoPrompt && ready != null) {
+        PhotoSourceSheet(
+            hasPhoto = ready.photo != null,
+            onDismiss = { showPhotoPrompt = false },
+            onUploadImage = {
+                showPhotoPrompt = false
+                actions.onPickPhoto()
+            },
+            onTakePhoto = {
+                showPhotoPrompt = false
+                actions.onTakePhoto()
+            },
         )
     }
 }
@@ -390,6 +450,7 @@ private fun RecipeSheet(
     recipeId: String,
     recipe: RecipeUiState.Ready,
     actions: RecipeActions,
+    onPlateClick: () -> Unit,
 ) {
     SheetColumn { expanded ->
         RecipeHero(
@@ -401,6 +462,7 @@ private fun RecipeSheet(
             prepMinutes = recipe.prepMinutes,
             cookMinutes = recipe.cookMinutes,
             plateModifier = Modifier.sharedPlate(recipeId),
+            onPlateClick = onPlateClick,
         )
         if (recipe.scaledFrom != null) {
             Text(
@@ -535,6 +597,70 @@ private fun ViewToggle(view: RecipeView, onCard: () -> Unit, onChart: () -> Unit
             },
         )
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PhotoSourceSheet(
+    hasPhoto: Boolean,
+    onDismiss: () -> Unit,
+    onUploadImage: () -> Unit,
+    onTakePhoto: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.extraLarge.copy(bottomStart = ZeroCornerSize, bottomEnd = ZeroCornerSize),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        dragHandle = { BottomSheetDefaults.DragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = stringResource(
+                    if (hasPhoto) R.string.recipe_change_photo else R.string.recipe_add_photo,
+                ),
+                style = MaterialTheme.typography.titleLarge,
+            )
+            Text(
+                text = stringResource(R.string.recipe_photo_prompt_hint),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(onClick = onUploadImage, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Outlined.PhotoLibrary, contentDescription = null)
+                Text(
+                    text = stringResource(R.string.recipe_photo_upload_image),
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+            OutlinedButton(onClick = onTakePhoto, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Outlined.PhotoCamera, contentDescription = null)
+                Text(
+                    text = stringResource(R.string.recipe_photo_take_photo),
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
+                Text(stringResource(R.string.recipe_photo_cancel))
+            }
+        }
+    }
+}
+
+private fun newCameraPhotoFile(context: Context): File {
+    val directory = File(context.cacheDir, "camera")
+    directory.mkdirs()
+    // Best-effort cleanup for captures interrupted by the app or process dying.
+    val staleBefore = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+    directory.listFiles()?.forEach { file ->
+        if (file.isFile && file.lastModified() < staleBefore) file.delete()
+    }
+    return File.createTempFile("photo-", ".jpg", directory)
 }
 
 @Preview(name = "Recipe light", showBackground = true, widthDp = 390, heightDp = 900)

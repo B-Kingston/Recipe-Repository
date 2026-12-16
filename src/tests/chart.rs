@@ -46,6 +46,7 @@ fn chart_layout_merges_steps() {
         shared: false,
         description: String::new(),
         servings: None,
+        serving_choices_json: String::new(),
         prep_minutes: None,
         cook_minutes: None,
         chart_json: serde_json::to_string(&ChartRecipe {

@@ -67,6 +67,8 @@ data class GeneratedRecipe(
     val servings: Long,
     val ingredients: List<Ingredient>,
     val steps: List<GeneratedStep>,
+    /** Scaling choices around the default servings; older drafts have none. */
+    val servingChoices: List<Long> = emptyList(),
 )
 
 /** The AI-derived flow data stored in `recipes.chart_json` (main.rs `ChartRecipe`). */

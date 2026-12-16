@@ -1,4 +1,4 @@
-use crate::scale::{Scale, scale_text};
+use crate::scale::{Scale, encode_choices, parse_choices, scale_text, serving_choices};
 
 #[test]
 fn metric_amounts_round_to_round_figures() {
@@ -95,21 +95,55 @@ fn text_without_an_amount_is_kept() {
 
 #[test]
 fn scale_follows_the_requested_servings() {
-    let scale = Scale::new(Some(4), Some(2));
+    let scale = Scale::for_recipe(Some(4), Some(2), &[]);
     assert!(scale.is_scaled());
     assert_eq!(scale.factor, 0.5);
     assert_eq!(scale.query, "&serves=2");
     assert_eq!(scale.page_query(), "?serves=2");
-    assert_eq!(scale.choices(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(scale.choices(), vec![1, 2, 4, 6, 8]);
 
-    let as_written = Scale::new(Some(8), None);
+    let as_written = Scale::for_recipe(Some(8), None, &[]);
     assert!(!as_written.is_scaled());
     assert_eq!(as_written.query, "");
     assert_eq!(as_written.page_query(), "");
-    assert_eq!(as_written.choices(), vec![1, 2, 3, 4, 5, 6, 8]);
+    assert_eq!(as_written.choices(), vec![2, 4, 8, 12, 16]);
 
     // No servings: nothing to scale from. Out of range: as written.
-    assert_eq!(Scale::new(None, Some(3)).serves, None);
-    assert_eq!(Scale::new(Some(4), Some(0)).serves, Some(4));
-    assert_eq!(Scale::new(Some(4), Some(1000)).serves, Some(4));
+    assert_eq!(Scale::for_recipe(None, Some(3), &[]).serves, None);
+    assert_eq!(Scale::for_recipe(Some(4), Some(0), &[]).serves, Some(4));
+    assert_eq!(Scale::for_recipe(Some(4), Some(1000), &[]).serves, Some(4));
+}
+
+#[test]
+fn serving_choices_center_the_default_between_the_models_picks() {
+    // The model's five picks are kept when they are already centered.
+    let picks = [4, 8, 16, 24, 32];
+    let scale = Scale::for_recipe(Some(16), None, &picks);
+    let choices = scale.choices();
+    assert_eq!(choices, picks);
+    assert_eq!(choices.iter().position(|&value| value == 16), Some(2));
+
+    // Extra picks on either side are trimmed to the nearest two each way.
+    assert_eq!(
+        serving_choices(Some(16), &[1, 2, 4, 8, 16, 20, 24, 32, 48]),
+        vec![4, 8, 16, 20, 24]
+    );
+    // Unbalanced picks are balanced around the default.
+    assert_eq!(serving_choices(Some(16), &[4, 8, 16, 24]), vec![8, 16, 24]);
+    // A missing side falls back to realistic amounts around the default.
+    assert_eq!(serving_choices(Some(16), &[4, 8]), vec![4, 8, 16, 24, 32]);
+    assert_eq!(serving_choices(Some(2), &[]), vec![1, 2, 3]);
+    assert_eq!(serving_choices(Some(1), &[]), vec![1, 2, 4]);
+    assert_eq!(serving_choices(Some(6), &[]), vec![2, 3, 6, 9, 12]);
+    assert!(serving_choices(None, &[1, 2, 3]).is_empty());
+    assert!(serving_choices(Some(0), &[1, 2, 3]).is_empty());
+
+    // Stored choices round-trip through the recipe column.
+    assert_eq!(parse_choices(&encode_choices(&picks)), picks);
+    assert!(parse_choices("").is_empty());
+    assert!(parse_choices("not json").is_empty());
+
+    // A hand-edited requested count outside the saved picks stays visible.
+    let requested = Scale::for_recipe(Some(16), Some(7), &picks);
+    assert_eq!(requested.choices(), vec![4, 7, 8, 16, 24, 32]);
 }

@@ -7,7 +7,7 @@
 //! ```json
 //! {"format":"recipe-repository","version":1,"exportedAt":"2026-12-08T10:00:00+00:00",
 //!  "recipes":[{"title":"Shakshuka","plateName":"Shakshuka","description":"Eggs poached in tomato sauce.",
-//!              "servings":4,"prepMinutes":10,"cookMinutes":25,
+//!              "servings":4,"servingChoices":[1,2,4,6,8],"prepMinutes":10,"cookMinutes":25,
 //!              "folder":"breakfast","cuisine":"other",
 //!              "ingredients":[{"name":"eggs","quantity":"6","unit":"","optional":false}],
 //!              "steps":[{"text":"Poach the eggs.","ingredients":["6 eggs"]}],
@@ -82,6 +82,8 @@ struct TransferRecipe {
     plate_name: String,
     description: String,
     servings: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    serving_choices: Vec<i64>,
     prep_minutes: Option<i64>,
     cook_minutes: Option<i64>,
     folder: String,
@@ -162,6 +164,7 @@ impl From<RecipeData> for TransferRecipe {
             plate_name: data.plate_name,
             description: data.description,
             servings: data.servings,
+            serving_choices: data.serving_choices,
             prep_minutes: data.prep_minutes,
             cook_minutes: data.cook_minutes,
             folder: data.folder,
@@ -466,6 +469,7 @@ fn checked(number: usize, recipe: TransferRecipe) -> std::result::Result<RecipeD
         return Err(format!("Recipe {number}: the title is required."));
     }
     let servings = non_negative(number, "servings", recipe.servings)?;
+    let serving_choices = crate::scale::serving_choices(servings, &recipe.serving_choices);
     let prep_minutes = non_negative(number, "prep time", recipe.prep_minutes)?;
     let cook_minutes = non_negative(number, "cook time", recipe.cook_minutes)?;
     let ingredients = recipe
@@ -549,6 +553,7 @@ fn checked(number: usize, recipe: TransferRecipe) -> std::result::Result<RecipeD
         plate_name: recipes::clean_plate_name(recipe.plate_name.trim()),
         description: recipe.description.trim().into(),
         servings,
+        serving_choices,
         prep_minutes,
         cook_minutes,
         folder: folder.into(),

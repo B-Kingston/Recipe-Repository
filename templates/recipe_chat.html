@@ -10,7 +10,13 @@
    out into a dialog centred over the page. #}
 <section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{ recipe.id }}">
   <div class="chat-head">
-    <h2 id="recipe-chat-title" class="section-label">Ask about this recipe</h2>
+    <div class="chat-heading">
+      <h2 id="recipe-chat-title" class="section-label">Recipe chat</h2>
+      <details class="chat-help">
+        <summary title="About recipe chat" aria-label="About recipe chat"><svg class="chat-help-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="8.25"/><path d="M7.6 7.7a2.5 2.5 0 1 1 4 2c-.9.6-1.6 1-1.6 2.1"/><circle class="chat-help-dot" cx="10" cy="14.3" r=".95"/></svg></summary>
+        <p class="chat-help-text">Ask about substitutions, timing, or scaling, or request a change to accept or deny.</p>
+      </details>
+    </div>
     <div class="chat-head-actions">
     {% if !chat.messages.is_empty() %}
     <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/clear" data-confirm="Clear this conversation? It cannot be undone." hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
@@ -22,9 +28,7 @@
     </div>
   </div>
   {% if chat.notice != "" %}<p class="notice" role="status">{{ chat.notice }}</p>{% endif %}
-  {% if chat.messages.is_empty() %}
-  <p class="muted chat-empty">Ask about substitutions, timing, technique, or scaling, or tell it how the recipe went for pointers next time. It reads your notes on this recipe. Ask for a change, like “make it vegan” or “serve 6”, and it shows you every edit to accept or deny. The recipe’s history keeps the version it replaces.</p>
-  {% else %}
+  {% if !chat.messages.is_empty() %}
   <ol class="chat-thread" data-chat-thread>
     {% for message in chat.messages %}
     {% if message.role == "user" %}

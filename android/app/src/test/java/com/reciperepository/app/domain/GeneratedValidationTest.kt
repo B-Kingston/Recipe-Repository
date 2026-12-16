@@ -71,6 +71,22 @@ class GeneratedValidationTest {
     }
 
     @Test
+    fun generatedServingChoicesAreCenteredOnTheDefault() {
+        val centered = normalizeGenerated(
+            toast().copy(servings = 16, servingChoices = listOf(4, 8, 16, 24, 32)),
+        ).getOrThrow()
+        assertEquals(listOf(4L, 8L, 16L, 24L, 32L), centered.servingChoices)
+
+        val missing = normalizeGenerated(toast().copy(servings = 16)).getOrThrow()
+        assertEquals(listOf(4L, 8L, 16L, 24L, 32L), missing.servingChoices)
+
+        val unbalanced = normalizeGenerated(
+            toast().copy(servings = 16, servingChoices = listOf(1, 4, 8, 16, 20, 24, 32, 48)),
+        ).getOrThrow()
+        assertEquals(listOf(4L, 8L, 16L, 20L, 24L), unbalanced.servingChoices)
+    }
+
+    @Test
     fun normalizationStripsMarkdownAndRebuildsIngredientLines() {
         val recipe = toast().copy(
             plateName = "  Banana   bread ",
@@ -93,7 +109,11 @@ class GeneratedValidationTest {
 
         val schema = recipeSchema()
         val required = schema["required"]!!.jsonArray.map { it.jsonPrimitive.content }
-        assertTrue(required.contains("ingredients") && required.contains("steps"))
+        assertTrue(
+            required.contains("ingredients") &&
+                required.contains("steps") &&
+                required.contains("servingChoices"),
+        )
         assertEquals(
             "boolean",
             schema["properties"]!!.jsonObject["ingredients"]!!.jsonObject["items"]!!.jsonObject["properties"]!!
@@ -106,13 +126,13 @@ class GeneratedValidationTest {
     fun theGenerationPromptsAreCopiedVerbatim() {
         fun sha256(text: String): String =
             MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
-        assertEquals("14663150a94aa9c7391ae5e4011da61274203a43acea1380ee86357150e648d4", sha256(RECIPE_PROMPT))
-        assertEquals("5535b8db5cdfe07cd8dad61f5d123771f8d3b57c11d3599b00bb3cb7eda2c50e", sha256(GROUNDED_RECIPE_PROMPT))
-        assertEquals("2052eaca914ef6aceb12b3a79c9a8d4eeb7028f7839719e085a59c54bfe7a74d", sha256(EVIDENCE_RECIPE_PROMPT))
-        assertEquals("9aa8e2906af951647776edd9ac033d6f7fe32d80c4c54d4a8cde486a3307c0b9", sha256(EVIDENCE_OFFLINE_RECIPE_PROMPT))
-        assertEquals("f5d7da894f19015753c4b11f5a6f73fa3fe6b1f5694f820896d7b78babd8d80a", sha256(recipeSchemaJson()))
+        assertEquals("bc0de74f7dc62ddd88ae8f276519da82d02e813fa3ca19d945bbb631823017cb", sha256(RECIPE_PROMPT))
+        assertEquals("ede012a386237eafebaa7fcc718b7cded29758f2a19cbe56f36b2ac3918d2cab", sha256(GROUNDED_RECIPE_PROMPT))
+        assertEquals("a49d3b7a0f5f1bac64d9086b4bef1a268993f71355ee882992c64110715d627a", sha256(EVIDENCE_RECIPE_PROMPT))
+        assertEquals("d00fb962a4cfdbca67cd4af2acced00e6d8edd013d7c3d0469da5ea7729de8c2", sha256(EVIDENCE_OFFLINE_RECIPE_PROMPT))
+        assertEquals("10a81e9c49cf6817166053228668cd94bfac33aaaff901092dff78c04bc70d14", sha256(recipeSchemaJson()))
         assertEquals(
-            "e504383481de21ddbd4a0fe4796eff56f57409c86643e11f7d3f96b09c5adc3f",
+            "04aa13ea762c857797b6c692f620c253ef76013e2e027e60587d16a4c0fb6818",
             sha256(generationSystemPrompt(evidence = false, SearchMode.Grounded, measurement = "metric")),
         )
     }

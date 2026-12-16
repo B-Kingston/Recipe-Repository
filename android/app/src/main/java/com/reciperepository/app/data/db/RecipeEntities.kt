@@ -28,6 +28,7 @@ data class RecipeEntity(
     @ColumnInfo(defaultValue = "''") val folder: String,
     @ColumnInfo(defaultValue = "''") val cuisine: String,
     @ColumnInfo(name = "thumbnail_path") val thumbnailPath: String?,
+    @ColumnInfo(name = "serving_choices_json", defaultValue = "''") val servingChoicesJson: String = "",
 )
 
 @Entity(

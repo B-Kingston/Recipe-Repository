@@ -144,6 +144,15 @@ internal class RecipeViewModel(
         recipes.uploadThumbnail(recipeId, normalizedPhotoJpeg(resolver, picked))
     }
 
+    /** Uploads a photo the camera wrote to [file], then removes the temporary file. */
+    fun uploadCameraPhoto(file: File) = launchAction {
+        try {
+            recipes.uploadThumbnail(recipeId, normalizedPhotoJpeg(file))
+        } finally {
+            file.delete()
+        }
+    }
+
     /** Writes this recipe, in the library export format, to the document at [uri]. */
     fun exportRecipe(uri: Uri) = launchAction { resolver.writeExport(recipes, uri, recipeId) }
 
@@ -151,6 +160,8 @@ internal class RecipeViewModel(
         recipes.deleteRecipe(recipeId)
         controls.update { it.copy(deleted = true) }
     }
+
+    fun showMessage(message: String) = controls.update { it.copy(message = message) }
 
     fun dismissMessage() = controls.update { it.copy(message = null) }
 
@@ -175,7 +186,7 @@ internal class RecipeViewModel(
         cookNotes: List<Note>,
         control: Controls,
     ): RecipeUiState.Ready {
-        val scale = Scale.of(recipe.servings, control.servings)
+        val scale = Scale.of(recipe.servings, control.servings, recipe.servingChoices)
         val blocks = recipe.ingredients.map {
             BlockLine(it.id, it.text, it.quantity, it.unit, it.optional)
         }

@@ -632,6 +632,14 @@ async fn recipe_plate_rim_carries_a_short_title_and_the_timings() {
         r#"<span class="plate-initial" aria-hidden="true" style="font-size: 1.00em">D</span>"#
     ));
     assert!(!dal.contains("plate-photo"));
+    // The owner's plate opens the photo prompt, which offers an upload and a
+    // camera capture to the same upload endpoint.
+    assert!(dal.contains(r#"href="/recipes/r#dish-photo" data-photo-trigger"#));
+    assert!(dal.contains(r#"id="dish-photo""#));
+    assert!(dal.contains(
+        r#"data-photo-prompt role="dialog" aria-modal="true" aria-labelledby="photo-prompt-title" hidden>"#
+    ));
+    assert!(dal.contains(r#"accept="image/*" capture="environment""#));
     // Too long for the rim: the title stays in the heading only, and a
     // recipe without timings leaves the rim plain.
     let long = page("long").await;
@@ -642,7 +650,7 @@ async fn recipe_plate_rim_carries_a_short_title_and_the_timings() {
 #[tokio::test]
 async fn recipe_page_scales_amounts_to_the_chosen_servings() {
     let db = database().await;
-    sqlx::query("UPDATE recipes SET servings=4 WHERE id='r'")
+    sqlx::query("UPDATE recipes SET servings=4,serving_choices_json='[2,4,6]' WHERE id='r'")
         .execute(&db)
         .await
         .unwrap();
@@ -686,6 +694,15 @@ async fn recipe_page_scales_amounts_to_the_chosen_servings() {
     let written = page(None).await;
     assert!(written.contains(r#"<span class="ingredient-qty">200 g</span>"#));
     assert!(!written.contains("Amounts scaled"));
+    // The model's serving choices are preloaded with the default in the middle.
+    let serves_2 = written.find("serves=2\"").unwrap();
+    let serves_4 = written.find("serves=4\"").unwrap();
+    let serves_6 = written.find("serves=6\"").unwrap();
+    assert!(serves_2 < serves_4 && serves_4 < serves_6);
+    assert!(
+        written[serves_4..].starts_with("serves=4\" aria-current=\"true\" title=\"As written\"")
+    );
+    assert!(!written.contains("serves=1\""));
     let halved = page(Some(2)).await;
     assert!(halved.contains(r#"<span class="ingredient-qty">100 g</span>"#));
     assert!(halved.contains(r#"<span class="step-ingredient">100 g plain flour</span>"#));

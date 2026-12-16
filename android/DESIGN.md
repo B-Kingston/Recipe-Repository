@@ -104,9 +104,9 @@ and effects; previews use real domain types.
 
 | Composable | Use |
 |---|---|
-| `PlateGlyph(title, modifier, plateName, photo, size)` | dish plate/photo, everywhere |
+| `PlateGlyph(title, modifier, plateName, photo, size, onClick, contentDescription)` | dish plate/photo, everywhere; optional tap target |
 | `RecipeCard(title, onClick, modifier, photo, plateName, totalTime, cuisine, thumbnailModifier)` | one library ticket |
-| `RecipeHero(title, description, modifier, plateName, photo, servings, prepMinutes, cookMinutes, plateModifier)` | recipe opening |
+| `RecipeHero(title, description, modifier, plateName, photo, servings, prepMinutes, cookMinutes, plateModifier, onPlateClick)` | recipe opening; tapping the plate opens the dish-photo prompt |
 | `SectionHeader(title, modifier, eyebrow, action)` | Ingredients, Method, Settings groups |
 | `ServingsSelector(choices, onSelect, modifier)` | connected `ButtonGroup` of `ServesLink`s |
 | `IngredientRow(text, quantity, modifier, unit, optional, onClick)` | ingredient line; pass scaled amount |
@@ -140,8 +140,10 @@ Cook from the recipe. Compact: `AppTopBar` with back, `RecipeHero`, a
 `ServingsSelector` when servings exist, "Start cooking" (primary), "Ask"
 (secondary), `SourceChips`, overflow Edit/Delete. Body: Ingredients
 (`IngredientRow` list in a `surfaceContainer` dish) and Method (`StepCard`s).
-Below: Notes preview + "All notes", Dish photo manage (upload/remove; candidate
-frames after an import), and folder/cuisine filing. Chat is a bottom sheet.
+Tapping the hero plate opens the "Add dish photo"/"Change dish photo" sheet offering
+"Upload image" and "Take photo". Below: Notes preview + "All notes", Dish photo
+manage (upload/remove; candidate frames after an import), and folder/cuisine filing.
+Chat is a bottom sheet.
 Expanded: hero and facts across the top; two-column body with a 360 dp
 ingredient column; chat side pane at ≥1200 dp.
 

@@ -151,6 +151,7 @@ class DraftRepository(
                 plateName = draft.recipe.plateName,
                 description = draft.recipe.description,
                 servings = draft.recipe.servings,
+                servingChoices = draft.recipe.servingChoices,
                 prepMinutes = draft.recipe.prepMinutes,
                 cookMinutes = draft.recipe.cookMinutes,
                 chartJson = AppJson.encodeToString(ChartRecipe.fromGenerated(draft.recipe)),

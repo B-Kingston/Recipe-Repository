@@ -73,6 +73,7 @@ pub(crate) fn build_chart(
                 prep_minutes: 0,
                 cook_minutes: 0,
                 servings: 0,
+                serving_choices: Vec::new(),
                 ingredients: ingredients
                     .iter()
                     .map(|block| Ingredient {

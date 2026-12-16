@@ -329,6 +329,8 @@ struct Recipe {
     title: String,
     description: String,
     servings: Option<i64>,
+    #[sqlx(default)]
+    serving_choices_json: String,
     prep_minutes: Option<i64>,
     cook_minutes: Option<i64>,
     chart_json: String,
@@ -1672,6 +1674,10 @@ struct GeneratedRecipe {
     #[serde(rename = "cookMinutes")]
     cook_minutes: i64,
     servings: i64,
+    /// The scaling choices the model picked around the default servings, for
+    /// the recipe page's picker. Older drafts have none.
+    #[serde(rename = "servingChoices", default)]
+    serving_choices: Vec<i64>,
     ingredients: Vec<Ingredient>,
     steps: Vec<GeneratedStep>,
 }

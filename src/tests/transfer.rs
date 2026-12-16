@@ -17,7 +17,7 @@ async fn seed_user(db: &SqlitePool, id: &str) {
         .unwrap();
 }
 
-const SHAKSHUKA: &str = r#"{"format":"recipe-repository","version":1,"recipes":[{"title":"Shakshuka","plateName":"Skillet eggs","servings":4,"prepMinutes":10,"cookMinutes":25,"folder":"breakfast","cuisine":"other","ingredients":[{"name":"eggs","quantity":"6","unit":"","optional":false}],"steps":[{"text":"Poach the eggs.","ingredients":["eggs"]}],"sources":[{"title":"Reel","url":"https://example.com/reel"}]}]}"#;
+const SHAKSHUKA: &str = r#"{"format":"recipe-repository","version":1,"recipes":[{"title":"Shakshuka","plateName":"Skillet eggs","servings":4,"servingChoices":[1,2,4,6,8],"prepMinutes":10,"cookMinutes":25,"folder":"breakfast","cuisine":"other","ingredients":[{"name":"eggs","quantity":"6","unit":"","optional":false}],"steps":[{"text":"Poach the eggs.","ingredients":["eggs"]}],"sources":[{"title":"Reel","url":"https://example.com/reel"}]}]}"#;
 
 #[tokio::test]
 async fn exported_file_reads_back_to_the_same_recipe() {
@@ -49,6 +49,7 @@ async fn exported_file_reads_back_to_the_same_recipe() {
         (recipe.servings, recipe.prep_minutes, recipe.cook_minutes),
         (Some(4), Some(10), Some(25))
     );
+    assert_eq!(recipe.serving_choices, vec![1, 2, 4, 6, 8]);
     assert_eq!(
         (recipe.folder.as_str(), recipe.cuisine.as_str()),
         ("breakfast", "other")

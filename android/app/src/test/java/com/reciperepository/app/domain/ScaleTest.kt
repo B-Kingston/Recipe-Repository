@@ -74,14 +74,14 @@ class ScaleTest {
         val halved = Scale.of(4, 2)
         assertTrue(halved.isScaled())
         assertEquals(0.5, halved.factor, 1e-9)
-        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L), halved.choices())
+        assertEquals(listOf(1L, 2L, 4L, 6L, 8L), halved.choices())
         val links = halved.links()
         assertEquals(ServesLink(2, active = true, asWritten = false), links.first { it.serves == 2L })
         assertEquals(ServesLink(4, active = false, asWritten = true), links.first { it.serves == 4L })
 
         val asWritten = Scale.of(8, null)
         assertFalse(asWritten.isScaled())
-        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L, 8L), asWritten.choices())
+        assertEquals(listOf(2L, 4L, 8L, 12L, 16L), asWritten.choices())
 
         // No servings: nothing to scale from. Out of range: as written.
         assertNull(Scale.of(null, 3).serves)
@@ -90,6 +90,35 @@ class ScaleTest {
         assertEquals(4L, Scale.of(4, 1000).serves)
         assertNull(Scale.of(0, 3).serves)
         assertEquals("1", Scale.of(4, 4).quantity("1", "cup"))
+    }
+
+    @Test
+    fun servingChoicesCenterTheDefaultBetweenTheModelsPicks() {
+        val picks = listOf(4L, 8L, 16L, 24L, 32L)
+        val scale = Scale.of(16, null, picks)
+        assertEquals(picks, scale.choices())
+        assertEquals(2, scale.choices().indexOf(16L))
+
+        assertEquals(
+            listOf(4L, 8L, 16L, 20L, 24L),
+            servingChoices(16, listOf(1, 2, 4, 8, 16, 20, 24, 32, 48)),
+        )
+        assertEquals(listOf(8L, 16L, 24L), servingChoices(16, listOf(4, 8, 16, 24)))
+        assertEquals(listOf(4L, 8L, 16L, 24L, 32L), servingChoices(16, listOf(4, 8)))
+        assertEquals(listOf(1L, 2L, 3L), servingChoices(2, emptyList()))
+        assertEquals(listOf(1L, 2L, 4L), servingChoices(1, emptyList()))
+        assertEquals(listOf(2L, 3L, 6L, 9L, 12L), servingChoices(6, emptyList()))
+        assertEquals(emptyList<Long>(), servingChoices(null, listOf(1, 2, 3)))
+        assertEquals(emptyList<Long>(), servingChoices(0, listOf(1, 2, 3)))
+
+        assertEquals(picks, parseServingChoices(encodeServingChoices(picks)))
+        assertEquals(emptyList<Long>(), parseServingChoices(""))
+        assertEquals(emptyList<Long>(), parseServingChoices("not json"))
+
+        assertEquals(
+            listOf(4L, 7L, 8L, 16L, 24L, 32L),
+            Scale.of(16, 7, picks).choices(),
+        )
     }
 
     @Test

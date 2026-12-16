@@ -1,5 +1,7 @@
 package com.reciperepository.app.domain
 
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -13,8 +15,8 @@ import kotlin.math.truncate
  * else to kitchen fractions. Port of src/scale.rs.
  */
 
-/** The servings links the recipe page offers, besides the recipe's own. */
-val SERVING_CHOICES: IntRange = 1..6
+/** Up to this many serving choices are kept on each side of the default. */
+private const val SERVING_CHOICES_PER_SIDE: Int = 2
 
 /** The largest servings count the page accepts. */
 const val MAX_SERVINGS: Long = 48
@@ -24,12 +26,13 @@ data class Scale(
     val original: Long? = null,
     val serves: Long? = null,
     val factor: Double = 1.0,
+    private val options: List<Long> = emptyList(),
 ) {
     fun isScaled(): Boolean = original != serves
 
-    /** The servings links: 1 to 6, plus the recipe's own count when larger. */
+    /** The servings links: the recipe's centered choices, plus the requested count when it is outside them. */
     fun choices(): List<Long> {
-        val choices = SERVING_CHOICES.mapTo(mutableListOf()) { it.toLong() }
+        val choices = options.toMutableList()
         for (extra in listOfNotNull(original, serves)) {
             if (extra !in choices) {
                 choices.add(extra)
@@ -53,14 +56,80 @@ data class Scale(
         /** Unscaled, for pages without a servings choice. */
         fun none(): Scale = Scale()
 
-        // Port of src/scale.rs::Scale::new
+        // Port of src/scale.rs::Scale::for_recipe
         /** The scale for a recipe written for [original] servings when the page asks for [requested]. */
-        fun of(original: Long?, requested: Long?): Scale {
+        fun of(original: Long?, requested: Long?, proposed: List<Long> = emptyList()): Scale {
             val written = original?.takeIf { it > 0 } ?: return none()
             val serves = requested?.takeIf { it in 1L..MAX_SERVINGS } ?: written
-            return Scale(written, serves, serves.toDouble() / written.toDouble())
+            return Scale(written, serves, serves.toDouble() / written.toDouble(), servingChoices(written, proposed))
         }
     }
+}
+
+// Port of src/scale.rs::parse_choices and encode_choices
+/** A recipe's serving choices from its stored JSON column. */
+fun parseServingChoices(json: String): List<Long> {
+    if (json.trimUnicode().isEmpty()) return emptyList()
+    return runCatching { AppJson.decodeFromString<List<Long>>(json) }.getOrDefault(emptyList())
+}
+
+/** A recipe's serving choices as the stored JSON column writes them. */
+fun encodeServingChoices(choices: List<Long>): String = AppJson.encodeToString(choices)
+
+// Port of src/scale.rs::serving_choices
+/**
+ * The picker's choices for a recipe written for [original] servings: the model's proposed
+ * amounts on either side of the default, kept balanced so [original] is the exact middle
+ * option. Missing or unusable proposals fall back to realistic scaled amounts around it.
+ */
+fun servingChoices(original: Long?, proposed: List<Long> = emptyList()): List<Long> {
+    val written = original?.takeIf { it > 0 } ?: return emptyList()
+    var below = nearestBelow(proposed, written)
+    var above = nearestAbove(proposed, written)
+    if (written > 1 && (below.isEmpty() || above.isEmpty())) {
+        below = fallbackBelow(written)
+        above = fallbackAbove(written)
+    }
+    if (below.isEmpty() && above.isEmpty()) {
+        below = fallbackBelow(written)
+        above = fallbackAbove(written)
+    }
+    if (below.isEmpty()) {
+        return listOf(written) + above.take(SERVING_CHOICES_PER_SIDE)
+    }
+    if (above.isEmpty()) {
+        return below.takeLast(SERVING_CHOICES_PER_SIDE) + written
+    }
+    val count = minOf(below.size, above.size, SERVING_CHOICES_PER_SIDE)
+    return below.takeLast(count) + written + above.take(count)
+}
+
+private fun nearestBelow(proposed: List<Long>, original: Long): List<Long> =
+    proposed
+        .filter { it in 1..MAX_SERVINGS && it < original }
+        .distinct()
+        .sorted()
+        .takeLast(SERVING_CHOICES_PER_SIDE)
+
+private fun nearestAbove(proposed: List<Long>, original: Long): List<Long> =
+    proposed
+        .filter { it > original && it <= MAX_SERVINGS }
+        .distinct()
+        .sorted()
+        .take(SERVING_CHOICES_PER_SIDE)
+
+private fun fallbackBelow(original: Long): List<Long> =
+    listOf((original + 2) / 4, (original + 1) / 2)
+        .filter { it >= 1 && it < original && it <= MAX_SERVINGS }
+        .distinct()
+        .sorted()
+
+private fun fallbackAbove(original: Long): List<Long> {
+    val values = if (original == 1L) listOf(2L, 4L) else listOf((original * 3 + 1) / 2, original * 2)
+    return values
+        .filter { it > original && it <= MAX_SERVINGS }
+        .distinct()
+        .sorted()
 }
 
 /** One servings link: its count, whether it is the one shown, and whether it is the recipe as written. */

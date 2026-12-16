@@ -39,6 +39,7 @@ fn recipe() -> GeneratedRecipe {
         prep_minutes: 1,
         cook_minutes: 3,
         servings: 1,
+        serving_choices: vec![1, 2, 4],
         ingredients: vec![Ingredient {
             name: "bread".into(),
             quantity: "1".into(),
@@ -75,6 +76,11 @@ fn generation_schema_requires_block_shape() {
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&Value::String("ingredients".into())));
     assert!(required.contains(&Value::String("steps".into())));
+    assert!(required.contains(&Value::String("servingChoices".into())));
+    assert_eq!(
+        schema["properties"]["servingChoices"]["items"]["minimum"],
+        1
+    );
     assert_eq!(
         schema["properties"]["ingredients"]["items"]["properties"]["optional"]["type"],
         "boolean"
@@ -103,6 +109,27 @@ fn generated_recipes_need_named_ingredients_and_sane_sizes() {
     let extra = runaway.steps[0].clone();
     runaway.steps.splice(0..0, std::iter::repeat_n(extra, 100));
     assert!(validate_generated(&runaway).is_err());
+}
+
+#[test]
+fn generated_serving_choices_are_centered_on_the_default() {
+    let mut centered = recipe();
+    centered.servings = 16;
+    centered.serving_choices = vec![4, 8, 16, 24, 32];
+    normalize_generated(&mut centered).unwrap();
+    assert_eq!(centered.serving_choices, vec![4, 8, 16, 24, 32]);
+
+    let mut missing = recipe();
+    missing.servings = 16;
+    missing.serving_choices.clear();
+    normalize_generated(&mut missing).unwrap();
+    assert_eq!(missing.serving_choices, vec![4, 8, 16, 24, 32]);
+
+    let mut unbalanced = recipe();
+    unbalanced.servings = 16;
+    unbalanced.serving_choices = vec![1, 4, 8, 16, 20, 24, 32, 48];
+    normalize_generated(&mut unbalanced).unwrap();
+    assert_eq!(unbalanced.serving_choices, vec![4, 8, 16, 20, 24]);
 }
 
 #[test]
@@ -228,6 +255,7 @@ fn every_recipe_prompt_carries_the_shared_rules() {
         EVIDENCE_OFFLINE_RECIPE_PROMPT,
     ] {
         assert!(prompt.contains("Return one complete recipe, not a patch."));
+        assert!(prompt.contains("Set servingChoices"));
         assert!(prompt.contains("Keep total timings consistent."));
         assert!(prompt.contains("\"egg free\""), "{prompt}");
     }
@@ -831,6 +859,12 @@ async fn a_draft_is_saved_as_one_new_recipe() {
     let again = apply("ta1").await.unwrap();
     assert_eq!(again.status(), StatusCode::NOT_FOUND);
     assert_eq!(recipe_count(&db).await, 1);
+    let choices: String = sqlx::query_scalar("SELECT serving_choices_json FROM recipes WHERE id=?")
+        .bind(&recipe_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(choices, "[1,2,4]");
 }
 
 /// Two Saves of one draft at once: the second waits for the first to commit

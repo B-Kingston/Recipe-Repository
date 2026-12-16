@@ -72,7 +72,9 @@ class AppContainer(context: Context) {
     val http: OkHttpClient by lazy { OkHttpClient() }
 
     val db: AppDatabase by lazy {
-        Room.databaseBuilder(appContext, AppDatabase::class.java, AppDatabase.NAME).build()
+        Room.databaseBuilder(appContext, AppDatabase::class.java, AppDatabase.NAME)
+            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .build()
     }
     val images by lazy { ImageStore(appContext) }
     val secrets by lazy { SecretStore.create(appContext) }

@@ -942,6 +942,8 @@ label > input[type=checkbox] { margin-right: 8px; }
   pointer-events: none;
 }
 .hero-plate { position: relative; flex: none; width: 240px; height: 240px; }
+.photo-plate-trigger { display: block; border-radius: 50%; cursor: pointer; text-decoration: none; }
+.photo-plate-trigger:focus-visible { border-radius: 50%; outline-offset: 4px; }
 .hero-plate .plate-disc {
   width: 240px;
   height: 240px;
@@ -1111,9 +1113,18 @@ label > input[type=checkbox] { margin-right: 8px; }
 .chat-toggle.is-pressed, .chat-toggle.is-pressed:hover { background: var(--cobalt); box-shadow: 0 2px 0 var(--cobalt-deep); color: var(--on-ink); }
 .recipe-chat { margin: 18px 0 0; padding: 18px 20px 20px; border-radius: 22px; background: var(--soft); box-shadow: var(--dish); }
 .chat-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.chat-heading { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .chat-head .section-label { margin: 0; }
 .chat-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: auto; }
-.chat-empty { margin: 0 0 12px; }
+/* The question-mark help trigger beside the title: a tiny popover sentence
+   that opens in place without script. */
+.chat-help { position: relative; }
+.chat-help summary { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; color: var(--cobalt-deep); cursor: pointer; list-style: none; }
+.chat-help summary::-webkit-details-marker { display: none; }
+.chat-help summary:hover, .chat-help[open] summary { background: var(--cobalt-wash); }
+.chat-help-icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.chat-help-dot { fill: currentColor; stroke: none; }
+.chat-help-text { position: absolute; top: calc(100% + 6px); left: -6px; z-index: 5; width: min(290px, calc(100vw - 64px)); margin: 0; padding: 9px 12px; border: 2px solid var(--cobalt-pale); border-radius: 12px; background: var(--card); box-shadow: var(--shadow); color: var(--body); font: 400 13.5px/1.4 var(--sans); }
 .chat-thread { max-height: 26rem; margin: 0 0 12px; padding: 0 4px 0 0; overflow-y: auto; list-style: none; -webkit-overflow-scrolling: touch; }
 .chat-turn { display: flex; flex-direction: column; margin: 10px 0; }
 .chat-question { align-items: flex-end; }
@@ -1326,6 +1337,39 @@ body.still-viewer-open { overflow: hidden; }
 .auth-popup .form-intro { margin-bottom: 16px; padding-right: 48px; }
 .auth-popup .form-intro h1 { font-size: 1.8rem; }
 body.auth-popup-open { overflow: hidden; }
+
+/* The dish-photo prompt (recipe.ts): clicking the recipe's plate opens a
+   choice of uploading an image or taking a photo. */
+.photo-prompt {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 95;
+  display: flex;
+  overflow-y: auto;
+  padding: 16px;
+  background: rgba(17, 26, 34, .35);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.photo-prompt[hidden] { display: none; }
+.photo-prompt-card {
+  width: min(100%, 360px);
+  margin: auto;
+  padding: 24px 22px 16px;
+  border-radius: 24px;
+  background: var(--card);
+  box-shadow: var(--tray), var(--shadow-lift);
+}
+.photo-prompt-card h2 { margin: 0 0 6px; font-size: 1.45rem; }
+.photo-prompt-card p { margin: 0 0 16px; }
+.photo-prompt-card form { margin: 0 0 10px; }
+.photo-prompt-option { position: relative; width: 100%; margin: 0; cursor: pointer; }
+.photo-prompt-option input:focus-visible + span { border-radius: 999px; outline: 3px solid var(--red); outline-offset: 2px; }
+.photo-prompt-cancel { width: 100%; margin-top: 2px; }
+body.photo-prompt-open { overflow: hidden; }
 
 /* Flow chart and cooking mode */
 .chart-view { margin-top: 28px; }

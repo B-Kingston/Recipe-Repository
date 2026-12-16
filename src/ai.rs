@@ -1064,12 +1064,13 @@ pub(crate) async fn apply_draft(
     let mut tx = crate::recipes::begin_write(&s.db).await?;
     let now = stamp();
     let recipe_id = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO recipes(id,title,plate_name,description,servings,prep_minutes,cook_minutes,chart_json,thumbnail_jpeg,user_id,created_at,updated_at)VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,thumbnail_jpeg,user_id,created_at,updated_at)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&recipe_id)
         .bind(&recipe.title)
         .bind(&recipe.plate_name)
         .bind(&recipe.description)
         .bind(recipe.servings)
+        .bind(crate::scale::encode_choices(&recipe.serving_choices))
         .bind(recipe.prep_minutes)
         .bind(recipe.cook_minutes)
         .bind(&chart_json)
@@ -1214,7 +1215,7 @@ const RECIPE_FIELD_RULES: &str = r#"Field formats:
 /// quantity audit, and the chart fields.
 macro_rules! recipe_contract {
     () => {
-        r#"Return one complete recipe, not a patch. Set plateName to the dish's everyday name in one or two words, as a cook would say it ("Roti", "Pad thai", "Banana bread"), with no adjectives, method, or brand; it is printed large on a plate, so keep it to 14 characters or fewer. Before responding, silently audit the recipe's quantities: choose amounts that are realistic for the stated servings, technique, and intended result; give ingredients useful, unambiguous kitchen measurements; and verify that each step's ingredientUses allocate the listed total of that ingredient exactly once. When an ingredient is divided between steps, use explicit portions that add up to its ingredient-list amount, using consistent units where practical. Do not invent unused ingredients or use vague quantities when a measured amount is needed for a reliable result. Every ingredient must be used exactly through one or more ingredientUses. Each step has a concise chartLabel (2–6 words), a timerSeconds value (0 when untimed; use the midpoint of a range), ingredientUses containing canonical zero-based ingredient indices plus exact amounts used at that step, and inputSteps containing only earlier step indices whose outputs are combined. Give every non-final step at most one consumer; make every step flow into the final step. Ingredient-free preparation steps are allowed. Give heating, simmering, baking, frying, resting, chilling, and reducing steps realistic duration and a clear doneness cue. Keep total timings consistent."#
+        r#"Return one complete recipe, not a patch. Set plateName to the dish's everyday name in one or two words, as a cook would say it ("Roti", "Pad thai", "Banana bread"), with no adjectives, method, or brand; it is printed large on a plate, so keep it to 14 characters or fewer. Set servings to the recipe's default serving count. Set servingChoices to the recipe's scaling options: three or five positive whole numbers in ascending order, no more than 48, including servings, with servings in the exact middle whenever smaller whole servings exist and with the same number of realistic smaller and larger amounts on either side (for example [4, 8, 16, 24, 32] when servings is 16, [1, 2, 3] when it is 2, and [1, 2, 4] when it is 1). Before responding, silently audit the recipe's quantities: choose amounts that are realistic for the stated servings, technique, and intended result; give ingredients useful, unambiguous kitchen measurements; and verify that each step's ingredientUses allocate the listed total of that ingredient exactly once. When an ingredient is divided between steps, use explicit portions that add up to its ingredient-list amount, using consistent units where practical. Do not invent unused ingredients or use vague quantities when a measured amount is needed for a reliable result. Every ingredient must be used exactly through one or more ingredientUses. Each step has a concise chartLabel (2–6 words), a timerSeconds value (0 when untimed; use the midpoint of a range), ingredientUses containing canonical zero-based ingredient indices plus exact amounts used at that step, and inputSteps containing only earlier step indices whose outputs are combined. Give every non-final step at most one consumer; make every step flow into the final step. Ingredient-free preparation steps are allowed. Give heating, simmering, baking, frying, resting, chilling, and reducing steps realistic duration and a clear doneness cue. Keep total timings consistent."#
     };
 }
 
@@ -2067,7 +2068,7 @@ pub(crate) fn parse_pi_response(
 }
 
 pub(crate) fn recipe_schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["title","plateName","description","prepMinutes","cookMinutes","servings","ingredients","steps"],"properties":{"title":{"type":"string"},"plateName":{"type":"string"},"description":{"type":"string"},"prepMinutes":{"type":"integer"},"cookMinutes":{"type":"integer"},"servings":{"type":"integer"},"ingredients":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","quantity","unit","optional"],"properties":{"name":{"type":"string"},"quantity":{"type":"string"},"unit":{"type":"string"},"optional":{"type":"boolean"}}}},"steps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","chartLabel","timerSeconds","ingredientUses","inputSteps"],"properties":{"text":{"type":"string"},"chartLabel":{"type":"string"},"timerSeconds":{"type":"integer","minimum":0},"ingredientUses":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["ingredient","amount"],"properties":{"ingredient":{"type":"integer","minimum":0},"amount":{"type":"string"}}}},"inputSteps":{"type":"array","items":{"type":"integer","minimum":0}}}}}}})
+    json!({"type":"object","additionalProperties":false,"required":["title","plateName","description","prepMinutes","cookMinutes","servings","servingChoices","ingredients","steps"],"properties":{"title":{"type":"string"},"plateName":{"type":"string"},"description":{"type":"string"},"prepMinutes":{"type":"integer"},"cookMinutes":{"type":"integer"},"servings":{"type":"integer"},"servingChoices":{"type":"array","minItems":3,"maxItems":5,"items":{"type":"integer","minimum":1,"maximum":48}},"ingredients":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","quantity","unit","optional"],"properties":{"name":{"type":"string"},"quantity":{"type":"string"},"unit":{"type":"string"},"optional":{"type":"boolean"}}}},"steps":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","chartLabel","timerSeconds","ingredientUses","inputSteps"],"properties":{"text":{"type":"string"},"chartLabel":{"type":"string"},"timerSeconds":{"type":"integer","minimum":0},"ingredientUses":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["ingredient","amount"],"properties":{"ingredient":{"type":"integer","minimum":0},"amount":{"type":"string"}}}},"inputSteps":{"type":"array","items":{"type":"integer","minimum":0}}}}}}})
 }
 
 pub(crate) fn normalize_generated(recipe: &mut GeneratedRecipe) -> Result<()> {
@@ -2076,6 +2077,8 @@ pub(crate) fn normalize_generated(recipe: &mut GeneratedRecipe) -> Result<()> {
     for step in &mut recipe.steps {
         step.text = strip_markdown_links(&step.text);
     }
+    recipe.serving_choices =
+        crate::scale::serving_choices(Some(recipe.servings), &recipe.serving_choices);
     for step in &mut recipe.steps {
         step.ingredients = step
             .ingredient_uses

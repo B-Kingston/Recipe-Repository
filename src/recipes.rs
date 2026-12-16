@@ -684,7 +684,8 @@ pub(crate) async fn recipe_page(
         .into_iter()
         .partition(|block| block.section == "ingredient");
     let edit = query.edit.as_deref();
-    let scale = crate::scale::Scale::new(recipe.servings, query.serves);
+    let proposed_choices = crate::scale::parse_choices(&recipe.serving_choices_json);
+    let scale = crate::scale::Scale::for_recipe(recipe.servings, query.serves, &proposed_choices);
     let ingredients = ingredient_blocks
         .iter()
         .cloned()
@@ -1456,8 +1457,9 @@ pub(crate) async fn find_recipe<'c>(
     id: &str,
 ) -> Result<Recipe> {
     sqlx::query_as(
-        "SELECT id,title,description,servings,prep_minutes,cook_minutes,chart_json,updated_at,
-                plate_name,thumbnail_jpeg IS NOT NULL AS has_photo,shared<>0 AS shared
+        "SELECT id,title,description,servings,serving_choices_json,prep_minutes,cook_minutes,
+                chart_json,updated_at,plate_name,thumbnail_jpeg IS NOT NULL AS has_photo,
+                shared<>0 AS shared
          FROM recipes WHERE user_id=? AND id=?",
     )
     .bind(user_id)
@@ -1496,9 +1498,9 @@ pub(crate) async fn find_readable_recipe(
         own => return own.map(|recipe| (recipe, None)),
     }
     let sql = format!(
-        "SELECT r.id,r.title,r.description,r.servings,r.prep_minutes,r.cook_minutes,r.chart_json,
-                r.updated_at,r.plate_name,r.thumbnail_jpeg IS NOT NULL AS has_photo,
-                r.shared<>0 AS shared
+        "SELECT r.id,r.title,r.description,r.servings,r.serving_choices_json,r.prep_minutes,
+                r.cook_minutes,r.chart_json,r.updated_at,r.plate_name,
+                r.thumbnail_jpeg IS NOT NULL AS has_photo,r.shared<>0 AS shared
          FROM recipes r WHERE r.id = ?2 AND r.user_id <> ?1 AND {READABLE_BY_VIEWER}"
     );
     let recipe: Recipe = sqlx::query_as(&sql)
@@ -1578,10 +1580,11 @@ pub(crate) async fn copy_recipe(
     let now = stamp();
     let mut tx = begin_write(&state.db).await?;
     sqlx::query(
-        "INSERT INTO recipes(id,title,description,servings,prep_minutes,cook_minutes,chart_json,
-                             plate_name,thumbnail_jpeg,user_id,created_at,updated_at)
-         SELECT ?1,title,description,servings,prep_minutes,cook_minutes,chart_json,
-                plate_name,thumbnail_jpeg,?2,?3,?3
+        "INSERT INTO recipes(id,title,description,servings,serving_choices_json,prep_minutes,
+                             cook_minutes,chart_json,plate_name,thumbnail_jpeg,user_id,created_at,
+                             updated_at)
+         SELECT ?1,title,description,servings,serving_choices_json,prep_minutes,cook_minutes,
+                chart_json,plate_name,thumbnail_jpeg,?2,?3,?3
          FROM recipes WHERE id=?4 AND user_id=?5",
     )
     .bind(&new_id)
@@ -2012,6 +2015,7 @@ pub(crate) struct RecipeData {
     pub(crate) plate_name: String,
     pub(crate) description: String,
     pub(crate) servings: Option<i64>,
+    pub(crate) serving_choices: Vec<i64>,
     pub(crate) prep_minutes: Option<i64>,
     pub(crate) cook_minutes: Option<i64>,
     /// Dish folder slug, or "" for none.
@@ -2076,15 +2080,19 @@ pub(crate) async fn recipe_data(db: &SqlitePool, user_id: &str, id: &str) -> Res
     let sources = sources(db, user_id, id).await?;
     let mut conn = db.acquire().await?;
     let snapshot = recipe_snapshot(&mut conn, user_id, id).await?;
-    let (folder, cuisine, photo): (String, String, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT folder,cuisine,thumbnail_jpeg FROM recipes WHERE user_id=? AND id=?",
-    )
-    .bind(user_id)
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(AppError::NotFound)?;
+    let (folder, cuisine, photo, choices_json): (String, String, Option<Vec<u8>>, String) =
+        sqlx::query_as(
+            "SELECT folder,cuisine,thumbnail_jpeg,serving_choices_json FROM recipes
+             WHERE user_id=? AND id=?",
+        )
+        .bind(user_id)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AppError::NotFound)?;
     drop(conn);
+    let proposed_choices = crate::scale::parse_choices(&choices_json);
+    let serving_choices = crate::scale::serving_choices(snapshot.servings, &proposed_choices);
     let versions = export_versions(db, user_id, id).await?;
     let (chat, chat_ids) = export_chat(db, user_id, id).await?;
     let notes = export_notes(db, user_id, id, &chat_ids).await?;
@@ -2093,6 +2101,7 @@ pub(crate) async fn recipe_data(db: &SqlitePool, user_id: &str, id: &str) -> Res
         plate_name: snapshot.plate_name.unwrap_or_default(),
         description: snapshot.description,
         servings: snapshot.servings,
+        serving_choices,
         prep_minutes: snapshot.prep_minutes,
         cook_minutes: snapshot.cook_minutes,
         folder,
@@ -2225,15 +2234,19 @@ pub(crate) async fn insert_recipe(
     let id = Uuid::new_v4().to_string();
     let now = stamp();
     sqlx::query(
-        "INSERT INTO recipes(id,title,plate_name,description,servings,prep_minutes,cook_minutes,
-                             chart_json,folder,cuisine,user_id,created_at,updated_at,thumbnail_jpeg)
-         VALUES(?,?,?,?,?,?,?,'',?,?,?,?,?,?)",
+        "INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,
+                             prep_minutes,cook_minutes,chart_json,folder,cuisine,user_id,created_at,
+                             updated_at,thumbnail_jpeg)
+         VALUES(?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)",
     )
     .bind(&id)
     .bind(&recipe.title)
     .bind(&recipe.plate_name)
     .bind(&recipe.description)
     .bind(recipe.servings)
+    .bind(crate::scale::encode_choices(
+        &crate::scale::serving_choices(recipe.servings, &recipe.serving_choices),
+    ))
     .bind(recipe.prep_minutes)
     .bind(recipe.cook_minutes)
     .bind(&recipe.folder)
