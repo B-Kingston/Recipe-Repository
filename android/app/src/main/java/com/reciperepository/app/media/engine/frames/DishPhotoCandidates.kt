@@ -29,6 +29,7 @@ class DishPhotoCandidates {
         ocrSeconds: List<Long>,
         durationHint: Long?,
         warnings: MutableList<String>,
+        analyzedFrames: List<AnalyzedFrame> = emptyList(),
     ): List<ThumbCandidate> = withContext(Dispatchers.IO) {
         val retriever = try {
             MediaMetadataRetriever().apply { setDataSource(video.absolutePath) }
@@ -40,7 +41,7 @@ class DishPhotoCandidates {
             return@withContext emptyList()
         }
         try {
-            extractWith(retriever, ocrSeconds, durationHint, warnings)
+            extractWith(retriever, ocrSeconds, durationHint, warnings, analyzedFrames)
         } finally {
             retriever.release()
         }
@@ -51,6 +52,7 @@ class DishPhotoCandidates {
         ocrSeconds: List<Long>,
         durationHint: Long?,
         warnings: MutableList<String>,
+        preparedFrames: List<AnalyzedFrame>,
     ): List<ThumbCandidate> {
         val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
         val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
@@ -71,29 +73,34 @@ class DishPhotoCandidates {
                 ?.let { (it / 1000.0).roundToLong().takeIf { seconds -> seconds > 0 } }
         val end = minOf(duration?.toDouble() ?: MAX_MEDIA_SECONDS.toDouble(), MAX_MEDIA_SECONDS.toDouble())
 
-        val samples = mutableListOf<AnalyzedFrame>()
-        var index = 0
-        var consecutiveMisses = 0
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val seconds = index / SCAN_HZ
-            if (seconds >= end) break
-            val bitmap = retriever.getScaledFrameAtTime(
-                (seconds * 1_000_000).toLong(),
-                MediaMetadataRetriever.OPTION_CLOSEST,
-                ANALYSIS_WIDTH,
-                analysisHeight,
-            )
-            if (bitmap == null) {
-                if (++consecutiveMisses >= MAX_CONSECUTIVE_MISSES) break
-            } else {
-                consecutiveMisses = 0
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                analyzeFrame(pixels, bitmap.width, bitmap.height, seconds)?.let { samples += it }
-                bitmap.recycle()
+        val samples = if (preparedFrames.isNotEmpty()) {
+            preparedFrames
+        } else {
+            val scanned = mutableListOf<AnalyzedFrame>()
+            var index = 0
+            var consecutiveMisses = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val seconds = index / SCAN_HZ
+                if (seconds >= end) break
+                val bitmap = retriever.getScaledFrameAtTime(
+                    (seconds * 1_000_000).toLong(),
+                    MediaMetadataRetriever.OPTION_CLOSEST,
+                    ANALYSIS_WIDTH,
+                    analysisHeight,
+                )
+                if (bitmap == null) {
+                    if (++consecutiveMisses >= MAX_CONSECUTIVE_MISSES) break
+                } else {
+                    consecutiveMisses = 0
+                    val pixels = IntArray(bitmap.width * bitmap.height)
+                    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                    analyzeFrame(pixels, bitmap.width, bitmap.height, seconds)?.let { scanned += it }
+                    bitmap.recycle()
+                }
+                index++
             }
-            index++
+            scanned
         }
         if (samples.isEmpty()) {
             warnings += "No decodable video frames were found for thumbnails."
@@ -176,5 +183,22 @@ class DishPhotoCandidates {
         /** Encoded square edge; the server's 600 px is too small for a phone. */
         const val OUTPUT_SIZE = 1280
         const val MAX_CONSECUTIVE_MISSES = 4
+    }
+}
+
+/**
+ * Analyses one already-decoded OCR frame for the dish-photo heuristics at
+ * [ANALYSIS_WIDTH], so the import needs only one video decode pass.
+ */
+internal fun analyzePhotoFrame(bitmap: Bitmap, seconds: Double): AnalyzedFrame? {
+    val width = ANALYSIS_WIDTH
+    val height = (bitmap.height * width.toDouble() / bitmap.width).roundToInt().coerceAtLeast(1)
+    val scaled = if (bitmap.width == width) bitmap else Bitmap.createScaledBitmap(bitmap, width, height, true)
+    try {
+        val pixels = IntArray(scaled.width * scaled.height)
+        scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+        return analyzeFrame(pixels, scaled.width, scaled.height, seconds)
+    } finally {
+        if (scaled !== bitmap) scaled.recycle()
     }
 }

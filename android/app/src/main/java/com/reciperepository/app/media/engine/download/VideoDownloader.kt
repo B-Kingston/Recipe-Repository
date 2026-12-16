@@ -48,8 +48,8 @@ class VideoDownloader(
 
         var metadata: JsonObject? = null
         var video: File? = null
-        var audio: File? = null
-        var infoFile: File? = null
+        var videoHasAudio = true
+        val audio: File?
 
         if (needsVideo) {
             val download = runWithTimeout(
@@ -58,9 +58,7 @@ class VideoDownloader(
                 DOWNLOAD_TIMEOUT_MILLIS,
                 deadlineNanos,
             )
-            metadata = parseJsonOutput(download.stdout).getOrNull()?.also {
-                infoFile = writeInfoJson(workDir, it)
-            }
+            metadata = parseJsonOutput(download.stdout).getOrNull()
             video = findFile(workDir, "video", VideoExtensions)
             // Report the download run's own outcome before the probe, as the
             // server does; a metadata success must not hide a failed download.
@@ -72,22 +70,8 @@ class VideoDownloader(
                 warnings += "The downloader returned no usable video file."
             }
             val videoFile = video
-            val videoHasAudio = if (videoFile != null && infoFile != null) {
-                withContext(Dispatchers.IO) { audioTrackProbe(videoFile) }
-            } else {
-                true
-            }
-            val info = infoFile
-            if (videoFile != null && info != null && !videoHasAudio) {
-                // A failed audio-only run adds no warning: the speech lane
-                // already reports unreadable audio.
-                runWithTimeout(
-                    audioArgs(info, workDir),
-                    workDir,
-                    DOWNLOAD_TIMEOUT_MILLIS,
-                    deadlineNanos,
-                )
-                audio = findFile(workDir, "audio", AudioExtensions)
+            if (videoFile != null) {
+                videoHasAudio = withContext(Dispatchers.IO) { audioTrackProbe(videoFile) }
             }
         }
 
@@ -131,6 +115,21 @@ class VideoDownloader(
         }
         val videoWithinLimit = video?.takeIf {
             withinBudget(it, MAX_DOWNLOAD_BYTES, "the downloaded video", warnings)
+        }
+        // A separate audio-only run needs the recorded extraction info; a
+        // failed audio run adds no warning because the speech lane reports
+        // unreadable audio.
+        if (videoWithinLimit != null && !videoHasAudio && metadata != null) {
+            val infoFile = writeInfoJson(workDir, metadata)
+            runWithTimeout(
+                audioArgs(infoFile, workDir),
+                workDir,
+                DOWNLOAD_TIMEOUT_MILLIS,
+                deadlineNanos,
+            )
+            audio = findFile(workDir, "audio", AudioExtensions)
+        } else {
+            audio = null
         }
         val audioWithinLimit = audio?.takeIf {
             withinBudget(it, MAX_DOWNLOAD_BYTES, "the downloaded audio", warnings)

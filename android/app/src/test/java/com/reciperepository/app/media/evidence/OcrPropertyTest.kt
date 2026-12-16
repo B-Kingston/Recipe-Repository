@@ -90,7 +90,7 @@ class OcrPropertyTest {
                         OcrReading(rows.map { OcrRow(it, score = if (index % 2 == 0) 0.99 else null) })
                     }
                 }
-                val jobs = readings.indices.map { OcrJob("frame-$it", it * 0.25, if (it % 5 == 0) 0 else 1) }
+                val jobs = readings.indices.map { OcrJob(it * 0.25) }
                 val outcome = collapseOcrReadings(jobs, readings)
                 assertEquals(jobs.size, outcome.cardOfSlot.size)
                 val kept = outcome.cards.filter { it.kept }
@@ -123,34 +123,17 @@ class OcrPropertyTest {
     @Test
     fun frame_planner_stays_inside_the_budget_and_the_video() {
         runBlocking {
-            checkAll(
-                300,
-                Arb.int(0..300),
-                Arb.int(1..16),
-                Arb.double(1.0, 120.0),
-                Arb.int(0..300),
-                Arb.list(Arb.double(0.0, 50.0), 0..300),
-            ) { frameCount, interval, frameRate, signalCount, ydifs ->
-                // Kotest includes NaN and infinities among double edge cases; the
-                // planner treats a non-finite rate as 1 Hz, so the test does too.
-                val rate = if (frameRate.isNaN() || frameRate < 1.0) 1.0 else frameRate
-                val frames = (1..frameCount).map { "frame-$it.jpg" }
-                val count = minOf(signalCount, frameCount)
-                val signals = (0 until count).map { index ->
-                    FrameSignal(index * interval / rate, ydifs.getOrElse(index) { 0.0 })
+            checkAll(300, Arb.double(-5.0, 400.0)) { raw ->
+                val duration = raw.takeIf { it.isFinite() && it > 0.0 }
+                val jobs = planOcrJobs(duration)
+                assertTrue(jobs.size <= OCR_MAX_FRAME_JOBS)
+                assertTrue(jobs.first().seconds == 0.0)
+                assertTrue(jobs.zipWithNext().all { (a, b) -> a.seconds < b.seconds })
+                if (duration != null) {
+                    val end = minOf(duration, MAX_MEDIA_SECONDS.toDouble())
+                    assertTrue(jobs.all { it.seconds >= 0.0 && it.seconds < end + 1e-9 })
                 }
-                val plan = planOcrJobs(FrameSample(frames, interval, signals), frameRate)
-                assertTrue(plan.jobs.size <= OCR_MAX_FRAME_JOBS)
-                assertTrue(plan.jobs.all { it.frame in frames })
-                assertTrue(plan.jobs.all { it.priority == 0 || it.priority == 1 })
-                assertTrue(plan.jobs.zipWithNext().all { (a, b) -> a.seconds <= b.seconds })
-                val duration = frameCount * interval / rate
-                assertTrue(plan.jobs.all { it.seconds >= 0.0 && it.seconds <= duration + 1e-9 })
-                if (frameCount > 0) assertTrue(plan.jobs.isNotEmpty())
             }
-
-            // The ffmpeg signal parser tolerates arbitrary bytes.
-            checkAll(200, Arb.string(0..200)) { text -> parseFrameSignals(text.toByteArray(Charsets.UTF_8)) }
         }
     }
 }

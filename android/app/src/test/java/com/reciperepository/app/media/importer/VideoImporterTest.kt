@@ -28,6 +28,7 @@ import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.charCount
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.media.engine.frames.AnalyzedFrame
 import com.reciperepository.app.media.engine.frames.ThumbCandidate
 import com.reciperepository.app.media.evidence.DESCRIPTION_MAX_CHARS
 import com.reciperepository.app.media.evidence.MediaEvidence
@@ -172,6 +173,43 @@ class VideoImporterTest {
         val generatorRequest = server.takeRequest().body.readUtf8()
         assertTrue(generatorRequest.contains("CLEANED RECIPE-ONLY VIDEO EVIDENCE"))
         assertTrue(generatorRequest.contains("USER'S ADDITIONAL CONTEXT"))
+    }
+
+    @Test
+    fun captionOnlyImportDoesNotAskForTheVideo() = runBlocking {
+        connect()
+        serveAi()
+        var requestedVideo: Boolean? = null
+        val caption = object : CaptionSource {
+            override suspend fun fetch(
+                url: String,
+                withCaption: Boolean,
+                needsVideo: Boolean,
+                workDir: File,
+                warnings: MutableList<String>,
+            ): ImportedPost {
+                requestedVideo = needsVideo
+                return ImportedPost("Dal reel", "red lentils and cumin", 42, video = null, audioSource = null)
+            }
+        }
+        val importer = importer(
+            caption = caption,
+            speech = FakeSpeechLane(available = false),
+            ocr = FakeOnScreenTextLane(),
+        )
+        val runId = importer.start(
+            URL,
+            "",
+            ImportOptions(caption = true, speech = false, onScreenText = false),
+        )
+        importer.run(runId)
+
+        val run = requireNotNull(importer.observe(runId).first())
+        assertEquals(false, requestedVideo)
+        assertEquals(ImportStatus.Done, run.status)
+        assertEquals(drafts.thumbnails(requireNotNull(run.draftId)).size, 0)
+        assertEquals(ImportChannel(ImportChannelState.Skipped, "Skipped"), run.speech)
+        assertEquals(ImportChannel(ImportChannelState.Skipped, "Skipped"), run.onScreenText)
     }
 
     @Test
@@ -478,6 +516,7 @@ class VideoImporterTest {
         override suspend fun fetch(
             url: String,
             withCaption: Boolean,
+            needsVideo: Boolean,
             workDir: File,
             warnings: MutableList<String>,
         ): ImportedPost {
@@ -519,6 +558,7 @@ class VideoImporterTest {
         override suspend fun fetch(
             url: String,
             withCaption: Boolean,
+            needsVideo: Boolean,
             workDir: File,
             warnings: MutableList<String>,
         ): ImportedPost {
@@ -541,7 +581,11 @@ class VideoImporterTest {
             captures = listOf(ImportCapture(1, "1 cup red lentils", "1 cup red lentils")),
         ),
     ) : OnScreenTextLane {
-        override suspend fun read(video: File, warnings: MutableList<String>): OnScreenTextReading = reading
+        override suspend fun read(
+            video: File,
+            durationSeconds: Long?,
+            warnings: MutableList<String>,
+        ): OnScreenTextReading = reading
     }
 
     private class FakePhotoLane(
@@ -552,6 +596,7 @@ class VideoImporterTest {
             ocrSeconds: List<Long>,
             durationSeconds: Long?,
             warnings: MutableList<String>,
+            analyzedFrames: List<AnalyzedFrame>,
         ): List<ThumbCandidate> = photos
     }
 

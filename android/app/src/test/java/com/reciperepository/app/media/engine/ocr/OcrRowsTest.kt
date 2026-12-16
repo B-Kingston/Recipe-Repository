@@ -35,6 +35,13 @@ class OcrRowsTest {
     }
 
     @Test
+    fun calibratesMlKitsLowerConfidenceBandForTheSharedGates() {
+        assertEquals(0.8895, calibrateMlKitScore(0.83), 1e-9)
+        assertEquals(0.8375, calibrateMlKitScore(0.75), 1e-9)
+        assertEquals(1.0, calibrateMlKitScore(1.0), 1e-9)
+    }
+
+    @Test
     fun rejectsCjkFromTheLatinRecogniser() {
         val result = buildFrameResult(
             listOf(element("鱼香肉丝", 0.0, 0.0, 100.0, 20.0, 0.99)),

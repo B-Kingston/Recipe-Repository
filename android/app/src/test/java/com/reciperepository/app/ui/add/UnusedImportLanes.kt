@@ -1,5 +1,6 @@
 package com.reciperepository.app.ui.add
 
+import com.reciperepository.app.media.engine.frames.AnalyzedFrame
 import com.reciperepository.app.media.engine.frames.ThumbCandidate
 import com.reciperepository.app.media.evidence.TranscriptSegment
 import com.reciperepository.app.media.importer.CaptionSource
@@ -20,6 +21,7 @@ internal fun unusedImportLanes(): ImportLanes = ImportLanes(
         override suspend fun fetch(
             url: String,
             withCaption: Boolean,
+            needsVideo: Boolean,
             workDir: File,
             warnings: MutableList<String>,
         ): ImportedPost = error("unused")
@@ -31,8 +33,11 @@ internal fun unusedImportLanes(): ImportLanes = ImportLanes(
             error("unused")
     },
     onScreenText = object : OnScreenTextLane {
-        override suspend fun read(video: File, warnings: MutableList<String>): OnScreenTextReading =
-            error("unused")
+        override suspend fun read(
+            video: File,
+            durationSeconds: Long?,
+            warnings: MutableList<String>,
+        ): OnScreenTextReading = error("unused")
     },
     photos = object : PhotoLane {
         override suspend fun candidates(
@@ -40,6 +45,7 @@ internal fun unusedImportLanes(): ImportLanes = ImportLanes(
             ocrSeconds: List<Long>,
             durationSeconds: Long?,
             warnings: MutableList<String>,
+            analyzedFrames: List<AnalyzedFrame>,
         ): List<ThumbCandidate> = error("unused")
     },
 )

@@ -98,82 +98,33 @@ class OcrGoldenTest {
     }
 
     @Test
-    fun planner_reads_the_reference_reels_and_follows_its_shot_change_rules() {
-        // Two handheld reels and a caption-free one, captured from real posts:
-        // the ratio rule finds cuts a fixed threshold would drown in motion.
-        val reel1 = planReel("reel-1-ocr-signals.txt")
-        assertEquals(60, reel1.size)
-        assertTrue(reel1.contains(34))
-        val reel2 = planReel("reel-2-ocr-signals.txt")
-        assertEquals(50, reel2.size)
-        assertTrue(reel2.contains(99) && reel2.contains(136))
-        assertEquals(49, planReel("reel-3-ocr-signals.txt").size)
-
-        // A cut between grid samples is an extra 0-priority sample; the grid is
-        // every fourth 4 Hz candidate.
-        val cuts = planPicks(40, timeline(footage(40, 8.0, mapOf(5 to 60.0, 14 to 60.0))))
-        assertEquals((grid(40) + listOf(5, 14)).sorted(), cuts.map { it.first })
-        assertTrue(cuts.contains(5 to 0) && cuts.contains(14 to 0) && cuts.contains(8 to 1))
-        assertEquals(0 to 0, cuts.first())
-
-        // Steady shake is not a cut; the same spike is a cut on a tripod only.
-        val shaky = MutableList(40) { if (it % 2 == 0) 11.0 else 10.0 }
-        shaky[0] = 0.0
-        assertEquals(grid(40), planPicks(40, timeline(shaky)).map { it.first })
-        assertTrue(planPicks(40, timeline(footage(40, 2.0, mapOf(6 to 30.0)))).contains(6 to 0))
-        assertFalse(planPicks(40, timeline(footage(40, 20.0, mapOf(6 to 30.0)))).any { it.first == 6 })
-
-        // Sensor noise never counts, but an overlay popping onto a still scene
-        // does, and a two-sample spike is one cut (the peak is the second sample).
-        val noisy = MutableList(40) { if (it % 2 == 0) 0.1 else 0.05 }
-        noisy[0] = 0.0
-        noisy[6] = 2.5
-        assertEquals((grid(40) + 6).sorted(), planPicks(40, timeline(noisy)).map { it.first })
-        val twin = planPicks(40, timeline(footage(40, 8.0, mapOf(10 to 60.0, 11 to 60.0))))
-        assertEquals(1, twin.count { it.first > 0 && it.second == 0 })
-
-        // A truncated change timeline keeps the tail on the grid, placed by the
-        // extraction interval, and says so.
-        val truncated = planOcrJobs(
-            FrameSample(frames(12), 15, timeline(footage(4, 0.0, emptyMap()))),
-            60.0,
-        )
-        assertTrue(truncated.warnings.single().contains("uniform fallback"))
-        assertEquals(
-            listOf("frame-0005.jpg" to 1.0, "frame-0009.jpg" to 2.0),
-            truncated.jobs.drop(1).map { it.frame to it.seconds },
-        )
+    fun planner_keeps_the_one_hertz_grid_for_normal_clips() {
+        assertEquals((0..42).map { it.toDouble() }, planOcrJobs(43.0).map { it.seconds })
+        assertEquals((0..42).map { it.toDouble() }, planOcrJobs(42.676).map { it.seconds })
+        assertEquals((0..26).map { it.toDouble() }, planOcrJobs(26.867).map { it.seconds })
+        assertEquals(listOf(0.0), planOcrJobs(0.4).map { it.seconds })
+        assertEquals(OCR_MAX_FRAME_JOBS, planOcrJobs(160.0).size)
     }
 
     @Test
-    fun planner_stays_within_the_budget_and_follows_the_extraction_cadence() {
-        // 600 candidates with captions held a second or more: a cut on every
-        // third sample alone exceeds the budget, so the plan keeps exactly the
-        // budget, all onsets, spread over the whole reel.
-        val dense = planPicks(600, timeline(footage(600, 0.1, (3 until 600 step 3).associateWith { 20.0 })))
-        assertEquals(OCR_MAX_FRAME_JOBS, dense.size)
-        assertTrue(dense.all { it.second == 0 })
-        assertEquals(0, dense.first().first)
-        assertTrue(dense.last().first >= 590)
-        assertTrue(dense.zipWithNext().all { (a, b) -> a.first < b.first })
+    fun planner_thins_a_long_clip_evenly_to_the_job_budget() {
+        val long = planOcrJobs(300.0)
+        assertEquals(150, long.size)
+        assertEquals(listOf(0.0, 2.0, 4.0), long.take(3).map { it.seconds })
+        assertEquals(298.0, long.last().seconds, 0.0)
+        assertTrue(long.zipWithNext().all { (a, b) -> a.seconds < b.seconds })
 
-        // With the grid in the plan as well, only grid samples are dropped.
-        val mixed = planPicks(400, timeline(footage(400, 0.1, (3 until 400 step 3).associateWith { 20.0 })))
-        assertEquals(OCR_MAX_FRAME_JOBS, mixed.size)
-        assertEquals(134, mixed.count { it.second == 0 })
-        assertTrue(mixed.zipWithNext().all { (a, b) -> a.first < b.first })
+        // A fractional boundary keeps the extra one-second grid slot, then thins evenly.
+        assertEquals(81, planOcrJobs(160.5).size)
+        assertEquals(81, planOcrJobs(161.0).size)
+        assertEquals(160.0, planOcrJobs(161.0).last().seconds, 0.0)
 
-        // Without a change timeline the baseline grid applies, still capped: 800
-        // candidates thin to a stride of five.
-        assertEquals(grid(40), planPicks(40, emptyList()).map { it.first })
-        assertEquals(OCR_MAX_FRAME_JOBS, planPicks(800, emptyList()).size)
+        // Durations past the media cap use the same 300 s cap.
+        assertEquals(150, planOcrJobs(480.0).size)
 
-        // A 2 fps video yields one candidate per decoded frame, so the 1 Hz grid
-        // is every other candidate, never every fourth.
-        val slowSignals = (0 until 20).map { FrameSignal(it * 0.5, if (it == 0) 0.0 else 8.0) }
-        val twoFps = planOcrJobs(FrameSample(frames(20), 1, slowSignals), 2.0)
-        assertTrue(twoFps.warnings.isEmpty())
-        assertEquals((0 until 10).map { it.toDouble() }, twoFps.jobs.map { it.seconds })
+        // Missing duration metadata still covers the one-second job budget.
+        assertEquals(OCR_MAX_FRAME_JOBS, planOcrJobs(null).size)
+        assertEquals(OCR_MAX_FRAME_JOBS, planOcrJobs(Double.NaN).size)
     }
 
     @Test
@@ -252,35 +203,4 @@ class OcrGoldenTest {
     }
 
     private fun textFrame(text: String) = OcrFrameResult(text = text, score = 0.0, lines = emptyList())
-
-    private fun planReel(name: String): List<Int> {
-        val signals = parseFrameSignals(resource(name).toByteArray(Charsets.UTF_8))
-        val plan = planOcrJobs(FrameSample(frames(signals.size), 15, signals), 60.0)
-        assertTrue(plan.warnings.isEmpty())
-        assertTrue(plan.jobs.zipWithNext().all { (a, b) -> a.seconds <= b.seconds })
-        return plan.jobs.map(::frameIndex)
-    }
-
-    private fun planPicks(frames: Int, signals: List<FrameSignal>): List<Pair<Int, Int>> =
-        planOcrJobs(FrameSample(this.frames(frames), 15, signals), 60.0)
-            .jobs
-            .map { frameIndex(it) to it.priority }
-
-    private fun frames(count: Int): List<String> =
-        (1..count).map { "frame-${it.toString().padStart(4, '0')}.jpg" }
-
-    private fun frameIndex(job: OcrJob): Int =
-        job.frame.removePrefix("frame-").removeSuffix(".jpg").toInt() - 1
-
-    private fun footage(length: Int, level: Double, overrides: Map<Int, Double>): List<Double> {
-        val ydif = MutableList(length) { level }
-        ydif[0] = 0.0
-        for ((index, value) in overrides) ydif[index] = value
-        return ydif
-    }
-
-    private fun timeline(ydif: List<Double>): List<FrameSignal> =
-        ydif.mapIndexed { index, value -> FrameSignal(index * 0.25, value) }
-
-    private fun grid(length: Int): List<Int> = (0 until length step 4).toList()
 }

@@ -1,5 +1,6 @@
 package com.reciperepository.app.media.importer
 
+import com.reciperepository.app.media.engine.frames.AnalyzedFrame
 import com.reciperepository.app.media.engine.frames.ThumbCandidate
 import com.reciperepository.app.media.evidence.OcrSnippet
 import com.reciperepository.app.media.evidence.TranscriptSegment
@@ -23,10 +24,15 @@ data class ImportedPost(
 
 /** Stage one: the page caption and the downloaded video and audio. */
 interface CaptionSource {
-    /** [withCaption] mirrors an unticked caption box: the page fetch is skipped entirely. */
+    /**
+     * [withCaption] mirrors an unticked caption box: the page fetch is skipped
+     * entirely. [needsVideo] is false when speech and on-screen text are both
+     * unticked, so a caption-only import never downloads the video bytes.
+     */
     suspend fun fetch(
         url: String,
         withCaption: Boolean,
+        needsVideo: Boolean,
         workDir: File,
         warnings: MutableList<String>,
     ): ImportedPost
@@ -44,11 +50,17 @@ interface SpeechLane {
 data class OnScreenTextReading(
     val snippets: List<OcrSnippet> = emptyList(),
     val captures: List<ImportCapture> = emptyList(),
+    /** Photo-heuristic samples collected from the OCR frames, so the photo lane need not decode again. */
+    val photoFrames: List<AnalyzedFrame> = emptyList(),
 )
 
 /** The OCR lane: frame signals, the frame plan, recognition and the temporal collapse. */
 interface OnScreenTextLane {
-    suspend fun read(video: File, warnings: MutableList<String>): OnScreenTextReading
+    suspend fun read(
+        video: File,
+        durationSeconds: Long?,
+        warnings: MutableList<String>,
+    ): OnScreenTextReading
 }
 
 /** Dish-photo candidates, best first; a missing set never fails the import. */
@@ -58,6 +70,7 @@ interface PhotoLane {
         ocrSeconds: List<Long>,
         durationSeconds: Long?,
         warnings: MutableList<String>,
+        analyzedFrames: List<AnalyzedFrame> = emptyList(),
     ): List<ThumbCandidate>
 }
 

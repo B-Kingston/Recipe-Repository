@@ -34,6 +34,7 @@ import com.reciperepository.app.domain.AppJson
 import com.reciperepository.app.domain.Source
 import com.reciperepository.app.domain.newId
 import com.reciperepository.app.domain.stamp
+import com.reciperepository.app.media.engine.frames.AnalyzedFrame
 import com.reciperepository.app.media.engine.frames.ThumbCandidate
 import com.reciperepository.app.media.evidence.TranscriptSegment
 import com.reciperepository.app.media.importer.CAPTION_WAITING
@@ -301,6 +302,7 @@ class WorkResumeTest {
         override suspend fun fetch(
             url: String,
             withCaption: Boolean,
+            needsVideo: Boolean,
             workDir: File,
             warnings: MutableList<String>,
         ): ImportedPost {
@@ -317,8 +319,11 @@ class WorkResumeTest {
     }
 
     private class FakeOnScreenTextLane : OnScreenTextLane {
-        override suspend fun read(video: File, warnings: MutableList<String>): OnScreenTextReading =
-            OnScreenTextReading()
+        override suspend fun read(
+            video: File,
+            durationSeconds: Long?,
+            warnings: MutableList<String>,
+        ): OnScreenTextReading = OnScreenTextReading()
     }
 
     private class EmptyPhotoLane : PhotoLane {
@@ -327,6 +332,7 @@ class WorkResumeTest {
             ocrSeconds: List<Long>,
             durationSeconds: Long?,
             warnings: MutableList<String>,
+            analyzedFrames: List<AnalyzedFrame>,
         ): List<ThumbCandidate> = emptyList()
     }
 

@@ -153,7 +153,7 @@ fun cleanOcrBatch(envelope: JsonObject, defaultStepSeconds: Double): List<OcrSni
         val frame = element as? JsonObject ?: return@forEachIndexed
         val reading = frameCapture(ocrFrameFromJson(frame))?.cleaned ?: return@forEachIndexed
         val seconds = frame.doubleOrNull("seconds") ?: index * defaultStepSeconds
-        jobs += OcrJob("benchmark-frame-${index.toString().padStart(4, '0')}.jpg", seconds, 0)
+        jobs += OcrJob(seconds)
         readings += reading
     }
     return collapseOcrReadings(jobs, readings).snippets
@@ -162,7 +162,7 @@ fun cleanOcrBatch(envelope: JsonObject, defaultStepSeconds: Double): List<OcrSni
 /** Same gate and collapse for frames that are already plain data (the on-device engine). */
 fun cleanOcrBatch(frames: List<OcrFrameResult>, defaultStepSeconds: Double): List<OcrSnippet> {
     val jobs = frames.mapIndexed { index, _ ->
-        OcrJob("frame-$index", index * defaultStepSeconds, 0)
+        OcrJob(index * defaultStepSeconds)
     }
     return collapseOcrReadings(jobs, frames.map { frameCapture(it)?.cleaned }).snippets
 }

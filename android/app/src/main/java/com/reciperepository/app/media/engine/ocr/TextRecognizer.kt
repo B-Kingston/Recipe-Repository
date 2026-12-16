@@ -44,7 +44,7 @@ class TextRecognizer : Closeable {
                                 bottom = box.bottom.toDouble(),
                             )
                         },
-                        score = element.confidence.takeIf { it > 0f }?.toDouble(),
+                        score = element.confidence.takeIf { it > 0f }?.toDouble()?.let(::calibrateMlKitScore),
                     )
                 }
             if (elements.isEmpty()) skippedFrameResult() else buildFrameResult(elements)

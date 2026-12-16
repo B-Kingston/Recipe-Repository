@@ -9,7 +9,7 @@ import kotlin.math.roundToInt
  * frames; nothing here touches Android.
  */
 
-internal class FrameMetrics(
+class FrameMetrics(
     val seconds: Double,
     val lumaMean: Float,
     val colorfulness: Float,
@@ -19,7 +19,7 @@ internal class FrameMetrics(
     val sharpness: Float,
 )
 
-internal class Signature(private val cells: ByteArray) {
+class Signature(private val cells: ByteArray) {
     val value: ByteArray get() = cells
 
     fun distanceTo(other: Signature): Float {
@@ -36,7 +36,7 @@ internal class Signature(private val cells: ByteArray) {
     }
 }
 
-internal data class AnalyzedFrame(val metrics: FrameMetrics, val signature: Signature)
+data class AnalyzedFrame(val metrics: FrameMetrics, val signature: Signature)
 
 internal class ScoredSample(
     val index: Int,
@@ -49,7 +49,9 @@ internal class ScoredSample(
 internal data class CropWindow(val x: Int, val y: Int, val side: Int)
 
 internal const val ANALYSIS_WIDTH = 128
-internal const val SCAN_HZ = 2.0
+
+/** Fallback photo sampling when the OCR lane supplied no frames; matches its 1 Hz grid. */
+internal const val SCAN_HZ = 1.0
 internal const val HEAD_SKIP_SECONDS = 0.75
 internal const val TAIL_SKIP_FRACTION = 0.04f
 internal const val TEXT_PENALTY_SECONDS = 2.0

@@ -4,9 +4,11 @@ import android.media.MediaMetadataRetriever
 import com.reciperepository.app.domain.trimUnicode
 import com.reciperepository.app.media.engine.audio.AudioDecoder
 import com.reciperepository.app.media.engine.download.VideoDownloader
+import com.reciperepository.app.media.engine.frames.AnalyzedFrame
 import com.reciperepository.app.media.engine.frames.DishPhotoCandidates
 import com.reciperepository.app.media.engine.frames.FrameSampler
 import com.reciperepository.app.media.engine.frames.ThumbCandidate
+import com.reciperepository.app.media.engine.frames.analyzePhotoFrame
 import com.reciperepository.app.media.engine.ocr.TextRecognizer
 import com.reciperepository.app.media.engine.page.PageMetadata
 import com.reciperepository.app.media.engine.page.PageMetadataFetcher
@@ -15,15 +17,15 @@ import com.reciperepository.app.media.engine.page.boundedText
 import com.reciperepository.app.media.engine.stt.SherpaSpeechToText
 import com.reciperepository.app.media.engine.stt.SttModel
 import com.reciperepository.app.media.engine.stt.SttModelManager
-import com.reciperepository.app.media.evidence.FrameSample
 import com.reciperepository.app.media.evidence.OCR_FRAME_WIDTH
-import com.reciperepository.app.media.evidence.OCR_SCAN_HZ
 import com.reciperepository.app.media.evidence.TranscriptSegment
 import com.reciperepository.app.media.evidence.collapseOcrReadings
 import com.reciperepository.app.media.evidence.frameCapture
 import com.reciperepository.app.media.evidence.planOcrJobs
 import java.io.File
 import kotlin.math.roundToLong
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -42,19 +44,23 @@ class YtDlpCaptionSource(
     override suspend fun fetch(
         url: String,
         withCaption: Boolean,
+        needsVideo: Boolean,
         workDir: File,
         warnings: MutableList<String>,
-    ): ImportedPost {
-        val page = if (withCaption) pages.fetch(url) else PageMetadata.EMPTY
-        val downloaded = downloader.fetch(url, workDir, warnings)
+    ): ImportedPost = coroutineScope {
+        // The page and yt-dlp both parse the same post; overlapping them hides
+        // the page fetch behind the download.
+        val page = if (withCaption) async { pages.fetch(url) } else null
+        val downloaded = downloader.fetch(url, workDir, warnings, needsVideo)
+        val pageMetadata = page?.await() ?: PageMetadata.EMPTY
         val metadata = downloaded.metadataJson?.let(::jsonObject)
-        var title = page.title
-        var description = page.description
+        var title = pageMetadata.title
+        var description = pageMetadata.description
         if (withCaption && metadata != null) {
             if (title.trimUnicode().isEmpty()) metadata.caption("title")?.let { title = boundedText(it) }
             metadata.caption("description")?.let { description = boundedText(it) }
         }
-        return ImportedPost(
+        ImportedPost(
             title = accountTitle(title, description),
             description = description,
             // Instagram hands yt-dlp no duration; the container has one.
@@ -88,47 +94,43 @@ class SherpaSpeechLane(
 }
 
 /**
- * The production on-screen lane: sample the change timeline, plan frames,
- * decode only the planned ones, read them with ML Kit, and collapse the
- * readings into cards with the evidence module's ported gates.
+ * The production on-screen lane: plan the 1 Hz frame grid, decode each frame
+ * once with ML Kit, collapse the readings into cards, and collect dish-photo
+ * analysis from those same bitmaps so the photo lane need not decode again.
  */
 class MlKitOnScreenTextLane : OnScreenTextLane {
 
-    override suspend fun read(video: File, warnings: MutableList<String>): OnScreenTextReading =
+    override suspend fun read(
+        video: File,
+        durationSeconds: Long?,
+        warnings: MutableList<String>,
+    ): OnScreenTextReading =
         FrameSampler(video).use { sampler ->
-            val signals = sampler.sample(warnings)
-            if (signals.isEmpty()) return@use OnScreenTextReading()
-            // The server's FrameSample names extracted JPEGs; here the sample
-            // timeline is the frame list and every frame is decoded on demand.
-            val plan = planOcrJobs(
-                FrameSample(
-                    frames = signals.indices.map { "frame-$it" },
-                    interval = 1,
-                    signals = signals,
-                ),
-                OCR_SCAN_HZ,
-            )
-            warnings += plan.warnings
-            if (plan.jobs.isEmpty()) return@use OnScreenTextReading()
+            val duration = sampler.durationSeconds ?: durationSeconds?.toDouble()
+            val plan = planOcrJobs(duration)
+            if (plan.isEmpty()) return@use OnScreenTextReading()
             TextRecognizer().use { recognizer ->
-                val captures = plan.jobs.map { job ->
+                val photoFrames = mutableListOf<AnalyzedFrame>()
+                val captures = plan.map { job ->
                     val bitmap = sampler.frameAt(job.seconds, OCR_FRAME_WIDTH) ?: return@map null
+                    analyzePhotoFrame(bitmap, job.seconds)?.let { photoFrames += it }
                     try {
                         frameCapture(recognizer.recognize(bitmap, warnings))
                     } finally {
                         bitmap.recycle()
                     }
                 }
-                val outcome = collapseOcrReadings(plan.jobs, captures.map { it?.cleaned })
+                val outcome = collapseOcrReadings(plan, captures.map { it?.cleaned })
                 OnScreenTextReading(
                     snippets = outcome.snippets,
-                    captures = plan.jobs.mapIndexed { slot, job ->
+                    captures = plan.mapIndexed { slot, job ->
                         ImportCapture(
                             seconds = job.seconds.roundToLong().coerceAtLeast(0),
                             raw = captures[slot]?.raw.orEmpty(),
                             cleaned = captures[slot]?.cleaned?.display(),
                         )
                     },
+                    photoFrames = photoFrames,
                 )
             }
         }
@@ -144,7 +146,9 @@ class FramePhotoLane : PhotoLane {
         ocrSeconds: List<Long>,
         durationSeconds: Long?,
         warnings: MutableList<String>,
-    ): List<ThumbCandidate> = extractor.extract(video, ocrSeconds, durationSeconds, warnings)
+        analyzedFrames: List<AnalyzedFrame>,
+    ): List<ThumbCandidate> =
+        extractor.extract(video, ocrSeconds, durationSeconds, warnings, analyzedFrames)
 }
 
 private fun jsonObject(json: String): JsonObject? =

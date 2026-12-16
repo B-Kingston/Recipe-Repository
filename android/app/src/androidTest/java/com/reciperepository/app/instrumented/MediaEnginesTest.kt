@@ -5,6 +5,7 @@ import com.reciperepository.app.media.engine.audio.AudioDecoder
 import com.reciperepository.app.media.engine.frames.DishPhotoCandidates
 import com.reciperepository.app.media.engine.frames.FrameSampler
 import com.reciperepository.app.media.engine.ocr.TextRecognizer
+import com.reciperepository.app.media.evidence.OCR_FRAME_WIDTH
 import java.io.File
 import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
@@ -40,12 +41,8 @@ class MediaEnginesTest {
         assertTrue("the tone is missing", samples.maxOf { abs(it) } > 0.01f)
 
         val texts = FrameSampler(video).use { sampler ->
-            val signals = sampler.sample(warnings)
-            assertTrue("no frame signals: $warnings", signals.size >= 8)
-            assertTrue(signals.all { it.ydif >= 0.0 && it.seconds < 4.1 })
-
             val bitmap = checkNotNull(sampler.frameAt(1.0))
-            assertTrue(bitmap.width >= 600)
+            assertTrue(bitmap.width == OCR_FRAME_WIDTH)
             assertTrue(abs(bitmap.width / bitmap.height.toDouble() - 16.0 / 9.0) < 0.02)
             val recognized = TextRecognizer().use { it.recognize(bitmap, warnings) }
             bitmap.recycle()

@@ -107,7 +107,13 @@ internal class ImportPipeline(
     private suspend fun extract(state: RunState, workDir: File): Extracted {
         val options = state.current.options
         val warnings = mutableListOf<String>()
-        val post = lanes.caption.fetch(state.current.sourceUrl, options.caption, workDir, warnings)
+        val post = lanes.caption.fetch(
+            state.current.sourceUrl,
+            options.caption,
+            options.speech || options.onScreenText,
+            workDir,
+            warnings,
+        )
         val caption = captionChannel(options, post.title, post.description)
         state.update {
             it.copy(caption = caption, details = details(post, transcript = "", OnScreenTextReading()))
@@ -172,6 +178,7 @@ internal class ImportPipeline(
                     evidence.ocr.map { it.timestampSeconds },
                     evidence.durationSeconds,
                     warnings,
+                    reading.photoFrames,
                 )
             }.value
         } else {
@@ -263,7 +270,7 @@ private suspend fun runLanes(
             val ocrJob = if (options.onScreenText) {
                 async {
                     lane("on-screen text", ocrWarnings, OnScreenTextReading()) {
-                        lanes.onScreenText.read(video, ocrWarnings)
+                        lanes.onScreenText.read(video, post.durationSeconds, ocrWarnings)
                     }
                 }
             } else {

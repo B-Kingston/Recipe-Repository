@@ -29,6 +29,9 @@ class MediaWorkDir private constructor(val dir: File) : Closeable {
             sweepStale(cacheDir)
             val mediaRoot = File(cacheDir, MEDIA_DIR)
             val dir = File(mediaRoot, runId)
+            // A retried run reuses its id; start from an empty directory so stale
+            // downloads or audio cannot satisfy the new attempt.
+            if (dir.exists()) dir.deleteRecursively()
             if (!dir.mkdirs() && !dir.isDirectory) {
                 throw IOException("Could not create the media work directory: $dir")
             }

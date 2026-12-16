@@ -13,16 +13,28 @@ data class OcrBox(val left: Double, val top: Double, val right: Double, val bott
 data class OcrElement(val text: String, val box: OcrBox, val score: Double?)
 
 /** Score below which a box is discarded (MEDIA_OCR_SCORE_THRESHOLD). */
-// Tuned for PaddleOCR; untuned for ML Kit — recalibrate from an on-device fixture.
+// Tuned for PaddleOCR; TextRecognizer lifts ML Kit confidence into this band.
 internal const val OCR_SCORE_THRESHOLD = 0.70
 
 /** A lone short word is usually background texture; a confident one is a label. */
-// Tuned for PaddleOCR; untuned for ML Kit — recalibrate from an on-device fixture.
+// Tuned for PaddleOCR; TextRecognizer lifts ML Kit confidence into this band.
 private const val LONE_WORD_MIN_ALNUM = 5
 private const val LONE_WORD_MIN_SCORE = 0.95
 
 /** Boxes share a visual row when their vertical extents overlap this much. */
 private const val ROW_OVERLAP = 0.5
+
+/**
+ * ML Kit's element confidences sit in a lower band than the Paddle/RapidOCR
+ * distribution the shared row gates and collapse thresholds were tuned for
+ * (real-reel lines cluster ~0.75–0.93 vs ~0.94–1.0 on the server). Lift the
+ * score toward the server range so a confident on-device line maps to the same
+ * gate outcome.
+ */
+private const val MLKIT_SCORE_LIFT = 0.35
+
+internal fun calibrateMlKitScore(raw: Double): Double =
+    raw + (1.0 - raw) * MLKIT_SCORE_LIFT
 
 /**
  * Applies the frame gate, row merging and lone-word rule of local-media.py's

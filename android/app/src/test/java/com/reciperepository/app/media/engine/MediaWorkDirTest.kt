@@ -2,6 +2,7 @@ package com.reciperepository.app.media.engine
 
 import java.io.File
 import java.nio.file.Files
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -29,6 +30,22 @@ class MediaWorkDirTest {
             assertFalse(File(cache, "media/run-2").exists())
             assertThrows(IllegalArgumentException::class.java) {
                 MediaWorkDir.open(cache, "../escape")
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun reopeningARunStartsWithAnEmptyDirectory() {
+        val cache = Files.createTempDirectory("workdir-reuse").toFile()
+        try {
+            val stale = File(cache, "media/run-1").apply { mkdirs() }
+            File(stale, "video.mp4").writeText("old download")
+            MediaWorkDir.open(cache, "run-1").use { work ->
+                assertEquals(stale.canonicalFile, work.dir.canonicalFile)
+                assertTrue(work.dir.listFiles().isNullOrEmpty())
+                File(work.dir, "video.mp4").apply { writeText("new") }.also { assertTrue(it.isFile) }
             }
         } finally {
             cache.deleteRecursively()

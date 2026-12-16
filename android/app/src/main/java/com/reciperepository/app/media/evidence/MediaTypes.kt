@@ -9,9 +9,6 @@ import kotlinx.serialization.Serializable
  * orchestrator. The comments on the tuned constants are the server's reasons.
  */
 
-/** Per-sample luma change: the server's ffmpeg signalstats YDIF, here the mean absolute luma difference. */
-data class FrameSignal(val seconds: Double, val ydif: Double)
-
 /** One timed stretch of speech (media.rs `TranscriptSegment`). */
 @Serializable
 data class TranscriptSegment(
@@ -40,45 +37,33 @@ const val TRANSCRIPT_MAX_CHARS: Int = 24_000
 const val OCR_MAX_CHARS: Int = 60_000
 
 /**
- * Upper bound on OCR frame jobs per extraction, so the stage stays within the media
- * deadline. An oversized plan loses steady-grid samples first, evenly over the video;
- * shot-change onsets are thinned only when they alone exceed the budget.
+ * Upper bound on OCR frame jobs per extraction, so the stage stays well within the
+ * media deadline. Longer clips thin the 1 Hz grid evenly over time.
  */
 const val OCR_MAX_FRAME_JOBS: Int = 160
 
 /**
- * Cadence at which frames are sampled as cheap OCR candidates. Higher than the inference
- * cadence: a short card must exist in the candidate timeline before the planner can pick it.
+ * Cadence of the OCR frame grid: cards held a second or more are found at 1 Hz.
+ * Extracting four times as often for shot-change onsets spent several times the
+ * decode work for little recipe-fact gain.
  */
-const val OCR_SCAN_HZ: Double = 4.0
-
-/** OCR cadence of the steady grid: cards held a second or more are found at 1 Hz. */
-const val OCR_BASE_HZ: Double = 1.0
+const val OCR_SAMPLE_HZ: Double = 1.0
 
 /**
- * A sample is a shot-change onset when its luma change is a local peak and at least this
- * multiple of the median around it. Handheld footage never goes quiet, so an absolute
- * threshold marks nearly every sample; the ratio follows each video's own motion.
+ * Width of each sampled screenshot before OCR: keeps overlay text legible while
+ * cutting decode and recognition pixels to a fraction of the old 768 px frames.
+ * On-device sweeps on real reels found 512 px preserved the recipe lines that
+ * 384 px dropped, at a small cost over 384 and well below the 768 px baseline.
  */
-const val OCR_CUT_RATIO: Double = 2.0
-
-/** Half-width of the median window, in seconds of video. */
-const val OCR_CUT_WINDOW_SECONDS: Double = 1.0
-
-/** A peak below this is sensor noise on static footage, whatever the median says. */
-const val OCR_CUT_MIN_YDIF: Double = 1.0
-
-/** Width of each sampled screenshot before OCR: keeps small overlay text readable. */
-const val OCR_FRAME_WIDTH: Int = 768
+const val OCR_FRAME_WIDTH: Int = 512
 
 /** No channel (audio, OCR frames, dish photos) looks past this many seconds of a video. */
 const val MAX_MEDIA_SECONDS: Long = 300
 const val MAX_MEDIA_JOB_SECONDS: Long = 10 * 60
 const val MAX_DOWNLOAD_BYTES: Long = 60L * 1024 * 1024
 
-/** Disk budgets of one job: the download directory, then the sampled frames. */
+/** Disk budget of one download directory; OCR frames are decoded on demand, never written. */
 const val MAX_DOWNLOAD_DIR_BYTES: Long = 160L * 1024 * 1024
-const val MAX_FRAMES_BYTES: Long = 128L * 1024 * 1024
 
 /** A media work directory older than this is a leftover from a killed run. */
 const val STALE_WORKDIR_AGE_MILLIS: Long = 6L * 60 * 60 * 1000
