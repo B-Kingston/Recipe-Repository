@@ -7,6 +7,13 @@
    and keeps the scroll position, and the block that saved shows its notice.
    Without JavaScript the redirect's #fragment brings the block into view. #}
 <div class="compact-panel" id="settings">
+  <div class="block onboarding-entry" id="settings-setup">
+    <h2>AI setup guide <span class="codex-status{% if ai_ready %} codex-status--connected{% else %} codex-status--missing{% endif %}">{% if ai_ready %}&#10003; Ready{% else %}Not connected{% endif %}</span></h2>
+    <p class="muted block-note">A friendly step-by-step walkthrough for connecting ChatGPT (Codex), Claude, or an API key provider. Reopen it whenever you want to reconnect or change your setup.</p>
+    <form method="post" action="/settings/onboarding/restart" data-busy-label="Opening…">
+      <p class="actions"><button class="primary" type="submit">{% if ai_ready %}Reopen AI setup guide{% else if onboarding_skipped %}Continue AI setup{% else %}Open AI setup guide{% endif %}</button></p>
+    </form>
+  </div>
   <div class="block" id="settings-ai">
     <h2>AI provider{% if uses_shared_ai %} <span class="codex-status{% if ai_ready %} codex-status--connected{% else %} codex-status--missing{% endif %}">{% if ai_ready %}&#10003; Shared by {{ shared_ai_owner }}{% else %}Not connected{% endif %}</span>{% endif %}</h2>
     {% if uses_shared_ai %}

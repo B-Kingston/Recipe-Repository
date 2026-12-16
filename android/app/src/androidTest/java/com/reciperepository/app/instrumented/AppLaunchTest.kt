@@ -2,8 +2,10 @@ package com.reciperepository.app.instrumented
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -29,6 +31,14 @@ class AppLaunchTest {
 
     @Test
     fun launchesEmptyThenOpensARecipeAndItsChat() {
+        // A fresh install opens the first-run AI guide; dismiss it like a new cook would.
+        compose.waitUntil(TIMEOUT) {
+            compose.onAllNodesWithTag("onboarding-skip").fetchSemanticsNodes().isNotEmpty() ||
+                compose.onAllNodesWithText("No recipes yet.").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (compose.onAllNodesWithTag("onboarding-skip").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("onboarding-skip").performClick()
+        }
         compose.waitUntil(TIMEOUT) {
             compose.onAllNodesWithText("No recipes yet.").fetchSemanticsNodes().isNotEmpty()
         }

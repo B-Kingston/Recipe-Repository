@@ -38,13 +38,20 @@ namespace Recipes {
     opener = null;
   }
 
-  /** A sign-in finished (or gave up): back to an up-to-date Settings. */
+  /** A sign-in finished (or gave up): back to an up-to-date Settings, or to
+   * the guided AI setup when the popup was opened from there. */
   export function finishSignIn(): void {
+    const element = popup();
+    const finish = element ? element.getAttribute("data-auth-finish") : null;
     if (!isOpen() || typeof htmx === "undefined") {
-      go("/settings");
+      go(finish || "/settings");
       return;
     }
     closePopup();
+    if (finish) {
+      go(finish);
+      return;
+    }
     htmx.ajax("GET", "/settings", { target: "#settings", select: "#settings", swap: "outerHTML show:none" });
   }
 

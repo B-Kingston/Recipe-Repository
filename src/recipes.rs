@@ -104,6 +104,10 @@ pub(crate) async fn home(
     } else {
         let notice = if flash.is("account_deleted") {
             "Account deleted. This browser switched to your next account.".to_string()
+        } else if flash.is("onboarding_skipped") {
+            "No problem — you can connect an AI provider anytime in Settings.".to_string()
+        } else if flash.is("onboarding_completed") {
+            "You’re all set. Happy cooking.".to_string()
         } else {
             String::new()
         };

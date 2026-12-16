@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -93,6 +94,15 @@ class ScreenshotTourTest {
 
     @Test
     fun toursTheLibraryRecipeChartChatEditorNotesVersionsAndSettings() {
+        // On a fresh install the first-run AI guide comes before the library.
+        compose.waitUntil(TIMEOUT) {
+            compose.onAllNodesWithTag("onboarding-skip").fetchSemanticsNodes().isNotEmpty() ||
+                compose.onAllNodesWithText(title).fetchSemanticsNodes().isNotEmpty()
+        }
+        if (compose.onAllNodesWithTag("onboarding-skip").fetchSemanticsNodes().isNotEmpty()) {
+            shot("00-onboarding")
+            compose.onNodeWithTag("onboarding-skip").performClick()
+        }
         awaitText(title)
         shot("01-library")
 

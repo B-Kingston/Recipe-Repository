@@ -488,7 +488,10 @@ fn starting_a_codex_sign_in_drops_flows_that_expired() {
         user_id: user_id.into(),
         device_auth_id: "device".into(),
         user_code: "CODE-1234".into(),
+        verification_uri: "https://auth.openai.com/codex/device".into(),
+        interval_seconds: 5,
         expires_at,
+        onboarding: false,
     };
     flows.lock().insert("stale".into(), flow("u1", now - 1));
     flows.lock().insert("live".into(), flow("u2", now + 600));
@@ -766,6 +769,7 @@ async fn failed_claude_exchange_keeps_the_flow_for_another_paste() {
             url: "https://claude.example/authorize".into(),
             verifier: "verifier".into(),
             created: Instant::now(),
+            onboarding: false,
         },
     );
     // The test state has no helper script, so the exchange fails.
@@ -776,6 +780,7 @@ async fn failed_claude_exchange_keeps_the_flow_for_another_paste() {
         Form(ClaudeExchangeForm {
             flow_id: "flow".into(),
             code: "not-a-real-code".into(),
+            onboarding: String::new(),
         }),
     )
     .await
@@ -869,6 +874,7 @@ async fn empty_claude_code_keeps_the_flow_for_a_retry() {
             url: String::new(),
             verifier: "verifier".into(),
             created: Instant::now(),
+            onboarding: false,
         },
     );
     for code in ["", "   "] {
@@ -879,6 +885,7 @@ async fn empty_claude_code_keeps_the_flow_for_a_retry() {
             Form(ClaudeExchangeForm {
                 flow_id: "flow".into(),
                 code: code.into(),
+                onboarding: String::new(),
             }),
         )
         .await

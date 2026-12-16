@@ -459,6 +459,41 @@ pub(crate) async fn step_moments_enabled(db: &SqlitePool, user_id: &str) -> Resu
         != Some("off"))
 }
 
+/// app_settings key of the guided AI setup state: absent for an account that
+/// has not answered it yet, "completed" after connecting or starting cooking,
+/// and "skipped" after choosing to connect later. The library only prompts an
+/// account with no answer, and only while it has no AI setup of its own (or
+/// shared) it can already use.
+pub(crate) const AI_ONBOARDING_SETTING: &str = "ai_onboarding";
+pub(crate) const AI_ONBOARDING_COMPLETED: &str = "completed";
+pub(crate) const AI_ONBOARDING_SKIPPED: &str = "skipped";
+
+/// The account's guided AI setup state, if it answered the guide.
+pub(crate) async fn ai_onboarding_state(
+    db: &SqlitePool,
+    user_id: &str,
+) -> Result<Option<&'static str>> {
+    Ok(
+        match app_setting(db, user_id, AI_ONBOARDING_SETTING)
+            .await?
+            .as_deref()
+        {
+            Some(AI_ONBOARDING_COMPLETED) => Some(AI_ONBOARDING_COMPLETED),
+            Some(AI_ONBOARDING_SKIPPED) => Some(AI_ONBOARDING_SKIPPED),
+            _ => None,
+        },
+    )
+}
+
+/// Saves (or clears with an empty value) the account's guided AI setup state.
+pub(crate) async fn set_ai_onboarding_state(
+    db: &SqlitePool,
+    user_id: &str,
+    state: &str,
+) -> Result<()> {
+    set_app_setting(db, user_id, AI_ONBOARDING_SETTING, state).await
+}
+
 /// app_settings key of the user's library search engine: "embeddings" (search
 /// by meaning), "bm25" (word search) or "shared" (absent too), which follows
 /// the choice of the account whose AI logins the user uses (`ai_account`).

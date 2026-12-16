@@ -78,4 +78,27 @@ class SettingsRepositoryTest {
         settings.remove("model")
         assertEquals(DEFAULT_CODEX_MODEL, settings.codexModel())
     }
+
+    @Test
+    fun onboardingPreferencesDefaultOffAndRoundTrip(): Unit = runBlocking {
+        assertFalse(settings.aiOnboardingDone())
+        assertNull(settings.aiOnboardingChoice())
+
+        settings.setAiOnboardingDone(true)
+        settings.setAiOnboardingChoice("api:custom-openai")
+        assertTrue(settings.aiOnboardingDone())
+        assertEquals("api:custom-openai", settings.aiOnboardingChoice())
+
+        assertTrue(
+            runCatching { settings.setAiOnboardingChoice("   ") }.exceptionOrNull() is DataError.Invalid,
+        )
+        assertEquals("api:custom-openai", settings.aiOnboardingChoice())
+
+        settings.clearAiOnboardingChoice()
+        assertNull(settings.aiOnboardingChoice())
+        assertTrue(settings.aiOnboardingDone())
+
+        settings.setAiOnboardingDone(false)
+        assertFalse(settings.aiOnboardingDone())
+    }
 }

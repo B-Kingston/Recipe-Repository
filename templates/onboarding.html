@@ -1,0 +1,178 @@
+{% extends "base.html" %}{% block title %}Connect your AI · Recipe Repository{% endblock %}{% block content %}
+<section class="onboarding" aria-labelledby="onboarding-title">
+  <header class="onboarding-hero">
+    <div class="onboarding-hero-copy">
+      <p class="eyebrow">{% if view == "success" %}Step 3 of 3 · Start cooking{% else if view == "api-key" %}Step 2 of 3 · Connect{% else %}Step 1 of 3 · Choose your AI{% endif %}</p>
+      <h1 id="onboarding-title">{% if view == "success" %}{% if success_kind == "codex" %}ChatGPT (Codex) is ready to cook{% else if success_kind == "claude" %}Claude is ready to cook{% else %}Your provider is ready to cook{% endif %}{% else if view == "api-key" %}Add an API key{% else %}Let’s connect your AI{% endif %}</h1>
+      <p class="deck">{% if view == "success" %}Everything is set up. Recipe Repository will use it to research recipes, clean up video imports, and answer questions in Ask.{% else if view == "api-key" %}Pick any supported provider or point to a server of your own. Once the key is saved it becomes your active provider.{% else %}Recipe Repository uses an AI provider to research recipes, read videos, and power the Ask chat. Choose the one that suits you — you can switch or disconnect it anytime in Settings.{% endif %}</p>
+    </div>
+    <ol class="onboarding-steps" aria-label="Setup progress">
+      <li class="onboarding-step{% if view == "choose" %} is-current{% else %} is-done{% endif %}"{% if view == "choose" %} aria-current="step"{% endif %}>
+        <span class="onboarding-step-marker" aria-hidden="true">{% if view == "choose" %}1{% else %}&#10003;{% endif %}</span>
+        <span class="onboarding-step-copy"><strong>Choose provider</strong><em>ChatGPT, Claude or a key</em></span>
+      </li>
+      <li class="onboarding-step{% if view == "api-key" %} is-current{% else if view == "success" %} is-done{% endif %}"{% if view == "api-key" %} aria-current="step"{% endif %}>
+        <span class="onboarding-step-marker" aria-hidden="true">{% if view == "api-key" %}2{% else if view == "success" %}&#10003;{% else %}2{% endif %}</span>
+        <span class="onboarding-step-copy"><strong>Connect</strong><em>Sign in or paste a key</em></span>
+      </li>
+      <li class="onboarding-step{% if view == "success" %} is-current{% endif %}"{% if view == "success" %} aria-current="step"{% endif %}>
+        <span class="onboarding-step-marker" aria-hidden="true">3</span>
+        <span class="onboarding-step-copy"><strong>Start cooking</strong><em>Open your library</em></span>
+      </li>
+    </ol>
+  </header>
+
+  {% if notice != "" %}<p class="notice onboarding-message" role="status">{{ notice }}</p>{% endif %}
+  {% if error != "" %}<p class="error onboarding-message" role="alert">{{ error }}</p>{% endif %}
+
+  {% if view == "success" %}
+  <div class="onboarding-success">
+    <div class="onboarding-success-seal" aria-hidden="true">&#10003;</div>
+    <div class="onboarding-success-copy">
+      <p class="eyebrow">Connected</p>
+      <h2>{% if success_kind == "codex" %}ChatGPT (Codex) is connected{% else if success_kind == "claude" %}Claude is connected{% else %}Your provider is connected{% endif %}</h2>
+      {% if active_summary != "" %}<p class="onboarding-success-summary"><span class="muted">Generating with</span> <strong>{{ active_summary }}</strong></p>{% endif %}
+      <p class="deck">Add a recipe whenever you are ready, or browse your library. You can change provider, model, or reasoning effort in Settings at any time.</p>
+      <ul class="onboarding-points onboarding-points--row">
+        <li>Research recipes with AI</li>
+        <li>Clean up video imports</li>
+        <li>Ask questions in recipe chat</li>
+      </ul>
+      <div class="onboarding-actions">
+        <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+          <button class="primary" type="submit">Start cooking</button>
+        </form>
+        <a class="button" href="/onboarding">Connect another provider</a>
+        <a class="button quiet" href="/settings#settings-ai">Review in Settings</a>
+      </div>
+    </div>
+  </div>
+  {% else if view == "api-key" %}
+  <div class="onboarding-panel">
+    <p class="breadcrumb onboarding-back"><a href="/onboarding"><span aria-hidden="true">←</span> Choose a different provider</a></p>
+    <h2>Connect with an API key</h2>
+    <p class="muted block-note">Pick a provider and paste its key. The key is stored in this server’s database and only ever shown masked in Settings.</p>
+    <form method="post" action="/onboarding/endpoint" data-add-provider data-busy-label="Connecting…">
+      <label for="add_provider">Provider</label>
+      <select id="add_provider" name="provider">
+        {% for preset in presets %}
+        <option value="{{ preset.key }}" data-custom="{{ preset.custom }}"{% if preset.key == selected_preset %} selected{% endif %}>{{ preset.label }}</option>
+        {% endfor %}
+      </select>
+      <div data-custom-fields>
+        <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+        <input type="url" id="add_base_url" name="base_url" value="{{ custom_base_url }}" placeholder="http://localhost:11434/v1">
+        <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+        <input type="text" id="add_model" name="model" value="{{ custom_model }}" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <label for="add_api_key">API key</label>
+      <input type="password" id="add_api_key" name="api_key" autocomplete="off" aria-describedby="onboarding-key-hint">
+      <p class="muted" id="onboarding-key-hint">Paste the key alone, without spaces. A custom server that needs no key can leave this empty.</p>
+      <div class="onboarding-actions">
+        <button class="primary" type="submit">Connect provider</button>
+        <a class="button" href="/onboarding">Back</a>
+      </div>
+    </form>
+  </div>
+  {% else %}
+  {% if ai_ready %}
+  <div class="onboarding-current">
+    <div>
+      <p class="eyebrow">{% if shared_ai_owner != "" %}Shared setup ready{% else %}Already connected{% endif %}</p>
+      <h2>{% if shared_ai_owner != "" %}You’re using {{ shared_ai_owner }}’s AI logins{% else %}You’re ready to cook{% endif %}</h2>
+      <p class="muted">{% if shared_ai_owner != "" %}Your group shares {{ active_summary }} with you. Connect your own provider below if you would rather use one of your own.{% else %}Recipes will generate with {{ active_summary }}. You can change this anytime.{% endif %}</p>
+    </div>
+    <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+      <button class="primary" type="submit">Start cooking</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <div class="onboarding-provider-grid">
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 3.5V16A2.5 2.5 0 0 1 4 13.5z"/><path d="M8 8.5h8M8 11.5h5.5"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {% if ai_ready && active_provider == "pi" %}<span class="codex-status codex-status--connected">In use</span>
+          {% else if codex_refused %}<span class="codex-status codex-status--missing">Sign-in expired</span>
+          {% else if codex_authorised %}<span class="codex-status codex-status--connected">Connected</span>{% endif %}
+        </span>
+      </div>
+      <h2>ChatGPT <span class="onboarding-provider-kind">Codex</span></h2>
+      <p class="deck">Use your ChatGPT Plus or Pro plan. We’ll show a one-time code to enter at chatgpt.com/codex/device — no API key or password needed.</p>
+      <ul class="onboarding-points">
+        <li>Uses your existing ChatGPT plan</li>
+        <li>Sign in with a simple device code</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/settings/authorise-codex?onboarding=1" hx-get="/settings/authorise-codex?onboarding=1" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">{% if codex_authorised %}Reconnect ChatGPT{% else %}Connect ChatGPT{% endif %}</a>
+      </div>
+    </article>
+
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6 6l2.8 2.8M15.2 15.2 18 18M18 6l-2.8 2.8M8.8 15.2 6 18"/><circle cx="12" cy="12" r="2.2"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {% if ai_ready && active_provider == "claude" %}<span class="codex-status codex-status--connected">In use</span>
+          {% else if claude_refused %}<span class="codex-status codex-status--missing">Sign-in expired</span>
+          {% else if claude_authorised %}<span class="codex-status codex-status--connected">Connected</span>{% endif %}
+        </span>
+      </div>
+      <h2>Claude <span class="onboarding-provider-kind">Pro / Max</span></h2>
+      <p class="deck">Use your Claude Pro or Max plan. Sign in at claude.ai, approve access, and paste the code Claude gives you.</p>
+      <ul class="onboarding-points">
+        <li>Uses your existing Claude subscription</li>
+        <li>Paste the code back when you’re done</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/settings/authorise-claude?onboarding=1" hx-get="/settings/authorise-claude?onboarding=1" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">{% if claude_authorised %}Reconnect Claude{% else %}Connect Claude{% endif %}</a>
+      </div>
+    </article>
+
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H20M16.5 12v3M19 12v2.5"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {% if api_key_active %}<span class="codex-status codex-status--connected">In use</span>
+          {% else if endpoint_count > 0 %}<span class="codex-status codex-status--connected">Connected</span>{% endif %}
+        </span>
+      </div>
+      <h2>API key</h2>
+      <p class="deck">Connect OpenAI, Anthropic, Gemini, Mistral, DeepSeek, OpenRouter, Groq, or another provider — including a server on your own network.</p>
+      <ul class="onboarding-points">
+        <li>Any major provider or a custom server</li>
+        <li>{% if endpoint_count == 1 %}1 key saved{% else if endpoint_count > 1 %}{{ endpoint_count }} keys saved{% else %}Keys stay on this server{% endif %}</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/onboarding/api-key">{% if endpoint_count > 0 %}Add another key{% else %}Use an API key{% endif %}</a>
+      </div>
+    </article>
+  </div>
+  {% endif %}
+
+  {% if view != "success" %}
+  <div class="onboarding-footer">
+    <p class="muted">No rush — you can connect or change your provider anytime in Settings. Logins and keys stay on this server.</p>
+    <form method="post" action="/onboarding/skip" data-busy-label="Skipping for now…">
+      <button class="quiet" type="submit">{% if view == "api-key" %}Skip for now{% else %}Skip for now — connect later in Settings{% endif %}</button>
+    </form>
+  </div>
+  {% endif %}
+</section>
+{# The sign-in popup, matching Settings: Connect ChatGPT / Connect Claude
+   open their authorisation flow here, and a finished step returns whole-page
+   to the onboarding success screen. Without JavaScript the links open the
+   authorisation pages themselves. #}
+<div class="auth-popup" data-auth-popup data-auth-finish="/onboarding" role="dialog" aria-modal="true" aria-label="Sign in" hidden>
+  <div class="auth-popup-card">
+    <button class="auth-popup-close" type="button" data-auth-close aria-label="Close">&times;</button>
+    <div id="auth-popup-body"></div>
+  </div>
+</div>
+{% endblock %}

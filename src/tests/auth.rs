@@ -75,8 +75,18 @@ async fn setup_alice(state: &Arc<AppState>, password: &str) -> String {
     .await
     .unwrap();
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location(&response), "/");
-    set_cookie(&response).expect("setup signs the browser in")
+    assert_eq!(location(&response), "/onboarding");
+    let cookie = set_cookie(&response).expect("setup signs the browser in");
+    // Legacy auth tests exercise the library and sign-in flows, not the first-
+    // visit guide: mark alice's setup answered so "/" opens her library.
+    let alice_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'alice'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    crate::set_ai_onboarding_state(&state.db, &alice_id, crate::AI_ONBOARDING_COMPLETED)
+        .await
+        .unwrap();
+    cookie
 }
 
 async fn sign_in(app: &Router, username: &str, password: &str) -> String {
@@ -399,6 +409,9 @@ async fn sessions_scope_items_and_end_on_logout_or_expiry() {
         .execute(&db)
         .await
         .unwrap();
+    crate::set_ai_onboarding_state(&db, "bob", crate::AI_ONBOARDING_COMPLETED)
+        .await
+        .unwrap();
     let bob = sign_in(&app, "bob", "bob-secret").await;
 
     let response = app
@@ -665,12 +678,17 @@ async fn user_id(db: &SqlitePool, username: &str) -> String {
 }
 
 async fn add_account(db: &SqlitePool, username: &str, password: &str) {
+    let id = format!("{username}-id");
     sqlx::query("INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)")
-        .bind(format!("{username}-id"))
+        .bind(&id)
         .bind(username)
         .bind(hash_password(password).unwrap())
         .bind(stamp())
         .execute(db)
+        .await
+        .unwrap();
+    // Legacy account fixtures open the library directly.
+    crate::set_ai_onboarding_state(db, &id, crate::AI_ONBOARDING_COMPLETED)
         .await
         .unwrap();
 }
@@ -761,6 +779,9 @@ async fn the_account_menu_creates_accounts_and_switches_between_them() {
         Some(alice.as_str())
     );
     let bob_id = user_id(&db, "bob").await;
+    crate::set_ai_onboarding_state(&db, &bob_id, crate::AI_ONBOARDING_COMPLETED)
+        .await
+        .unwrap();
 
     // Bob has his own empty library and his own settings.
     let response = app
@@ -1321,7 +1342,10 @@ async fn deleting_an_account_removes_everything_it_owns_and_nothing_else() {
             user_id: alice_id.clone(),
             device_auth_id: String::new(),
             user_code: String::new(),
+            verification_uri: String::new(),
+            interval_seconds: 5,
             expires_at: i64::MAX,
+            onboarding: false,
         },
     );
     let alice_before = owned_rows(&db, &alice_id).await;

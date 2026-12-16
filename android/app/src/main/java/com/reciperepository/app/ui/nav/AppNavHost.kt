@@ -16,9 +16,11 @@ import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -26,6 +28,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import androidx.window.core.layout.WindowSizeClass
 import com.reciperepository.app.ui.add.AddRecipeScreen
+import com.reciperepository.app.ui.appViewModel
 import com.reciperepository.app.ui.components.LocalNavPillClearance
 import com.reciperepository.app.ui.components.NavPillDefaults
 import com.reciperepository.app.ui.components.glassSource
@@ -37,11 +40,51 @@ import com.reciperepository.app.ui.library.LibraryListDetailRoute
 import com.reciperepository.app.ui.rememberOpenUrl
 import com.reciperepository.app.ui.library.LibraryRoute
 import com.reciperepository.app.ui.notes.NotesScreen
+import com.reciperepository.app.ui.onboarding.AiOnboardingRoute
+import com.reciperepository.app.ui.onboarding.OnboardingGateState
+import com.reciperepository.app.ui.onboarding.OnboardingGateViewModel
+import com.reciperepository.app.ui.onboarding.OnboardingMode
+import com.reciperepository.app.ui.onboarding.OnboardingWaiting
 import com.reciperepository.app.ui.recipe.RecipeScreen
 import com.reciperepository.app.ui.settings.SettingsRoute
 import com.reciperepository.app.ui.transfer.TransferScreen
 import com.reciperepository.app.ui.versions.VersionsScreen
 import com.reciperepository.app.work.WorkDestination
+
+/**
+ * Wraps the library in the first-run AI onboarding gate. The gate resolves
+ * before the library composes so a brand-new install goes straight into the
+ * warm setup guide, while a returning or already-connected cook lands in the
+ * library without a flash.
+ */
+@Composable
+fun AppNavHost(
+    sharedText: String? = null,
+    onSharedTextHandled: () -> Unit = {},
+    destination: WorkDestination? = null,
+    onDestinationHandled: () -> Unit = {},
+    onDraftOpened: (String) -> Unit = {},
+) {
+    val gate = appViewModel { container, _ ->
+        OnboardingGateViewModel(container.aiSetup, container.settings)
+    }
+    val gateState by gate.state.collectAsStateWithLifecycle()
+    when (gateState) {
+        OnboardingGateState.Loading -> OnboardingWaiting()
+        OnboardingGateState.Show -> AiOnboardingRoute(
+            mode = OnboardingMode.FirstRun,
+            onOpenUrl = rememberOpenUrl(),
+            onExit = { gate.onboardingFinished() },
+        )
+        OnboardingGateState.Hidden -> AppNavHostContent(
+            sharedText = sharedText,
+            onSharedTextHandled = onSharedTextHandled,
+            destination = destination,
+            onDestinationHandled = onDestinationHandled,
+            onDraftOpened = onDraftOpened,
+        )
+    }
+}
 
 @OptIn(
     ExperimentalSharedTransitionApi::class,
@@ -49,7 +92,7 @@ import com.reciperepository.app.work.WorkDestination
     ExperimentalMaterial3AdaptiveApi::class,
 )
 @Composable
-fun AppNavHost(
+private fun AppNavHostContent(
     sharedText: String? = null,
     onSharedTextHandled: () -> Unit = {},
     destination: WorkDestination? = null,
@@ -226,6 +269,16 @@ fun AppNavHost(
                         SettingsRoute(
                             onOpenUrl = openUrl,
                             onOpenLibraryData = { navController.navigate(LibraryData) },
+                            onOpenAiGuide = { navController.navigate(AiGuide) },
+                        )
+                    }
+                }
+                composable<AiGuide> {
+                    NavAnimatedDestination(this) {
+                        AiOnboardingRoute(
+                            mode = OnboardingMode.Reopen,
+                            onOpenUrl = openUrl,
+                            onExit = { navController.popBackStack() },
                         )
                     }
                 }

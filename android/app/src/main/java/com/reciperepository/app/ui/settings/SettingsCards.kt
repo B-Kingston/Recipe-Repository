@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -92,6 +93,20 @@ internal fun AiProviderCard(state: AiCardState, busy: Busy?, endpointKey: TextFi
         }
         AiProviderDetails(state, actions)
         NewEndpointForm(state.newEndpoint, endpointKey, busy, actions)
+    }
+}
+
+/** Reopens the guided AI setup without changing any saved provider choice. */
+@Composable
+internal fun AiSetupGuideCard(actions: SettingsActions) {
+    SettingsCard(title = stringResource(R.string.settings_ai_guide_title)) {
+        CardNote(stringResource(R.string.settings_ai_guide_note))
+        OutlinedButton(
+            onClick = actions.openAiGuide,
+            modifier = Modifier.testTag("settings-ai-guide"),
+        ) {
+            Text(stringResource(R.string.settings_ai_guide_open))
+        }
     }
 }
 

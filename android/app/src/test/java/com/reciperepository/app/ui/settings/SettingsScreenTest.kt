@@ -215,6 +215,22 @@ class SettingsScreenTest {
         compose.onNodeWithTag("settings-provider-pi").assertIsSelected()
     }
 
+    @Test
+    fun settingsAiGuideReopensOnboarding() {
+        viewModel = SettingsViewModel(setup, settings)
+        var opened = false
+        compose.setContent {
+            RecipeTheme(dynamicColor = false) {
+                val state by viewModel.state.collectAsStateWithLifecycle()
+                val actions = remember(viewModel) { viewModel.actions({}, {}, { opened = true }) }
+                SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
+            }
+        }
+        awaitText("AI provider")
+        compose.onNodeWithTag("settings-ai-guide").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(opened) }
+    }
+
     /** Five choices made faster than their saves land still leave storage on the last tap. */
     @Test
     fun rapidChoicesPersistTheFinalState() {

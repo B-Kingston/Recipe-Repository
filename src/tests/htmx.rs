@@ -16,7 +16,8 @@ use super::test_state as state;
 
 /// The app with one account, and that account's session cookie.
 async fn signed_in() -> (Router, String) {
-    let state = state(database().await);
+    let db = database().await;
+    let state = state(db.clone());
     let response = setup_create(
         State(state.clone()),
         Form(SetupForm {
@@ -34,6 +35,14 @@ async fn signed_in() -> (Router, String) {
         .next()
         .unwrap()
         .to_string();
+    // These tests cover htmx glue, not first-visit onboarding.
+    let alice_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'alice'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    crate::set_ai_onboarding_state(&db, &alice_id, crate::AI_ONBOARDING_COMPLETED)
+        .await
+        .unwrap();
     (routes(state), cookie)
 }
 

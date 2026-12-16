@@ -153,7 +153,12 @@ struct CodexFlow {
     user_id: String,
     device_auth_id: String,
     user_code: String,
+    verification_uri: String,
+    interval_seconds: u64,
     expires_at: i64,
+    /// Started from the guided AI setup: on success make Codex active, finish
+    /// onboarding, and return there with the connected notice.
+    onboarding: bool,
 }
 
 /// In-flight Claude "copy code" authorisation, keyed by flow id. Holds the
@@ -164,6 +169,9 @@ struct ClaudeFlow {
     url: String,
     verifier: String,
     created: std::time::Instant,
+    /// Started from the guided AI setup: on success make Claude active, finish
+    /// onboarding, and return there with the connected notice.
+    onboarding: bool,
 }
 const CLAUDE_FLOW_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
@@ -960,6 +968,8 @@ struct SettingsTemplate {
     claude_refused: bool,
     /// The login the AI setup in use generates with was refused (shared or own).
     active_login_refused: bool,
+    /// The account chose "Skip for now" in the guided AI setup.
+    onboarding_skipped: bool,
     /// The Group block: members, invites, and AI sharing.
     group: groups::GroupPanel,
 }
@@ -992,6 +1002,13 @@ struct CodexAuthoriseTemplate {
     verification_uri: String,
     interval_seconds: u64,
     expires_seconds: i64,
+    /// Started from the guided AI setup, not Settings.
+    onboarding: bool,
+    /// The flow ended before the page was rendered again (manual check).
+    failed: bool,
+    message: String,
+    /// A status line under the code, e.g. a manual check still waiting.
+    notice: String,
 }
 #[derive(Template)]
 #[template(path = "claude_authorise.html")]
@@ -1000,12 +1017,70 @@ struct ClaudeAuthoriseTemplate {
     url: String,
     expires_minutes: u64,
     error: String,
+    /// Started from the guided AI setup, not Settings.
+    onboarding: bool,
+}
+/// The guided AI setup page: pick a provider, add an API key, or celebrate
+/// a connection right after it lands.
+#[derive(Template)]
+#[template(path = "onboarding.html")]
+struct OnboardingTemplate {
+    /// "choose", "api-key" or "success".
+    view: &'static str,
+    /// Which provider just connected on the success view: "codex", "claude",
+    /// "key", or empty when the view is not the success one.
+    success_kind: &'static str,
+    /// The active setup's provider and model, e.g. "Claude (Pro/Max) · claude-sonnet-5-5".
+    active_summary: String,
+    /// The active AI provider value ("pi", "claude" or an endpoint id).
+    active_provider: String,
+    /// The AI setup this account uses can generate recipes.
+    ai_ready: bool,
+    codex_authorised: bool,
+    codex_refused: bool,
+    claude_authorised: bool,
+    claude_refused: bool,
+    /// A saved API-key endpoint of this account is the active provider.
+    api_key_active: bool,
+    /// How many API-key providers this account has saved.
+    endpoint_count: usize,
+    /// A group member whose AI logins this account uses; empty for its own.
+    shared_ai_owner: String,
+    /// The "Add a provider" choices for the API-key step.
+    presets: &'static [ProviderPreset],
+    /// The selected preset on the API-key step, and the custom server values
+    /// kept after an error (never the API key itself).
+    selected_preset: String,
+    custom_base_url: String,
+    custom_model: String,
+    /// A one-time success/restart notice on the page.
+    notice: &'static str,
+    /// Why the API-key form or a sign-in step needs another try (empty for none).
+    error: String,
 }
 #[derive(Deserialize)]
 struct ClaudeExchangeForm {
     flow_id: String,
     #[serde(default)]
     code: String,
+    /// "1" when the Claude sign-in started from the guided AI setup.
+    #[serde(default)]
+    onboarding: String,
+}
+/// Query flag on the authorisation start pages (`?onboarding=1`) selecting
+/// the guided return path instead of Settings.
+#[derive(Default, Deserialize)]
+struct AuthoriseQuery {
+    #[serde(default)]
+    onboarding: Option<String>,
+}
+impl AuthoriseQuery {
+    fn onboarding(&self) -> bool {
+        self.onboarding.as_deref().is_some_and(is_onboarding_flag)
+    }
+}
+fn is_onboarding_flag(value: &str) -> bool {
+    matches!(value.trim(), "1" | "true" | "yes" | "on")
 }
 #[derive(Deserialize)]
 struct ModelsQuery {
@@ -1448,7 +1523,13 @@ async fn healthcheck() -> anyhowless::Result<()> {
 }
 fn routes(state: Arc<AppState>) -> Router {
     let protected = Router::new()
-        .route("/", get(home))
+        .route("/", get(library_page))
+        .route("/onboarding", get(onboarding_page))
+        .route("/onboarding/api-key", get(onboarding_api_key_page))
+        .route("/onboarding/endpoint", post(onboarding_connect_endpoint))
+        .route("/onboarding/skip", post(onboarding_skip))
+        .route("/onboarding/complete", post(onboarding_complete))
+        .route("/settings/onboarding/restart", post(restart_onboarding))
         .route("/library/view", post(folders::update_library_view))
         .route("/recipes/{id}/filing", post(folders::update_filing))
         .route("/recipes/{id}/share", post(groups::update_share))
@@ -1583,6 +1664,10 @@ fn routes(state: Arc<AppState>) -> Router {
         .route(
             "/settings/authorise-codex/status/{flow_id}",
             get(authorise_codex_status),
+        )
+        .route(
+            "/settings/authorise-codex/check/{flow_id}",
+            post(authorise_codex_check),
         )
         .route("/settings/models", get(settings_models))
         .route(
@@ -1977,6 +2062,212 @@ async fn pi_authorised(db: &SqlitePool, user_id: &str, pi_provider: &str) -> boo
     }
 }
 
+/// Whether an account should be sent to the guided AI setup: it never
+/// answered the guide, and has no own or shared AI setup it can already use.
+pub(crate) async fn needs_ai_onboarding(db: &SqlitePool, user_id: &str) -> Result<bool> {
+    if ai_onboarding_state(db, user_id).await?.is_some() {
+        return Ok(false);
+    }
+    let ai_user = ai_account(db, user_id).await?;
+    let provider = ai_provider(db, &ai_user).await?;
+    Ok(!provider_configured(db, &ai_user, &provider).await?)
+}
+
+/// The library route: an account that has not answered the guided AI setup
+/// and has no provider ready lands there first; everyone else sees the ticks.
+async fn library_page(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    flash: Flash,
+    Query(params): Query<HomeQuery>,
+) -> Result<Response> {
+    if needs_ai_onboarding(&s.db, &user.id).await? {
+        return Ok(axum::response::Redirect::to("/onboarding").into_response());
+    }
+    home(State(s), user, flash, Query(params))
+        .await
+        .map(IntoResponse::into_response)
+}
+
+async fn onboarding_page(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    flash: Flash,
+) -> Result<Html<String>> {
+    render_onboarding_page(
+        &s,
+        &user,
+        "choose",
+        &flash,
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    )
+    .await
+}
+
+async fn onboarding_api_key_page(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+) -> Result<Html<String>> {
+    render_onboarding_page(
+        &s,
+        &user,
+        "api-key",
+        &Flash::default(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    )
+    .await
+}
+
+/// The guided setup page for `user`. `error` is why the API-key form needs
+/// another try; `selected_preset`, `custom_base_url`, and `custom_model` are
+/// the non-secret fields kept after that try. The API key itself is never kept
+/// or rendered back.
+#[allow(clippy::too_many_arguments)]
+async fn render_onboarding_page(
+    s: &Arc<AppState>,
+    user: &AuthUser,
+    requested: &'static str,
+    flash: &Flash,
+    mut error: String,
+    selected_preset: String,
+    custom_base_url: String,
+    custom_model: String,
+) -> Result<Html<String>> {
+    let success_kind = if requested == "choose" {
+        match flash.0.as_str() {
+            "onboarding_codex_connected" => "codex",
+            "onboarding_claude_connected" => "claude",
+            "onboarding_key_added" => "key",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    let view = if success_kind.is_empty() {
+        requested
+    } else {
+        "success"
+    };
+    if error.is_empty() && view != "success" {
+        error = match flash.0.as_str() {
+            "claude_code_missing" => "Paste the code Claude showed you.".into(),
+            "claude_expired" => {
+                "That Claude sign-in expired. Choose Claude again to start a new one.".into()
+            }
+            _ => String::new(),
+        };
+    }
+    let notice = if view != "success" && flash.is("onboarding_restarted") {
+        "Let's get your AI connected. Choose a provider below."
+    } else {
+        ""
+    };
+    let codex_authorised = pi_authorised(&s.db, &user.id, CODEX_PI_PROVIDER).await;
+    let claude_authorised = pi_authorised(&s.db, &user.id, CLAUDE_PI_PROVIDER).await;
+    let codex_refused = subscription_login_refused(&s.db, &user.id, CODEX_PI_PROVIDER).await?;
+    let claude_refused = subscription_login_refused(&s.db, &user.id, CLAUDE_PI_PROVIDER).await?;
+    let provider = ai_provider(&s.db, &user.id).await?;
+    let endpoints = list_endpoints(&s.db, &user.id).await?;
+    let ai_ready = ai::ai_configured(s, user).await;
+    let ai_user = ai_account(&s.db, &user.id).await?;
+    let shared_ai_owner: String = if ai_user != user.id {
+        sqlx::query_scalar("SELECT username FROM users WHERE id = ?")
+            .bind(&ai_user)
+            .fetch_optional(&s.db)
+            .await?
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let active_summary = if ai_ready {
+        ai_summary(s, &ai_user).await?
+    } else {
+        String::new()
+    };
+    let api_key_active = ai_ready && provider != PROVIDER_CODEX && provider != PROVIDER_CLAUDE;
+    let selected_preset = if selected_preset.is_empty() {
+        PROVIDER_PRESETS
+            .first()
+            .map_or_else(String::new, |preset| preset.key.to_string())
+    } else {
+        selected_preset
+    };
+    render(OnboardingTemplate {
+        view,
+        success_kind,
+        active_summary,
+        active_provider: provider,
+        ai_ready,
+        codex_authorised,
+        codex_refused,
+        claude_authorised,
+        claude_refused,
+        api_key_active,
+        endpoint_count: endpoints.len(),
+        shared_ai_owner,
+        presets: PROVIDER_PRESETS,
+        selected_preset,
+        custom_base_url,
+        custom_model,
+        notice,
+        error,
+    })
+}
+
+async fn onboarding_skip(State(s): State<Arc<AppState>>, user: AuthUser) -> Result<Response> {
+    set_ai_onboarding_state(&s.db, &user.id, AI_ONBOARDING_SKIPPED).await?;
+    Ok(flash_redirect("/", "onboarding_skipped"))
+}
+
+async fn onboarding_complete(State(s): State<Arc<AppState>>, user: AuthUser) -> Result<Response> {
+    set_ai_onboarding_state(&s.db, &user.id, AI_ONBOARDING_COMPLETED).await?;
+    Ok(flash_redirect("/", "onboarding_completed"))
+}
+
+/// Reopens the guided AI setup from Settings, letting an account that skipped
+/// or finished it walk through it again (or resume a new one).
+async fn restart_onboarding(State(s): State<Arc<AppState>>, user: AuthUser) -> Result<Response> {
+    set_ai_onboarding_state(&s.db, &user.id, "").await?;
+    Ok(flash_redirect("/onboarding", "onboarding_restarted"))
+}
+
+async fn onboarding_connect_endpoint(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Form(form): Form<EndpointForm>,
+) -> Result<Response> {
+    match create_endpoint(&s.db, &user.id, &form).await {
+        Ok(_) => {
+            set_ai_onboarding_state(&s.db, &user.id, AI_ONBOARDING_COMPLETED).await?;
+            Ok(htmx::full_page_flash_redirect(
+                &headers,
+                "/onboarding",
+                "onboarding_key_added",
+            ))
+        }
+        Err(AppError::BadRequest(message)) => render_onboarding_page(
+            &s,
+            &user,
+            "api-key",
+            &Flash::default(),
+            message,
+            trim(&form.provider),
+            trim(&form.base_url),
+            trim(&form.model),
+        )
+        .await
+        .map(IntoResponse::into_response),
+        Err(error) => Err(error),
+    }
+}
+
 async fn settings_page(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
@@ -2102,6 +2393,7 @@ pub(crate) async fn settings_view(
             "provider_removed" => "Provider removed.",
             "disconnected" => "Subscription disconnected.",
             "claude_connected" => "Claude connected.",
+            "codex_connected" => "ChatGPT (Codex) connected.",
             "codex_login_works" => "ChatGPT (Codex) sign-in works.",
             "claude_login_works" => "Claude sign-in works.",
             "endpoint_key_works" => "The API key works.",
@@ -2182,6 +2474,8 @@ pub(crate) async fn settings_view(
         codex_refused,
         claude_refused,
         active_login_refused,
+        onboarding_skipped: ai_onboarding_state(&s.db, &user.id).await?
+            == Some(AI_ONBOARDING_SKIPPED),
     })
 }
 
@@ -2612,6 +2906,14 @@ async fn add_endpoint(
     user: AuthUser,
     Form(form): Form<EndpointForm>,
 ) -> Result<Response> {
+    create_endpoint(&s.db, &user.id, &form).await?;
+    Ok(flash_redirect("/settings#settings-ai", "provider_added"))
+}
+
+/// Validates and stores one AI endpoint from a provider picker form, making
+/// it the account's active provider. Returns the new endpoint's id. The raw
+/// key is only ever written to the database.
+async fn create_endpoint(db: &SqlitePool, user_id: &str, form: &EndpointForm) -> Result<String> {
     let preset = PROVIDER_PRESETS
         .iter()
         .find(|preset| preset.key == form.provider.trim())
@@ -2633,19 +2935,10 @@ async fn add_endpoint(
             "That does not look like an API key: paste the key alone, without spaces.".into(),
         ));
     }
-    let name = endpoint_name(&s.db, &user.id, preset, &base_url).await?;
-    let id = crate::insert_endpoint(
-        &s.db,
-        &user.id,
-        &name,
-        preset.spec,
-        &base_url,
-        &api_key,
-        &model,
-    )
-    .await?;
-    set_app_setting(&s.db, &user.id, "ai_provider", &id).await?;
-    Ok(flash_redirect("/settings#settings-ai", "provider_added"))
+    let name = endpoint_name(db, user_id, preset, &base_url).await?;
+    let id = insert_endpoint(db, user_id, &name, preset.spec, &base_url, &api_key, &model).await?;
+    set_app_setting(db, user_id, "ai_provider", &id).await?;
+    Ok(id)
 }
 
 /// A display name for a new endpoint: the provider's label, or a custom
@@ -2724,9 +3017,53 @@ fn remember_codex_flow(flows: &Mutex<HashMap<String, CodexFlow>>, flow: CodexFlo
     flow_id
 }
 
+/// Makes a freshly connected subscription provider the active one and records
+/// the guided AI setup as finished, so the account is ready to cook and is not
+/// prompted again.
+async fn activate_onboarding_provider(
+    state: &AppState,
+    user_id: &str,
+    provider: &str,
+) -> Result<()> {
+    set_app_setting(&state.db, user_id, "ai_provider", provider).await?;
+    set_ai_onboarding_state(&state.db, user_id, AI_ONBOARDING_COMPLETED).await
+}
+
+/// Sends a completed subscription sign-in to the guided AI setup (finishing
+/// it and making the provider active) or back to Settings, carrying its notice.
+async fn finish_subscription_sign_in(
+    state: &AppState,
+    user_id: &str,
+    provider: &str,
+    onboarding: bool,
+    headers: &HeaderMap,
+    onboarding_key: &'static str,
+    settings_key: &'static str,
+) -> Result<Response> {
+    if onboarding {
+        activate_onboarding_provider(state, user_id, provider).await?;
+        Ok(htmx::full_page_flash_redirect(
+            headers,
+            "/onboarding",
+            onboarding_key,
+        ))
+    } else {
+        Ok(htmx::finish_popup(
+            headers,
+            "/settings#settings-ai",
+            settings_key,
+        ))
+    }
+}
+
 /// Starts an OpenAI Codex device-code flow and shows the code to enter at
 /// chatgpt.com/codex/device. The rendered page polls the status route below.
-async fn authorise_codex_start(State(s): State<Arc<AppState>>, user: AuthUser) -> Result<Response> {
+async fn authorise_codex_start(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(query): Query<AuthoriseQuery>,
+) -> Result<Response> {
+    let onboarding = query.onboarding();
     let value = start_auth_helper(&s.auth_script_path, AppError::CodexAuth).await?;
     let device_auth_id = value["deviceAuthId"]
         .as_str()
@@ -2740,46 +3077,67 @@ async fn authorise_codex_start(State(s): State<Arc<AppState>>, user: AuthUser) -
         .unwrap_or(15 * 60)
         .max(60);
     let expires_at = Utc::now().timestamp() + expires_seconds;
+    let verification_uri = value["verificationUri"]
+        .as_str()
+        .unwrap_or("https://auth.openai.com/codex/device")
+        .to_string();
     let flow_id = remember_codex_flow(
         &s.codex_flows,
         CodexFlow {
             user_id: user.id.clone(),
             device_auth_id: device_auth_id.to_string(),
             user_code: user_code.to_string(),
+            verification_uri: verification_uri.clone(),
+            interval_seconds,
             expires_at,
+            onboarding,
         },
     );
     render(CodexAuthoriseTemplate {
         flow_id,
         user_code: user_code.to_string(),
-        verification_uri: value["verificationUri"]
-            .as_str()
-            .unwrap_or("https://auth.openai.com/codex/device")
-            .to_string(),
+        verification_uri,
         interval_seconds,
         expires_seconds,
+        onboarding,
+        failed: false,
+        message: String::new(),
+        notice: String::new(),
     })
     .map(IntoResponse::into_response)
 }
 
+/// The result of one device-code poll: the helper's JSON (minus the
+/// credential) and whether it just finished a guided AI setup flow.
+struct CodexPoll {
+    value: Value,
+    onboarding_completed: bool,
+}
+
 /// One poll attempt for a running device-code flow. On success the helper
 /// returns the fresh Codex credential, which is stored in the database, and
-/// the flow is dropped.
-async fn authorise_codex_status(
-    State(s): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(flow_id): Path<String>,
-) -> Result<Json<Value>> {
-    let flow = s.codex_flows.lock().get(&flow_id).cloned();
+/// the flow is dropped. A flow started from the guided AI setup also makes
+/// Codex active and completes onboarding.
+async fn run_codex_poll(s: &Arc<AppState>, user_id: &str, flow_id: &str) -> Result<CodexPoll> {
+    let flow = s.codex_flows.lock().get(flow_id).cloned();
     let Some(flow) = flow else {
-        return Ok(Json(json!({ "status": "unknown" })));
+        return Ok(CodexPoll {
+            value: json!({ "status": "unknown" }),
+            onboarding_completed: false,
+        });
     };
-    if flow.user_id != user.id {
-        return Ok(Json(json!({ "status": "unknown" })));
+    if flow.user_id != user_id {
+        return Ok(CodexPoll {
+            value: json!({ "status": "unknown" }),
+            onboarding_completed: false,
+        });
     }
     if Utc::now().timestamp() > flow.expires_at {
-        s.codex_flows.lock().remove(&flow_id);
-        return Ok(Json(json!({ "status": "expired" })));
+        s.codex_flows.lock().remove(flow_id);
+        return Ok(CodexPoll {
+            value: json!({ "status": "expired" }),
+            onboarding_completed: false,
+        });
     }
     let payload = json!({
         "deviceAuthId": flow.device_auth_id,
@@ -2796,16 +3154,133 @@ async fn authorise_codex_status(
     if value["status"].as_str() == Some("error") {
         value["status"] = json!("failed");
     }
+    let mut onboarding_completed = false;
     if value["status"].as_str() == Some("complete") {
-        s.codex_flows.lock().remove(&flow_id);
-        if let Some(credential) = value.get("credential").cloned() {
-            store_pi_credential(&s.db, &user.id, CODEX_PI_PROVIDER, &credential).await?;
+        s.codex_flows.lock().remove(flow_id);
+        let credential = value.get("credential").cloned();
+        if let Some(credential) = credential {
+            store_pi_credential(&s.db, user_id, CODEX_PI_PROVIDER, &credential).await?;
+            if flow.onboarding {
+                activate_onboarding_provider(s, user_id, PROVIDER_CODEX).await?;
+                onboarding_completed = true;
+            }
         }
     }
     if let Some(object) = value.as_object_mut() {
         object.remove("credential");
     }
-    Ok(Json(value))
+    Ok(CodexPoll {
+        value,
+        onboarding_completed,
+    })
+}
+
+/// One poll attempt for the sign-in page's script. A completed guided flow
+/// also carries the connected flash key for the onboarding page it returns to.
+async fn authorise_codex_status(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(flow_id): Path<String>,
+) -> Result<Response> {
+    let poll = run_codex_poll(&s, &user.id, &flow_id).await?;
+    let mut response = Json(poll.value).into_response();
+    if poll.onboarding_completed {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            htmx::flash_cookie("onboarding_codex_connected"),
+        );
+    }
+    Ok(response)
+}
+
+/// A manual "check now" for the Codex page (used without JavaScript and as a
+/// fallback with it): polls once and either re-renders the waiting page with a
+/// notice, shows why it failed, or finishes back in Settings or onboarding.
+async fn authorise_codex_check(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(flow_id): Path<String>,
+    Query(query): Query<AuthoriseQuery>,
+) -> Result<Response> {
+    let flow = s
+        .codex_flows
+        .lock()
+        .get(&flow_id)
+        .filter(|flow| flow.user_id == user.id)
+        .cloned();
+    let Some(flow) = flow else {
+        let target = if query.onboarding() {
+            "/settings/authorise-codex?onboarding=1"
+        } else {
+            "/settings/authorise-codex"
+        };
+        return Ok(htmx::full_page_redirect(&headers, target));
+    };
+    let poll = run_codex_poll(&s, &user.id, &flow_id).await?;
+    match poll.value["status"].as_str() {
+        Some("complete") => {
+            if poll.onboarding_completed {
+                Ok(htmx::full_page_flash_redirect(
+                    &headers,
+                    "/onboarding",
+                    "onboarding_codex_connected",
+                ))
+            } else {
+                Ok(htmx::finish_popup(
+                    &headers,
+                    "/settings#settings-ai",
+                    "codex_connected",
+                ))
+            }
+        }
+        Some("expired") => render(CodexAuthoriseTemplate {
+            flow_id,
+            user_code: flow.user_code,
+            verification_uri: flow.verification_uri,
+            interval_seconds: flow.interval_seconds,
+            expires_seconds: 0,
+            onboarding: flow.onboarding,
+            failed: true,
+            message: "This sign-in code expired. Start a new authorisation to try again.".into(),
+            notice: String::new(),
+        })
+        .map(IntoResponse::into_response),
+        Some("pending") | Some("slow_down") => {
+            let remaining = (flow.expires_at - Utc::now().timestamp()).max(0);
+            render(CodexAuthoriseTemplate {
+                flow_id,
+                user_code: flow.user_code,
+                verification_uri: flow.verification_uri,
+                interval_seconds: flow.interval_seconds,
+                expires_seconds: remaining,
+                onboarding: flow.onboarding,
+                failed: false,
+                message: String::new(),
+                notice: "Not approved yet. Finish signing in at ChatGPT, then check again.".into(),
+            })
+            .map(IntoResponse::into_response)
+        }
+        _ => {
+            let message = poll.value["message"]
+                .as_str()
+                .filter(|message| !message.is_empty())
+                .unwrap_or("Authorisation could not be completed.")
+                .to_string();
+            render(CodexAuthoriseTemplate {
+                flow_id,
+                user_code: flow.user_code,
+                verification_uri: flow.verification_uri,
+                interval_seconds: flow.interval_seconds,
+                expires_seconds: 0,
+                onboarding: flow.onboarding,
+                failed: true,
+                message,
+                notice: String::new(),
+            })
+            .map(IntoResponse::into_response)
+        }
+    }
 }
 
 /// Starts a Claude "copy code" flow: the helper builds the sign-in URL and
@@ -2813,7 +3288,9 @@ async fn authorise_codex_status(
 async fn authorise_claude_start(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
+    Query(query): Query<AuthoriseQuery>,
 ) -> Result<Response> {
+    let onboarding = query.onboarding();
     let value = start_auth_helper(&s.claude_auth_script_path, AppError::ClaudeAuth).await?;
     let url = value["url"].as_str().ok_or_else(|| {
         AppError::ClaudeAuth("authorisation helper returned no sign-in URL".into())
@@ -2832,6 +3309,7 @@ async fn authorise_claude_start(
                 url: url.to_string(),
                 verifier: verifier.to_string(),
                 created: std::time::Instant::now(),
+                onboarding,
             },
         );
     }
@@ -2840,6 +3318,7 @@ async fn authorise_claude_start(
         url: url.to_string(),
         expires_minutes: CLAUDE_FLOW_TTL.as_secs() / 60,
         error: String::new(),
+        onboarding,
     })
     .map(IntoResponse::into_response)
 }
@@ -2860,8 +3339,16 @@ async fn authorise_claude_exchange(
     headers: HeaderMap,
     Form(form): Form<ClaudeExchangeForm>,
 ) -> Result<Response> {
+    let form_onboarding = is_onboarding_flag(&form.onboarding);
     let input = trim(&form.code);
     if input.is_empty() {
+        if form_onboarding {
+            return Ok(htmx::full_page_flash_redirect(
+                &headers,
+                "/onboarding",
+                "claude_code_missing",
+            ));
+        }
         return Ok(claude_failure_redirect(&headers, "claude_code_missing"));
     }
     // The flow is only read here and removed once the exchange succeeds, so a
@@ -2875,8 +3362,16 @@ async fn authorise_claude_exchange(
             .cloned()
     };
     let Some(flow) = flow else {
+        if form_onboarding {
+            return Ok(htmx::full_page_flash_redirect(
+                &headers,
+                "/onboarding",
+                "claude_expired",
+            ));
+        }
         return Ok(claude_failure_redirect(&headers, "claude_expired"));
     };
+    let onboarding = flow.onboarding || form_onboarding;
     let payload = serde_json::to_vec(&json!({ "input": input, "verifier": flow.verifier }))
         .map_err(|_| AppError::ClaudeAuth("invalid flow state".into()))?;
     let value: Value =
@@ -2894,11 +3389,16 @@ async fn authorise_claude_exchange(
     {
         store_pi_credential(&s.db, &user.id, CLAUDE_PI_PROVIDER, credential).await?;
         s.claude_flows.lock().remove(&form.flow_id);
-        return Ok(htmx::finish_popup(
+        return finish_subscription_sign_in(
+            &s,
+            &user.id,
+            PROVIDER_CLAUDE,
+            onboarding,
             &headers,
-            "/settings#settings-ai",
+            "onboarding_claude_connected",
             "claude_connected",
-        ));
+        )
+        .await;
     }
     let message = value["message"]
         .as_str()
@@ -2911,6 +3411,7 @@ async fn authorise_claude_exchange(
         url: flow.url,
         expires_minutes: (remaining.as_secs() / 60).max(1),
         error: message.to_string(),
+        onboarding,
     })
     .map(IntoResponse::into_response)
 }

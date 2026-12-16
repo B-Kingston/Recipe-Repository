@@ -1,9 +1,17 @@
 {% extends "base.html" %}{% block title %}Authorise Claude · Recipe Repository{% endblock %}{% block content %}
-{# #auth-flow is what the Settings sign-in popup shows (see auth-popup.ts);
-   the form swaps just this part, so it works in the popup and as a page. #}
+{# #auth-flow is what the Settings and onboarding sign-in popups show (see
+   auth-popup.ts); the form swaps just this part, so it works in the popup and
+   as a page. A flow started from the guided setup returns there when it
+   finishes; one started from Settings returns to Settings. #}
 <div class="auth-flow" id="auth-flow">
+{% if onboarding %}
+<div class="onboarding-cue" role="group" aria-label="Step 2 of 3, connect your AI provider">
+  <span class="onboarding-cue-label">Step 2 of 3 · Connect</span>
+  <span class="onboarding-dots" aria-hidden="true"><span class="is-done"></span><span class="is-current"></span><span></span></span>
+</div>
+{% endif %}
 <div class="form-intro">
-  <p class="eyebrow">Configuration / AI</p>
+  <p class="eyebrow">{% if onboarding %}Connect your AI · Claude (Pro/Max){% else %}Configuration / AI{% endif %}</p>
   <h1>Authorise Claude</h1>
   <p class="deck">Sign in with your Claude Pro or Max account so Recipe Repository can generate recipes with Claude.</p>
 </div>
@@ -15,10 +23,11 @@
     <p class="muted">Claude shows a code once you approve. Paste it here. This sign-in expires in {{ expires_minutes }} minutes.</p>
     <form method="post" action="/settings/authorise-claude" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" data-busy-label="Connecting…">
       <input type="hidden" name="flow_id" value="{{ flow_id }}">
+      {% if onboarding %}<input type="hidden" name="onboarding" value="1">{% endif %}
       <label for="claude-code">Code</label>
       <input type="text" id="claude-code" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" required>
       {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-      <p class="actions"><button class="primary" type="submit">Connect Claude</button><a class="button" href="/settings" data-auth-close>Cancel</a></p>
+      <p class="actions"><button class="primary" type="submit">Connect Claude</button><a class="button" href="{% if onboarding %}/onboarding{% else %}/settings{% endif %}" data-auth-close>Cancel</a></p>
     </form>
   </div>
 </div>

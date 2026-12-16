@@ -822,7 +822,9 @@ pub(crate) async fn setup_create(
     {
         Ok(user_id) => {
             let cookie = create_session(&state.db, &user_id).await?;
-            Ok(([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response())
+            // The first account lands in the guided AI setup, which skips
+            // straight into the library when the cook chooses or connects.
+            Ok(([(header::SET_COOKIE, cookie)], Redirect::to("/onboarding")).into_response())
         }
         Err(AppError::BadRequest(error)) => render(SetupTemplate {
             error,
@@ -1047,7 +1049,15 @@ pub(crate) async fn login(
         .execute(&state.db)
         .await?;
     let cookies = sign_in_browser(&state.db, &headers, &user_id).await?;
-    Ok((cookies, Redirect::to(&next)).into_response())
+    // A fresh sign-in that would open the library instead starts with the
+    // guided AI setup while it is still unanswered and no provider is ready.
+    // Other destinations (a shared recipe, a deep link) are kept as asked.
+    let destination = if next == "/" && crate::needs_ai_onboarding(&state.db, &user_id).await? {
+        "/onboarding"
+    } else {
+        next.as_str()
+    };
+    Ok((cookies, Redirect::to(destination)).into_response())
 }
 
 /// Ends the active account's session. When the browser is signed in to

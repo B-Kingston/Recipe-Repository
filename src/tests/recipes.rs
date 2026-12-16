@@ -1207,6 +1207,13 @@ async fn signed_in_app() -> (axum::Router, String) {
         .next()
         .unwrap()
         .to_string();
+    let alice_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'alice'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    crate::set_ai_onboarding_state(&db, &alice_id, crate::AI_ONBOARDING_COMPLETED)
+        .await
+        .unwrap();
     sqlx::query("UPDATE recipes SET user_id=(SELECT id FROM users) WHERE id='r'")
         .execute(&db)
         .await

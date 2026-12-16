@@ -38,3 +38,7 @@ data object Settings
 /** Settings → Library data: export the library to a JSON file or import one. */
 @Serializable
 data object LibraryData
+
+/** Settings → AI setup guide: reopens the guided provider onboarding. */
+@Serializable
+data object AiGuide

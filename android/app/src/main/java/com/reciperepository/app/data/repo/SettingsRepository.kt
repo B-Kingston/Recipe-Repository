@@ -50,6 +50,12 @@ const val DEFAULT_CLAUDE_MODEL: String = "claude-sonnet-5-5"
  * - `recipe_chat` — the Ask drawer, on unless "off".
  * - `display_theme` / `display_dynamic_colour` — [DisplaySettings], absent is
  *   the system theme with dynamic colour off.
+ * - `ai_onboarding_done` — "on" once the guided AI setup was finished, skipped,
+ *   or found unnecessary because a provider is already connected.
+ * - `ai_onboarding_choice` — the non-secret provider choice the guide resumes
+ *   with (e.g. "pi", "claude", "api:openai"), absent when there is none. Secrets
+ *   never live here; only [com.reciperepository.app.ai.flow.AiSetup] and
+ *   SecretStore hold them.
  *
  * `ai_source` (group AI logins) and `search_engine` (the embedding sidecar) are
  * dropped with groups and embeddings; the library view and drawer-open keys
@@ -143,6 +149,26 @@ class SettingsRepository(private val db: AppDatabase) {
         set(KEY_DISPLAY_DYNAMIC_COLOUR, if (display.dynamicColour) ON else OFF)
     }
 
+    /** Whether the guided AI setup was dismissed or completed (or skipped for an existing provider). */
+    suspend fun aiOnboardingDone(): Boolean = value(KEY_AI_ONBOARDING_DONE) == ON
+
+    suspend fun setAiOnboardingDone(done: Boolean) {
+        set(KEY_AI_ONBOARDING_DONE, if (done) ON else OFF)
+    }
+
+    /** The non-secret provider choice a paused AI setup resumes with; already validated by its parser. */
+    suspend fun aiOnboardingChoice(): String? = nonBlank(KEY_AI_ONBOARDING_CHOICE)
+
+    suspend fun setAiOnboardingChoice(choice: String) {
+        val stored = choice.trimUnicode()
+        if (stored.isEmpty()) throw DataError.Invalid("Choose a provider.")
+        set(KEY_AI_ONBOARDING_CHOICE, stored)
+    }
+
+    suspend fun clearAiOnboardingChoice() {
+        remove(KEY_AI_ONBOARDING_CHOICE)
+    }
+
     private suspend fun nonBlank(key: String): String? =
         value(key)?.takeIf { it.isNotBlank() }
 
@@ -160,6 +186,8 @@ class SettingsRepository(private val db: AppDatabase) {
         const val KEY_RECIPE_CHAT = "recipe_chat"
         const val KEY_DISPLAY_THEME = "display_theme"
         const val KEY_DISPLAY_DYNAMIC_COLOUR = "display_dynamic_colour"
+        const val KEY_AI_ONBOARDING_DONE = "ai_onboarding_done"
+        const val KEY_AI_ONBOARDING_CHOICE = "ai_onboarding_choice"
         const val ON = "on"
         const val OFF = "off"
     }

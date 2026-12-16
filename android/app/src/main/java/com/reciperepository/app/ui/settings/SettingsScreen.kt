@@ -87,19 +87,21 @@ class SettingsActions(
     val setChatEnabled: (Boolean) -> Unit = {},
     val selectTheme: (ThemeMode) -> Unit = {},
     val setDynamicColour: (Boolean) -> Unit = {},
+    val openAiGuide: () -> Unit = {},
 )
 
 @Composable
 fun SettingsRoute(
     onOpenUrl: (String) -> Unit,
     onOpenLibraryData: () -> Unit,
+    onOpenAiGuide: () -> Unit = {},
 ) {
     val viewModel = appViewModel { container, _ ->
         SettingsViewModel(container.aiSetup, container.settings)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val actions = remember(viewModel, onOpenUrl, onOpenLibraryData) {
-        viewModel.actions(onOpenUrl, onOpenLibraryData)
+    val actions = remember(viewModel, onOpenUrl, onOpenLibraryData, onOpenAiGuide) {
+        viewModel.actions(onOpenUrl, onOpenLibraryData, onOpenAiGuide)
     }
     SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
 }
@@ -107,6 +109,7 @@ fun SettingsRoute(
 internal fun SettingsViewModel.actions(
     onOpenUrl: (String) -> Unit,
     onOpenLibraryData: () -> Unit,
+    onOpenAiGuide: () -> Unit = {},
 ): SettingsActions = SettingsActions(
     onOpenUrl = onOpenUrl,
     onOpenLibraryData = onOpenLibraryData,
@@ -138,6 +141,7 @@ internal fun SettingsViewModel.actions(
     setChatEnabled = ::setChatEnabled,
     selectTheme = ::selectTheme,
     setDynamicColour = ::setDynamicColour,
+    openAiGuide = onOpenAiGuide,
 )
 
 /** One scrolling column of settings cards; results appear once in a snackbar. */
@@ -210,6 +214,7 @@ fun SettingsScreen(
                     )
                     else -> {
                         AiProviderCard(state.ai, state.busy, secrets.endpointKey, actions)
+                        AiSetupGuideCard(actions)
                         CleanerCard(state.cleaner, state.ai.endpoints, actions)
                         WebSearchCard(state.webSearch, state.busy, secrets.webSearchKey, actions)
                         UnitsCard(state.units, actions)

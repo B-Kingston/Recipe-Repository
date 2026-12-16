@@ -11,6 +11,7 @@ mod mail;
 mod media;
 mod moments;
 mod notes;
+mod onboarding;
 mod recipes;
 mod recovery;
 mod scale;

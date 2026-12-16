@@ -193,3 +193,19 @@ pub(crate) fn full_page_redirect(headers: &HeaderMap, to: &str) -> Response {
     }
     Redirect::to(to).into_response()
 }
+
+/// A whole-page redirect that also carries a one-time flash notice: a plain
+/// request gets the usual 303, while an htmx request gets `HX-Redirect` plus
+/// the flash cookie, so the next whole page (the AI setup guide from a sign-in
+/// popup, say) shows it and clears it.
+pub(crate) fn full_page_flash_redirect(headers: &HeaderMap, to: &str, key: &str) -> Response {
+    if is_htmx(headers) {
+        let mut response = full_page_redirect(headers, to);
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, flash_cookie(key));
+        response
+    } else {
+        flash_redirect(to, key)
+    }
+}

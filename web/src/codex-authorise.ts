@@ -1,6 +1,7 @@
 /* Authorise Codex: poll the device-code flow until ChatGPT confirms the
  * sign-in, then return to Settings (closing the sign-in popup when it runs
- * there). Stops once the flow is swapped away or the popup closes. */
+ * there) or to the guided AI setup when the flow started there. Stops once the
+ * flow is swapped away or the popup closes. */
 namespace Recipes {
   interface FlowState {
     status: string;
@@ -11,6 +12,9 @@ namespace Recipes {
     const flowId = root.getAttribute("data-codex-flow") || "";
     const interval = Math.max(2000, (parseInt(root.getAttribute("data-codex-interval") || "", 10) || 0) * 1000);
     const waiting = root.querySelector("#codex-flow-waiting") as HTMLElement | null;
+    // A server-rendered failure (a manual check whose code expired) needs no
+    // polling; the retry link starts a new code.
+    if (waiting && waiting.hidden) return;
     let failures = 0;
 
     function showFailure(message: string): void {
@@ -40,7 +44,12 @@ namespace Recipes {
           const done = root.querySelector("#codex-flow-done") as HTMLElement | null;
           if (done) done.hidden = false;
           if (waiting) waiting.hidden = true;
-          window.setTimeout(() => { if (attached(root)) finishSignIn(); }, 1500);
+          const finish = root.getAttribute("data-auth-finish");
+          window.setTimeout(() => {
+            if (!attached(root)) return;
+            if (finish) go(finish);
+            else finishSignIn();
+          }, 1500);
           return;
         }
         if (state.status === "pending" || state.status === "slow_down") {

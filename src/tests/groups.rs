@@ -77,6 +77,10 @@ async fn account(db: &SqlitePool, name: &str) -> String {
         .execute(db)
         .await
         .unwrap();
+    // Group tests open the library directly; the guide has been answered.
+    crate::set_ai_onboarding_state(db, &format!("{name}-id"), crate::AI_ONBOARDING_COMPLETED)
+        .await
+        .unwrap();
     let token = format!("{name:a<43}");
     sqlx::query("INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)")
         .bind(format!("{:x}", Sha256::digest(token.as_bytes())))
