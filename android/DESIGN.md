@@ -136,9 +136,10 @@ description, ingredients, and method with the server's keyword ranking and shows
 match." with the query, "Nothing in this folder." Cards keep the added-date
 stamp; the server ticket's ingredient preview moves into the detail pane. No group view.
 ### Recipe
-Cook from the recipe. Compact: `AppTopBar` with back, `RecipeHero`, a
-`ServingsSelector` when servings exist, "Start cooking" (primary), "Ask"
-(secondary), `SourceChips`, overflow Edit/Delete. Body: Ingredients
+Cook from the recipe. Compact: `AppTopBar` with back, `RecipeHero` with the
+facts and the `ServingsSelector` inline in place of a separate Serves pill,
+then "Start cooking" (primary) and "Ask" (secondary), with `ViewToggle` and a
+quiet sources count menu below, overflow Edit/Delete. Body: Ingredients
 (`IngredientRow` list in a `surfaceContainer` dish) and Method (`StepCard`s).
 Tapping the hero plate opens the "Add dish photo"/"Change dish photo" sheet offering
 "Upload image" and "Take photo". Below: Notes preview + "All notes", Dish photo

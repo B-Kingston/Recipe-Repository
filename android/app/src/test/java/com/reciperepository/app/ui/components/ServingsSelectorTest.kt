@@ -20,6 +20,6 @@ class ServingsSelectorTest {
     @Test
     fun manyChoicesFitANarrowPhone() {
         compose.setContent { RecipeTheme { ServingsSelector(Scale.of(24, 2).links(), onSelect = {}) } }
-        compose.onNodeWithText("SERVES").assertIsDisplayed()
+        compose.onNodeWithText("Serves").assertIsDisplayed()
     }
 }

@@ -982,6 +982,70 @@ label > input[type=checkbox] { margin-right: 8px; }
 .fact-list dt { color: var(--cobalt-deep); font: 700 14px/1.2 var(--sans); }
 .fact-list dd { margin: 0; color: var(--ink-strong); font: 800 17px/1.2 var(--display); }
 .fact-list dd.fact-text { font: 400 15px/1.2 var(--sans); }
+
+/* The recipe page gathers its facts and metadata under the card rule:
+   timings and the servings picker first, then filing/sources/sharing as one
+   quiet line of text controls. Draft and version pages keep the plain
+   .recipe-facts row above. */
+.recipe-info {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 0 18px;
+  border-bottom: 1.5px dashed var(--lines);
+}
+.recipe-info .recipe-facts { padding: 0; border: 0; gap: 8px; }
+.serves-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 34px;
+  padding: 2px 3px 2px 13px;
+  border-radius: 999px;
+  background: var(--cobalt-wash);
+}
+.serves-picker-label { margin-right: 4px; color: var(--cobalt-deep); font: 700 13px/1 var(--sans); }
+.serves-choice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--cobalt-deep);
+  font: 700 13px/1 var(--sans);
+  text-decoration: none;
+}
+.serves-choice:hover { background: rgba(255, 255, 255, .55); color: var(--cobalt-deep); }
+.serves-choice.is-active { background: var(--cobalt); color: var(--on-ink); box-shadow: 0 2px 0 var(--cobalt-deep); }
+.recipe-info .serves-note { margin: 0; font-size: 13.5px; }
+.recipe-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 14px;
+  min-height: 30px;
+  color: var(--muted);
+  font: 600 13px/1.4 var(--sans);
+}
+.recipe-meta:empty { display: none; }
+.recipe-meta .shared-by { margin: 0; color: var(--muted); font: inherit; }
+.recipe-meta .source-disclosure summary,
+.recipe-meta .filing-disclosure summary {
+  min-height: 30px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font: 600 13px/1.4 var(--sans);
+}
+.recipe-meta .source-disclosure summary::after { margin-left: 4px; }
+.recipe-meta .filing-disclosure summary { gap: 4px; }
+.recipe-meta .filing-icon { width: 13px; height: 13px; }
+.recipe-meta .source-disclosure summary:hover,
+.recipe-meta .filing-disclosure summary:hover { background: var(--cobalt-wash); box-shadow: none; color: var(--cobalt-deep); }
 .source-disclosure { position: relative; }
 .source-disclosure summary {
   display: inline-flex;
@@ -1041,6 +1105,53 @@ label > input[type=checkbox] { margin-right: 8px; }
   padding: 18px 0 4px;
 }
 .page-actions { margin: 0; }
+.action-menu { position: relative; }
+.action-menu > summary {
+  min-width: 44px;
+  padding: 0 12px;
+  font-size: 19px;
+  line-height: 1;
+  list-style: none;
+}
+.action-menu > summary::-webkit-details-marker { display: none; }
+.action-menu[open] > summary { background: var(--cobalt-wash); }
+.action-menu-panel {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 7px);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 164px;
+  padding: 6px;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: var(--tray), 0 18px 32px rgba(20, 44, 120, .18);
+}
+.action-menu-panel form { margin: 0; }
+.action-menu-panel a,
+.action-menu-panel button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-strong);
+  font: 700 14px/1.2 var(--sans);
+  text-align: left;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.action-menu-panel a:hover,
+.action-menu-panel button:hover { background: var(--cobalt-wash); color: var(--cobalt-deep); }
+.action-menu-panel button:active { transform: none; box-shadow: none; }
+.action-menu-panel .share-pill.is-shared { background: transparent; box-shadow: none; color: var(--cobalt-deep); }
+.action-menu-panel .danger-link { color: var(--red-ink); }
+.action-menu-panel .danger-link:hover { background: var(--red-wash); color: var(--red-ink); }
 .view-toggle { display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: var(--cobalt-wash); }
 .view-tab {
   display: inline-flex;
@@ -1718,7 +1829,7 @@ body.htmx-request::before {
 @media print {
   body { background: white; }
   .ingredients-section { box-shadow: none; }
-  .utility-bar, .back-link, .version-tabs, .card-actions, .source-disclosure, .serves-toggle, .chart-view, .recipe-chat, .chat-overlay, .add-block, .recipe-notes, .thumb-manage, .recipe-details-form, .hero-plate { display: none; }
+  .utility-bar, .back-link, .version-tabs, .card-actions, .recipe-meta, .serves-picker, .source-disclosure, .serves-toggle, .chart-view, .recipe-chat, .chat-overlay, .add-block, .recipe-notes, .thumb-manage, .recipe-details-form, .hero-plate { display: none; }
   .recipe-sheet .card-body { display: none; }
   .print-standard { display: block; }
   .app-shell { width: 100%; padding: 0; }
@@ -1726,12 +1837,25 @@ body.htmx-request::before {
   .recipe-sheet { padding: 0; box-shadow: none; }
 }
 
-/* Servings toggle beside the facts: the view toggle's pills, a little
+/* On a phone the recipe actions fill one clean row, with the view switch
+   spanning the sheet below them. */
+@media (max-width: 600px) {
+  .recipe-info { gap: 8px; padding: 14px 0 16px; }
+  .recipe-info .recipe-facts { gap: 8px; }
+  .recipe-meta { gap: 0 10px; }
+  .card-actions { align-items: stretch; gap: 10px; }
+  .card-actions .page-actions { width: 100%; gap: 8px; }
+  .card-actions .page-actions .primary { flex: 1 1 auto; }
+  .card-actions .view-toggle { display: flex; width: 100%; }
+  .card-actions .view-toggle .view-tab { flex: 1 1 0; justify-content: center; }
+}
+
+/* Servings picker beside the facts: the view toggle's pills, a little
    tighter, with its label inside the wash. */
 .serves-toggle { align-items: center; flex-wrap: wrap; }
 .serves-toggle .view-tab { min-height: 34px; padding: 0 12px; }
 .serves-toggle-label { padding: 0 8px 0 12px; color: var(--cobalt-deep); font: 700 12px/1 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; }
-.serves-note { flex-basis: 100%; margin: 0; font-size: 14px; }
+.serves-note { margin: 0; font-size: 14px; }
 
 /* Settings: the Group block's member list, pending invites, and the link of
    an invite made without mail. */

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -26,11 +27,14 @@ import androidx.compose.foundation.shape.ZeroCornerSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.DropdownMenu
@@ -62,7 +66,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -82,8 +88,6 @@ import com.reciperepository.app.ui.components.ErrorState
 import com.reciperepository.app.ui.components.LoadingState
 import com.reciperepository.app.ui.components.LocalNavPillClearance
 import com.reciperepository.app.ui.components.RecipeHero
-import com.reciperepository.app.ui.components.ServingsSelector
-import com.reciperepository.app.ui.components.SourceChips
 import com.reciperepository.app.ui.components.speckleBackground
 import com.reciperepository.app.ui.nav.sharedPlate
 import com.reciperepository.app.ui.theme.RecipeTheme
@@ -461,6 +465,8 @@ private fun RecipeSheet(
             servings = recipe.servings,
             prepMinutes = recipe.prepMinutes,
             cookMinutes = recipe.cookMinutes,
+            servingsChoices = recipe.servingsLinks,
+            onSelectServings = actions.onSelectServings,
             plateModifier = Modifier.sharedPlate(recipeId),
             onPlateClick = onPlateClick,
         )
@@ -471,16 +477,13 @@ private fun RecipeSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        ServingsSelector(
-            choices = recipe.servingsLinks,
-            onSelect = actions.onSelectServings,
-        )
         RecipeActionBar(
             view = recipe.view,
             hasSteps = recipe.steps.isNotEmpty(),
+            sources = recipe.sources,
+            expanded = expanded,
             actions = actions,
         )
-        SourceChips(sources = recipe.sources, onOpen = actions.onOpenSource)
         if (recipe.view == RecipeView.Chart) {
             FlowChartSection(
                 chart = recipe.chart,
@@ -528,11 +531,24 @@ private fun RecipeSheet(
 }
 
 @Composable
-private fun RecipeActionBar(view: RecipeView, hasSteps: Boolean, actions: RecipeActions) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+private fun RecipeActionBar(
+    view: RecipeView,
+    hasSteps: Boolean,
+    sources: List<Source>,
+    expanded: Boolean,
+    actions: RecipeActions,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (hasSteps) {
-                Button(onClick = actions.onStartCooking) {
+                Button(
+                    onClick = actions.onStartCooking,
+                    modifier = if (expanded) Modifier else Modifier.weight(1f),
+                ) {
                     Text(stringResource(R.string.recipe_start_cooking))
                 }
             }
@@ -540,7 +556,56 @@ private fun RecipeActionBar(view: RecipeView, hasSteps: Boolean, actions: Recipe
                 Text(stringResource(R.string.recipe_ask))
             }
         }
-        ViewToggle(view = view, onCard = actions.onShowCard, onChart = actions.onShowChart)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ViewToggle(view = view, onCard = actions.onShowCard, onChart = actions.onShowChart)
+            if (sources.isNotEmpty()) {
+                SourcesMenu(sources = sources, onOpen = actions.onOpenSource)
+            }
+        }
+    }
+}
+
+/** The recipe's web sources folded behind one quiet count, matching the web page. */
+@Composable
+private fun SourcesMenu(sources: List<Source>, onOpen: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(
+            onClick = { expanded = true },
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+        ) {
+            Text(pluralStringResource(R.plurals.recipe_sources_count, sources.size, sources.size))
+            Icon(Icons.Filled.ArrowDropDown, contentDescription = null)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            sources.forEach { source ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = source.title.ifBlank { source.url },
+                            modifier = Modifier.widthIn(max = 240.dp),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        onOpen(source.url)
+                    },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+            }
+        }
     }
 }
 

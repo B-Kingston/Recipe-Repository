@@ -81,8 +81,8 @@ android {
         applicationId = "com.reciperepository.app"
         minSdk = 29
         targetSdk = 37
-        versionCode = 8
-        versionName = "0.6.1"
+        versionCode = 9
+        versionName = "0.6.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

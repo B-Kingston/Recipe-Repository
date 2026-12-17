@@ -20,6 +20,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.reciperepository.app.R
+import com.reciperepository.app.domain.ServesLink
 import java.io.File
 
 /**
@@ -40,6 +41,9 @@ fun RecipeHero(
     servings: Long? = null,
     prepMinutes: Long? = null,
     cookMinutes: Long? = null,
+    /** When present, the Serves fact becomes the inline scaling picker. */
+    servingsChoices: List<ServesLink> = emptyList(),
+    onSelectServings: (Long) -> Unit = {},
     plateModifier: Modifier = Modifier,
     onPlateClick: (() -> Unit)? = null,
 ) {
@@ -67,7 +71,13 @@ fun RecipeHero(
                         textAlign = if (wide) TextAlign.Start else TextAlign.Center,
                     )
                 }
-                FactRow(servings = servings, prepMinutes = prepMinutes, cookMinutes = cookMinutes)
+                FactRow(
+                    servings = servings,
+                    prepMinutes = prepMinutes,
+                    cookMinutes = cookMinutes,
+                    servingsChoices = servingsChoices,
+                    onSelectServings = onSelectServings,
+                )
             }
         }
         if (wide) {
@@ -108,32 +118,45 @@ fun RecipeHero(
 }
 
 @Composable
-private fun FactRow(servings: Long?, prepMinutes: Long?, cookMinutes: Long?) {
-    val facts = buildList {
-        if (servings != null && servings > 0) add("Serves" to servings.toString())
-        if (prepMinutes != null && prepMinutes >= 0) add("Prep" to "$prepMinutes min")
-        if (cookMinutes != null && cookMinutes >= 0) add("Cook" to "$cookMinutes min")
-    }
-    if (facts.isEmpty()) return
+private fun FactRow(
+    servings: Long?,
+    prepMinutes: Long?,
+    cookMinutes: Long?,
+    servingsChoices: List<ServesLink>,
+    onSelectServings: (Long) -> Unit,
+) {
+    val hasServings = servingsChoices.isNotEmpty() || (servings != null && servings > 0)
+    val hasPrep = prepMinutes != null && prepMinutes >= 0
+    val hasCook = cookMinutes != null && cookMinutes >= 0
+    if (!hasServings && !hasPrep && !hasCook) return
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        facts.forEach { (label, value) ->
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(text = label, style = MaterialTheme.typography.labelMedium)
-                    Text(text = value, style = MaterialTheme.typography.titleSmall)
-                }
-            }
+        if (servingsChoices.isNotEmpty()) {
+            ServingsSelector(choices = servingsChoices, onSelect = onSelectServings)
+        } else if (servings != null && servings > 0) {
+            FactPill(label = "Serves", value = servings.toString())
+        }
+        if (prepMinutes != null && prepMinutes >= 0) FactPill(label = "Prep", value = "$prepMinutes min")
+        if (cookMinutes != null && cookMinutes >= 0) FactPill(label = "Cook", value = "$cookMinutes min")
+    }
+}
+
+@Composable
+private fun FactPill(label: String, value: String) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(text = label, style = MaterialTheme.typography.labelMedium)
+            Text(text = value, style = MaterialTheme.typography.titleSmall)
         }
     }
 }

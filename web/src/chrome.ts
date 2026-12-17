@@ -20,6 +20,25 @@ namespace Recipes {
     if (summary) summary.focus();
   });
 
+  /* The recipe's More menu closes on an outside click or Escape too. */
+  function actionMenu(): HTMLElement | null {
+    return document.querySelector("[data-action-menu][open]");
+  }
+
+  document.addEventListener("click", (event) => {
+    const menu = actionMenu();
+    if (menu && !menu.contains(event.target as Node)) menu.removeAttribute("open");
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const menu = actionMenu();
+    if (!menu || (event.key !== "Escape" && event.key !== "Esc" && event.keyCode !== 27)) return;
+    event.preventDefault();
+    menu.removeAttribute("open");
+    const summary = menu.querySelector("summary");
+    if (summary) summary.focus();
+  });
+
   /* Step moment stills: one click opens a still in a full-page viewer, with
    * the other stills of the same step one tap or arrow key away. Escape, the
    * close button, or a click outside the image closes it. Without JavaScript

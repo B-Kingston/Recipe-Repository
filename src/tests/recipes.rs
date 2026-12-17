@@ -706,7 +706,9 @@ async fn recipe_page_scales_amounts_to_the_chosen_servings() {
     let halved = page(Some(2)).await;
     assert!(halved.contains(r#"<span class="ingredient-qty">100 g</span>"#));
     assert!(halved.contains(r#"<span class="step-ingredient">100 g plain flour</span>"#));
-    assert!(halved.contains("<dt>Serves</dt><dd>2</dd>"));
+    assert!(halved.contains(
+        r#"<a class="serves-choice is-active" href="/recipes/r?serves=2" aria-current="true">2</a>"#
+    ));
     assert!(halved.contains("Amounts scaled from 4 servings"));
     // The edit forms keep the amounts as written.
     assert!(halved.contains(r#"name="quantity" value="200""#));

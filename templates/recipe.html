@@ -42,59 +42,57 @@
   </div>
 </header>
 <div class="card-rule" aria-hidden="true"></div>
-<div class="recipe-facts">
-  {% if servings_value != "" || prep_value != "" || cook_value != "" %}
-  <dl class="fact-list">
-    {% if let Some(serves) = scale.serves %}<div><dt>Serves</dt><dd>{{ serves }}</dd></div>{% endif %}
-    {% if prep_value != "" %}<div><dt>Prep</dt><dd>{{ prep_value }} min</dd></div>{% endif %}
-    {% if cook_value != "" %}<div><dt>Cook</dt><dd>{{ cook_value }} min</dd></div>{% endif %}
-  </dl>
-  {% endif %}
+<div class="recipe-info">
+  {# The facts a cook checks before starting. The servings choice lives in
+     the same row as the timings, so the recipe's own count is not repeated. #}
+  <div class="recipe-facts">
+    {% if let Some(original) = scale.original %}
+    <nav class="serves-picker" aria-label="Scale to servings" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+      <span class="serves-picker-label">Serves</span>
+      {% for link in scale.links() %}
+      <a class="serves-choice{% if link.active %} is-active{% endif %}" href="/recipes/{{ recipe.id }}?{% if chart_view %}view=chart&{% if let Some(detail) = chart.detail %}step={{ detail.step }}&{% endif %}{% endif %}serves={{ link.serves }}"{% if link.active %} aria-current="true"{% endif %}{% if link.as_written %} title="As written"{% endif %}>{{ link.serves }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+    {% if prep_value != "" || cook_value != "" %}
+    <dl class="fact-list">
+      {% if prep_value != "" %}<div><dt>Prep</dt><dd>{{ prep_value }} min</dd></div>{% endif %}
+      {% if cook_value != "" %}<div><dt>Cook</dt><dd>{{ cook_value }} min</dd></div>{% endif %}
+    </dl>
+    {% endif %}
+  </div>
   {# Scales every amount on the page; the recipe itself is not changed.
      Plain links, so the toggle works without JavaScript too. #}
-  {% if let Some(original) = scale.original %}
-  <nav class="view-toggle serves-toggle" aria-label="Scale to servings" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
-    <span class="serves-toggle-label">Serves</span>
-    {% for link in scale.links() %}
-    <a class="view-tab{% if link.active %} is-active{% endif %}" href="/recipes/{{ recipe.id }}?{% if chart_view %}view=chart&{% if let Some(detail) = chart.detail %}step={{ detail.step }}&{% endif %}{% endif %}serves={{ link.serves }}"{% if link.active %} aria-current="true"{% endif %}{% if link.as_written %} title="As written"{% endif %}>{{ link.serves }}</a>
-    {% endfor %}
-  </nav>
-  {% if scale.is_scaled() %}<p class="muted serves-note">Amounts scaled from {{ original }} servings. Pan size and cooking times may need adjusting.</p>{% endif %}
-  {% endif %}
-  {% include "recipe_sources.html" %}
-  {% if read_only() %}<p class="shared-by">Shared by {{ shared_by }}</p>{% endif %}
-  {# The owner's Share-with-group toggle, shown while they are in a group.
-     Saving swaps only this pill; sharing is not an edit, so it records no
-     version. #}
-  {% if let Some(shared) = share %}
-  <form class="share-toggle" method="post" action="/recipes/{{ recipe.id }}/share" hx-target="this" hx-select=".share-toggle" hx-swap="outerHTML show:none" hx-push-url="false">
-    <input type="hidden" name="shared" value="{% if shared %}off{% else %}on{% endif %}">
-    <button class="share-pill{% if shared %} is-shared{% endif %}" aria-pressed="{{ shared }}">{% if shared %}&#10003; Shared with group{% else %}Share with group{% endif %}</button>
-  </form>
-  {% endif %}
-  {# The library folder and cuisine: sorted automatically by EmbeddingGemma
-     unless the cook picks one here. Saving swaps only this pill, so the
-     chart's step, its timer, and the servings stay as they are. #}
-  {% if let Some(filing) = filing %}
-  <details class="source-disclosure filing-disclosure">
-    <summary><svg class="filing-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>{% if filing.summary() != "" %}{{ filing.summary() }}{% else %}Folder{% endif %}</summary>
-    <form class="source-popover filing-form" method="post" action="/recipes/{{ recipe.id }}/filing" hx-target="closest .filing-disclosure" hx-select=".filing-disclosure" hx-swap="outerHTML show:none" hx-push-url="false">
-      <label>Folder
-        <select name="folder">
-          <option value="">Automatic{% if filing.folder.automatic != "" %} ({{ filing.folder.automatic }}){% endif %}</option>
-          {% for option in filing.folder.options %}<option value="{{ option.slug }}"{% if option.slug == filing.folder.pinned %} selected{% endif %}>{{ option.name }}</option>{% endfor %}
-        </select>
-      </label>
-      <label>Cuisine
-        <select name="cuisine">
-          <option value="">Automatic{% if filing.cuisine.automatic != "" %} ({{ filing.cuisine.automatic }}){% endif %}</option>
-          {% for option in filing.cuisine.options %}<option value="{{ option.slug }}"{% if option.slug == filing.cuisine.pinned %} selected{% endif %}>{{ option.name }}</option>{% endfor %}
-        </select>
-      </label>
-      <p class="actions"><button class="primary compact">Save</button></p>
-    </form>
-  </details>
-  {% endif %}
+  {% if let Some(original) = scale.original %}{% if scale.is_scaled() %}<p class="muted serves-note">Amounts scaled from {{ original }} servings. Pan size and cooking times may need adjusting.</p>{% endif %}{% endif %}
+  {# Filing and provenance sit together as quiet text controls, so they read
+     as one line of metadata rather than competing pills. #}
+  <div class="recipe-meta">
+    {% if read_only() %}<p class="shared-by">Shared by {{ shared_by }}</p>{% endif %}
+    {% include "recipe_sources.html" %}
+    {# The library folder and cuisine: sorted automatically by EmbeddingGemma
+       unless the cook picks one here. Saving swaps only this pill, so the
+       chart's step, its timer, and the servings stay as they are. #}
+    {% if let Some(filing) = filing %}
+    <details class="source-disclosure filing-disclosure">
+      <summary><svg class="filing-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>{% if filing.summary() != "" %}{{ filing.summary() }}{% else %}Folder{% endif %}</summary>
+      <form class="source-popover filing-form" method="post" action="/recipes/{{ recipe.id }}/filing" hx-target="closest .filing-disclosure" hx-select=".filing-disclosure" hx-swap="outerHTML show:none" hx-push-url="false">
+        <label>Folder
+          <select name="folder">
+            <option value="">Automatic{% if filing.folder.automatic != "" %} ({{ filing.folder.automatic }}){% endif %}</option>
+            {% for option in filing.folder.options %}<option value="{{ option.slug }}"{% if option.slug == filing.folder.pinned %} selected{% endif %}>{{ option.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <label>Cuisine
+          <select name="cuisine">
+            <option value="">Automatic{% if filing.cuisine.automatic != "" %} ({{ filing.cuisine.automatic }}){% endif %}</option>
+            {% for option in filing.cuisine.options %}<option value="{{ option.slug }}"{% if option.slug == filing.cuisine.pinned %} selected{% endif %}>{{ option.name }}</option>{% endfor %}
+          </select>
+        </label>
+        <p class="actions"><button class="primary compact">Save</button></p>
+      </form>
+    </details>
+    {% endif %}
+  </div>
 </div>
 <div class="card-actions">
   <div class="actions page-actions">
@@ -111,9 +109,24 @@
       <button class="quiet">Save a copy to my library</button>
     </form>
     {% else %}
-    <a class="button quiet" href="/recipes/{{ recipe.id }}?edit_meta=1{{ scale.query }}#recipe-details">Edit</a>
-    <a class="button quiet" href="/recipes/{{ recipe.id }}/export" hx-boost="false">Export</a>
-    <a class="button quiet danger" href="/recipes/{{ recipe.id }}/delete">Delete</a>
+    {# Managing the recipe stays out of the cooking row. #}
+    <details class="action-menu" data-action-menu>
+      <summary class="button quiet action-menu-toggle" title="More actions" aria-label="More actions"><span aria-hidden="true">⋯</span></summary>
+      <div class="action-menu-panel">
+        {# The owner's Share-with-group toggle, shown while they are in a
+           group. Saving swaps the whole menu closed; sharing is not an edit,
+           so it records no version. #}
+        {% if let Some(shared) = share %}
+        <form method="post" action="/recipes/{{ recipe.id }}/share" hx-target="closest .action-menu" hx-select=".action-menu" hx-swap="outerHTML show:none" hx-push-url="false">
+          <input type="hidden" name="shared" value="{% if shared %}off{% else %}on{% endif %}">
+          <button class="share-pill{% if shared %} is-shared{% endif %}" aria-pressed="{{ shared }}">{% if shared %}&#10003; Shared with group{% else %}Share with group{% endif %}</button>
+        </form>
+        {% endif %}
+        <a href="/recipes/{{ recipe.id }}?edit_meta=1{{ scale.query }}#recipe-details">Edit</a>
+        <a href="/recipes/{{ recipe.id }}/export" hx-boost="false">Export</a>
+        <a class="danger-link" href="/recipes/{{ recipe.id }}/delete">Delete</a>
+      </div>
+    </details>
     {% endif %}
   </div>
   {# The card and the chart swap in place without adding history entries. #}
