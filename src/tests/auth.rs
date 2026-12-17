@@ -1226,6 +1226,15 @@ const OWNED_TABLES: &[(&str, &str)] = &[
     ("group_invites", "id"),
     ("group_invite_sends", "user_id"),
     ("email_tokens", "token_hash"),
+    ("sync_docs", "user_id"),
+    ("sync_devices", "user_id"),
+    ("sync_pair_codes", "user_id"),
+    ("sync_pair_invalidations", "user_id"),
+    ("sync_blobs", "user_id"),
+    ("sync_photo_index", "user_id"),
+    ("sync_tombstone_horizon", "user_id"),
+    ("cloud_links", "user_id"),
+    ("cloud_link_docs", "user_id"),
     ("users", "id"),
 ];
 
@@ -1291,6 +1300,20 @@ async fn seed_account(db: &SqlitePool, user_id: &str) {
          VALUES(?1||'-verify',?1,'verify','jane@example.com',?2,?2)",
         "INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at)
          VALUES(?1||'-reset',?1,'reset',?2,?2)",
+        "INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at)
+         VALUES(?1||'-device',?1,'tok-'||?1,'Phone',?2,?2)",
+        "INSERT INTO sync_pair_codes(code_hash,user_id,expires_at)
+         VALUES('code-'||?1,?1,?2)",
+        "INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES(?1,?2)",
+        "INSERT INTO sync_blobs(user_id,id,jpeg,created_at)
+         VALUES(?1,?1||'-blob',x'ffd8',?2)",
+        "INSERT INTO sync_photo_index(user_id,blob_id,kind,doc_id)
+         VALUES(?1,?1||'-blob','recipe',?1||'-recipe')",
+        "INSERT INTO sync_tombstone_horizon(user_id,seq) VALUES(?1,1)",
+        "INSERT INTO cloud_links(user_id,hub_url,token,library_key,email,last_rev,status,last_error,synced_at,devices,has_passphrase,notice)
+         VALUES(?1,'https://cloud.example',?1||'-token',?1||'-key',?1||'@example.com',0,'idle','',?2,2,0,'')",
+        "INSERT INTO cloud_link_docs(user_id,doc_id,hub_rev,applied_seq,base_deleted,base_body)
+         VALUES(?1,?1||'-cdoc',1,1,0,'{}')",
     ] {
         let mut query = sqlx::query(statement).bind(user_id);
         if statement.contains("?2") {

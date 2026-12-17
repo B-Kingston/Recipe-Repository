@@ -39,6 +39,8 @@ import com.reciperepository.app.media.importer.SherpaSpeechLane
 import com.reciperepository.app.media.importer.VideoImporter
 import com.reciperepository.app.media.importer.YtDlpCaptionSource
 import com.reciperepository.app.search.LibrarySearch
+import com.reciperepository.app.sync.SyncCoordinator
+import com.reciperepository.app.sync.SyncEngine
 import com.reciperepository.app.work.ActiveWork
 import com.reciperepository.app.work.WorkAcknowledgements
 import com.reciperepository.app.work.WorkNotifications
@@ -73,7 +75,8 @@ class AppContainer(context: Context) {
 
     val db: AppDatabase by lazy {
         Room.databaseBuilder(appContext, AppDatabase::class.java, AppDatabase.NAME)
-            .addMigrations(AppDatabase.MIGRATION_1_2)
+            .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
+            .addCallback(AppDatabase.CALLBACK)
             .build()
     }
     val images by lazy { ImageStore(appContext) }
@@ -85,6 +88,10 @@ class AppContainer(context: Context) {
     val notes by lazy { NoteRepository(db, images) }
     val settings by lazy { SettingsRepository(db) }
     val librarySearch by lazy { LibrarySearch(recipes, settings, appScope) }
+
+    val cloudHubUrl: String = BuildConfig.CLOUD_HUB_URL
+    val syncEngine by lazy { SyncEngine(db, images, secrets, http) }
+    val syncCoordinator by lazy { SyncCoordinator(appContext, appScope, db, http, secrets, syncEngine) }
 
     /**
      * The saved display choice, read once at startup so a recreated Activity
@@ -159,6 +166,7 @@ class AppContainer(context: Context) {
 
     /** Startup housekeeping the server does at boot: fail answers, resume or fail work a restart orphaned, prune drafts and stale media work. */
     fun startUp() {
+        syncCoordinator.start()
         appScope.launch {
             try {
                 generationJobs.startUp { jobId -> isWorkScheduled(appContext, generationWorkName(jobId)) }

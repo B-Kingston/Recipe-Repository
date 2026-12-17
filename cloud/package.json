@@ -1,0 +1,21 @@
+{
+  "name": "recipe-repository-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "SSL_CERT_FILE=${SSL_CERT_FILE:-./test/ca.pem} vitest run",
+    "typecheck": "tsc --noEmit",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.12.1",
+    "@cloudflare/workers-types": "5.20261216.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "wrangler": "4.175.0"
+  }
+}

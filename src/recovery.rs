@@ -591,6 +591,7 @@ pub(crate) async fn reset(
         .bind(&user_id)
         .execute(&mut *tx)
         .await?;
+    crate::sync::revoke_devices_in(&mut tx, &user_id).await?;
     tx.commit().await?;
     state.rate_limits.clear(&username_key(&username));
     info!(%user_id, "Password reset through an emailed link");

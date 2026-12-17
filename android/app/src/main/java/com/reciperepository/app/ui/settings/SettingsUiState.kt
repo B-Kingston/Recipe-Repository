@@ -149,6 +149,7 @@ data class SettingsUiState(
     val units: MeasurementSystem = MeasurementSystem.Source,
     val chatEnabled: Boolean = true,
     val display: DisplaySettings = DisplaySettings(),
+    val syncHub: String? = null,
     val message: SettingsMessage? = null,
     val busy: Busy? = null,
     val confirm: SettingsConfirm? = null,

@@ -28,6 +28,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         handleIntent(intent)
         val container = (application as RecipeApp).container
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_FAKE_CLOUD_LINK, false) == true) {
+            lifecycleScope.launch { container.syncEngine.debugSeedCloudLinkForSmoke() }
+        }
         setContent {
             // Compose nothing until the saved display choice is first read; after that a
             // recreated Activity gets it at once. Until then the window background, which
@@ -53,10 +56,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as RecipeApp).container.syncCoordinator.onAppForeground()
+    }
+
+    override fun onStop() {
+        (application as RecipeApp).container.syncCoordinator.onAppBackground()
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+    }
+
+    private companion object {
+        const val EXTRA_FAKE_CLOUD_LINK = "fake_cloud_link"
     }
 
     private fun handleIntent(intent: Intent?) {

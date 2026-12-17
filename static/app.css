@@ -1732,6 +1732,139 @@ body.htmx-request::before {
 /* Settings: the Group block's member list, pending invites, and the link of
    an invite made without mail. */
 .group-members, .group-invites { margin: 0 0 12px; padding-left: 20px; }
+.pairing-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px 24px;
+  margin: 0 0 14px;
+  padding: 16px;
+  border: 2px solid var(--lines);
+  border-radius: 16px;
+  background: var(--card);
+}
+.pairing-qr {
+  display: block;
+  flex: none;
+  width: 210px;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  background: #ffffff;
+}
+.pairing-copy { flex: 1 1 200px; min-width: 0; }
+.pairing-copy p { margin: 0 0 8px; }
+.pairing-address code { display: inline-block; margin-top: 2px; padding: 2px 7px; border-radius: 6px; background: var(--wash); color: var(--ink-strong); font-family: monospace; overflow-wrap: anywhere; }
+.pairing-code { font: 800 2.6rem/1.1 var(--display); letter-spacing: .18em; font-variant-numeric: tabular-nums; }
+.pairing-code code { display: inline-block; padding: 4px 12px; border-radius: 10px; background: var(--wash); color: var(--ink-strong); }
+.device-list { margin: 16px 0 0; padding: 0; list-style: none; }
+.device-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 10px 0;
+  border-top: 1.5px dashed var(--lines);
+}
+.device-name { font: 700 15px/1.3 var(--sans); }
+.device-row form { margin-left: auto; }
+.cloud-status { margin: 0 0 8px; font: 700 15px/1.35 var(--sans); }
+.cloud-status--error { color: var(--red-ink); }
+.cloud-key-text code { display: block; overflow-wrap: anywhere; padding: 6px 8px; font-size: 12.5px; }
+.cloud-key-actions { margin-top: 12px; }
+.cloud-delete-entry { margin: 1.2rem 0 0; }
+.cloud-guard { margin: 0 0 12px; }
+.cloud-delete-form {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 14px 0 0;
+}
+.cloud-delete-form > input[type=radio] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.cloud-track {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  z-index: 0;
+  border-radius: 999px;
+  background: var(--cobalt-wash);
+  box-shadow: inset 0 0 0 2px var(--lines);
+}
+.cloud-delete-form > label {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  grid-row: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 56px;
+  margin: 0;
+  padding: 8px 8px;
+  border-radius: 999px;
+  color: var(--cobalt-deep);
+  cursor: pointer;
+  font: 700 13px/1.2 var(--sans);
+  text-align: center;
+  transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.cloud-delete-form > label[for="cloud-scope-cloud"] { grid-column: 1; }
+.cloud-delete-form > label[for="cloud-scope-local"] { grid-column: 2; }
+.cloud-delete-form > label[for="cloud-scope-all"] { grid-column: 3; }
+.cloud-delete-form > input:checked + label {
+  background: var(--cobalt);
+  color: var(--on-ink);
+  box-shadow: 0 2px 0 var(--cobalt-deep);
+}
+.cloud-delete-form > input#cloud-scope-local:checked + label {
+  background: var(--red-wash);
+  color: var(--red-ink);
+  box-shadow: inset 0 0 0 2px var(--red);
+}
+.cloud-delete-form > input#cloud-scope-all:checked + label {
+  background: var(--red);
+  color: var(--on-ink);
+  box-shadow: 0 2px 0 var(--red-ink);
+}
+.cloud-delete-form > label.is-disabled { cursor: not-allowed; opacity: .45; }
+.cloud-delete-form > input:focus-visible + label { outline: 3px solid var(--red); outline-offset: 2px; }
+.cloud-explain {
+  grid-column: 1 / -1;
+  display: none;
+  margin: 12px 0 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--soft);
+  color: var(--body);
+  font-size: 14px;
+}
+.cloud-delete-form > input#cloud-scope-cloud:checked ~ .cloud-explain--cloud,
+.cloud-delete-form > input#cloud-scope-local:checked ~ .cloud-explain--local,
+.cloud-delete-form > input#cloud-scope-all:checked ~ .cloud-explain--all { display: block; }
+.cloud-confirm-row {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 16px;
+}
+.cloud-delete-form > input#cloud-scope-local:checked ~ .cloud-confirm-row .cloud-confirm-button {
+  background: var(--red-wash);
+  color: var(--red-ink);
+  box-shadow: inset 0 0 0 2px var(--red);
+}
+.cloud-delete-form > input#cloud-scope-all:checked ~ .cloud-confirm-row .cloud-confirm-button {
+  background: var(--red);
+  color: var(--on-ink);
+  box-shadow: 0 2px 0 var(--red-ink);
+}
 .group-invites li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; }
 .invite-link input { width: 100%; }
 

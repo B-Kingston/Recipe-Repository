@@ -43,4 +43,9 @@ class ImageStore(context: Context) {
     suspend fun delete(names: Collection<String>) = withContext(Dispatchers.IO) {
         names.distinct().forEach { file(it)?.delete() }
     }
+
+    /** Removes every stored image, used by the local-library wipe. */
+    suspend fun deleteAll() = withContext(Dispatchers.IO) {
+        root.deleteRecursively()
+    }
 }

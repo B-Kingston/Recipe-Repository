@@ -929,6 +929,7 @@ async fn settings_body_with(state: &Arc<AppState>, user_id: &str, flash: &str) -
     let html = crate::settings_page(
         State(state.clone()),
         AuthUser { id: user_id.into() },
+        axum::http::HeaderMap::new(),
         crate::htmx::Flash(flash.into()),
     )
     .await

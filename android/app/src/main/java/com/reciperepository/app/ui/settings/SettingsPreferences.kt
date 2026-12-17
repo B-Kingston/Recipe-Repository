@@ -204,6 +204,27 @@ internal fun ChatCard(enabled: Boolean, actions: SettingsActions) {
 }
 
 @Composable
+internal fun SyncCard(hub: String?, actions: SettingsActions) {
+    val chip = when (hub) {
+        "cloud" -> stringResource(R.string.sync_card_cloud)
+        "server" -> stringResource(R.string.sync_card_server)
+        else -> stringResource(R.string.sync_card_off)
+    }
+    SettingsCard(
+        title = stringResource(R.string.sync_card_title),
+        status = { StatusChip(chip, connected = hub != null) },
+    ) {
+        CardNote(stringResource(R.string.sync_card_note))
+        OutlinedButton(
+            onClick = actions.openSync,
+            modifier = Modifier.testTag("settings-sync"),
+        ) {
+            Text(stringResource(R.string.sync_card_open))
+        }
+    }
+}
+
+@Composable
 internal fun DisplayCard(display: DisplaySettings, actions: SettingsActions) {
     val supportsDynamicColour = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val themeLabel = when (display.themeMode) {

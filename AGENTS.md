@@ -22,6 +22,9 @@ Binary crate `kindle-recipes` (edition 2024, no `lib.rs`):
 | `src/transfer.rs` | JSON export and import of recipes with their dish photo, notes, chat, and version history, never account data (Settings → Library data, `/recipes/{id}/export`); one format shared with the Android app's `domain/RecipeTransfer.kt`. |
 | `src/groups.rs` | Groups, invites (mail or a shown link), AI grants, the Share toggle. |
 | `src/mail.rs`, `src/recovery.rs` | The shared Resend mailer (`Mail`, `Mailer`, `mask_email`); the recovery email, its verification links, `/forgot`, and reset links. |
+| `src/sync.rs`, `src/sync/merge.rs` | Library sync hub (`/v1`, bearer device tokens, outside cookie auth and `same_origin_only`): change tracking by triggers into `sync_docs` (migration 0030), document build/apply, pairing (4-digit codes), Settings → Devices; pure merge rules. Design in `SYNC.md`, wire contract in `sync/SCHEMA.md`, shared merge fixtures in `sync/fixtures/merge/`. |
+| `src/cloud_sync.rs`, `src/cloud_sync/crypto.rs` | The server as a client of the cloud hub (`CLOUD_SYNC_URL`; block hidden when unset): link flow, background run per account, end-to-end encryption, Settings → Cloud sync and its three-stop Delete control. |
+| `cloud/` | The cloud hub: a Cloudflare Worker with Durable Objects and R2 (its own `package.json`, tests in Docker). It stores no email address, only a keyed hash. |
 | `src/scale.rs`, `src/chart.rs` | Pure servings scaling and cooking-flow chart building. |
 | `src/media.rs`, `src/media_worker.rs` | Social video import (yt-dlp, ffmpeg, Whisper and OCR lanes, OCR cleaning), and the persistent Python worker client. |
 | `src/thumbs.rs`, `src/moments.rs` | Dish-photo candidates and video step moments. |

@@ -47,6 +47,7 @@ import com.reciperepository.app.ui.onboarding.OnboardingMode
 import com.reciperepository.app.ui.onboarding.OnboardingWaiting
 import com.reciperepository.app.ui.recipe.RecipeScreen
 import com.reciperepository.app.ui.settings.SettingsRoute
+import com.reciperepository.app.ui.sync.SyncRoute
 import com.reciperepository.app.ui.transfer.TransferScreen
 import com.reciperepository.app.ui.versions.VersionsScreen
 import com.reciperepository.app.work.WorkDestination
@@ -270,6 +271,7 @@ private fun AppNavHostContent(
                             onOpenUrl = openUrl,
                             onOpenLibraryData = { navController.navigate(LibraryData) },
                             onOpenAiGuide = { navController.navigate(AiGuide) },
+                            onOpenSync = { navController.navigate(Sync) },
                         )
                     }
                 }
@@ -285,6 +287,11 @@ private fun AppNavHostContent(
                 composable<LibraryData> {
                     NavAnimatedDestination(this) {
                         TransferScreen(onBack = { navController.popBackStack() })
+                    }
+                }
+                composable<Sync> {
+                    NavAnimatedDestination(this) {
+                        SyncRoute(onBack = { navController.popBackStack() })
                     }
                 }
             }

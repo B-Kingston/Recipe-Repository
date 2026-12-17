@@ -1,4 +1,5 @@
 import java.net.URI
+import java.util.Properties
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -54,6 +55,22 @@ tasks.named("preBuild") {
     dependsOn(downloadSherpaOnnx)
 }
 
+fun localProperty(name: String): String? {
+    for (file in listOf(rootProject.file("local.properties"), rootProject.file("../local.properties"))) {
+        if (!file.exists()) continue
+        val props = Properties()
+        file.inputStream().use(props::load)
+        props.getProperty(name)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    }
+    return null
+}
+
+val cloudHubUrl = (
+    providers.gradleProperty("cloudHubUrl").orNull
+        ?: localProperty("cloudHubUrl")
+        ?: ""
+).trim().trimEnd('/')
+
 android {
     namespace = "com.reciperepository.app"
     compileSdk = 37
@@ -68,6 +85,9 @@ android {
         versionName = "0.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val escapedCloudHubUrl = cloudHubUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "CLOUD_HUB_URL", "\"$escapedCloudHubUrl\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -90,6 +110,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -97,6 +118,15 @@ android {
         // native libraries, so the legacy packaging path is required.
         jniLibs {
             useLegacyPackaging = true
+        }
+    }
+
+    sourceSets {
+        getByName("test") {
+            // Shared merge vectors live at the repo root; build.sh mounts them at /sync.
+            resources.srcDir("/sync")
+            resources.srcDir("../../sync")
+            resources.srcDir("$projectDir/schemas")
         }
     }
 
@@ -145,6 +175,13 @@ dependencies {
     implementation(libs.androidx.browser)
     implementation(libs.androidx.graphics.shapes)
     implementation(libs.mlkit.text.recognition)
+    implementation(libs.mlkit.barcode)
+    implementation(libs.bouncycastle)
+    implementation(libs.zxing.core)
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
 
     implementation(libs.commons.compress)
     implementation(libs.youtubedl.library)

@@ -420,7 +420,16 @@ pub(crate) async fn send_invite(
     };
     if !valid_email(&address) {
         let extras = refuse("Enter an email address like name@example.com.");
-        return crate::settings_view(&state, &user, &flash, extras).await;
+        return crate::settings_view(
+            &state,
+            &user,
+            &flash,
+            extras,
+            crate::sync::DeviceExtras::default(),
+            crate::cloud_sync::CloudExtras::default(),
+            &headers,
+        )
+        .await;
     }
     let since = (Utc::now() - Duration::hours(24)).to_rfc3339();
     let sent: i64 = sqlx::query_scalar(
@@ -435,7 +444,16 @@ pub(crate) async fn send_invite(
         let extras = refuse(&format!(
             "You have sent {MAX_INVITES_PER_DAY} invites today. Try again tomorrow."
         ));
-        return crate::settings_view(&state, &user, &flash, extras).await;
+        return crate::settings_view(
+            &state,
+            &user,
+            &flash,
+            extras,
+            crate::sync::DeviceExtras::default(),
+            crate::cloud_sync::CloudExtras::default(),
+            &headers,
+        )
+        .await;
     }
     let inviter: String = sqlx::query_scalar("SELECT username FROM users WHERE id = ?")
         .bind(&user.id)
@@ -498,7 +516,16 @@ pub(crate) async fn send_invite(
         info!(user_id = %user.id, to = %masked, "Group invite created without mail");
         extras.invite_link = link;
     }
-    crate::settings_view(&state, &user, &flash, extras).await
+    crate::settings_view(
+        &state,
+        &user,
+        &flash,
+        extras,
+        crate::sync::DeviceExtras::default(),
+        crate::cloud_sync::CloudExtras::default(),
+        &headers,
+    )
+    .await
 }
 
 /// `POST /settings/group/invites/{id}/cancel`: withdraws one of the signed-in

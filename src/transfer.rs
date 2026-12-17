@@ -77,84 +77,84 @@ struct TransferFile {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct TransferRecipe {
-    title: String,
-    plate_name: String,
-    description: String,
-    servings: Option<i64>,
+pub(crate) struct TransferRecipe {
+    pub(crate) title: String,
+    pub(crate) plate_name: String,
+    pub(crate) description: String,
+    pub(crate) servings: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    serving_choices: Vec<i64>,
-    prep_minutes: Option<i64>,
-    cook_minutes: Option<i64>,
-    folder: String,
-    cuisine: String,
-    ingredients: Vec<TransferIngredient>,
-    steps: Vec<TransferStep>,
-    sources: Vec<TransferSource>,
+    pub(crate) serving_choices: Vec<i64>,
+    pub(crate) prep_minutes: Option<i64>,
+    pub(crate) cook_minutes: Option<i64>,
+    pub(crate) folder: String,
+    pub(crate) cuisine: String,
+    pub(crate) ingredients: Vec<TransferIngredient>,
+    pub(crate) steps: Vec<TransferStep>,
+    pub(crate) sources: Vec<TransferSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    photo: Option<String>,
+    pub(crate) photo: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    versions: Vec<TransferVersion>,
+    pub(crate) versions: Vec<TransferVersion>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    chat: Vec<TransferChat>,
+    pub(crate) chat: Vec<TransferChat>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    notes: Vec<TransferNote>,
+    pub(crate) notes: Vec<TransferNote>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct TransferVersion {
-    version: i64,
-    label: String,
-    created_at: String,
-    snapshot: Value,
+pub(crate) struct TransferVersion {
+    pub(crate) version: i64,
+    pub(crate) label: String,
+    pub(crate) created_at: String,
+    pub(crate) snapshot: Value,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct TransferChat {
-    role: String,
-    content: String,
-    status: String,
-    change_label: String,
-    change_state: String,
-    sources: Vec<TransferSource>,
-    created_at: String,
+pub(crate) struct TransferChat {
+    pub(crate) role: String,
+    pub(crate) content: String,
+    pub(crate) status: String,
+    pub(crate) change_label: String,
+    pub(crate) change_state: String,
+    pub(crate) sources: Vec<TransferSource>,
+    pub(crate) created_at: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct TransferNote {
-    version: Option<i64>,
-    body: String,
+pub(crate) struct TransferNote {
+    pub(crate) version: Option<i64>,
+    pub(crate) body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    photo: Option<String>,
-    chat_message: Option<i64>,
-    created_at: String,
-    updated_at: String,
+    pub(crate) photo: Option<String>,
+    pub(crate) chat_message: Option<i64>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct TransferIngredient {
-    name: String,
-    quantity: String,
-    unit: String,
-    optional: bool,
+pub(crate) struct TransferIngredient {
+    pub(crate) name: String,
+    pub(crate) quantity: String,
+    pub(crate) unit: String,
+    pub(crate) optional: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct TransferStep {
-    text: String,
-    ingredients: Vec<String>,
+pub(crate) struct TransferStep {
+    pub(crate) text: String,
+    pub(crate) ingredients: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct TransferSource {
-    title: String,
-    url: String,
+pub(crate) struct TransferSource {
+    pub(crate) title: String,
+    pub(crate) url: String,
 }
 
 impl From<RecipeData> for TransferRecipe {
@@ -463,7 +463,10 @@ fn envelope(input: &str) -> std::result::Result<Vec<Value>, String> {
 
 /// Checks one entry and turns it into a `RecipeData`. An unknown folder or
 /// cuisine slug is dropped, as the library drops unknown pins.
-fn checked(number: usize, recipe: TransferRecipe) -> std::result::Result<RecipeData, String> {
+pub(crate) fn checked(
+    number: usize,
+    recipe: TransferRecipe,
+) -> std::result::Result<RecipeData, String> {
     let title = recipe.title.trim();
     if title.is_empty() {
         return Err(format!("Recipe {number}: the title is required."));
@@ -579,13 +582,13 @@ fn decode_photo(text: &str) -> Option<Vec<u8>> {
 }
 
 /// An RFC3339 timestamp, rewritten in UTC as the library stores them.
-fn timestamp(text: &str) -> Option<String> {
+pub(crate) fn timestamp(text: &str) -> Option<String> {
     chrono::DateTime::parse_from_rfc3339(text.trim())
         .ok()
         .map(|time| time.with_timezone(&Utc).to_rfc3339())
 }
 
-fn checked_versions(
+pub(crate) fn checked_versions(
     number: usize,
     versions: Vec<TransferVersion>,
 ) -> std::result::Result<Vec<VersionData>, String> {
@@ -631,57 +634,91 @@ fn checked_versions(
     Ok(checked)
 }
 
-fn checked_chat(
+pub(crate) fn checked_chat(
     number: usize,
     chat: Vec<TransferChat>,
 ) -> std::result::Result<Vec<ChatData>, String> {
     let mut checked = Vec::with_capacity(chat.len());
     for (index, message) in chat.into_iter().enumerate() {
-        let place = index + 1;
-        if !["user", "assistant", "change"].contains(&message.role.as_str()) {
-            return Err(format!(
-                "Recipe {number}: chat message {place} has an unknown role."
-            ));
-        }
-        if !["done", "failed", "needs_settings"].contains(&message.status.as_str()) {
-            return Err(format!(
-                "Recipe {number}: chat message {place} has an unknown status."
-            ));
-        }
-        if !["", "applied", "discarded", "failed"].contains(&message.change_state.as_str()) {
-            return Err(format!(
-                "Recipe {number}: chat message {place} has an unknown change state."
-            ));
-        }
-        let mut sources = Vec::new();
-        for source in message.sources {
-            let url = source.url.trim();
-            if !is_web_link(url) {
-                return Err(format!(
-                    "Recipe {number}: chat message {place} has a source that is not a web link."
-                ));
-            }
-            sources.push(Source {
-                title: source.title.trim().into(),
-                url: url.into(),
-            });
-        }
-        let created_at = timestamp(&message.created_at)
-            .ok_or_else(|| format!("Recipe {number}: chat message {place} has no valid date."))?;
-        checked.push(ChatData {
-            role: message.role,
-            content: message.content,
-            status: message.status,
-            change_label: message.change_label.trim().into(),
-            change_state: message.change_state,
-            sources,
-            created_at,
-        });
+        checked.push(checked_chat_message(
+            number,
+            index + 1,
+            &message.role,
+            message.content,
+            &message.status,
+            &message.change_label,
+            &message.change_state,
+            message.sources,
+            &message.created_at,
+            false,
+        )?);
     }
     Ok(checked)
 }
 
-fn checked_notes(
+/// Checks one chat message's fields and sources. `allow_ready` lets a sync
+/// document carry a proposal still awaiting Accept; recipe import turns such
+/// rows into discarded, so its validator refuses them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn checked_chat_message(
+    number: usize,
+    place: usize,
+    role: &str,
+    content: String,
+    status: &str,
+    change_label: &str,
+    change_state: &str,
+    source_list: Vec<TransferSource>,
+    created_at: &str,
+    allow_ready: bool,
+) -> std::result::Result<ChatData, String> {
+    if !["user", "assistant", "change"].contains(&role) {
+        return Err(format!(
+            "Recipe {number}: chat message {place} has an unknown role."
+        ));
+    }
+    if !["done", "failed", "needs_settings"].contains(&status) {
+        return Err(format!(
+            "Recipe {number}: chat message {place} has an unknown status."
+        ));
+    }
+    let allowed_states: &[&str] = if allow_ready {
+        &["", "ready", "applied", "discarded", "failed"]
+    } else {
+        &["", "applied", "discarded", "failed"]
+    };
+    if !allowed_states.contains(&change_state) {
+        return Err(format!(
+            "Recipe {number}: chat message {place} has an unknown change state."
+        ));
+    }
+    let mut sources = Vec::new();
+    for source in source_list {
+        let url = source.url.trim();
+        if !is_web_link(url) {
+            return Err(format!(
+                "Recipe {number}: chat message {place} has a source that is not a web link."
+            ));
+        }
+        sources.push(Source {
+            title: source.title.trim().into(),
+            url: url.into(),
+        });
+    }
+    let created_at = timestamp(created_at)
+        .ok_or_else(|| format!("Recipe {number}: chat message {place} has no valid date."))?;
+    Ok(ChatData {
+        role: role.into(),
+        content,
+        status: status.into(),
+        change_label: change_label.trim().into(),
+        change_state: change_state.into(),
+        sources,
+        created_at,
+    })
+}
+
+pub(crate) fn checked_notes(
     number: usize,
     notes: Vec<TransferNote>,
     newest_version: i64,
@@ -690,18 +727,13 @@ fn checked_notes(
     let mut checked = Vec::with_capacity(notes.len());
     for (index, note) in notes.into_iter().enumerate() {
         let place = index + 1;
-        let body = note.body.trim().replace("\r\n", "\n");
         let photo = match note.photo {
             Some(text) => Some(decode_photo(&text).ok_or_else(|| {
                 format!("Recipe {number}: note {place}'s photo could not be read.")
             })?),
             None => None,
         };
-        if body.is_empty() && photo.is_none() {
-            return Err(format!(
-                "Recipe {number}: note {place} has no text and no photo."
-            ));
-        }
+        let body = checked_note_body(number, place, &note.body, photo.is_some())?;
         if note
             .version
             .is_some_and(|version| version < 1 || version > newest_version)
@@ -719,10 +751,8 @@ fn checked_notes(
                 ));
             }
         };
-        let created_at = timestamp(&note.created_at)
-            .ok_or_else(|| format!("Recipe {number}: note {place} has no valid date."))?;
-        let updated_at = timestamp(&note.updated_at)
-            .ok_or_else(|| format!("Recipe {number}: note {place} has no valid date."))?;
+        let (created_at, updated_at) =
+            checked_note_dates(number, place, &note.created_at, &note.updated_at)?;
         checked.push(NoteData {
             version: note.version,
             body,
@@ -733,6 +763,38 @@ fn checked_notes(
         });
     }
     Ok(checked)
+}
+
+/// The text of one note, trimmed with Windows line endings folded to `\n`;
+/// it must have text or a photo, as the table's CHECK requires.
+pub(crate) fn checked_note_body(
+    number: usize,
+    place: usize,
+    body: &str,
+    has_photo: bool,
+) -> std::result::Result<String, String> {
+    let body = body.trim().replace("\r\n", "\n");
+    if body.is_empty() && !has_photo {
+        return Err(format!(
+            "Recipe {number}: note {place} has no text and no photo."
+        ));
+    }
+    Ok(body)
+}
+
+/// A note's two RFC3339 timestamps, rewritten in UTC like the library stores
+/// them.
+pub(crate) fn checked_note_dates(
+    number: usize,
+    place: usize,
+    created_at: &str,
+    updated_at: &str,
+) -> std::result::Result<(String, String), String> {
+    let created_at = timestamp(created_at)
+        .ok_or_else(|| format!("Recipe {number}: note {place} has no valid date."))?;
+    let updated_at = timestamp(updated_at)
+        .ok_or_else(|| format!("Recipe {number}: note {place} has no valid date."))?;
+    Ok((created_at, updated_at))
 }
 
 fn non_negative(

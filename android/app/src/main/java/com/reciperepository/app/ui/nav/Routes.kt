@@ -39,6 +39,10 @@ data object Settings
 @Serializable
 data object LibraryData
 
+/** Settings → Sync: link to the self-hosted or cloud hub. */
+@Serializable
+data object Sync
+
 /** Settings → AI setup guide: reopens the guided provider onboarding. */
 @Serializable
 data object AiGuide

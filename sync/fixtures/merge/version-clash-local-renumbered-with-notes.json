@@ -1,0 +1,160 @@
+{
+  "name": "version number clash renumbers the local version and its notes",
+  "kind": "version",
+  "base": null,
+  "local": {
+    "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    "kind": "version",
+    "deleted": false,
+    "body": {
+      "recipeId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "number": 4,
+      "label": "Local edit",
+      "snapshot": {
+        "schemaVersion": 1,
+        "title": "Local edit",
+        "plateName": "Local edit",
+        "description": "",
+        "servings": 4,
+        "prepMinutes": 10,
+        "cookMinutes": 20,
+        "ingredients": [
+          {
+            "name": "eggs",
+            "quantity": "6",
+            "unit": "",
+            "optional": false
+          }
+        ],
+        "steps": [
+          {
+            "text": "Cook.",
+            "ingredients": [
+              "6 eggs"
+            ]
+          }
+        ]
+      },
+      "createdAt": "2026-12-10T09:00:00.000000Z"
+    }
+  },
+  "remote": {
+    "id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    "kind": "version",
+    "deleted": false,
+    "body": {
+      "recipeId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "number": 4,
+      "label": "Hub version",
+      "snapshot": {
+        "schemaVersion": 1,
+        "title": "Hub version",
+        "plateName": "Hub version",
+        "description": "",
+        "servings": 4,
+        "prepMinutes": 10,
+        "cookMinutes": 20,
+        "ingredients": [
+          {
+            "name": "eggs",
+            "quantity": "6",
+            "unit": "",
+            "optional": false
+          }
+        ],
+        "steps": [
+          {
+            "text": "Cook.",
+            "ingredients": [
+              "6 eggs"
+            ]
+          }
+        ]
+      },
+      "createdAt": "2026-12-09T09:00:00.000000Z"
+    }
+  },
+  "localNotes": [
+    {
+      "id": "note-local",
+      "version": 4
+    },
+    {
+      "id": "note-old",
+      "version": 3
+    }
+  ],
+  "maxVersion": 4,
+  "expected": {
+    "winner": {
+      "recipeId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "number": 4,
+      "label": "Hub version",
+      "snapshot": {
+        "schemaVersion": 1,
+        "title": "Hub version",
+        "plateName": "Hub version",
+        "description": "",
+        "servings": 4,
+        "prepMinutes": 10,
+        "cookMinutes": 20,
+        "ingredients": [
+          {
+            "name": "eggs",
+            "quantity": "6",
+            "unit": "",
+            "optional": false
+          }
+        ],
+        "steps": [
+          {
+            "text": "Cook.",
+            "ingredients": [
+              "6 eggs"
+            ]
+          }
+        ]
+      },
+      "createdAt": "2026-12-09T09:00:00.000000Z"
+    },
+    "extraVersions": [
+      {
+        "recipeId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        "number": 5,
+        "label": "Local edit",
+        "snapshot": {
+          "schemaVersion": 1,
+          "title": "Local edit",
+          "plateName": "Local edit",
+          "description": "",
+          "servings": 4,
+          "prepMinutes": 10,
+          "cookMinutes": 20,
+          "ingredients": [
+            {
+              "name": "eggs",
+              "quantity": "6",
+              "unit": "",
+              "optional": false
+            }
+          ],
+          "steps": [
+            {
+              "text": "Cook.",
+              "ingredients": [
+                "6 eggs"
+              ]
+            }
+          ]
+        },
+        "createdAt": "2026-12-10T09:00:00.000000Z"
+      }
+    ],
+    "noteUpdates": [
+      {
+        "id": "note-local",
+        "version": 5
+      }
+    ]
+  }
+}

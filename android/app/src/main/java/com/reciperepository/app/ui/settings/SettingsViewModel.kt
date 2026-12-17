@@ -18,6 +18,7 @@ import com.reciperepository.app.data.repo.ThemeMode
 import com.reciperepository.app.data.repo.maskKey
 import com.reciperepository.app.domain.ReasoningEffort
 import com.reciperepository.app.domain.trimUnicode
+import com.reciperepository.app.sync.SyncEngine
 import com.reciperepository.app.ui.userMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ import kotlinx.coroutines.withContext
 class SettingsViewModel(
     private val setup: AiSetup,
     private val settings: SettingsRepository,
+    private val syncEngine: SyncEngine? = null,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(SettingsUiState())
@@ -60,6 +62,13 @@ class SettingsViewModel(
 
     init {
         loadAll()
+        syncEngine?.let { engine ->
+            viewModelScope.launch {
+                engine.observeLinkState().collect { link ->
+                    _state.update { it.copy(syncHub = link?.hub) }
+                }
+            }
+        }
     }
 
     fun retry() {

@@ -102,6 +102,10 @@ pub(crate) enum Limit {
     ForgotAddress,
     /// Recovery mail (verification and reset links) sent for one user id.
     AccountMail,
+    /// Wrong self-hosted pairing codes from one client address.
+    PairAddress,
+    /// Wrong self-hosted pairing codes server-wide while live codes exist.
+    PairGlobal,
 }
 
 impl Limit {
@@ -109,9 +113,9 @@ impl Limit {
     pub(crate) fn allowance(self) -> usize {
         match self {
             Self::LoginAddress => 30,
-            Self::ForgotAddress => 20,
+            Self::ForgotAddress | Self::PairGlobal => 20,
             Self::LoginUsername | Self::Password | Self::NewAccount => 10,
-            Self::AccountMail => 5,
+            Self::AccountMail | Self::PairAddress => 5,
         }
     }
 
@@ -119,6 +123,7 @@ impl Limit {
     pub(crate) fn window(self) -> StdDuration {
         StdDuration::from_secs(match self {
             Self::LoginAddress | Self::LoginUsername | Self::Password => 15 * 60,
+            Self::PairAddress | Self::PairGlobal => 10 * 60,
             Self::NewAccount | Self::ForgotAddress | Self::AccountMail => 60 * 60,
         })
     }
@@ -207,6 +212,14 @@ impl RateLimits {
     /// the work and counted only by how it ended.
     pub(crate) fn record(&self, key: LimitKey) {
         hit(&mut self.hits.lock(), key, Instant::now());
+    }
+
+    /// Records one hit on `key` and returns its recent hit count (capped at
+    /// the key's allowance), so a caller can act on a threshold hit.
+    pub(crate) fn record_and_count(&self, key: LimitKey) -> usize {
+        let mut hits = self.hits.lock();
+        hit(&mut hits, key.clone(), Instant::now());
+        hits.get(&key).map_or(0, VecDeque::len)
     }
 
     /// Takes back the newest hit on `key`, for an attempt that succeeded.
@@ -615,7 +628,7 @@ fn local_target(next: &str) -> &str {
 
 /// Percent-encodes a path for use as a query value. Unreserved characters and
 /// `/` stay as they are; every other byte becomes `%XX`.
-fn encode_query_value(value: &str) -> String {
+pub(crate) fn encode_query_value(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -1090,11 +1103,17 @@ pub(crate) async fn logout_all(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response> {
+    let sessions = browser_sessions(&state.db, &headers).await?;
     for token in session_token(&headers)
         .into_iter()
         .chain(remembered_tokens(&headers))
     {
         end_session(&state.db, token).await?;
+    }
+    // Signing out everywhere also revokes every linked device token of the
+    // accounts this browser held.
+    for session in &sessions {
+        crate::sync::revoke_devices(&state.db, &session.user_id).await?;
     }
     Ok((cleared_cookies()?, Redirect::to("/login")).into_response())
 }
@@ -1170,6 +1189,8 @@ pub(crate) async fn reset_password(
         .bind(&user.id)
         .execute(&mut *tx)
         .await?;
+    // A new password also cuts off linked sync devices and pairing codes.
+    crate::sync::revoke_devices_in(&mut tx, &user.id).await?;
     let cookie = create_session(&mut *tx, &user.id).await?;
     tx.commit().await?;
     Ok((
@@ -1210,6 +1231,13 @@ pub(crate) async fn delete_user(
     db: &SqlitePool,
     user_id: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    // Deleting the server account does not delete the cloud account (other
+    // devices may still use it); revoke this server's cloud token best effort.
+    let cloud_link: Option<(String, String)> =
+        sqlx::query_as("SELECT hub_url,token FROM cloud_links WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
     let mut tx = crate::recipes::begin_write(db).await?;
     let endpoints: Vec<String> =
         sqlx::query_scalar("SELECT id FROM ai_endpoints WHERE user_id = ?")
@@ -1253,6 +1281,11 @@ pub(crate) async fn delete_user(
             .await?;
     }
     tx.commit().await?;
+    // Only once the account is really gone, so a failed deletion keeps a
+    // working link.
+    if let Some((hub_url, token)) = cloud_link {
+        crate::cloud_sync::revoke_token_best_effort(hub_url, token);
+    }
     Ok((endpoints, recipes))
 }
 
@@ -1267,6 +1300,7 @@ pub(crate) async fn delete_account(
     headers: HeaderMap,
 ) -> Result<Response> {
     let sessions = browser_sessions(&state.db, &headers).await?;
+    crate::cloud_sync::forget_account(&state, &user.id);
     let (endpoints, recipes) = delete_user(&state.db, &user.id).await?;
     for endpoint in &endpoints {
         crate::ai::forget_model_catalogue(&state, endpoint);

@@ -88,6 +88,7 @@ class SettingsActions(
     val selectTheme: (ThemeMode) -> Unit = {},
     val setDynamicColour: (Boolean) -> Unit = {},
     val openAiGuide: () -> Unit = {},
+    val openSync: () -> Unit = {},
 )
 
 @Composable
@@ -95,13 +96,14 @@ fun SettingsRoute(
     onOpenUrl: (String) -> Unit,
     onOpenLibraryData: () -> Unit,
     onOpenAiGuide: () -> Unit = {},
+    onOpenSync: () -> Unit = {},
 ) {
     val viewModel = appViewModel { container, _ ->
-        SettingsViewModel(container.aiSetup, container.settings)
+        SettingsViewModel(container.aiSetup, container.settings, container.syncEngine)
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val actions = remember(viewModel, onOpenUrl, onOpenLibraryData, onOpenAiGuide) {
-        viewModel.actions(onOpenUrl, onOpenLibraryData, onOpenAiGuide)
+    val actions = remember(viewModel, onOpenUrl, onOpenLibraryData, onOpenAiGuide, onOpenSync) {
+        viewModel.actions(onOpenUrl, onOpenLibraryData, onOpenAiGuide, onOpenSync)
     }
     SettingsScreen(state = state, actions = actions, secrets = viewModel.secrets)
 }
@@ -110,6 +112,7 @@ internal fun SettingsViewModel.actions(
     onOpenUrl: (String) -> Unit,
     onOpenLibraryData: () -> Unit,
     onOpenAiGuide: () -> Unit = {},
+    onOpenSync: () -> Unit = {},
 ): SettingsActions = SettingsActions(
     onOpenUrl = onOpenUrl,
     onOpenLibraryData = onOpenLibraryData,
@@ -142,6 +145,7 @@ internal fun SettingsViewModel.actions(
     selectTheme = ::selectTheme,
     setDynamicColour = ::setDynamicColour,
     openAiGuide = onOpenAiGuide,
+    openSync = onOpenSync,
 )
 
 /** One scrolling column of settings cards; results appear once in a snackbar. */
@@ -219,6 +223,7 @@ fun SettingsScreen(
                         WebSearchCard(state.webSearch, state.busy, secrets.webSearchKey, actions)
                         UnitsCard(state.units, actions)
                         ChatCard(state.chatEnabled, actions)
+                        SyncCard(state.syncHub, actions)
                         // Settings → Video import: the import pack card belongs here, below Recipe chat.
                         DisplayCard(state.display, actions)
                         LibraryDataCard(actions)

@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- The cook's own AI endpoint may be plain HTTP on the LAN (AiSetup accepts http://). -->
+    <!-- The cook's own AI endpoint and a LAN sync server may be plain HTTP on a
+         host they typed. Android's network security config cannot whitelist a
+         host entered at runtime, so cleartext is permitted at the platform
+         level and SyncClient pins every sync request to the exact saved base
+         URL (redirects are disabled and the scheme/host/port never change).
+         Settings → Sync shows "This connection isn't encrypted" for http://. -->
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

@@ -152,6 +152,94 @@ namespace Recipes {
     syncCustom();
   }
 
+  type TouchLike = Event & { touches?: ArrayLike<{ clientX: number }>; changedTouches?: ArrayLike<{ clientX: number }> };
+
+  // The Delete control's three-stop pill: tapping a label moves the radio
+  // with CSS alone; this adds dragging and swaps the confirm pill's label.
+  function cloudDelete(form: HTMLFormElement): void {
+    const radios = form.querySelectorAll('input[name="scope"]');
+    if (!radios.length) return;
+    const button = form.querySelector(".cloud-confirm-button") as HTMLButtonElement | null;
+    const labels: { [scope: string]: string } = {
+      cloud: form.getAttribute("data-confirm-cloud") || "",
+      local: form.getAttribute("data-confirm-local") || "",
+      all: form.getAttribute("data-confirm-all") || "",
+    };
+
+    function checked(): HTMLInputElement | null {
+      for (let index = 0; index < radios.length; index += 1) {
+        const radio = radios[index] as HTMLInputElement;
+        if (radio.checked) return radio;
+      }
+      return null;
+    }
+
+    function update(): void {
+      if (!button) return;
+      const current = checked();
+      if (!current) return;
+      const label = labels[current.value];
+      if (label) button.textContent = label;
+    }
+
+    function pointX(event: Event): number | null {
+      const touch = event as TouchLike;
+      const list = touch.touches && touch.touches.length ? touch.touches : touch.changedTouches;
+      if (list && list.length) return list[0].clientX;
+      const mouse = event as MouseEvent;
+      return typeof mouse.clientX === "number" ? mouse.clientX : null;
+    }
+
+    function selectAt(x: number): void {
+      const track = form.querySelector(".cloud-track") as HTMLElement | null;
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = (x - rect.left) / rect.width;
+      const index = ratio < 1 / 3 ? 0 : ratio < 2 / 3 ? 1 : 2;
+      const radio = radios[index] as HTMLInputElement;
+      if (!radio || radio.disabled) return;
+      if (!radio.checked) {
+        radio.checked = true;
+        update();
+      }
+    }
+
+    each(radios, (radio) => radio.addEventListener("change", update));
+    update();
+
+    let dragging = false;
+    function move(event: Event): void {
+      if (!dragging) return;
+      const x = pointX(event);
+      if (x !== null) selectAt(x);
+    }
+    function stop(): void {
+      if (!dragging) return;
+      dragging = false;
+      document.removeEventListener("mousemove", move);
+      document.removeEventListener("mouseup", stop);
+      document.removeEventListener("touchmove", move);
+      document.removeEventListener("touchend", stop);
+      document.removeEventListener("touchcancel", stop);
+    }
+    function begin(event: Event): void {
+      const target = event.target as HTMLElement | null;
+      if (target && /^(button|a|input)$/i.test(target.tagName) && target.tagName !== "INPUT") return;
+      const x = pointX(event);
+      if (x === null) return;
+      dragging = true;
+      selectAt(x);
+      document.addEventListener("mousemove", move);
+      document.addEventListener("mouseup", stop);
+      document.addEventListener("touchmove", move);
+      document.addEventListener("touchend", stop);
+      document.addEventListener("touchcancel", stop);
+    }
+    form.addEventListener("mousedown", begin);
+    form.addEventListener("touchstart", begin);
+  }
+
   onPage((root) => {
     each(within(root, "[data-provider-form]"), (form) => {
       if (firstTime(form, "provider")) providerForm(form as HTMLFormElement);
@@ -161,6 +249,9 @@ namespace Recipes {
     });
     each(within(root, "[data-add-provider]"), (form) => {
       if (firstTime(form, "add-provider")) addProviderForm(form as HTMLFormElement);
+    });
+    each(within(root, "[data-cloud-delete]"), (form) => {
+      if (firstTime(form, "cloud-delete")) cloudDelete(form as HTMLFormElement);
     });
   });
 }

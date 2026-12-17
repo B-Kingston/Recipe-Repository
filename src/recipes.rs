@@ -3824,6 +3824,472 @@ pub(crate) async fn chat_answer_text(
     .await?)
 }
 
+/// The checked content of one synchronized recipe document, ready to write
+/// into the recipe tables (SYNC.md, sync/SCHEMA.md). Applying replaces the
+/// recipe's blocks, step ingredients, and sources.
+pub(crate) struct SyncedRecipe<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) content: &'a RecipeData,
+    pub(crate) ingredient_ids: &'a [String],
+    pub(crate) step_ids: &'a [String],
+    pub(crate) chart_json: &'a str,
+    pub(crate) photo: Option<&'a [u8]>,
+    pub(crate) created_at: &'a str,
+    pub(crate) updated_at: &'a str,
+}
+
+/// Writes a recipe document in the caller's transaction. `updated_at` comes
+/// from the document, and a chart is dropped only when the document has none.
+pub(crate) async fn apply_synced_recipe(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    synced: &SyncedRecipe<'_>,
+) -> Result<()> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM recipes WHERE id=?")
+        .bind(synced.id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some(owner) = owner
+        && owner != user_id
+    {
+        return Err(AppError::SyncInvalidRequest(
+            "That recipe belongs to another account.".into(),
+        ));
+    }
+    for block_id in synced.ingredient_ids.iter().chain(synced.step_ids.iter()) {
+        let other: Option<String> =
+            sqlx::query_scalar("SELECT recipe_id FROM recipe_blocks WHERE id=?")
+                .bind(block_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if let Some(other) = other
+            && other != synced.id
+        {
+            return Err(AppError::SyncInvalidRequest(
+                "A block id belongs to another recipe.".into(),
+            ));
+        }
+    }
+    let choices = crate::scale::encode_choices(&synced.content.serving_choices);
+    sqlx::query(
+        "INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,
+                             prep_minutes,cook_minutes,chart_json,folder,cuisine,user_id,created_at,
+                             updated_at,thumbnail_jpeg)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           title=excluded.title,
+           plate_name=excluded.plate_name,
+           description=excluded.description,
+           servings=excluded.servings,
+           serving_choices_json=excluded.serving_choices_json,
+           prep_minutes=excluded.prep_minutes,
+           cook_minutes=excluded.cook_minutes,
+           chart_json=excluded.chart_json,
+           folder=excluded.folder,
+           cuisine=excluded.cuisine,
+           created_at=excluded.created_at,
+           updated_at=excluded.updated_at,
+           thumbnail_jpeg=excluded.thumbnail_jpeg",
+    )
+    .bind(synced.id)
+    .bind(&synced.content.title)
+    .bind(&synced.content.plate_name)
+    .bind(&synced.content.description)
+    .bind(synced.content.servings)
+    .bind(choices)
+    .bind(synced.content.prep_minutes)
+    .bind(synced.content.cook_minutes)
+    .bind(synced.chart_json)
+    .bind(&synced.content.folder)
+    .bind(&synced.content.cuisine)
+    .bind(user_id)
+    .bind(synced.created_at)
+    .bind(synced.updated_at)
+    .bind(synced.photo)
+    .execute(&mut **tx)
+    .await?;
+    if synced.chart_json.is_empty() {
+        invalidate_chart(tx, synced.id).await?;
+    }
+    sqlx::query("DELETE FROM recipe_blocks WHERE recipe_id=?")
+        .bind(synced.id)
+        .execute(&mut **tx)
+        .await?;
+    for (position, (ingredient, block_id)) in synced
+        .content
+        .ingredients
+        .iter()
+        .zip(synced.ingredient_ids.iter())
+        .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional)
+             VALUES(?,?,'ingredient',?,?,?,?,?)",
+        )
+        .bind(block_id)
+        .bind(synced.id)
+        .bind(position as i64)
+        .bind(&ingredient.name)
+        .bind(&ingredient.quantity)
+        .bind(&ingredient.unit)
+        .bind(ingredient.optional)
+        .execute(&mut **tx)
+        .await?;
+    }
+    for (position, (step, block_id)) in synced
+        .content
+        .steps
+        .iter()
+        .zip(synced.step_ids.iter())
+        .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text)VALUES(?,?,'step',?,?)",
+        )
+        .bind(block_id)
+        .bind(synced.id)
+        .bind(position as i64)
+        .bind(&step.text)
+        .execute(&mut **tx)
+        .await?;
+        for (position, line) in step.ingredients.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO recipe_step_ingredients(id,step_id,position,text)VALUES(?,?,?,?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(block_id)
+            .bind(position as i64)
+            .bind(line)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    for (position, source) in synced.content.sources.iter().enumerate() {
+        sqlx::query("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(synced.id)
+            .bind(position as i64)
+            .bind(&source.title)
+            .bind(&source.url)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Deletes one of the user's recipes (the cascades remove its blocks,
+/// versions, notes, and chat), returning whether it existed.
+pub(crate) async fn delete_synced_recipe(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    id: &str,
+) -> Result<bool> {
+    sqlx::query(
+        "DELETE FROM recipe_thumbnail_candidates
+         WHERE recipe_id=?
+           AND EXISTS (SELECT 1 FROM recipes WHERE id=? AND user_id=?)",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    let removed = sqlx::query("DELETE FROM recipes WHERE id=? AND user_id=?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    Ok(removed > 0)
+}
+
+/// Writes one saved version document and raises the recipe's counter to its
+/// number, keeping version numbers monotonic.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_synced_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    id: &str,
+    recipe_id: &str,
+    number: i64,
+    label: &str,
+    snapshot_json: &str,
+    created_at: &str,
+) -> Result<()> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM recipes WHERE id=?")
+        .bind(recipe_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if owner.as_deref() != Some(user_id) {
+        return Err(AppError::SyncInvalidRequest(
+            "A version must belong to one of your recipes.".into(),
+        ));
+    }
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT v.recipe_id, r.user_id FROM recipe_versions v
+         JOIN recipes r ON r.id=v.recipe_id WHERE v.id=?",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((old_recipe, old_user)) = existing
+        && (old_user != user_id || old_recipe != recipe_id)
+    {
+        return Err(AppError::SyncInvalidRequest(
+            "That version belongs to another recipe.".into(),
+        ));
+    }
+    let clash: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM recipe_versions WHERE recipe_id=? AND version=? AND id<>?",
+    )
+    .bind(recipe_id)
+    .bind(number)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if clash.is_some() {
+        return Err(AppError::SyncInvalidRequest(format!(
+            "Version {number} is already used by another version of this recipe."
+        )));
+    }
+    sqlx::query(
+        "INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at)
+         VALUES(?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           recipe_id=excluded.recipe_id,
+           version=excluded.version,
+           label=excluded.label,
+           snapshot=excluded.snapshot,
+           created_at=excluded.created_at",
+    )
+    .bind(id)
+    .bind(recipe_id)
+    .bind(number)
+    .bind(label)
+    .bind(snapshot_json)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO recipe_version_counters(recipe_id,last_version) VALUES(?,?)
+         ON CONFLICT(recipe_id) DO UPDATE SET last_version=MAX(last_version,excluded.last_version)",
+    )
+    .bind(recipe_id)
+    .bind(number)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes one of the user's recipe versions (a tombstone), returning whether
+/// it existed.
+pub(crate) async fn delete_synced_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    id: &str,
+) -> Result<bool> {
+    let removed = sqlx::query(
+        "DELETE FROM recipe_versions
+         WHERE id=?
+           AND recipe_id IN (SELECT id FROM recipes WHERE user_id=?)",
+    )
+    .bind(id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(removed > 0)
+}
+
+/// The checked content of one synchronized note document.
+pub(crate) struct SyncedNote<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) recipe_id: &'a str,
+    pub(crate) version: Option<i64>,
+    pub(crate) body: &'a str,
+    pub(crate) photo: Option<&'a [u8]>,
+    pub(crate) chat_message_id: Option<&'a str>,
+    pub(crate) created_at: &'a str,
+    pub(crate) updated_at: &'a str,
+}
+
+/// Writes a note document, keeping the timestamps the document carries.
+pub(crate) async fn apply_synced_note(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    synced: &SyncedNote<'_>,
+) -> Result<()> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM recipes WHERE id=?")
+        .bind(synced.recipe_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if owner.as_deref() != Some(user_id) {
+        return Err(AppError::SyncInvalidRequest(
+            "A note must belong to one of your recipes.".into(),
+        ));
+    }
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT user_id, recipe_id FROM recipe_notes WHERE id=?")
+            .bind(synced.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some((old_user, old_recipe)) = existing
+        && (old_user != user_id || old_recipe != synced.recipe_id)
+    {
+        return Err(AppError::SyncInvalidRequest(
+            "That note belongs to another recipe.".into(),
+        ));
+    }
+    if let Some(chat_id) = synced.chat_message_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM recipe_chat_messages
+                           WHERE id=? AND user_id=? AND recipe_id=?)",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .bind(synced.recipe_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !exists {
+            return Err(AppError::SyncInvalidRequest(
+                "A note points at a chat message that is not there.".into(),
+            ));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           recipe_id=excluded.recipe_id,
+           version=excluded.version,
+           body=excluded.body,
+           photo_jpeg=excluded.photo_jpeg,
+           chat_message_id=excluded.chat_message_id,
+           created_at=excluded.created_at,
+           updated_at=excluded.updated_at",
+    )
+    .bind(synced.id)
+    .bind(user_id)
+    .bind(synced.recipe_id)
+    .bind(synced.version)
+    .bind(synced.body)
+    .bind(synced.photo)
+    .bind(synced.chat_message_id)
+    .bind(synced.created_at)
+    .bind(synced.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes one of the user's notes (a tombstone), returning whether it existed.
+pub(crate) async fn delete_synced_note(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    id: &str,
+) -> Result<bool> {
+    let removed = sqlx::query("DELETE FROM recipe_notes WHERE id=? AND user_id=?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    Ok(removed > 0)
+}
+
+/// The checked content of one synchronized chat document.
+pub(crate) struct SyncedChat<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) recipe_id: &'a str,
+    pub(crate) role: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) change_label: &'a str,
+    pub(crate) change_state: &'a str,
+    pub(crate) proposal_json: &'a str,
+    pub(crate) proposal_base: &'a str,
+    pub(crate) sources: &'a [Source],
+    pub(crate) created_at: &'a str,
+}
+
+/// Writes a chat message document.
+pub(crate) async fn apply_synced_chat(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    synced: &SyncedChat<'_>,
+) -> Result<()> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT user_id FROM recipes WHERE id=?")
+        .bind(synced.recipe_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if owner.as_deref() != Some(user_id) {
+        return Err(AppError::SyncInvalidRequest(
+            "A chat message must belong to one of your recipes.".into(),
+        ));
+    }
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT user_id, recipe_id FROM recipe_chat_messages WHERE id=?")
+            .bind(synced.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some((old_user, old_recipe)) = existing
+        && (old_user != user_id || old_recipe != synced.recipe_id)
+    {
+        return Err(AppError::SyncInvalidRequest(
+            "That chat message belongs to another recipe.".into(),
+        ));
+    }
+    let sources = crate::chat::sources_json(synced.sources);
+    sqlx::query(
+        "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,
+                                          change_label,change_state,proposal_json,proposal_base,
+                                          sources_json,created_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           recipe_id=excluded.recipe_id,
+           role=excluded.role,
+           content=excluded.content,
+           status=excluded.status,
+           change_label=excluded.change_label,
+           change_state=excluded.change_state,
+           proposal_json=excluded.proposal_json,
+           proposal_base=excluded.proposal_base,
+           sources_json=excluded.sources_json,
+           created_at=excluded.created_at",
+    )
+    .bind(synced.id)
+    .bind(user_id)
+    .bind(synced.recipe_id)
+    .bind(synced.role)
+    .bind(synced.content)
+    .bind(synced.status)
+    .bind(synced.change_label)
+    .bind(synced.change_state)
+    .bind(synced.proposal_json)
+    .bind(synced.proposal_base)
+    .bind(sources)
+    .bind(synced.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes one of the user's chat messages (a tombstone), returning whether it
+/// existed.
+pub(crate) async fn delete_synced_chat(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    id: &str,
+) -> Result<bool> {
+    let removed = sqlx::query("DELETE FROM recipe_chat_messages WHERE id=? AND user_id=?")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    Ok(removed > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

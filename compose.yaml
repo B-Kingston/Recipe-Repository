@@ -9,6 +9,8 @@ services:
     environment:
       DATABASE_URL: sqlite:/data/recipes.sqlite3
       EMBEDDING_URL: ${EMBEDDING_URL-http://embeddings:8080}
+      # Cloud hub URL for Settings → Cloud sync. Unset hides the block.
+      # CLOUD_SYNC_URL=https://sync.example.com
     depends_on:
       - embeddings
     volumes:

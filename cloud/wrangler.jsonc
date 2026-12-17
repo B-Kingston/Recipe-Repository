@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "recipe-repository-cloud",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-16",
+  "durable_objects": {
+    "bindings": [
+      { "name": "IDENTITY", "class_name": "Identity" },
+      { "name": "ACCOUNT", "class_name": "Account" },
+      { "name": "LIMITER", "class_name": "Limiter" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Identity", "Account", "Limiter"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BLOBS",
+      "bucket_name": "recipe-repository-blobs"
+    }
+  ],
+  // Non-secret configuration only. Secrets are set with `wrangler secret put`
+  // and are never committed: EMAIL_PEPPER, RESEND_API_KEY, RESEND_FROM and the
+  // optional TURNSTILE_SECRET. See README.md.
+  "vars": {}
+}

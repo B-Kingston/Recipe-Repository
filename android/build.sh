@@ -57,6 +57,7 @@ run_args=(
   --volume "${SCRIPT_DIR}:/work"
   --volume "${VOLUME}:/home/builder/.gradle"
   --volume "${ANDROID_HOME_VOLUME}:/home/builder/.android"
+  --volume "${SCRIPT_DIR}/../sync:/sync:ro"
   --workdir /work
 )
 

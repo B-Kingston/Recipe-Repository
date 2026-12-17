@@ -2,6 +2,7 @@ mod ai;
 mod auth;
 mod chart;
 mod chat;
+mod cloud_sync;
 mod config;
 mod display;
 mod folders;
@@ -17,6 +18,7 @@ mod recovery;
 mod scale;
 mod search;
 mod settings;
+mod sync;
 mod thumbs;
 mod transfer;
 
@@ -50,6 +52,15 @@ pub(crate) fn test_state(db: SqlitePool) -> Arc<AppState> {
 
 /// `test_state` with the given mail setup.
 pub(crate) fn test_state_with_mail(db: SqlitePool, mail: crate::mail::Mail) -> Arc<AppState> {
+    test_state_with_cloud(db, mail, None)
+}
+
+/// `test_state` with a cloud hub URL configured.
+pub(crate) fn test_state_with_cloud(
+    db: SqlitePool,
+    mail: crate::mail::Mail,
+    cloud_url: Option<String>,
+) -> Arc<AppState> {
     Arc::new(AppState {
         db,
         model: String::new(),
@@ -66,6 +77,7 @@ pub(crate) fn test_state_with_mail(db: SqlitePool, mail: crate::mail::Mail) -> A
         embedder: None,
         rate_limits: Default::default(),
         mail,
+        cloud_sync: Arc::new(crate::cloud_sync::CloudSync::new(cloud_url)),
     })
 }
 

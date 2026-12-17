@@ -14,6 +14,7 @@ import java.io.File
 fun testDatabase(context: Context): AppDatabase =
     Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
         .allowMainThreadQueries()
+        .addCallback(AppDatabase.CALLBACK)
         .build()
 
 fun testImages(context: Context): ImageStore = ImageStore(context)

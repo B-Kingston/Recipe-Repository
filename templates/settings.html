@@ -309,6 +309,191 @@
     <p class="muted block-note">Export every recipe as one JSON file, or import recipes from one. Each recipe travels with its dish photo, notes, chat history, and version history; account data and settings never do. Imported recipes are added as new ones.</p>
     <p class="actions"><a class="button" href="/settings/library-data">Import or export</a></p>
   </div>
+  <div class="block" id="devices">
+    <h2>Devices</h2>
+    <p class="muted block-note">Link the Recipe Repository Android app to keep this account's recipes in sync across your devices. A linked device lists here until you remove it. Changing your password also removes every linked device.</p>
+    {% if devices.notice != "" %}<p class="notice" role="status">{{ devices.notice }}</p>{% endif %}
+    {% if devices.error != "" %}<p class="error" role="alert">{{ devices.error }}</p>{% endif %}
+    {% if let Some(pairing) = devices.pairing %}
+    <div class="pairing-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 {{ pairing.svg_size }} {{ pairing.svg_size }}" role="img" aria-label="Pairing QR code">
+        <title>{{ pairing.url }}</title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="{{ pairing.svg_path }}" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">On the phone, enter this server address and code, or scan the QR:</p>
+        <p class="pairing-address"><span class="muted">Server address</span><br><code>{{ pairing.base_url }}</code></p>
+        <p class="pairing-code"><code>{{ pairing.code }}</code></p>
+        <p class="muted">The code works once for 10 minutes.</p>
+      </div>
+    </div>
+    {% endif %}
+    <form method="post" action="/settings/devices/pair" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="primary" type="submit">Link a device</button>
+    </form>
+    {% if !devices.devices.is_empty() %}
+    <ul class="device-list">
+      {% for device in devices.devices %}
+      <li class="device-row">
+        <span class="device-name">{{ device.name }}</span>
+        <span class="muted">Last synced {{ device.last_sync }}{% if device.created != "" %} · linked {{ device.created }}{% endif %}</span>
+        <form class="inline" method="post" action="/settings/devices/{{ device.id }}/remove" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove {{ device.name }}? It stops syncing on that device.">
+          <button class="compact" type="submit" aria-label="Remove {{ device.name }}">Remove</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">No devices linked yet.</p>
+    {% endif %}
+  </div>
+  {% if let Some(cloud) = cloud %}
+  <div class="block" id="cloud">
+    <h2>Cloud sync{% if cloud.stage == "linked" %} <span class="codex-status codex-status--connected">&#10003; Linked</span>{% endif %}</h2>
+    {% if cloud.notice != "" %}<p class="notice" role="status">{{ cloud.notice }}</p>{% endif %}
+    {% if cloud.error != "" %}<p class="error" role="alert">{{ cloud.error }}</p>{% endif %}
+    {% if cloud.stage == "email" %}
+    <p class="muted block-note">Keep this account's recipes in sync across devices through the cloud hub. Recipes, notes, chat and photos are end-to-end encrypted before they leave this server. Sign in with an emailed code; the cloud hub never stores your address.</p>
+    <form method="post" action="/settings/cloud/start" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Sending…">
+      <label for="cloud_email">Email address</label>
+      <input type="email" id="cloud_email" name="email" value="{{ cloud.email }}" autocomplete="email" maxlength="320" required>
+      <button class="primary" type="submit">Send code</button>
+    </form>
+    {% else if cloud.stage == "code" %}
+    <p class="muted block-note">We sent a code to <strong>{{ cloud.email }}</strong>. Enter it within 10 minutes; it works once. The cloud hub does not store your address.</p>
+    <form method="post" action="/settings/cloud/verify" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…">
+      <label for="cloud_code">Code from the email</label>
+      <input type="text" id="cloud_code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required>
+      <button class="primary" type="submit">Continue</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Use a different email</button>
+    </form>
+    {% else if cloud.stage == "unlock" %}
+    <p class="muted block-note">This cloud account has a sync passphrase. Enter it to unlock your library key on this server, or paste the key from another linked device.</p>
+    <form method="post" action="/settings/cloud/unlock" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Unlocking…">
+      <label for="cloud_unlock_passphrase">Sync passphrase</label>
+      <input type="password" id="cloud_unlock_passphrase" name="passphrase" autocomplete="off" required>
+      <button class="primary" type="submit">Unlock and link</button>
+    </form>
+    <details class="add-block">
+      <summary>Paste a key from another linked device</summary>
+      <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+        <label for="cloud_paste_key_unlock">Sync key (rrkey:1:…)</label>
+        <input type="text" id="cloud_paste_key_unlock" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="primary" type="submit">Link with key</button>
+      </form>
+    </details>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {% else if cloud.stage == "paste" %}
+    <p class="muted block-note">This cloud account has no sync passphrase. Paste the key from another linked device: on that device open Settings → Sync and tap Show key.</p>
+    <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+      <label for="cloud_paste_key">Sync key (rrkey:1:…)</label>
+      <input type="text" id="cloud_paste_key" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <button class="primary" type="submit">Link with key</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {% else if cloud.stage == "new" %}
+    <p class="muted block-note">This is a new cloud account. This server creates a random library key for it and keeps it in its own database, just as it keeps your AI logins. Add a sync passphrase so another device can unlock the cloud copy without this server.</p>
+    <form method="post" action="/settings/cloud/new-key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Creating…">
+      <label for="cloud_new_passphrase">Sync passphrase <span class="muted">(optional)</span></label>
+      <input type="password" id="cloud_new_passphrase" name="passphrase" autocomplete="new-password">
+      <p class="muted">{{ cloud.key_warning }}</p>
+      <button class="primary" type="submit">Create cloud sync</button>
+    </form>
+    <details class="add-block">
+      <summary>Paste a key from another device instead</summary>
+      <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+        <label for="cloud_paste_key_new">Sync key (rrkey:1:…)</label>
+        <input type="text" id="cloud_paste_key_new" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="primary" type="submit">Link with key</button>
+      </form>
+    </details>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {% else if cloud.stage == "linked" %}
+    <p class="cloud-status{% if cloud.status_error %} cloud-status--error{% endif %}" role="status">{{ cloud.status }}</p>
+    {% if cloud.hub_notice != "" %}<p class="notice" role="status">{{ cloud.hub_notice }}</p>{% endif %}
+    {% if cloud.email != "" %}<p class="muted">Signed in as {{ cloud.email }}</p>{% endif %}
+    <div class="actions">
+      <form class="inline" method="post" action="/settings/cloud/sync" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Syncing…">
+        <button class="primary" type="submit">Sync now</button>
+      </form>
+      <form class="inline" method="post" action="/settings/cloud/unlink" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Unlink cloud sync? Recipes on this device are kept.">
+        <button type="submit">Unlink</button>
+      </form>
+    </div>
+    <h3>Linked devices</h3>
+    {% if cloud.devices_available %}
+      {% if !cloud.devices.is_empty() %}
+      <ul class="device-list">
+        {% for device in cloud.devices %}
+        <li class="device-row">
+          <span class="device-name">{{ device.name }}</span>
+          {% if device.current %}<span class="muted">(this server)</span>{% endif %}
+          <span class="muted">Last active {{ device.last_seen }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="muted">No devices linked.</p>
+      {% endif %}
+    {% else %}
+      <p class="muted">Device list unavailable offline.</p>
+    {% endif %}
+    <div class="actions cloud-key-actions">
+      <a class="button" href="/settings/cloud/show-key" hx-boost="false">Show key</a>
+    </div>
+    {% if let Some(key) = cloud.key %}
+    <div class="pairing-panel cloud-key-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 {{ key.svg_size }} {{ key.svg_size }}" role="img" aria-label="Sync key QR code">
+        <title>{{ key.url }}</title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="{{ key.svg_path }}" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">Scan this on another device, or paste the key there:</p>
+        <p class="cloud-key-text"><code>{{ key.url }}</code></p>
+        <p class="muted">Keep this key private: anyone who has it can read your cloud recipes.</p>
+      </div>
+    </div>
+    {% endif %}
+    <h3 id="cloud-passphrase">Sync passphrase</h3>
+    <p class="muted">{% if cloud.has_passphrase %}A sync passphrase is set. Changing it replaces the wrapped key on the hub; other devices that already have the key keep working.{% else %}No sync passphrase is set. Add one so a new device can unlock your cloud recipes without this server.{% endif %} {{ cloud.key_warning }}</p>
+    <form method="post" action="/settings/cloud/passphrase" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Saving…">
+      <label for="cloud_set_passphrase">{% if cloud.has_passphrase %}New sync passphrase{% else %}Sync passphrase{% endif %}</label>
+      <input type="password" id="cloud_set_passphrase" name="passphrase" autocomplete="new-password" required>
+      <button type="submit">{% if cloud.has_passphrase %}Change passphrase{% else %}Set passphrase{% endif %}</button>
+    </form>
+    <p class="actions cloud-delete-entry"><a class="button danger" href="/settings/cloud/delete" hx-boost="false">Delete…</a></p>
+    {% else if cloud.stage == "delete" %}
+    <p class="muted block-note">Choose what to do with the cloud account and this server's recipes. Other devices always keep their recipes.</p>
+    {% if cloud.guard_applies %}<p class="error cloud-guard" role="alert">{{ cloud.guard_message }} <a href="/settings#cloud-passphrase">Set a sync passphrase</a>.</p>{% endif %}
+    <form class="cloud-delete-form" method="post" action="/settings/cloud/delete" hx-boost="false" data-cloud-delete data-confirm-cloud="Delete cloud" data-confirm-local="Wipe this device" data-confirm-all="Wipe everything">
+      <input type="radio" name="scope" value="cloud" id="cloud-scope-cloud" checked>
+      <label for="cloud-scope-cloud">Unlink and delete cloud</label>
+      <input type="radio" name="scope" value="local" id="cloud-scope-local"{% if cloud.guard_applies %} disabled{% endif %}>
+      <label for="cloud-scope-local"{% if cloud.guard_applies %} class="is-disabled"{% endif %}>Wipe this device only</label>
+      <input type="radio" name="scope" value="all" id="cloud-scope-all">
+      <label for="cloud-scope-all">Wipe this device and cloud</label>
+      <div class="cloud-track" aria-hidden="true"></div>
+      <p class="cloud-explain cloud-explain--cloud">Recipes on this device are kept. The cloud copy is deleted for all your devices.</p>
+      <p class="cloud-explain cloud-explain--local">{% if cloud.guard_applies %}{{ cloud.guard_message }} <a href="/settings#cloud-passphrase">Set a sync passphrase</a>.{% else %}Recipes on this device will be deleted. Your cloud account stays, so you can sign in again any time.{% endif %}</p>
+      <p class="cloud-explain cloud-explain--all">Recipes on this device and in the cloud will be deleted.</p>
+      <div class="cloud-confirm-row">
+        <button class="button danger cloud-confirm-button" type="submit">Confirm</button>
+        <a class="button quiet" href="/settings#cloud">Cancel</a>
+      </div>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
   <div class="block" id="settings-account">
     <h2>Account</h2>
     {% if account_notice != "" %}<p class="notice" role="status">{{ account_notice }}</p>{% endif %}

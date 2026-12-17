@@ -33,6 +33,7 @@ mod ai;
 mod auth;
 mod chart;
 mod chat;
+mod cloud_sync;
 mod display;
 mod embeddings;
 mod folders;
@@ -48,6 +49,7 @@ mod recovery;
 mod scale;
 mod search;
 mod settings;
+mod sync;
 mod thumbs;
 mod transfer;
 use auth::{
@@ -137,6 +139,9 @@ struct AppState {
     /// Resend mail for group invites and account recovery; off when
     /// `RESEND_API_KEY` is unset.
     mail: mail::Mail,
+    /// The cloud hub client (opt-in via `CLOUD_SYNC_URL`), its per-account
+    /// background tasks, and pending link flows.
+    cloud_sync: Arc<cloud_sync::CloudSync>,
 }
 
 /// Last successfully discovered model catalogue for one source (a Pi provider
@@ -232,6 +237,29 @@ enum AppError {
     /// text says what was limited and how long to wait.
     #[error("{0}")]
     TooManyRequests(String),
+    /// The /v1 sync endpoints always answer JSON errors, never the HTML page.
+    #[error("That device token is no longer valid.")]
+    SyncUnauthorized,
+    #[error("Your cloud account was deleted.")]
+    SyncGone,
+    #[error("Couldn't reach the cloud.")]
+    CloudOffline,
+    #[error("Username or password is incorrect.")]
+    SyncBadCredentials,
+    #[error("{0}")]
+    SyncBadCode(String),
+    #[error("{0}")]
+    SyncRateLimited(String),
+    #[error("{0}")]
+    SyncInvalidRequest(String),
+    #[error("A pushed document is out of date.")]
+    SyncConflict(Vec<Value>),
+    #[error("A pushed document references a blob the hub does not have.")]
+    SyncMissingBlob(Vec<String>),
+    #[error("{0}")]
+    SyncTooLarge(String),
+    #[error("{0}")]
+    SyncNotFound(String),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -245,7 +273,7 @@ const ERROR_PAGE_FALLBACK: &str = "<!doctype html><title>Recipe Repository</titl
 impl AppError {
     /// What the reader is told: the error's own text, or `GENERIC_FAILURE`
     /// for a server-side failure, whose detail belongs in the log only.
-    fn user_message(&self) -> String {
+    pub(crate) fn user_message(&self) -> String {
         match self {
             Self::Internal(_)
             | Self::CodexAuth(_)
@@ -257,9 +285,66 @@ impl AppError {
     }
 }
 
+fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({ "code": code, "message": message.into() })),
+    )
+        .into_response()
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         error!(error = %self, "request failed");
+        match &self {
+            Self::SyncUnauthorized => {
+                return json_error(StatusCode::UNAUTHORIZED, "unauthorized", self.to_string());
+            }
+            Self::SyncGone => {
+                return json_error(StatusCode::GONE, "account_deleted", self.to_string());
+            }
+            Self::SyncBadCredentials => {
+                return json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "bad_credentials",
+                    self.to_string(),
+                );
+            }
+            Self::SyncBadCode(message) => {
+                return json_error(StatusCode::UNAUTHORIZED, "bad_code", message.clone());
+            }
+            Self::SyncRateLimited(message) => {
+                return json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    message.clone(),
+                );
+            }
+            Self::SyncInvalidRequest(message) => {
+                return json_error(StatusCode::BAD_REQUEST, "invalid_request", message.clone());
+            }
+            Self::SyncConflict(conflicts) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "code": "conflict", "conflicts": conflicts })),
+                )
+                    .into_response();
+            }
+            Self::SyncMissingBlob(blobs) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({ "code": "missing_blob", "blobs": blobs })),
+                )
+                    .into_response();
+            }
+            Self::SyncTooLarge(message) => {
+                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "quota", message.clone());
+            }
+            Self::SyncNotFound(message) => {
+                return json_error(StatusCode::NOT_FOUND, "not_found", message.clone());
+            }
+            _ => {}
+        }
         let (status, heading, message, settings_link) = match &self {
             Self::NotFound => (StatusCode::NOT_FOUND, "Not found", self.to_string(), false),
             Self::BadRequest(message) => (
@@ -296,6 +381,12 @@ impl IntoResponse for AppError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many attempts",
                 message.clone(),
+                false,
+            ),
+            Self::CloudOffline => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Offline",
+                self.to_string(),
                 false,
             ),
             Self::AiLoginRefused(message) => (
@@ -629,6 +720,15 @@ struct RecipeTemplate {
 /// Titles up to this many characters run around the top of the recipe
 /// page's plate rim; longer ones would not fit and leave it plain.
 const RIM_TITLE_MAX: usize = 26;
+
+/// Just the chat drawer (`recipe_chat.html`), the answer to an htmx chat
+/// request or the pending-answer poll (src/chat.rs).
+#[derive(Template)]
+#[template(path = "recipe_chat_fragment.html")]
+struct RecipeChatFragmentTemplate {
+    recipe: Recipe,
+    chat: chat::ChatPanel,
+}
 
 impl RecipeTemplate {
     /// A group member's view of someone else's shared recipe: no edits.
@@ -972,6 +1072,10 @@ struct SettingsTemplate {
     onboarding_skipped: bool,
     /// The Group block: members, invites, and AI sharing.
     group: groups::GroupPanel,
+    /// The Devices block: linked Android devices and a pairing code.
+    devices: sync::DevicesPanel,
+    /// The Cloud sync block; None when `CLOUD_SYNC_URL` is unset.
+    cloud: Option<cloud_sync::CloudPanel>,
 }
 struct SelectOption {
     value: String,
@@ -1372,6 +1476,13 @@ struct ChatDrawerForm {
     #[serde(default)]
     back: String,
 }
+/// The chat poll's query: `back` is the page the drawer was on, as encoded
+/// by `chat::ChatPanel::poll_url`.
+#[derive(Deserialize)]
+struct ChatPanelQuery {
+    #[serde(default)]
+    back: String,
+}
 /// Settings form for the video cleaner: a provider value ("" follows the
 /// active AI provider) and an optional model.
 #[derive(Deserialize)]
@@ -1464,10 +1575,12 @@ async fn main() -> anyhowless::Result<()> {
             env::var("RESEND_FROM").ok(),
             env::var("PUBLIC_BASE_URL").ok(),
         ),
+        cloud_sync: Arc::new(cloud_sync::CloudSync::new(env::var("CLOUD_SYNC_URL").ok())),
     });
     if state.embedder.is_some() {
         tokio::spawn(search::backfill(state.clone()));
     }
+    cloud_sync::start(state.clone());
     let app = routes(state).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = env::var("APP_BIND")
         .unwrap_or_else(|_| "0.0.0.0:3000".into())
@@ -1504,6 +1617,11 @@ async fn prune_expired_drafts(db: SqlitePool) {
             Ok(0) => {}
             Ok(removed) => info!(removed, "Removed expired email links"),
             Err(error) => warn!(%error, "Expired email links could not be removed"),
+        }
+        match sync::prune(&db, &stamp()).await {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "Pruned old sync tombstones"),
+            Err(error) => warn!(%error, "Old sync tombstones could not be pruned"),
         }
     }
 }
@@ -1579,7 +1697,10 @@ fn routes(state: Arc<AppState>) -> Router {
             post(start_thumbnail_recompute),
         )
         .route("/recipes/{id}/moments/capture", post(start_moment_capture))
-        .route("/recipes/{id}/chat", post(chat::ask))
+        .route(
+            "/recipes/{id}/chat",
+            get(chat::panel_fragment).post(chat::ask),
+        )
         .route("/recipes/{id}/chat/drawer", post(chat::toggle_drawer))
         .route("/recipes/{id}/chat/clear", post(chat::clear))
         .route(
@@ -1625,6 +1746,28 @@ fn routes(state: Arc<AppState>) -> Router {
         .route("/settings/group/leave", post(groups::leave))
         .route("/settings/group/ai-grants", post(groups::update_ai_grants))
         .route("/settings/group/ai-source", post(groups::update_ai_source))
+        .route("/settings/devices/pair", post(sync::pair_settings))
+        .route(
+            "/settings/devices/{id}/remove",
+            post(sync::remove_device_settings),
+        )
+        .route("/settings/cloud/start", post(cloud_sync::start_link))
+        .route("/settings/cloud/verify", post(cloud_sync::verify_code))
+        .route("/settings/cloud/cancel", post(cloud_sync::cancel_link))
+        .route("/settings/cloud/unlock", post(cloud_sync::unlock_key))
+        .route("/settings/cloud/key", post(cloud_sync::link_with_key))
+        .route("/settings/cloud/new-key", post(cloud_sync::link_new_key))
+        .route("/settings/cloud/show-key", get(cloud_sync::show_key))
+        .route("/settings/cloud/sync", post(cloud_sync::sync_now_settings))
+        .route("/settings/cloud/unlink", post(cloud_sync::unlink_settings))
+        .route(
+            "/settings/cloud/passphrase",
+            post(cloud_sync::set_passphrase_settings),
+        )
+        .route(
+            "/settings/cloud/delete",
+            get(cloud_sync::delete_settings_page).post(cloud_sync::delete_settings),
+        )
         .route("/invites/{token}/accept", post(groups::accept_invite))
         .route("/settings/endpoints", post(add_endpoint))
         .route("/settings/endpoints/{id}/delete", post(delete_endpoint))
@@ -1688,7 +1831,7 @@ fn routes(state: Arc<AppState>) -> Router {
             state.clone(),
             auth_middleware,
         ));
-    Router::new()
+    let web = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/setup", get(setup_page).post(setup_create))
         .route("/login", get(login_page).post(login))
@@ -1715,7 +1858,10 @@ fn routes(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(not_modified))
         .layer(middleware::from_fn(auth::same_origin_only))
         .layer(middleware::from_fn(htmx::htmx_layer))
-        .with_state(state)
+        .with_state(state.clone());
+    // The /v1 sync API authenticates by bearer token and answers JSON, so it
+    // sits outside the cookie session, same-origin form check, and htmx glue.
+    Router::new().merge(web).merge(sync::v1_router(state))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2271,20 +2417,37 @@ async fn onboarding_connect_endpoint(
 async fn settings_page(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     flash: Flash,
 ) -> Result<Html<String>> {
-    settings_view(&s, &user, &flash, groups::GroupExtras::default()).await
+    settings_view(
+        &s,
+        &user,
+        &flash,
+        groups::GroupExtras::default(),
+        sync::DeviceExtras::default(),
+        cloud_sync::CloudExtras::default(),
+        &headers,
+    )
+    .await
 }
 
 /// The Settings page for the signed-in user. `extras` carries what only the
 /// request that made it can show in the Group block (a new invite's link, a
 /// refused invite), so the invite form answers with this page directly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn settings_view(
     s: &Arc<AppState>,
     user: &AuthUser,
     flash: &Flash,
     extras: groups::GroupExtras,
+    devices_extras: sync::DeviceExtras,
+    cloud_extras: cloud_sync::CloudExtras,
+    headers: &HeaderMap,
 ) -> Result<Html<String>> {
+    let base_url = mail::link_base(&s.mail, headers);
+    let devices = sync::devices_panel(&s.db, &user.id, &base_url, flash, devices_extras).await?;
+    let cloud = cloud_sync::panel(s, &user.id, flash, cloud_extras).await?;
     // The account whose AI setup serves this one: its own, or a group
     // member's it was granted while its own has no connected provider.
     let shared_id = ai_account(&s.db, &user.id).await?;
@@ -2471,6 +2634,8 @@ pub(crate) async fn settings_view(
         shared_search_bm25: uses_shared_ai
             && own_search_engine(&s.db, &shared_id).await? == SEARCH_BM25,
         group: groups::panel(s, &user.id, flash, extras).await?,
+        devices,
+        cloud,
         codex_refused,
         claude_refused,
         active_login_refused,

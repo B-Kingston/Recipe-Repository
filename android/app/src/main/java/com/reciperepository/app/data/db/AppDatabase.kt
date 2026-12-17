@@ -30,8 +30,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LoginHealthEntity::class,
         AiJobEntity::class,
         ImportRunEntity::class,
+        SyncCounterEntity::class,
+        SyncDocEntity::class,
+        LinkStateEntity::class,
+        LinkDocEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 @TypeConverters(AppConverters::class)
@@ -50,6 +54,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun loginHealthDao(): LoginHealthDao
     abstract fun aiJobDao(): AiJobDao
     abstract fun importRunDao(): ImportRunDao
+    abstract fun syncDao(): SyncDao
 
     companion object {
         const val NAME = "recipes.db"
@@ -59,6 +64,20 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL(
                     "ALTER TABLE recipes ADD COLUMN serving_choices_json TEXT NOT NULL DEFAULT ''",
                 )
+            }
+        }
+
+        /** v3: sync feed, triggers, link state and per-document hub tracking. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                SyncSchema.migrate(db)
+            }
+        }
+
+        /** Fresh installs create entities through Room; the triggers come from here. */
+        val CALLBACK = object : RoomDatabase.Callback() {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                SyncSchema.installFresh(db)
             }
         }
     }
