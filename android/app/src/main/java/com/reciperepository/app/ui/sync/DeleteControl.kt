@@ -75,6 +75,11 @@ fun DeleteControlSheet(
         stringResource(R.string.sync_delete_stop_2),
         stringResource(R.string.sync_delete_stop_3),
     )
+    val shortLabels = listOf(
+        stringResource(R.string.sync_delete_stop_1_short),
+        stringResource(R.string.sync_delete_stop_2_short),
+        stringResource(R.string.sync_delete_stop_3_short),
+    )
     val confirmLabels = listOf(
         stringResource(R.string.sync_delete_confirm_1),
         stringResource(R.string.sync_delete_confirm_2),
@@ -117,7 +122,7 @@ fun DeleteControlSheet(
             )
             ThreeStopSlider(
                 selected = stop,
-                labels = stopLabels,
+                labels = shortLabels,
                 descriptions = descriptions,
                 onSelect = { stop = it },
                 modifier = Modifier.testTag("delete-slider"),
@@ -224,7 +229,7 @@ fun ThreeStopSlider(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 72.dp)
+            .heightIn(min = 48.dp)
             .clip(CircleShape)
             .background(trackColor)
             .selectableGroup(),
@@ -258,7 +263,7 @@ fun ThreeStopSlider(
         androidx.compose.foundation.layout.Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 72.dp)
+                .heightIn(min = 48.dp)
                 .pointerInput(itemWidthPx) {
                     var dragX = 0f
                     detectDragGestures(
@@ -289,12 +294,13 @@ fun ThreeStopSlider(
                         .semantics(mergeDescendants = true) {
                             contentDescription = descriptions.getOrElse(index) { label }
                         }
-                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                        .padding(horizontal = 4.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
                         color = when {
                             isSelected -> selectedLabelColor
                             else -> MaterialTheme.colorScheme.onSurfaceVariant

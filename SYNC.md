@@ -457,6 +457,9 @@ button (error colour). It opens a panel with:
    - **Stop 3 (right): "Wipe this device and cloud"** deletes the cloud account,
      unlinks, and wipes this device's library too. Error colour, filled.
    The stops run from least to most destructive, left to right.
+   The pill itself shows short labels, **Delete cloud**, **Wipe device** (web:
+   **Wipe server**), and **Wipe both**, on one line; the full names above are
+   what screen readers announce.
    Drag the thumb or tap a stop to move it. It always rests on a stop, never
    between them.
 2. A **confirm pill centred beneath it** whose label follows the slider:

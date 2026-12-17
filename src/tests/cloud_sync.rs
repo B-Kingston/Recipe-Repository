@@ -1517,12 +1517,12 @@ async fn delete_control_panel_has_three_stops_and_bad_scope_is_400() {
         .unwrap();
     let all_at = page.find("value=\"all\" id=\"cloud-scope-all\"").unwrap();
     assert!(cloud_at < local_at && local_at < all_at, "slider order");
-    assert!(page.contains("Unlink and delete cloud"), "{page}");
-    assert!(page.contains("Wipe this device only"), "{page}");
-    assert!(page.contains("Wipe this device and cloud"), "{page}");
+    assert!(page.contains(">Delete cloud<span"), "{page}");
+    assert!(page.contains(">Wipe server<span"), "{page}");
+    assert!(page.contains(">Wipe both<span"), "{page}");
     assert!(
         page.contains(
-            "Recipes on this device are kept. The cloud copy is deleted for all your devices."
+            "Recipes on this server are kept. The cloud copy is deleted for all your devices."
         ),
         "{page}"
     );

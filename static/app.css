@@ -756,6 +756,10 @@ label > input[type=checkbox] { margin-right: 8px; }
   /* The sign narrows towards the tickets below it, so it no longer
      stretches past them across the screen. */
   .library-sign { max-width: 330px; margin-inline: auto; }
+  /* Four views (with Group) are wider than the narrowed sign: let the
+     tabs wrap and centre themselves inside a rounded tray. */
+  .library-sign .library-toggle { display: flex; flex-wrap: wrap; justify-content: center; width: 100%; border-radius: 20px; }
+  .library-toggle .view-tab { flex: 1 1 auto; padding-inline: 7px; }
   .library-sign .search-form { padding-left: 14px; gap: 8px; }
   .library-sign .search-form button { padding-inline: 16px; }
   .ticket-paper { --tooth: 8px; padding: 26px 15px 17px; font-size: 12.5px; }
@@ -1804,7 +1808,7 @@ body.htmx-request::before {
   grid-row: 1;
   align-items: center;
   justify-content: center;
-  min-height: 56px;
+  min-height: 44px;
   margin: 0;
   padding: 8px 8px;
   border-radius: 999px;
