@@ -1,7 +1,8 @@
+use super::body_text;
 use crate::chat::{
     Segment, accept_change, ask, change_summary, chat_prompt, clear, decline_change, divider_label,
-    model_label, proposal_view, return_target, sources_json, toggle_drawer, valid_proposal,
-    word_diff,
+    keep_answer, model_label, panel_fragment, proposal_view, return_target, sources_json,
+    toggle_drawer, valid_proposal, word_diff,
 };
 use crate::htmx::Flash;
 use crate::recipes::{
@@ -9,13 +10,14 @@ use crate::recipes::{
     finish_chat_answer, recipe_page, recipe_snapshot, start_chat_turn,
 };
 use crate::{
-    AppError, AppState, ChatDrawerForm, ChatForm, ChatProposal, ProposedIngredient, ProposedStep,
-    RecipeProposal, RecipeQuery, RecipeSnapshot, SnapshotIngredient, SnapshotStep, Source, stamp,
+    AppError, AppState, ChatDrawerForm, ChatForm, ChatPanelQuery, ChatProposal, ProposedIngredient,
+    ProposedStep, RecipeProposal, RecipeQuery, RecipeSnapshot, SnapshotIngredient, SnapshotStep,
+    Source, stamp,
 };
 use axum::{
     Form,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
 };
 use sqlx::{
     SqlitePool,
@@ -41,6 +43,12 @@ async fn database() -> SqlitePool {
 use super::test_state as state;
 
 use super::user;
+
+fn htmx_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("hx-request", HeaderValue::from_static("true"));
+    headers
+}
 
 fn question(text: &str) -> Form<ChatForm> {
     Form(ChatForm {
@@ -77,6 +85,19 @@ async fn page(s: &Arc<AppState>, user_id: &str, recipe_id: &str) -> String {
     .await
     .unwrap()
     .0
+}
+
+fn assert_drawer_fragment(html: &str) {
+    assert!(html.contains("id=\"recipe-chat\""), "{html}");
+    assert!(html.contains("class=\"recipe-chat\""), "{html}");
+    assert!(
+        !html.contains("<html"),
+        "a fragment is not a whole page: {html}"
+    );
+    assert!(
+        !html.contains("class=\"app-shell\""),
+        "a fragment is not a whole page: {html}"
+    );
 }
 
 fn row(id: &str, role: &str, content: &str, status: &str) -> ChatMessage {
@@ -259,6 +280,7 @@ async fn asking_without_an_ai_login_stores_the_question_and_points_to_settings()
     let response = ask(
         State(s.clone()),
         user("u1"),
+        HeaderMap::new(),
         Path("r".into()),
         question("  Can I use fresh tomatoes?  "),
     )
@@ -308,6 +330,7 @@ async fn a_second_question_waits_for_the_running_answer() {
     let response = ask(
         State(s.clone()),
         user("u1"),
+        HeaderMap::new(),
         Path("r".into()),
         question("Second?"),
     )
@@ -343,12 +366,20 @@ async fn chats_are_private_to_the_account() {
     let asked = ask(
         State(s.clone()),
         user("u2"),
+        HeaderMap::new(),
         Path("r".into()),
         question("Hi?"),
     )
     .await;
     assert!(matches!(asked, Err(AppError::NotFound)));
-    let cleared = clear(State(s.clone()), user("u2"), Path("r".into()), drawer("")).await;
+    let cleared = clear(
+        State(s.clone()),
+        user("u2"),
+        HeaderMap::new(),
+        Path("r".into()),
+        drawer(""),
+    )
+    .await;
     assert!(matches!(cleared, Err(AppError::NotFound)));
     assert!(thread_rows(&db, "u2", "r").await.is_empty());
     assert_eq!(thread_rows(&db, "u1", "r").await.len(), 2);
@@ -370,9 +401,15 @@ async fn chats_are_private_to_the_account() {
     assert!(!html.contains("A private question"));
 
     // Clearing removes only the owner's thread.
-    clear(State(s.clone()), user("u1"), Path("r".into()), drawer(""))
-        .await
-        .unwrap();
+    clear(
+        State(s.clone()),
+        user("u1"),
+        HeaderMap::new(),
+        Path("r".into()),
+        drawer(""),
+    )
+    .await
+    .unwrap();
     assert!(thread_rows(&db, "u1", "r").await.is_empty());
 }
 
@@ -434,6 +471,226 @@ fn return_targets_stay_on_the_recipe_page() {
 }
 
 #[tokio::test]
+async fn htmx_ask_returns_the_drawer_fragment_and_a_plain_ask_redirects() {
+    let db = database().await;
+    let s = state(db.clone());
+    let response = ask(
+        State(s.clone()),
+        user("u1"),
+        htmx_headers(),
+        Path("r".into()),
+        question("Can I add salt?"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("location").is_none());
+    let html = body_text(response).await;
+    assert_drawer_fragment(&html);
+    assert!(html.contains("Can I add salt?"), "{html}");
+    assert!(html.contains("is-pending"), "{html}");
+    assert!(
+        html.contains("data-chat-state="),
+        "a pending answer polls: {html}"
+    );
+
+    // A second htmx question while one runs gets the busy notice inline.
+    let busy_db = database().await;
+    let busy_state = state(busy_db.clone());
+    start_chat_turn(&busy_db, "u1", "r", "First?")
+        .await
+        .unwrap()
+        .unwrap();
+    let busy = ask(
+        State(busy_state),
+        user("u1"),
+        htmx_headers(),
+        Path("r".into()),
+        question("Second?"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(busy.status(), StatusCode::OK);
+    let html = body_text(busy).await;
+    assert_drawer_fragment(&html);
+    assert!(
+        html.contains("Wait for the answer before asking again."),
+        "{html}"
+    );
+
+    // Without htmx the form still posts and gets the usual redirect.
+    let plain_db = database().await;
+    let plain_state = state(plain_db);
+    let response = ask(
+        State(plain_state),
+        user("u1"),
+        HeaderMap::new(),
+        Path("r".into()),
+        question("Plain question?"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], "/recipes/r#recipe-chat");
+}
+
+#[tokio::test]
+async fn the_chat_poll_endpoint_returns_only_the_drawer_fragment() {
+    let db = database().await;
+    let s = state(db.clone());
+    let answer = start_chat_turn(&db, "u1", "r", "What about garlic?")
+        .await
+        .unwrap()
+        .unwrap();
+    toggle_drawer(State(s.clone()), user("u1"), Path("r".into()), drawer("on"))
+        .await
+        .unwrap();
+    let response = panel_fragment(
+        State(s.clone()),
+        user("u1"),
+        Path("r".into()),
+        Query(ChatPanelQuery {
+            back: "/recipes/r?view=chart&step=2".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    assert_drawer_fragment(&html);
+    assert!(html.contains("What about garlic?"), "{html}");
+    assert!(
+        html.contains(&format!("data-chat-state=\"{answer}\"")),
+        "{html}"
+    );
+    assert!(
+        html.contains("hx-get=\"/recipes/r/chat?back=/recipes/r%3Fview%3Dchart%26step%3D2\""),
+        "{html}"
+    );
+    assert!(html.contains("hx-trigger=\"every 1500ms\""), "{html}");
+    // The no-script link still points at the whole recipe page.
+    assert!(
+        html.contains("href=\"/recipes/r?view=chart&#38;step=2#recipe-chat\""),
+        "{html}"
+    );
+
+    // Another account cannot poll u1's recipe chat.
+    let stranger = panel_fragment(
+        State(s.clone()),
+        user("u2"),
+        Path("r".into()),
+        Query(ChatPanelQuery {
+            back: "/recipes/r".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(stranger, Err(AppError::NotFound)));
+
+    // Nor can the drawer poll when the chat is switched off.
+    sqlx::query(
+        "INSERT OR REPLACE INTO app_settings(user_id,key,value,updated_at) VALUES('u1','recipe_chat','off',?)",
+    )
+    .bind(stamp())
+    .execute(&db)
+    .await
+    .unwrap();
+    let off = panel_fragment(
+        State(s),
+        user("u1"),
+        Path("r".into()),
+        Query(ChatPanelQuery {
+            back: "/recipes/r".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(off, Err(AppError::NotFound)));
+}
+
+#[tokio::test]
+async fn htmx_clear_deny_and_keep_answer_with_the_drawer_fragment() {
+    let db = database().await;
+    let s = state(db.clone());
+    seed_blocks(&db).await;
+    let kept = start_chat_turn(&db, "u1", "r", "What goes with it?")
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE recipe_chat_messages SET status='done',content='Bread.' WHERE id=?")
+        .bind(&kept)
+        .execute(&db)
+        .await
+        .unwrap();
+    let denied = seed_proposal(&db, "Made vegan", vegan).await;
+    toggle_drawer(State(s.clone()), user("u1"), Path("r".into()), drawer("on"))
+        .await
+        .unwrap();
+    let keep_form = || {
+        Form(ChatDrawerForm {
+            open: String::new(),
+            back: "/recipes/r".into(),
+        })
+    };
+
+    let response = keep_answer(
+        State(s.clone()),
+        user("u1"),
+        htmx_headers(),
+        Path(("r".into(), kept)),
+        keep_form(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    assert_drawer_fragment(&html);
+    assert!(html.contains("Kept in this recipe"), "{html}");
+    assert!(html.contains("Kept in notes"), "{html}");
+    assert!(html.contains("href=\"/recipes/r#notes\""), "{html}");
+    assert_eq!(
+        html.matches("class=\"chat-keep\"").count(),
+        1,
+        "only the other answer still offers Keep as note: {html}"
+    );
+
+    let response = decline_change(
+        State(s.clone()),
+        user("u1"),
+        htmx_headers(),
+        Path(("r".into(), denied)),
+        keep_form(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    assert_drawer_fragment(&html);
+    assert!(
+        html.contains("Change denied. The recipe is as it was."),
+        "{html}"
+    );
+    assert!(
+        html.contains("Denied. The recipe was left as it was."),
+        "{html}"
+    );
+
+    let response = clear(
+        State(s),
+        user("u1"),
+        htmx_headers(),
+        Path("r".into()),
+        keep_form(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    assert_drawer_fragment(&html);
+    assert!(html.contains("Conversation cleared."), "{html}");
+    assert!(!html.contains("What goes with it?"), "{html}");
+    assert!(!html.contains("Clear conversation"), "{html}");
+}
+
+#[tokio::test]
 async fn switching_the_chat_off_hides_it_and_closes_its_routes() {
     let db = database().await;
     let s = state(db.clone());
@@ -448,6 +705,7 @@ async fn switching_the_chat_off_hides_it_and_closes_its_routes() {
     let asked = ask(
         State(s.clone()),
         user("u1"),
+        HeaderMap::new(),
         Path("r".into()),
         question("Hi?"),
     )
@@ -668,6 +926,7 @@ async fn denying_a_proposal_leaves_the_recipe_as_it_was() {
     let response = decline_change(
         State(s.clone()),
         user("u1"),
+        HeaderMap::new(),
         Path(("r".into(), answer.clone())),
         drawer(""),
     )
@@ -719,6 +978,7 @@ async fn another_account_cannot_accept_or_deny_a_proposal() {
     let denied = decline_change(
         State(s.clone()),
         user("u2"),
+        HeaderMap::new(),
         Path(("r".into(), answer.clone())),
         drawer(""),
     )
@@ -1556,8 +1816,14 @@ async fn racing_accept_and_deny_leave_one_consistent_outcome() {
                     accept_change(State(s), user("u1"), Path(("r".into(), answer)), drawer(""))
                         .await
                 } else {
-                    decline_change(State(s), user("u1"), Path(("r".into(), answer)), drawer(""))
-                        .await
+                    decline_change(
+                        State(s),
+                        user("u1"),
+                        HeaderMap::new(),
+                        Path(("r".into(), answer)),
+                        drawer(""),
+                    )
+                    .await
                 }
             })
         };

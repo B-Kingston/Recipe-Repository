@@ -1,14 +1,18 @@
-{# The recipe chat drawer (src/chat.rs). The question form, Clear, Deny,
-   and the poll swap only #recipe-chat; Accept reloads the page, since the
-   card itself changes. A proposal lists only what differs: details as
-   before → after, ingredients and steps with inserted words in <ins> and
-   deleted ones in <del> (and a + / − marker, so it reads in e-ink too).
-   A saved change leaves a divider in the thread where the recipe changed.
-   An answer that searched the web has a Sources pill (a <details>, so it
-   opens without script) listing the pages it relied on.
+{# The recipe chat drawer (src/chat.rs). htmx chat requests (Ask, Clear, Keep
+   as note, Deny) and the poll get back just this drawer fragment, so
+   #recipe-chat is the only thing swapped and the page is not rendered;
+   without htmx the forms post normally and redirect. Keep as note, Clear,
+   Deny, and the poll swap only #recipe-chat; Accept reloads the page, since
+   the card itself changes. The drawer carries its own hx-indicator so a chat
+   request does not show the body-level page loading bar. A proposal lists
+   only what differs: details as before → after, ingredients and steps with
+   inserted words in <ins> and deleted ones in <del> (and a + / − marker, so
+   it reads in e-ink too). A saved change leaves a divider in the thread where
+   the recipe changed. An answer that searched the web has a Sources pill
+   (a <details>, so it opens without script) listing the pages it relied on.
    Expand (chat.ts, so hidden until the script shows it) pops the drawer
    out into a dialog centred over the page. #}
-<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{ recipe.id }}">
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{ recipe.id }}" hx-indicator="this">
   <div class="chat-head">
     <div class="chat-heading">
       <h2 id="recipe-chat-title" class="section-label">Recipe chat</h2>
@@ -58,7 +62,7 @@
       {% if message.kept %}
       <p class="chat-kept"><a href="/recipes/{{ recipe.id }}#notes">Kept in notes</a></p>
       {% else %}
-      <form class="chat-keep" method="post" action="/recipes/{{ recipe.id }}/chat/{{ message.id }}/note" data-busy-label="Keeping…" hx-swap="innerHTML show:none">
+      <form class="chat-keep" method="post" action="/recipes/{{ recipe.id }}/chat/{{ message.id }}/note" data-busy-label="Keeping…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
         <input type="hidden" name="back" value="{{ chat.back }}">
         <button class="quiet compact">Keep as note</button>
       </form>
@@ -134,7 +138,7 @@
   {% if chat.poll_state != "" %}
   {# Polls only this drawer, and swaps it in once something finished (the
      state token in the response differs from this one). #}
-  <p class="muted chat-waiting">The assistant is working on it. <a href="{{ chat.back }}#recipe-chat">Check again</a><span hidden data-chat-state="{{ chat.poll_state }}" hx-get="{{ chat.back }}" hx-trigger="every 3s" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="{{ chat.poll_state }}"]' data-poll-unless-editing></span></p>
+  <p class="muted chat-waiting">The assistant is working on it. <a href="{{ chat.back }}#recipe-chat">Check again</a><span hidden data-chat-state="{{ chat.poll_state }}" hx-get="{{ chat.poll_url }}" hx-trigger="every 1500ms" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="{{ chat.poll_state }}"]' data-poll-unless-editing></span></p>
   {% endif %}
   <form class="chat-ask" method="post" action="/recipes/{{ recipe.id }}/chat" data-busy-label="Asking…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
     <input type="hidden" name="back" value="{{ chat.back }}">

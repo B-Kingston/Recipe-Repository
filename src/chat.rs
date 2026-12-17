@@ -16,7 +16,7 @@
 //! when reading back. Any answer can be kept as a note.
 
 use crate::ai;
-use crate::htmx::{Flash, flash_redirect};
+use crate::htmx::{Flash, flash_redirect, is_htmx};
 use crate::recipes::{
     AcceptOutcome, AnswerProposal, ChatMessage, ChatNoteRow, ProposalRow, VersionListRow,
     accept_chat_proposal, chat_answer_text, chat_notes, chat_thread, clear_chat,
@@ -24,13 +24,14 @@ use crate::recipes::{
     insert_note, kept_chat_answers, recipe_snapshot, recipe_versions, start_chat_turn,
 };
 use crate::{
-    AppError, AppState, AuthUser, ChatDrawerForm, ChatForm, ChatProposal, Recipe, RecipeProposal,
-    RecipeSnapshot, Result, Source, app_setting, display_timestamp, moments, required,
-    set_app_setting,
+    AppError, AppState, AuthUser, ChatDrawerForm, ChatForm, ChatPanelQuery, ChatProposal, Recipe,
+    RecipeChatFragmentTemplate, RecipeProposal, RecipeSnapshot, Result, Source, app_setting,
+    display_timestamp, moments, render, required, set_app_setting,
 };
 use axum::{
     Form,
-    extract::{Path, State},
+    extract::{Path, Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Redirect, Response},
 };
 use base64::Engine;
@@ -91,8 +92,10 @@ pub(crate) struct ChatPanel {
     pub(crate) poll_state: String,
     pub(crate) notice: &'static str,
     /// The page being shown (card or chart, with its step), which the
-    /// drawer's forms return to and its poll fetches.
+    /// drawer's forms return to (and the no-script "Check again" link).
     pub(crate) back: String,
+    /// The poll's GET endpoint, carrying `back` as an encoded query value.
+    pub(crate) poll_url: String,
     pub(crate) max_question: usize,
 }
 
@@ -113,6 +116,21 @@ pub(crate) struct ChatView {
     pub(crate) kept: bool,
 }
 
+/// The line a chat notice key shows, or empty for no notice.
+fn notice_text(key: &str) -> &'static str {
+    match key {
+        "chat_busy" => "Wait for the answer before asking again.",
+        "chat_cleared" => "Conversation cleared.",
+        "note_kept" => "Kept in this recipe's notes.",
+        "change_applied" => "Change saved to the recipe.",
+        "change_declined" => "Change denied. The recipe is as it was.",
+        "change_stale" => {
+            "The recipe changed since this was proposed, so it was not saved. Ask again for a fresh proposal."
+        }
+        _ => "",
+    }
+}
+
 /// The drawer for a recipe page, or None when the user has the chat off.
 /// The thread is read only while the drawer is open.
 pub(crate) async fn panel(
@@ -121,6 +139,18 @@ pub(crate) async fn panel(
     recipe: &Recipe,
     back: String,
     flash: &Flash,
+) -> Result<Option<ChatPanel>> {
+    load_panel(state, user, recipe, back, &flash.0).await
+}
+
+/// The drawer for `recipe`, showing the notice named by `notice_key` (empty
+/// for none), as both the recipe page and the htmx drawer fragment build it.
+async fn load_panel(
+    state: &AppState,
+    user: &AuthUser,
+    recipe: &Recipe,
+    back: String,
+    notice_key: &str,
 ) -> Result<Option<ChatPanel>> {
     if !chat_enabled(&state.db, &user.id).await? {
         return Ok(None);
@@ -158,29 +188,79 @@ pub(crate) async fn panel(
             change_label: row.change_label,
         })
         .collect();
-    let notice = if flash.is("chat_busy") {
-        "Wait for the answer before asking again."
-    } else if flash.is("chat_cleared") {
-        "Conversation cleared."
-    } else if flash.is("note_kept") {
-        "Kept in this recipe's notes."
-    } else if flash.is("change_applied") {
-        "Change saved to the recipe."
-    } else if flash.is("change_declined") {
-        "Change denied. The recipe is as it was."
-    } else if flash.is("change_stale") {
-        "The recipe changed since this was proposed, so it was not saved. Ask again for a fresh proposal."
-    } else {
-        ""
-    };
+    let poll_url = format!(
+        "/recipes/{}/chat?back={}",
+        recipe.id,
+        crate::auth::encode_query_value(&back)
+    );
     Ok(Some(ChatPanel {
         open,
         messages,
         poll_state,
-        notice,
+        notice: notice_text(notice_key),
         back,
+        poll_url,
         max_question: MAX_QUESTION_CHARS,
     }))
+}
+
+/// The drawer fragment for an htmx chat mutation: just `#recipe-chat`, with
+/// `notice_key` shown inline rather than through a flash cookie, so the
+/// recipe page is never rendered for a chat click.
+async fn fragment_response(
+    state: &AppState,
+    user: &AuthUser,
+    recipe: &Recipe,
+    back: String,
+    notice_key: &'static str,
+) -> Result<Response> {
+    let chat = load_panel(state, user, recipe, back, notice_key)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(render(RecipeChatFragmentTemplate {
+        recipe: recipe.clone(),
+        chat,
+    })?
+    .into_response())
+}
+
+/// Answers a chat mutation: htmx requests get the drawer fragment (200),
+/// while plain requests keep the redirect to `back#recipe-chat`, with a
+/// one-time flash notice when `notice_key` is not empty.
+async fn chat_response(
+    state: &AppState,
+    user: &AuthUser,
+    recipe: &Recipe,
+    back: &str,
+    headers: &HeaderMap,
+    notice_key: &'static str,
+) -> Result<Response> {
+    if is_htmx(headers) {
+        return fragment_response(state, user, recipe, back.to_string(), notice_key).await;
+    }
+    let to = format!("{back}#recipe-chat");
+    if notice_key.is_empty() {
+        Ok(Redirect::to(&to).into_response())
+    } else {
+        Ok(flash_redirect(&to, notice_key))
+    }
+}
+
+/// The pending-answer poll: just the drawer fragment for this recipe, so a
+/// poll no longer renders the whole recipe page.
+pub(crate) async fn panel_fragment(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Query(query): Query<ChatPanelQuery>,
+) -> Result<Response> {
+    ensure_enabled(&s.db, &user.id).await?;
+    let recipe = find_recipe(&s.db, &user.id, &id).await?;
+    let back = return_target(&recipe.id, &query.back);
+    let chat = load_panel(&s, &user, &recipe, back, "")
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(render(RecipeChatFragmentTemplate { recipe, chat })?.into_response())
 }
 
 /// `back` when it is this recipe's own page (card or chart, any query), else
@@ -231,6 +311,7 @@ pub(crate) async fn toggle_drawer(
 pub(crate) async fn ask(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<ChatForm>,
 ) -> Result<Response> {
@@ -243,20 +324,25 @@ pub(crate) async fn ask(
         )));
     }
     let back = return_target(&recipe.id, &form.back);
-    let to = format!("{back}#recipe-chat");
-    // Open the drawer, so the page sent to `#recipe-chat` shows the chat.
+    // Open the drawer, so the page or fragment sent to `#recipe-chat` shows the chat.
     set_app_setting(&s.db, &user.id, DRAWER_SETTING, "on").await?;
     let Some(answer_id) = start_chat_turn(&s.db, &user.id, &recipe.id, &question).await? else {
-        return Ok(flash_redirect(&to, "chat_busy"));
+        return chat_response(&s, &user, &recipe, &back, &headers, "chat_busy").await;
     };
     let state = s.clone();
+    let task_user = user.clone();
     let recipe_id = recipe.id.clone();
     tokio::spawn(async move {
-        if let Err(error) = answer(&state, &user, &recipe_id, &answer_id).await {
+        if let Err(error) = answer(&state, &task_user, &recipe_id, &answer_id).await {
             warn!(%error, "recipe chat answer failed");
             let (status, message) = failure(&error);
             if let Err(error) = fail_chat_answer(
-                &state.db, &user.id, &recipe_id, &answer_id, status, &message,
+                &state.db,
+                &task_user.id,
+                &recipe_id,
+                &answer_id,
+                status,
+                &message,
             )
             .await
             {
@@ -264,13 +350,14 @@ pub(crate) async fn ask(
             }
         }
     });
-    Ok(Redirect::to(&to).into_response())
+    chat_response(&s, &user, &recipe, &back, &headers, "").await
 }
 
 /// Deletes the user's conversation about this recipe.
 pub(crate) async fn clear(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<ChatDrawerForm>,
 ) -> Result<Response> {
@@ -278,10 +365,7 @@ pub(crate) async fn clear(
     let recipe = find_recipe(&s.db, &user.id, &id).await?;
     clear_chat(&s.db, &user.id, &recipe.id).await?;
     let back = return_target(&recipe.id, &form.back);
-    Ok(flash_redirect(
-        &format!("{back}#recipe-chat"),
-        "chat_cleared",
-    ))
+    chat_response(&s, &user, &recipe, &back, &headers, "chat_cleared").await
 }
 
 /// Keeps a chat answer (pointers for next time, say) as a note on the whole
@@ -289,6 +373,7 @@ pub(crate) async fn clear(
 pub(crate) async fn keep_answer(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((id, message_id)): Path<(String, String)>,
     Form(form): Form<ChatDrawerForm>,
 ) -> Result<Response> {
@@ -309,7 +394,7 @@ pub(crate) async fn keep_answer(
     )
     .await?;
     let back = return_target(&recipe.id, &form.back);
-    Ok(flash_redirect(&format!("{back}#recipe-chat"), "note_kept"))
+    chat_response(&s, &user, &recipe, &back, &headers, "note_kept").await
 }
 
 /// Runs one answer: the model call, with the recipe the edit tools work on.
@@ -492,17 +577,19 @@ pub(crate) async fn accept_change(
 pub(crate) async fn decline_change(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((id, message_id)): Path<(String, String)>,
     Form(form): Form<ChatDrawerForm>,
 ) -> Result<Response> {
     ensure_enabled(&s.db, &user.id).await?;
     let recipe = find_recipe(&s.db, &user.id, &id).await?;
-    let to = format!("{}#recipe-chat", return_target(&recipe.id, &form.back));
-    if decline_chat_proposal(&s.db, &user.id, &recipe.id, &message_id).await? {
-        Ok(flash_redirect(&to, "change_declined"))
+    let back = return_target(&recipe.id, &form.back);
+    let notice = if decline_chat_proposal(&s.db, &user.id, &recipe.id, &message_id).await? {
+        "change_declined"
     } else {
-        Ok(Redirect::to(&to).into_response())
-    }
+        ""
+    };
+    chat_response(&s, &user, &recipe, &back, &headers, notice).await
 }
 
 /// What the chat's tools read, as the worker request's `library`: the notes

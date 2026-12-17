@@ -43,6 +43,7 @@ Request flow: handler (`State<Arc<AppState>>`, `AuthUser`, `Path`, `Form`, `Quer
 - `hx-boost="false"` where a whole page must load: account menu, sign-out, account creation and deletion, the display form, multipart uploads (photo, add-note), edit-block links and their Cancel links, still links.
 - Status notices never go in the query string: mutators answer `flash_redirect("/page#block", "key")` and the page maps the key to text (Settings shows each in its own block). The invite form is the exception: it answers with the Settings page itself so a link made without mail shows once.
 - Background work is polled with hidden `hx-trigger="every 3s"` elements; `data-poll-unless-editing` skips a tick while an edit form is open, and `data-swap-when-gone="<selector>"` holds the swap until the marker leaves the response.
+- Chat forms and the pending-answer poll (`GET /recipes/{id}/chat`) answer htmx requests with just the `#recipe-chat` fragment (`recipe_chat_fragment.html`, notice inline); without `HX-Request` they keep the usual redirect.
 - Errors (4xx/5xx) swap into `.app-shell`; a non-GET htmx request answered with a page gets `HX-Push-Url: false` (`htmx::htmx_layer`).
 - Browser code is ES5 for old Kindle browsers: only the ES5 lib is visible to the type checker, so use the `dom.ts` helpers (`closest`, `each`, …). A feature registers with `onPage(root => …)` and must find its elements inside `root`. htmx is pinned at 1.9.12.
 - `web/src/add-recipe.ts` sorts links the same way as `ai::route_prompt` / `media::canonical_social_url`; keep them in step.

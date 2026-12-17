@@ -12,7 +12,7 @@ use axum::{
     Form,
     body::Body,
     extract::{FromRequest, Multipart, Path, Query, State},
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
 };
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -462,6 +462,7 @@ async fn a_chat_answer_can_be_kept_as_a_note_once() {
         keep_answer(
             State(s.clone()),
             user("u1"),
+            HeaderMap::new(),
             Path(("r".into(), answer.clone())),
             form(),
         )
@@ -516,6 +517,7 @@ async fn a_chat_answer_can_be_kept_as_a_note_once() {
     let stranger = keep_answer(
         State(s.clone()),
         user("u2"),
+        HeaderMap::new(),
         Path(("r".into(), answer)),
         form(),
     )

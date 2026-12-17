@@ -1,17 +1,29 @@
 /* Recipe chat: the thread opens scrolled to its latest message, and Enter
  * sends the question (Shift+Enter starts a new line). The drawer, the
  * question form, and the pending-answer poll are plain htmx attributes in
- * recipe_chat.html, so the chat also works without this script.
+ * recipe_chat.html, so the chat also works without this script: with htmx
+ * the forms and the poll get just the #recipe-chat fragment back.
+ *
+ * With htmx, asking appends the question and a pending answer at once and
+ * clears the box once htmx has collected the form's parameters (in
+ * htmx:beforeRequest), so the question shows before the server answers. A
+ * swap from the ask form focuses the new question box when it is enabled.
  *
  * Expand pops the drawer out into a dialog over the blurred page: the
  * drawer itself moves into an overlay, with a placeholder where it was, so
  * the drawer's own swaps (#recipe-chat) land in the dialog. It stays popped
- * out across a reload of the same recipe (Keep as note), and goes back on
- * Close, Escape, a click outside it, or Accept, since the card changed. */
+ * out across a swap of the same recipe (Keep as note, Deny, the poll), and
+ * goes back on Close, Escape, a click outside it, or Accept, since the card
+ * changed. */
 namespace Recipes {
   let expandedFor = "";
   let overlay: HTMLElement | null = null;
   let placeholder: Comment | null = null;
+  // htmx 1.9 does not put the request element on the swap/afterRequest
+  // details, so an ask request remembers its form until its response lands.
+  let pendingAskForm: HTMLElement | null = null;
+  let pendingQuestion = "";
+  let focusAfterAskSwap = false;
 
   function chatNode(): HTMLElement | null {
     return document.getElementById("recipe-chat");
@@ -72,6 +84,32 @@ namespace Recipes {
     if (button) button.focus();
   }
 
+  /** Appends the cook's question and a pending answer to the thread, making
+   * the thread list where the template would put it if there was none yet. */
+  function optimisticQuestion(form: HTMLElement, question: string): void {
+    const chat = closest(form, ".recipe-chat");
+    if (!chat) return;
+    let thread = within(chat, "[data-chat-thread]")[0] || null;
+    if (!thread) {
+      thread = el("ol", "chat-thread");
+      thread.setAttribute("data-chat-thread", "");
+      const anchor = within(chat, ".chat-waiting")[0] || within(chat, ".chat-ask")[0] || null;
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(thread, anchor);
+      else chat.appendChild(thread);
+    }
+    const asked = el("li", "chat-turn chat-question");
+    asked.appendChild(el("p", "chat-bubble", question));
+    const thinking = el("li", "chat-turn chat-answer");
+    thinking.appendChild(el("p", "chat-bubble is-pending", "Thinking…"));
+    thread.appendChild(asked);
+    thread.appendChild(thinking);
+    thread.scrollTop = thread.scrollHeight;
+  }
+
+  function questionField(chat: HTMLElement | null): HTMLTextAreaElement | null {
+    return chat ? chat.querySelector("[data-chat-question]") as HTMLTextAreaElement | null : null;
+  }
+
   onPage(() => {
     const chat = chatNode();
     if (!chat) {
@@ -86,6 +124,53 @@ namespace Recipes {
     label(chat);
     toLatest(chat);
   });
+
+  // htmx has collected the form's parameters by the time beforeRequest fires,
+  // so clearing and disabling the box now cannot lose the question.
+  document.addEventListener("htmx:beforeRequest", ((event: HtmxEvent) => {
+    if (typeof htmx === "undefined") return;
+    const form = closest(event.detail.elt, "form.chat-ask");
+    if (!form) return;
+    const field = questionField(closest(form, ".recipe-chat"));
+    if (!field) return;
+    const question = field.value.trim();
+    if (!/\S/.test(question)) return;
+    pendingAskForm = form;
+    pendingQuestion = field.value;
+    focusAfterAskSwap = true;
+    optimisticQuestion(form, question);
+    field.value = "";
+    field.disabled = true;
+  }) as EventListener);
+
+  // The new drawer's textarea took the old one's place; keep typing if the
+  // server left it enabled. (It stays disabled while an answer is pending.)
+  document.addEventListener("htmx:afterSwap", ((event: HtmxEvent) => {
+    if (!focusAfterAskSwap) return;
+    if (!event.detail.elt || !closest(event.detail.elt, "#recipe-chat")) return;
+    focusAfterAskSwap = false;
+    const field = questionField(chatNode());
+    if (field && !field.disabled) field.focus();
+  }) as EventListener);
+
+  // A failed request leaves the form on the page; give the question back and
+  // make the box usable again. After a swap the old form is detached, so only
+  // a surviving one. Other requests (a poll) finishing meanwhile are ignored.
+  document.addEventListener("htmx:afterRequest", ((event: HtmxEvent) => {
+    const form = pendingAskForm;
+    if (!form || closest(event.detail.elt, "form.chat-ask") !== form) return;
+    focusAfterAskSwap = false;
+    pendingAskForm = null;
+    const question = pendingQuestion;
+    pendingQuestion = "";
+    if (!attached(form)) return;
+    const field = questionField(closest(form, ".recipe-chat"));
+    if (field && field.disabled) {
+      field.disabled = false;
+      if (!field.value) field.value = question;
+      field.focus();
+    }
+  }) as EventListener);
 
   document.addEventListener("click", (event) => {
     if (overlay && event.target === overlay) {
