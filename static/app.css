@@ -814,24 +814,31 @@ label > input[type=checkbox] { margin-right: 8px; }
   --tab-line: 2.5px;
   --tab-size: calc(var(--tab-flare) + var(--tab-line));
   --tab-corner: 30px;
-  --tab-clear: calc(var(--tab-corner) + var(--tab-size));
   position: relative;
   z-index: 1;
   display: flex;
   align-items: flex-end;
   gap: 4px;
-  margin: 0 0 calc(-1 * var(--tab-line));
-  padding: 4px 0 0 var(--tab-clear);
+  /* One pixel deeper than the rim, so the open tab's foot lands on whole
+     sheet enamel instead of half a pixel of rim (a hairline). */
+  /* The row stops where the sheet's rounded corners begin, so a tab cut
+     off by its scrolling never lands on a corner; the padding and the last
+     tab's margin leave room for the open tab's flares. */
+  margin: 0 var(--tab-corner) calc(-1 * var(--tab-line) - 1px);
+  padding: 4px 0 0 var(--tab-size);
   overflow-x: auto;
   scrollbar-width: none;
 }
 .version-tab {
   position: relative;
-  flex: none;
+  /* Version tabs give up width (their labels end in an ellipsis) before
+     the row scrolls; the open one gives up less, Current none. */
+  flex: 0 3 auto;
   display: inline-block;
+  min-width: 5.5em;
   max-width: 260px;
   height: 34px;
-  margin-bottom: var(--tab-line);
+  margin-bottom: calc(var(--tab-line) + 1px);
   padding: 0 16px;
   border: 2px solid var(--cobalt-pale);
   border-bottom: 0;
@@ -843,10 +850,11 @@ label > input[type=checkbox] { margin-right: 8px; }
   white-space: nowrap;
 }
 .version-tab-label { display: block; overflow: hidden; text-overflow: ellipsis; }
-.version-tab:first-child { margin-left: auto; }
+.version-tab:first-child { margin-left: auto; flex-shrink: 0; }
 .version-tab:hover { border-color: var(--cobalt); color: var(--cobalt-deep); }
 .version-tab.is-current {
-  height: calc(40px + var(--tab-line));
+  flex-shrink: 1;
+  height: calc(41px + var(--tab-line));
   margin: 0 var(--tab-size);
   padding: 2px 18px 0;
   border: 0;
@@ -854,33 +862,43 @@ label > input[type=checkbox] { margin-right: 8px; }
   background: var(--tab-fill);
   color: var(--cobalt-deep);
   line-height: 38px;
-  /* Browsers snap border widths to whole pixels (2.5px paints as 2px);
-     an inset shadow keeps the full rim, matching the sheet and the
-     flares. */
-  box-shadow: inset 0 0 0 var(--tab-line) var(--tab-rim);
 }
-.version-tab.is-current:first-child { margin-left: auto; }
-/* The sheet's corners are rounded; the last tab (and its flare) stops where
-   the top edge is still straight. A margin, not the row's end padding,
+.version-tab.is-current:first-child { margin-left: auto; flex-shrink: 0; }
+/* Room for the last tab's flare. A margin, not the row's end padding,
    which some browsers drop once the row scrolls. */
-.version-tab:last-child, .version-tab.is-current:last-child { margin-right: var(--tab-clear); }
-/* The tab is open along its bottom, and its side rims turn into the
-   notch's flares flipped. One strip spans both flares and the tab's base:
-   at each end a ring centred on the flare's outer top corner (clear
-   inside, rim on the ring meeting the sheet's rim, enamel outside it), and
-   enamel between them over the bottom of the inset rim. The flares overlap
-   the tab by --tab-line so the rings line up with the tab's side rims. */
+.version-tab:last-child, .version-tab.is-current:last-child { margin-right: var(--tab-size); }
+/* The rim: an inset shadow, not a border, since browsers snap border
+   widths to whole pixels (2.5px paints as 2px) and the rim must match the
+   sheet's and the flares'. It stops short of the tab's foot, and the
+   flares and an enamel strip between them (::after) cover its bottom, so
+   the tab is open where it stands on the sheet. Nothing ends on the foot's
+   half-pixel edge but enamel, so no hairline shows there. */
+.version-tab.is-current::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 2px;
+  left: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--tab-line) var(--tab-rim);
+  pointer-events: none;
+}
+/* The notch's flares flipped: a ring centred on the flare's outer top
+   corner, clear inside, rim on the ring (meeting the sheet's rim), enamel
+   outside it. Each runs 2px into the tab past its side rim so no
+   anti-aliased seam shows where flare and rim meet. */
 .version-tab.is-current::after {
   content: "";
   position: absolute;
   right: calc(-1 * var(--tab-flare));
   bottom: 0;
   left: calc(-1 * var(--tab-flare));
-  height: var(--tab-size);
+  height: calc(var(--tab-size) + 1px);
   background:
-    radial-gradient(circle at 0 0, transparent calc(var(--tab-flare) - 1px), var(--tab-rim) var(--tab-flare), var(--tab-rim) calc(var(--tab-size) - 1px), var(--tab-fill) var(--tab-size)) left bottom / var(--tab-size) var(--tab-size) no-repeat,
-    radial-gradient(circle at 100% 0, transparent calc(var(--tab-flare) - 1px), var(--tab-rim) var(--tab-flare), var(--tab-rim) calc(var(--tab-size) - 1px), var(--tab-fill) var(--tab-size)) right bottom / var(--tab-size) var(--tab-size) no-repeat,
-    linear-gradient(var(--tab-fill), var(--tab-fill)) center bottom / calc(100% - 2 * var(--tab-size) + 2px) var(--tab-line) no-repeat;
+    radial-gradient(circle at 0 0, transparent calc(var(--tab-flare) - 1px), var(--tab-rim) var(--tab-flare), var(--tab-rim) calc(var(--tab-size) - 1px), var(--tab-fill) var(--tab-size)) left top / calc(var(--tab-size) + 2px) calc(var(--tab-size) + 1px) no-repeat,
+    radial-gradient(circle at 100% 0, transparent calc(var(--tab-flare) - 1px), var(--tab-rim) var(--tab-flare), var(--tab-rim) calc(var(--tab-size) - 1px), var(--tab-fill) var(--tab-size)) right top / calc(var(--tab-size) + 2px) calc(var(--tab-size) + 1px) no-repeat,
+    linear-gradient(var(--tab-fill), var(--tab-fill)) center bottom / calc(100% - 2 * var(--tab-size)) calc(var(--tab-line) + 4px) no-repeat;
   pointer-events: none;
 }
 .recipe-sheet {

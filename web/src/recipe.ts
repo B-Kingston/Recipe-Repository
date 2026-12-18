@@ -43,6 +43,17 @@ namespace Recipes {
     each(within(root, ".chart-cell.is-active"), (cell) => {
       if (cell.scrollIntoView) cell.scrollIntoView(false);
     });
+    // A long version row scrolls sideways: bring the open tab, flares and
+    // all, into it. Only the row moves; scrollIntoView would move the page.
+    each(within(root, ".version-tabs"), (row) => {
+      const tab = row.querySelector(".version-tab.is-current") as HTMLElement | null;
+      if (!tab || row.scrollWidth <= row.clientWidth) return;
+      const flare = 18;
+      const left = tab.offsetLeft - flare; // the row is the offsetParent
+      const right = left + tab.offsetWidth + 2 * flare;
+      if (left < row.scrollLeft) row.scrollLeft = left;
+      else if (right > row.scrollLeft + row.clientWidth) row.scrollLeft = right - row.clientWidth;
+    });
   });
 
   // A modified click (a new tab or window) is left to the browser, which
