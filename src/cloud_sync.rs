@@ -45,13 +45,12 @@ const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONFLICT_ROUNDS: usize = 3;
 const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const NOTICE_KEY: &str = "cloud_sync_notice";
-pub(crate) const GUARD_MESSAGE: &str =
-    "This is the only device that can unlock your cloud recipes. Set a sync passphrase first.";
+pub(crate) const GUARD_MESSAGE: &str = "Only this device can unlock your cloud recipes.";
 const DELETE_CLOUD_MESSAGE: &str = "Cloud account deleted. Recipes on this device are kept.";
 const DELETE_LOCAL_MESSAGE: &str =
     "Recipes deleted from this device. Your cloud account is untouched.";
 const DELETE_ALL_MESSAGE: &str = "Cloud account and this device's recipes deleted.";
-const KEY_WARNING: &str = "Without it, losing all your devices loses the cloud copy. Your devices keep their own copy either way.";
+const KEY_WARNING: &str = "Without it, losing all your devices loses the cloud copy.";
 
 // ---------------------------------------------------------------------------
 // Runtime: background tasks and pending sign-in flows

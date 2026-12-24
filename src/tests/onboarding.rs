@@ -284,7 +284,13 @@ async fn completing_and_restarting_the_guide_from_settings() {
         .await
         .unwrap();
     let html = body(settings).await;
-    assert!(html.contains("id=\"settings-setup\""), "{html}");
+    assert!(
+        html.find("id=\"settings-ai\"").unwrap()
+            < html
+                .find("action=\"/settings/onboarding/restart\"")
+                .unwrap(),
+        "the guide button sits inside the AI tray: {html}"
+    );
     assert!(
         html.contains("action=\"/settings/onboarding/restart\""),
         "{html}"

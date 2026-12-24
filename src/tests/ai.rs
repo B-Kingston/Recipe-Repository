@@ -1314,7 +1314,7 @@ async fn a_refreshed_token_is_written_back_only_over_the_login_it_came_from() {
         crate::pi_credential(&db, "u1", codex).await.unwrap(),
         Some(refreshed.clone())
     );
-    // A refresh (a Refresh sign-in that then failed, say) proves nothing, so
+    // A refresh (a Refresh that then failed, say) proves nothing, so
     // Settings still shows the earlier refusal.
     assert!(
         crate::subscription_login_refused(&db, "u1", codex)

@@ -42,6 +42,61 @@ namespace Recipes {
     rememberFolder(open);
   });
 
+  // Each ticket leans towards the side with more room, so its tilt fills the
+  // larger gap instead of crowding a neighbour. A hanging card swings its
+  // bottom right under a negative rotation, hence the signs.
+  function leanTickets(root: HTMLElement): void {
+    each(within(root, ".ticket-board"), (board) => {
+      const tickets = within(board, ".ticket");
+      if (!tickets.length) return;
+      const boardRect = board.getBoundingClientRect();
+      const viewWidth = document.documentElement.clientWidth || window.innerWidth;
+      const boxes: { ticket: HTMLElement; top: number; left: number; right: number }[] = [];
+      each(tickets, (ticket) => {
+        const left = boardRect.left + ticket.offsetLeft - board.offsetLeft;
+        const top = boardRect.top + ticket.offsetTop - board.offsetTop;
+        boxes.push({ ticket: ticket, top: top, left: left, right: left + ticket.offsetWidth });
+      });
+      each(boxes, (box) => {
+        let leftGap = box.left;
+        let rightGap = viewWidth - box.right;
+        each(boxes, (other) => {
+          if (other === box || Math.abs(other.top - box.top) > 1) return;
+          if (other.right <= box.left + 1) {
+            const gap = box.left - other.right;
+            if (gap < leftGap) leftGap = gap;
+          } else if (other.left >= box.right - 1) {
+            const gap = other.left - box.right;
+            if (gap < rightGap) rightGap = gap;
+          }
+        });
+        let angle = 0;
+        if (rightGap > leftGap + 1 || leftGap > rightGap + 1) {
+          const leanRight = rightGap > leftGap + 1;
+          const preferred = parseFloat(window.getComputedStyle(box.ticket).getPropertyValue("--tilt")) || 0;
+          const gap = leanRight ? rightGap : leftGap;
+          const height = box.ticket.offsetHeight;
+          // Both neighbours may lean into the same gap: each takes less than
+          // half of it, so the card's bottom corner never crosses theirs.
+          const maxShift = Math.max(0, gap * .45 - 2);
+          const maxAngle = height > 0 ? Math.asin(Math.min(1, maxShift / height)) * 180 / Math.PI : 0;
+          angle = Math.min(preferred, maxAngle);
+          if (angle < .1) angle = 0;
+          if (leanRight) angle = -angle;
+        }
+        box.ticket.style.setProperty("--tilt-angle", angle.toFixed(2) + "deg");
+      });
+    });
+  }
+
+  onPage((root) => {
+    leanTickets(root);
+  });
+
+  window.addEventListener("resize", () => {
+    leanTickets(document.body);
+  });
+
   // Back to "/" through htmx: fetch the folder in place of the overview, so the
   // overview never shows. htmx opens the request just after this event.
   document.addEventListener("htmx:historyCacheMiss", ((event: HtmxEvent) => {

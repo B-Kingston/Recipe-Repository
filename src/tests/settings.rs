@@ -460,7 +460,7 @@ async fn a_custom_anthropic_server_is_listed_without_web_research() {
         .await
         .unwrap();
     let body = settings_body(&state, "u1").await;
-    assert!(!body.contains("written without web research"), "{body}");
+    assert!(!body.contains("No web research."), "{body}");
     add_from_form(
         &state,
         endpoint_form(
@@ -473,11 +473,7 @@ async fn a_custom_anthropic_server_is_listed_without_web_research() {
     .await
     .unwrap();
     let body = settings_body(&state, "u1").await;
-    assert_eq!(
-        body.matches("written without web research").count(),
-        1,
-        "{body}"
-    );
+    assert_eq!(body.matches("No web research.").count(), 1, "{body}");
 }
 
 #[test]
@@ -978,7 +974,7 @@ async fn a_group_member_generates_with_shared_ai_logins_until_connecting_their_o
     let body = settings_body(&state, "u2").await;
     assert!(body.contains("alice's AI logins"), "{body}");
     assert!(body.contains("Claude (Pro/Max) · claude-opus-5-5"));
-    assert!(body.contains("Connect a provider of your own below"));
+    assert!(body.contains("Connect your own below"));
     assert!(body.contains("Add a provider with an API key"));
     assert!(
         !body.contains("id=\"settings-cleaner\""),
@@ -989,10 +985,7 @@ async fn a_group_member_generates_with_shared_ai_logins_until_connecting_their_o
         "the shared credential never reaches the page"
     );
     let body = settings_body(&state, "u1").await;
-    assert!(
-        body.contains("Shared: members of your group you chose"),
-        "{body}"
-    );
+    assert!(body.contains("Shared with chosen group members."), "{body}");
 
     // Bob connects his own: it wins, and alice's setup stays put.
     let id = insert_endpoint(
@@ -1136,7 +1129,7 @@ async fn a_refused_subscription_login_is_flagged_until_it_works_again() {
     assert!(refused().await.unwrap());
     let body = settings_body(&state, "u1").await;
     assert!(body.contains("Sign-in expired"), "{body}");
-    assert!(body.contains("refused its sign-in"), "{body}");
+    assert!(body.contains("Sign-in expired or revoked."), "{body}");
     assert!(body.contains("action=\"/settings/check/claude\""), "{body}");
 
     // A model listing does not sign in, so it leaves the flag alone.
@@ -1213,7 +1206,10 @@ async fn a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts(
     );
     // An account sharing u1's logins is told who must reconnect.
     let shared = settings_body(&state, "u2").await;
-    assert!(shared.contains("alice needs to reconnect it"), "{shared}");
+    assert!(
+        shared.contains("alice's sign-in expired or revoked"),
+        "{shared}"
+    );
 
     crate::ai::track_login(&state, login, "Groq", true, worker_output(0, "{}"))
         .await
@@ -1400,18 +1396,18 @@ async fn an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_for
     super::groups::connect_codex(&db, "u1").await;
     super::groups::grant_ai(&db, &group, "u1", "u2", "2026-03-01T00:00:00+00:00").await;
     let html = settings_body(&state, "u2").await;
-    assert!(html.contains("alice has no search key"), "{html}");
+    assert!(html.contains("Chat web search: built-in only."), "{html}");
     save_search_key(&state, "u1", "tavily", "tvly-shared-4321")
         .await
         .unwrap();
     let html = settings_body(&state, "u2").await;
-    assert!(html.contains("with alice's Tavily key"), "{html}");
+    assert!(html.contains("alice's Tavily key"), "{html}");
     assert!(!html.contains("settings-web-search"), "{html}");
     assert!(!html.contains("4321"), "{html}");
     assert!(
         settings_body(&state, "u1")
             .await
-            .contains("Shared: group members using your AI logins use this key too.")
+            .contains("without built-in search. Shared.")
     );
 }
 

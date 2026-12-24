@@ -360,8 +360,7 @@ possible without the address:
   - *Sync passphrase*: the key is also stored on the hub wrapped with
     Argon2id(passphrase) (Rust `argon2`, Android a pure-Kotlin or BouncyCastle
     Argon2; the Worker only stores the blob). This is optional. Setup asks for it
-    with "Without it, losing all your devices loses the cloud copy. Your devices
-    keep their own copy either way."
+    with "Without it, losing all your devices loses the cloud copy."
 - AES-GCM is available on every client: Android `javax.crypto`, Rust `aes-gcm`
   (or `ring`), and WebCrypto if a web client is ever wanted.
 - The self-hosted server, as a cloud client, keeps the library key in its own
@@ -486,8 +485,8 @@ encrypted, so it's readable only with the library key. If this is the account's
 **only linked device and no sync passphrase is set**, wiping here would leave the
 cloud copy unreadable forever. The hub reports both facts (`GET /v1/account` →
 `{ devices, hasPassphrase }`). In that case stop 2's confirm pill is disabled and
-the line reads "This is the only device that can unlock your cloud recipes. Set
-a sync passphrase first." with a link to the passphrase setting. Offline, the
+the line reads "Only this device can unlock your cloud recipes." with a link
+to set a sync passphrase. Offline, the
 last known values are used; if they were never fetched, the guard applies.
 
 Order matters, so a local wipe can never sync out as deletions:

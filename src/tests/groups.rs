@@ -192,9 +192,9 @@ async fn without_mail_an_invite_shows_its_link_and_stores_only_hashes() {
 
     let (status, page) = invite(&app, &alice, "Jane.Doe@Example.com").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("This server sends no email"), "{page}");
+    assert!(page.contains("No email sent: you send the link."), "{page}");
     assert!(
-        page.contains("Invite for J***@Example.com created."),
+        page.contains("Invite for J***@Example.com \u{2014}"),
         "{page}"
     );
     assert!(
@@ -302,7 +302,7 @@ async fn bad_addresses_and_too_many_invites_are_refused() {
 
     for n in 0..crate::groups::MAX_INVITES_PER_DAY {
         let (_, page) = invite(&app, &alice, &format!("cook{n}@example.com")).await;
-        assert!(page.contains("created."), "invite {n}: {page}");
+        assert!(page.contains("shown only now:"), "invite {n}: {page}");
     }
     // Cancelling does not give a send back.
     let id: String = sqlx::query_scalar("SELECT id FROM group_invites LIMIT 1")
@@ -1082,10 +1082,7 @@ async fn members_choose_who_may_use_their_ai_logins() {
 
     // Without an AI login of her own, alice cannot share one.
     let page = body(send(&app, get("/settings", Some(&alice))).await).await;
-    assert!(
-        page.contains("Connect an AI provider above to share it"),
-        "{page}"
-    );
+    assert!(page.contains("Connect a provider above."), "{page}");
     let response = send(
         &app,
         post("/settings/group/ai-grants", Some(&alice), "grantee=bob-id"),
@@ -1113,10 +1110,7 @@ async fn members_choose_who_may_use_their_ai_logins() {
         "alice-id"
     );
     let page = body(send(&app, get("/settings", Some(&bob))).await).await;
-    assert!(
-        page.contains("alice shares their AI logins with you"),
-        "{page}"
-    );
+    assert!(page.contains("alice shares logins"), "{page}");
 
     // Unticking takes a grant back; outsiders cannot be granted.
     send(

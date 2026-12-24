@@ -49,7 +49,6 @@ a:hover { color: #000000; }
 .utility-bar { position: relative; }
 .utility-inner { --notch-rim: #000000; --notch-fill: #ffffff; --notch-line: 2px; background: #ffffff; box-shadow: none; }
 .utility-glass { display: none; }
-.utility-inner::before, .utility-inner::after { -webkit-backdrop-filter: none; backdrop-filter: none; -webkit-mask-image: none; mask-image: none; }
 .brand-mark-well { opacity: 1; }
 .account-panel { box-shadow: inset 0 0 0 2px #000000; }
 .account-avatar { box-shadow: none; }
@@ -74,10 +73,14 @@ input[type=file]:hover::file-selector-button { background: #ffffff; }
 .library-sign h1, .library-sign .eyebrow, .library-count { color: #000000; }
 .search-form, .search-form:focus-within { box-shadow: inset 0 0 0 2px #000000; }
 .ticket::before { background: #000000; box-shadow: none; }
+/* Settings trays lie straight in one column. */
+#settings { display: block; }
+#settings .block { transform: none; }
+.settings-rest { columns: 1; }
 .library-sign .library-toggle { box-shadow: inset 0 0 0 2px #000000; }
 .stack-under { background: #ffffff; }
 .ticket, .ticket:hover {
-  transform: rotate(calc(var(--tilt) * 2));
+  transform: rotate(var(--tilt-angle));
   -webkit-filter: drop-shadow(1px 0 0 #000000) drop-shadow(-1px 0 0 #000000) drop-shadow(0 1px 0 #000000) drop-shadow(0 -1px 0 #000000);
   filter: drop-shadow(1px 0 0 #000000) drop-shadow(-1px 0 0 #000000) drop-shadow(0 1px 0 #000000) drop-shadow(0 -1px 0 #000000);
 }

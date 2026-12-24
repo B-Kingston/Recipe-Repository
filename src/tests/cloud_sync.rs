@@ -1521,9 +1521,7 @@ async fn delete_control_panel_has_three_stops_and_bad_scope_is_400() {
     assert!(page.contains(">Wipe server<span"), "{page}");
     assert!(page.contains(">Wipe both<span"), "{page}");
     assert!(
-        page.contains(
-            "Recipes on this server are kept. The cloud copy is deleted for all your devices."
-        ),
+        page.contains("Server kept. Cloud deleted everywhere."),
         "{page}"
     );
     assert!(page.contains(">Confirm</button>"), "{page}");

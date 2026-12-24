@@ -303,7 +303,7 @@ async fn the_recovery_email_is_added_verified_changed_and_removed() {
     assert_eq!(stored_email(&db, "alice-id").await, (None, false));
     let (_, settings) = page(&app, get("/settings", Some(&alice))).await;
     assert!(
-        settings.contains("jane@example.com is waiting for verification"),
+        settings.contains("jane@example.com awaiting verification"),
         "{settings}"
     );
 

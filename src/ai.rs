@@ -2027,6 +2027,14 @@ pub(crate) async fn discover_models(state: &AppState, source: &ModelSource<'_>) 
     if let Some(models) = fresh_cached_models(state, key) {
         return models;
     }
+    rediscover_models(state, source).await
+}
+
+/// Lists a source's models now, however fresh the cached list is. Settings'
+/// Refresh uses this to pick up newly released models. An empty result or a
+/// failure keeps the cached list.
+pub(crate) async fn rediscover_models(state: &AppState, source: &ModelSource<'_>) -> Vec<String> {
+    let key = source.key();
     let models = fetch_models(state, source).await.unwrap_or_else(|error| {
         warn!(%error, source = key, "Model discovery failed; keeping cached list");
         Vec::new()

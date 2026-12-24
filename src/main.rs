@@ -2657,7 +2657,8 @@ async fn active_login_refused(db: &SqlitePool, user_id: &str) -> Result<bool> {
 }
 
 /// Refreshes the user's own Codex or Claude sign-in now, so an expired or
-/// revoked login is found (and flagged) before a generation needs it.
+/// revoked login is found (and flagged) before a generation needs it, and
+/// lists the subscription's models again.
 async fn check_subscription(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
@@ -2678,6 +2679,13 @@ async fn check_subscription(
             ai::LoginCheck::Failed
         }
     };
+    if check == ai::LoginCheck::Works {
+        let source = ModelSource::Subscription {
+            user_id: &user.id,
+            pi_provider,
+        };
+        ai::rediscover_models(&s, &source).await;
+    }
     Ok(login_check_redirect(check, works))
 }
 
