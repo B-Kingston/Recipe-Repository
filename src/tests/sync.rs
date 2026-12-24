@@ -1783,3 +1783,156 @@ async fn deleting_an_account_empties_all_sync_tables() {
         assert_eq!(count, 0, "{table} still holds rows after deletion");
     }
 }
+
+/// Pushing a recipe replaces its sources instead of colliding with the old
+/// rows. Duplicate URLs in one document keep the first occurrence.
+#[tokio::test]
+async fn push_replaces_recipe_sources_and_keeps_first_duplicate() {
+    let db = database().await;
+    create_user_row(&db, USER, "alice", None).await;
+    let token = device_token(&db, USER, "Phone").await;
+    let app = crate::routes(state(db.clone()));
+    let id = Uuid::new_v4().to_string();
+    let a = "https://example.com/a";
+    let b = "https://example.com/b";
+    let body_with_sources = |title: &str, rev_updated: &str, sources: Value| {
+        let mut body = recipe_body(title, rev_updated);
+        body["sources"] = sources;
+        body
+    };
+    let pushed = |body: Value, base_rev: i64| {
+        post_json(
+            "/v1/push",
+            Some(&token),
+            &json!({ "docs": [doc(&id, "recipe", base_rev, body)] }),
+        )
+    };
+    let source_rows = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT title,url FROM recipe_sources WHERE recipe_id=? ORDER BY position",
+        )
+        .bind(&id)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+
+    // Create with two sources.
+    let created = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Soup",
+                "2026-01-02T00:00:00+00:00",
+                json!([{"title": "A", "url": a}, {"title": "B", "url": b}]),
+            ),
+            0,
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let rev = response_json(created).await["revs"][&id].as_i64().unwrap();
+    assert_eq!(
+        source_rows().await,
+        vec![("A".into(), a.into()), ("B".into(), b.into())]
+    );
+
+    // A change to the recipe while the two sources stay the same replaces
+    // them (this used to fail on UNIQUE(recipe_id, url)).
+    let changed = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Stew",
+                "2026-01-03T00:00:00+00:00",
+                json!([{"title": "A", "url": a}, {"title": "B", "url": b}]),
+            ),
+            rev,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![("A".into(), a.into()), ("B".into(), b.into())]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Change both source titles and URLs.
+    let changed = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Stew",
+                "2026-01-04T00:00:00+00:00",
+                json!([
+                    {"title": "A2", "url": "https://example.com/a2"},
+                    {"title": "B2", "url": "https://example.com/b2"}
+                ]),
+            ),
+            rev,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![
+            ("A2".into(), "https://example.com/a2".into()),
+            ("B2".into(), "https://example.com/b2".into())
+        ]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Remove one source.
+    let changed = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Stew",
+                "2026-01-05T00:00:00+00:00",
+                json!([{"title": "B2", "url": "https://example.com/b2"}]),
+            ),
+            rev,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![("B2".into(), "https://example.com/b2".into())]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Reorder and repeat the same source URL: keep the first occurrence.
+    let repeated = body_with_sources(
+        "Stew",
+        "2026-01-06T00:00:00+00:00",
+        json!([
+            {"title": "B3", "url": "https://example.com/b2"},
+            {"title": "A", "url": a},
+            {"title": "B first", "url": "https://example.com/b2"}
+        ]),
+    );
+    let changed = send(&app, pushed(repeated.clone(), rev)).await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![
+            ("B3".into(), "https://example.com/b2".into()),
+            ("A".into(), a.into())
+        ]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Pushing the same document again succeeds and keeps the same sources.
+    let repeated_push = send(&app, pushed(repeated, rev)).await;
+    assert_eq!(repeated_push.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![
+            ("B3".into(), "https://example.com/b2".into()),
+            ("A".into(), a.into())
+        ]
+    );
+}

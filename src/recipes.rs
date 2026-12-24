@@ -4072,15 +4072,25 @@ pub(crate) async fn apply_synced_recipe(
             .await?;
         }
     }
-    for (position, source) in synced.content.sources.iter().enumerate() {
+    sqlx::query("DELETE FROM recipe_sources WHERE recipe_id=?")
+        .bind(synced.id)
+        .execute(&mut **tx)
+        .await?;
+    let mut seen_urls = HashSet::new();
+    let mut position = 0i64;
+    for source in &synced.content.sources {
+        if !seen_urls.insert(source.url.as_str()) {
+            continue;
+        }
         sqlx::query("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)")
             .bind(Uuid::new_v4().to_string())
             .bind(synced.id)
-            .bind(position as i64)
+            .bind(position)
             .bind(&source.title)
             .bind(&source.url)
             .execute(&mut **tx)
             .await?;
+        position += 1;
     }
     Ok(())
 }
