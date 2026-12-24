@@ -17,12 +17,10 @@ use axum::{
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
-/// A 4×4 grey PPM, which ffmpeg (installed in the test image) converts to a
+/// An 8×8 red PNG, which ffmpeg (installed in the test image) converts to a
 /// JPEG.
 fn photo() -> Vec<u8> {
-    let mut bytes = b"P6\n4 4\n255\n".to_vec();
-    bytes.resize(bytes.len() + 4 * 4 * 3, 0x80);
-    bytes
+    super::sample_png()
 }
 
 /// JPEG-shaped, but not an image ffmpeg can decode.
@@ -623,4 +621,77 @@ fn about_values_and_return_targets_are_checked() {
     ] {
         assert_eq!(return_target("r", outside), "/recipes/r", "{outside}");
     }
+}
+
+#[tokio::test]
+async fn every_accepted_image_format_converts_to_jpeg() {
+    for (extension, optional) in [
+        ("jpg", false),
+        ("png", false),
+        ("webp", false),
+        ("gif", false),
+        ("avif", true),
+        ("heic", true),
+    ] {
+        let sample = match super::ffmpeg_image(extension) {
+            Some(sample) => sample,
+            None if optional => continue,
+            None => panic!("ffmpeg could not make a {extension} sample"),
+        };
+        assert!(
+            crate::recipes::detect_image_format(&sample).is_some(),
+            "{extension}"
+        );
+        for (filter, keep_raw_jpeg) in [
+            (crate::recipes::NOTE_PHOTO_FILTER, false),
+            (crate::recipes::DISH_PHOTO_FILTER, true),
+        ] {
+            let converted = crate::recipes::normalize_upload_jpeg(&sample, filter, keep_raw_jpeg)
+                .await
+                .unwrap();
+            assert!(is_jpeg(&converted), "{extension}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn malicious_photos_are_refused_with_a_plain_message() {
+    let db = database().await;
+    let s = state(db.clone());
+    let secret = super::secret_image(&super::sample_png());
+    let cases = super::malicious_images(&secret);
+    for (name, bytes) in &cases {
+        for (filter, keep_raw_jpeg) in [
+            (crate::recipes::NOTE_PHOTO_FILTER, false),
+            (crate::recipes::DISH_PHOTO_FILTER, true),
+        ] {
+            let refused = crate::recipes::normalize_upload_jpeg(bytes, filter, keep_raw_jpeg)
+                .await
+                .unwrap_err();
+            match refused {
+                AppError::BadRequest(message) => {
+                    assert_eq!(message, crate::recipes::PHOTO_REFUSED, "{name}")
+                }
+                other => panic!("{name}: unexpected error {other:?}"),
+            }
+        }
+    }
+    for (name, bytes) in &cases {
+        let refused = add(
+            &s,
+            "u1",
+            "r",
+            &[("body", "Bad photo"), ("about", "")],
+            Some(bytes),
+        )
+        .await;
+        match refused {
+            Err(AppError::BadRequest(message)) => {
+                assert_eq!(message, crate::recipes::PHOTO_REFUSED, "{name}")
+            }
+            other => panic!("{name}: unexpected result {other:?}"),
+        }
+    }
+    assert!(note_rows(&db, "u1", "r").await.is_empty());
+    let _ = std::fs::remove_file(secret);
 }

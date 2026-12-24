@@ -972,10 +972,7 @@ async fn seed_recipe_with_source(db: &SqlitePool, recipe_id: &str, source_url: &
 }
 
 fn fake_jpeg() -> Vec<u8> {
-    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
-    bytes.extend(std::iter::repeat_n(0x11_u8, 64));
-    bytes.extend_from_slice(&[0xFF, 0xD9]);
-    bytes
+    super::sample_jpeg()
 }
 
 /// Full-router upload: proves the multipart route, auth, storage, and that a

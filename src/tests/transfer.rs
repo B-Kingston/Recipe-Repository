@@ -153,13 +153,11 @@ fn a_source_that_is_not_a_web_link_refuses_the_file() {
     }
 }
 
-/// A 4×4 grey PPM, which ffmpeg (installed in the test image) converts to a
+/// An 8×8 red PNG, which ffmpeg (installed in the test image) converts to a
 /// JPEG.
-fn ppm_base64() -> String {
+fn photo_base64() -> String {
     use base64::Engine as _;
-    let mut bytes = b"P6\n4 4\n255\n".to_vec();
-    bytes.resize(bytes.len() + 4 * 4 * 3, 0x80);
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    base64::engine::general_purpose::STANDARD.encode(super::sample_png())
 }
 
 fn snapshot(title: &str) -> String {
@@ -171,7 +169,7 @@ fn snapshot(title: &str) -> String {
 /// A recipe entry with a dish photo, versions 1 and 4, a chat with an
 /// answer carrying sources and a change divider, and three notes.
 fn full_recipe() -> String {
-    let photo = ppm_base64();
+    let photo = photo_base64();
     let (v1, v4) = (snapshot("Soup"), snapshot("Soup v4"));
     format!(
         r#"{{"title":"Soup","photo":"{photo}",
@@ -394,14 +392,46 @@ async fn a_photo_that_does_not_convert_refuses_the_file() {
     use base64::Engine as _;
     let db = memory_db().await;
     seed_user(&db, "ann").await;
-    // JPEG-shaped but undecodable: a dish photo keeps such an upload raw,
-    // a note photo never does.
+    // JPEG-shaped but undecodable is refused.
     let junk =
         base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4]);
     let text = file(&format!(
-        r#"{{"title":"A","notes":[{{"body":"x","photo":"{junk}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}}]}}"#
+        r#"{{"title":"A","photo":"{junk}","notes":[{{"body":"x","photo":"{junk}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}}]}}"#
     ));
     let errors = import_text(&db, "ann", &text).await.unwrap_err();
-    assert_eq!(errors, vec!["Recipe 1: note 1's photo could not be read."]);
+    assert_eq!(
+        errors,
+        vec![
+            "Recipe 1: the photo could not be read.",
+            "Recipe 1: note 1's photo could not be read."
+        ]
+    );
     assert_eq!(count(&db, "recipes").await, 0);
+}
+
+#[tokio::test]
+async fn malicious_photos_refuse_the_import() {
+    use base64::Engine as _;
+    let db = memory_db().await;
+    seed_user(&db, "ann").await;
+    let secret = super::secret_image(&super::sample_png());
+    for (name, bytes) in super::malicious_images(&secret) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let dish = file(&format!(r#"{{"title":"A","photo":"{encoded}"}}"#));
+        assert_eq!(
+            import_text(&db, "ann", &dish).await.unwrap_err(),
+            vec!["Recipe 1: the photo could not be read."],
+            "{name}"
+        );
+        let note = file(&format!(
+            r#"{{"title":"A","notes":[{{"body":"x","photo":"{encoded}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}}]}}"#
+        ));
+        assert_eq!(
+            import_text(&db, "ann", &note).await.unwrap_err(),
+            vec!["Recipe 1: note 1's photo could not be read."],
+            "{name}"
+        );
+        assert_eq!(count(&db, "recipes").await, 0, "{name}");
+    }
+    let _ = std::fs::remove_file(secret);
 }

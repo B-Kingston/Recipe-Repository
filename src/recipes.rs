@@ -2573,29 +2573,144 @@ pub(crate) const DISH_PHOTO_FILTER: &str =
 /// dimensions for the JPEG encoder).
 pub(crate) const NOTE_PHOTO_FILTER: &str = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
+/// Plain text shown when an upload is not one of the accepted image formats.
+pub(crate) const PHOTO_REFUSED: &str = "That file is not an image this server can process.";
+
+/// Image formats accepted for photos, detected from their first bytes, with
+/// the ffmpeg demuxer each one is read through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageFormat {
+    Jpeg,
+    Png,
+    WebP,
+    Gif,
+    Heif,
+}
+
+impl ImageFormat {
+    fn demuxer(self) -> &'static str {
+        match self {
+            Self::Jpeg => "mjpeg",
+            Self::Png => "png_pipe",
+            Self::WebP => "webp_pipe",
+            Self::Gif => "gif",
+            Self::Heif => "mov",
+        }
+    }
+
+    fn is_jpeg(self) -> bool {
+        self == Self::Jpeg
+    }
+}
+
+/// Detects JPEG, PNG, WebP, GIF and HEIC/AVIF (ISO-BMFF image brands).
+pub(crate) fn detect_image_format(raw: &[u8]) -> Option<ImageFormat> {
+    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(ImageFormat::Png);
+    }
+    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        return Some(ImageFormat::WebP);
+    }
+    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if raw.len() >= 12 && &raw[4..8] == b"ftyp" {
+        let brand = &raw[8..12];
+        for accepted in [
+            b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm",
+            b"hevs", b"mif1", b"msf1",
+        ] {
+            if brand == accepted {
+                return Some(ImageFormat::Heif);
+            }
+        }
+    }
+    None
+}
+
+/// Whether the container reaches its own end with no other data appended.
+fn image_is_complete(raw: &[u8], format: ImageFormat) -> bool {
+    match format {
+        ImageFormat::Jpeg => raw.ends_with(&[0xFF, 0xD9]),
+        ImageFormat::Png => raw.ends_with(b"IEND\xAE\x42\x60\x82"),
+        ImageFormat::WebP => {
+            raw.len() >= 12
+                && u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize + 8 == raw.len()
+        }
+        ImageFormat::Gif => raw.ends_with(&[0x3B]),
+        ImageFormat::Heif => iso_bmff_is_complete(raw),
+    }
+}
+
+/// Walks the top-level ISO-BMFF boxes to reject a truncated or mixed file.
+fn iso_bmff_is_complete(raw: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut boxes = 0usize;
+    while offset < raw.len() {
+        if raw.len() - offset < 8 {
+            return false;
+        }
+        let size32 = u32::from_be_bytes([
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+        ]);
+        let (size, header) = if size32 == 1 {
+            if raw.len() - offset < 16 {
+                return false;
+            }
+            let mut size64 = [0u8; 8];
+            size64.copy_from_slice(&raw[offset + 8..offset + 16]);
+            (u64::from_be_bytes(size64), 16usize)
+        } else if size32 == 0 {
+            ((raw.len() - offset) as u64, 8usize)
+        } else {
+            (u64::from(size32), 8usize)
+        };
+        if size < header as u64 || size > (raw.len() - offset) as u64 {
+            return false;
+        }
+        offset += size as usize;
+        boxes += 1;
+    }
+    boxes > 0
+}
+
+/// Whether bytes are one complete accepted image format (for sync photos,
+/// which are stored and served without another ffmpeg pass).
+pub(crate) fn is_supported_image(raw: &[u8]) -> bool {
+    detect_image_format(raw).is_some_and(|format| image_is_complete(raw, format))
+}
+
 /// Converts an uploaded image to a JPEG through the local ffmpeg install with
-/// `filter`. When ffmpeg produces nothing (not installed, timed out, or the
-/// file does not decode), an upload that already is a JPEG is kept as-is if
-/// `keep_raw_jpeg` allows it, metadata and all; otherwise it is refused.
+/// `filter`, but only after checking its signature and forcing the matching
+/// demuxer. A JPEG upload is kept as-is only when ffmpeg itself is missing.
 pub(crate) async fn normalize_upload_jpeg(
     raw: &[u8],
     filter: &str,
     keep_raw_jpeg: bool,
 ) -> Result<Vec<u8>> {
+    let format = detect_image_format(raw)
+        .filter(|format| image_is_complete(raw, *format))
+        .ok_or_else(refused_photo)?;
     let staged = raw.to_vec();
     let filter = filter.to_string();
-    let normalized = tokio::task::spawn_blocking(move || convert_upload(&staged, &filter))
+    let converted = tokio::task::spawn_blocking(move || convert_upload(&staged, &filter, format))
         .await
         .map_err(|_| AppError::Internal("The image converter stopped unexpectedly.".into()))??;
-    if let Some(jpeg) = normalized {
-        return Ok(jpeg);
+    match converted {
+        Conversion::Done(jpeg) => Ok(jpeg),
+        Conversion::Unavailable if keep_raw_jpeg && format.is_jpeg() => Ok(raw.to_vec()),
+        Conversion::Unavailable | Conversion::Failed => Err(refused_photo()),
     }
-    if keep_raw_jpeg && looks_like_jpeg(raw) {
-        return Ok(raw.to_vec());
-    }
-    Err(AppError::BadRequest(
-        "That file is not an image this server can process.".into(),
-    ))
+}
+
+fn refused_photo() -> AppError {
+    AppError::BadRequest(PHOTO_REFUSED.into())
 }
 
 /// A scratch directory that is removed when dropped, whatever happened in it.
@@ -2607,10 +2722,17 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it;
-/// the directory goes on every outcome. None when ffmpeg is missing or
-/// could not read the file.
-fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
+enum Conversion {
+    Done(Vec<u8>),
+    Unavailable,
+    Failed,
+}
+
+/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it
+/// through the demuxer that matches its detected format, allowing only the
+/// `file` protocol needed to read the staged upload. The directory goes on
+/// every outcome.
+fn convert_upload(raw: &[u8], filter: &str, format: ImageFormat) -> Result<Conversion> {
     let staging =
         |error: std::io::Error| AppError::Internal(format!("Could not stage the upload: {error}"));
     let dir = std::env::temp_dir().join(format!("kindle-recipes-upload-{}", Uuid::new_v4()));
@@ -2620,6 +2742,10 @@ fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
     let output = dir.0.join("out.jpg");
     std::fs::write(&source, raw).map_err(staging)?;
     let args = vec![
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-f".into(),
+        format.demuxer().into(),
         "-i".into(),
         source.to_string_lossy().to_string(),
         "-frames:v".into(),
@@ -2630,15 +2756,20 @@ fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
         "3".into(),
         output.to_string_lossy().to_string(),
     ];
-    let converted = crate::media::run_ffmpeg(&args, std::time::Duration::from_secs(60), 64 * 1024);
-    Ok(converted
-        .ok()
-        .and_then(|_| std::fs::read(&output).ok())
-        .filter(|bytes| bytes.len() > 2))
-}
-
-fn looks_like_jpeg(bytes: &[u8]) -> bool {
-    bytes.len() > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+    match crate::media::run_ffmpeg(&args, std::time::Duration::from_secs(60), 64 * 1024) {
+        Ok(_) => {
+            let bytes = std::fs::read(&output).map_err(|error| {
+                AppError::Internal(format!("Could not read the converted image: {error}"))
+            })?;
+            if bytes.len() > 2 {
+                Ok(Conversion::Done(bytes))
+            } else {
+                Ok(Conversion::Failed)
+            }
+        }
+        Err(message) if message.starts_with("could not run ffmpeg") => Ok(Conversion::Unavailable),
+        Err(_) => Ok(Conversion::Failed),
+    }
 }
 
 /// Copies the chosen frame candidate onto the recipe and clears the set, in
@@ -4426,11 +4557,122 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_sniffing_accepts_only_soi_prefixed_bytes() {
-        assert!(looks_like_jpeg(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]));
-        assert!(!looks_like_jpeg(&[0x89, b'P', b'N', b'G']));
-        assert!(!looks_like_jpeg(&[0xFF, 0xD8]));
-        assert!(!looks_like_jpeg(b""));
+    fn image_sniffing_accepts_only_known_image_signatures() {
+        assert_eq!(
+            detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x10\0\0\0WEBPVP8 "),
+            Some(ImageFormat::WebP)
+        );
+        assert_eq!(
+            detect_image_format(b"GIF89a\x01\0\x01\0"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x1cftypheic\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x1cftypavif\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(detect_image_format(b"\0\0\0\x18ftypmp42\0\0"), None);
+        assert_eq!(detect_image_format(b"#EXTM3U\n"), None);
+        assert_eq!(
+            detect_image_format(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"),
+            None
+        );
+        assert_eq!(detect_image_format(&[0xFF, 0xD8]), None);
+        assert_eq!(detect_image_format(b""), None);
+    }
+
+    async fn dish_upload(bytes: &[u8]) -> axum::extract::Multipart {
+        use axum::{
+            body::Body,
+            extract::FromRequest,
+            http::{Request, header},
+        };
+        let boundary = "dishboundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"dish.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let request = Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        axum::extract::Multipart::from_request(request, &())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dish_photo_upload_accepts_images_and_refuses_other_files() {
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        let db = crate::tests::memory_db().await;
+        let state = crate::tests::test_state(db.clone());
+        let now = stamp();
+        sqlx::query("INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('r','Test','u1',?,?)")
+            .bind(&now)
+            .bind(&now)
+            .execute(&db)
+            .await
+            .unwrap();
+        let uploader = crate::tests::user("u1");
+        let secret = crate::tests::secret_image(&crate::tests::sample_png());
+        for (name, bytes) in crate::tests::malicious_images(&secret) {
+            let refused = upload_thumbnail(
+                State(state.clone()),
+                crate::AuthUser {
+                    id: uploader.id.clone(),
+                },
+                Path("r".into()),
+                dish_upload(&bytes).await,
+            )
+            .await;
+            match refused {
+                Err(AppError::BadRequest(message)) => assert_eq!(message, PHOTO_REFUSED, "{name}"),
+                other => panic!("{name}: unexpected result {other:?}"),
+            }
+            let stored: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(stored.is_none(), "{name}");
+        }
+        let accepted = upload_thumbnail(
+            State(state),
+            uploader,
+            Path("r".into()),
+            dish_upload(&crate::tests::sample_png()).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(stored.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+        let _ = std::fs::remove_file(secret);
     }
 
     #[test]

@@ -93,3 +93,86 @@ pub(crate) async fn body_text(response: axum::response::Response) -> String {
         .unwrap();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
+
+/// A valid 8×8 red PNG.
+pub(crate) fn sample_png() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAEklEQVR4nGP4y8CAFWEXHbQSAPZwP0G2GkFNAAAAAElFTkSuQmCC")
+        .unwrap()
+}
+
+/// A valid 8×8 red JPEG.
+pub(crate) fn sample_jpeg() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode("/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYxLjMuMTAwAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAGBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAgACAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AIsAUX9//9k=")
+        .unwrap()
+}
+
+/// A valid sample image made by the test image's ffmpeg, or None when this
+/// ffmpeg lacks that encoder (or ffmpeg is not installed).
+pub(crate) fn ffmpeg_image(extension: &str) -> Option<Vec<u8>> {
+    let path = std::env::temp_dir().join(format!(
+        "kindle-image-test-{}.{}",
+        uuid::Uuid::new_v4(),
+        extension
+    ));
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args([
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=16x16",
+        "-frames:v",
+        "1",
+        "-y",
+    ]);
+    if extension == "heic" {
+        command.args(["-c:v", "libx265", "-f", "mp4", "-brand", "heic"]);
+    }
+    command.arg(&path);
+    let output = command.output().ok()?;
+    let bytes = if output.status.success() {
+        std::fs::read(&path).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&path);
+    bytes
+}
+
+/// A temporary path for a local "secret" image referenced by a malicious
+/// playlist or concat list.
+pub(crate) fn secret_image(contents: &[u8]) -> std::path::PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("kindle-secret-image-{}.png", uuid::Uuid::new_v4()));
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+/// Refused uploads whose text points ffmpeg at a local file.
+pub(crate) fn malicious_images(secret: &std::path::Path) -> Vec<(&'static str, Vec<u8>)> {
+    let target = secret.display();
+    let playlist = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5.0,\nfile://{target}\n#EXT-X-ENDLIST\n"
+    )
+    .into_bytes();
+    let concat = format!("ffconcat version 1.0\nfile '{target}'\n").into_bytes();
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"file://{target}\"/></svg>"
+    )
+    .into_bytes();
+    let text = b"just some text, not an image".to_vec();
+    let mut mixed = b"\xff\xd8\xff\xe0".to_vec();
+    mixed.extend_from_slice(&playlist);
+    vec![
+        ("playlist", playlist),
+        ("concat", concat),
+        ("svg", svg),
+        ("text", text),
+        ("mixed", mixed),
+    ]
+}
