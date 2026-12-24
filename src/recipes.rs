@@ -108,6 +108,10 @@ pub(crate) async fn home(
             "No problem — you can connect an AI provider anytime in Settings.".to_string()
         } else if flash.is("onboarding_completed") {
             "You’re all set. Happy cooking.".to_string()
+        } else if flash.is("sort_waiting") {
+            "Some recipes are still being indexed. Try Sort now again in a moment.".to_string()
+        } else if flash.is("sort_failed") {
+            "Couldn’t reach the sorting service. Try again shortly.".to_string()
         } else {
             String::new()
         };
@@ -131,7 +135,18 @@ pub(crate) async fn home(
     };
     attach_ingredients(&state.db, &user.id, &mut recipes).await?;
     stamp_added(&mut recipes);
+    let update = if query.is_empty() && open_folder.is_none() {
+        crate::model_updates::pending(&state, &user.id).await?
+    } else {
+        None
+    };
+    let can_sort = state.embedder.is_some()
+        && stacks
+            .iter()
+            .any(|stack| stack.slug == folders::UNSORTED.slug);
     render(HomeTemplate {
+        can_sort,
+        update,
         recipes,
         query,
         results,
@@ -1029,25 +1044,7 @@ pub(crate) async fn restore_version(
         tx.rollback().await?;
         return Ok(redirect_recipe(&id));
     }
-    // The stamp makes chat proposals read before the restore stale.
-    sqlx::query("UPDATE recipes SET title=?,plate_name=?,description=?,servings=?,prep_minutes=?,cook_minutes=?,updated_at=? WHERE user_id=? AND id=?")
-        .bind(&snapshot.title)
-        .bind(snapshot.plate_name.as_deref().unwrap_or_default())
-        .bind(&snapshot.description)
-        .bind(snapshot.servings)
-        .bind(snapshot.prep_minutes)
-        .bind(snapshot.cook_minutes)
-        .bind(stamp())
-        .bind(&user.id)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM recipe_blocks WHERE recipe_id=?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    insert_blocks(&mut tx, &id, &snapshot.ingredients, &snapshot.steps).await?;
-    invalidate_chart(&mut tx, &id).await?;
+    write_snapshot(&mut tx, &user.id, &id, &snapshot).await?;
     record_version(
         &mut tx,
         &user.id,
@@ -3231,6 +3228,13 @@ pub(crate) struct ChatMessage {
     pub(crate) proposal_base: String,
     /// The web pages the answer relied on (`Source` JSON array), or empty.
     pub(crate) sources_json: String,
+    /// A change the answer offers to make, as the cook would ask for it, or
+    /// empty.
+    pub(crate) offer: String,
+    /// The answer whose offer button asked for this one, or empty.
+    pub(crate) offered_by: String,
+    /// The recipe as this answer's applied change left it, or empty.
+    pub(crate) saved_json: String,
     pub(crate) created_at: String,
 }
 
@@ -3243,7 +3247,7 @@ pub(crate) async fn chat_thread(
     recipe_id: &str,
 ) -> Result<Vec<ChatMessage>> {
     Ok(sqlx::query_as(
-        "SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at
+        "SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,offer,offered_by,saved_json,created_at
          FROM recipe_chat_messages WHERE user_id=? AND recipe_id=? ORDER BY rowid",
     )
     .bind(user_id)
@@ -3260,6 +3264,18 @@ pub(crate) async fn start_chat_turn(
     user_id: &str,
     recipe_id: &str,
     question: &str,
+) -> Result<Option<String>> {
+    start_offer_turn(db, user_id, recipe_id, question, "").await
+}
+
+/// `start_chat_turn` for a question an offer button asked: `offered_by` is
+/// the answer that made the offer.
+pub(crate) async fn start_offer_turn(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+    question: &str,
+    offered_by: &str,
 ) -> Result<Option<String>> {
     let answer_id = Uuid::new_v4().to_string();
     let now = stamp();
@@ -3283,10 +3299,11 @@ pub(crate) async fn start_chat_turn(
     if asked == 0 {
         return Ok(None);
     }
-    sqlx::query("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,created_at)VALUES(?,?,?,'assistant','pending',?)")
+    sqlx::query("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,offered_by,created_at)VALUES(?,?,?,'assistant','pending',?,?)")
         .bind(&answer_id)
         .bind(user_id)
         .bind(recipe_id)
+        .bind(offered_by)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -3306,6 +3323,8 @@ pub(crate) struct ProposalRow<'a> {
 pub(crate) enum AnswerProposal<'a> {
     /// It proposed no change.
     None,
+    /// It made no change but offers one, worded as the cook's request.
+    Offer(&'a str),
     /// It proposed one that `chat::valid_proposal` refused; the drawer says
     /// the change was not made.
     Refused,
@@ -3327,10 +3346,14 @@ pub(crate) async fn finish_chat_answer(
     let (label, json, base, change_state) = match &proposal {
         AnswerProposal::Ready(row) => (row.label, row.json, row.base, "ready"),
         AnswerProposal::Refused => ("", "", "", "failed"),
-        AnswerProposal::None => ("", "", "", ""),
+        AnswerProposal::None | AnswerProposal::Offer(_) => ("", "", "", ""),
+    };
+    let offer = match &proposal {
+        AnswerProposal::Offer(offer) => offer,
+        _ => "",
     };
     sqlx::query(
-        "UPDATE recipe_chat_messages SET content=?,status='done',sources_json=?,change_label=?,change_state=?,proposal_json=?,proposal_base=?
+        "UPDATE recipe_chat_messages SET content=?,status='done',sources_json=?,change_label=?,change_state=?,proposal_json=?,proposal_base=?,offer=?
          WHERE id=? AND user_id=? AND recipe_id=? AND status='pending'",
     )
     .bind(reply)
@@ -3339,6 +3362,7 @@ pub(crate) async fn finish_chat_answer(
     .bind(change_state)
     .bind(json)
     .bind(base)
+    .bind(offer)
     .bind(answer_id)
     .bind(user_id)
     .bind(recipe_id)
@@ -3593,9 +3617,12 @@ pub(crate) async fn accept_chat_proposal(
         .bind(stamp())
         .execute(&mut *tx)
         .await?;
+    let saved_json = serde_json::to_string(&saved)
+        .map_err(|error| AppError::Internal(format!("Could not encode the recipe: {error}")))?;
     sqlx::query(
-        "UPDATE recipe_chat_messages SET change_state='applied' WHERE id=? AND user_id=? AND recipe_id=?",
+        "UPDATE recipe_chat_messages SET change_state='applied',saved_json=? WHERE id=? AND user_id=? AND recipe_id=?",
     )
+    .bind(saved_json)
     .bind(answer_id)
     .bind(user_id)
     .bind(recipe_id)
@@ -3604,6 +3631,87 @@ pub(crate) async fn accept_chat_proposal(
     record_version(&mut tx, user_id, recipe_id, &format!("Chat: {label}")).await?;
     tx.commit().await?;
     Ok(AcceptOutcome::Applied)
+}
+
+/// Undoes the change the offer button of `offer_id` last saved, putting back
+/// the recipe the chat read. Stale once the recipe is no longer what that
+/// change left, so later edits are never lost; Gone when there is nothing to
+/// undo. The thread gets a divider and the history a version.
+pub(crate) async fn undo_offered_change(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+    offer_id: &str,
+) -> Result<AcceptOutcome> {
+    let mut tx = begin_write(db).await?;
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT change_label,proposal_json,saved_json FROM recipe_chat_messages
+         WHERE offered_by=? AND user_id=? AND recipe_id=? AND saved_json<>''
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(offer_id)
+    .bind(user_id)
+    .bind(recipe_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((model_label, proposal, saved)) = row else {
+        return Ok(AcceptOutcome::Gone);
+    };
+    let unreadable = |error| AppError::Internal(format!("Could not read a chat proposal: {error}"));
+    let ChatProposal { before, .. } = serde_json::from_str(&proposal).map_err(unreadable)?;
+    let saved: RecipeSnapshot = serde_json::from_str(&saved).map_err(unreadable)?;
+    let current = recipe_snapshot(&mut tx, user_id, recipe_id).await?;
+    if current == before {
+        return Ok(AcceptOutcome::Gone);
+    }
+    if current != saved {
+        return Ok(AcceptOutcome::Stale);
+    }
+    write_snapshot(&mut tx, user_id, recipe_id, &before).await?;
+    let label = format!(
+        "Undone: {}",
+        crate::chat::divider_label(&model_label, &before, &saved)
+    );
+    sqlx::query("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,created_at)VALUES(?,?,?,'change',?,?)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(recipe_id)
+        .bind(&label)
+        .bind(stamp())
+        .execute(&mut *tx)
+        .await?;
+    record_version(&mut tx, user_id, recipe_id, &label).await?;
+    tx.commit().await?;
+    Ok(AcceptOutcome::Applied)
+}
+
+/// Replaces the live recipe's details, ingredients, and steps with a
+/// snapshot's.
+async fn write_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    recipe_id: &str,
+    snapshot: &RecipeSnapshot,
+) -> Result<()> {
+    // The stamp makes chat proposals read before this stale.
+    sqlx::query("UPDATE recipes SET title=?,plate_name=?,description=?,servings=?,prep_minutes=?,cook_minutes=?,updated_at=? WHERE user_id=? AND id=?")
+        .bind(&snapshot.title)
+        .bind(snapshot.plate_name.as_deref().unwrap_or_default())
+        .bind(&snapshot.description)
+        .bind(snapshot.servings)
+        .bind(snapshot.prep_minutes)
+        .bind(snapshot.cook_minutes)
+        .bind(stamp())
+        .bind(user_id)
+        .bind(recipe_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM recipe_blocks WHERE recipe_id=?")
+        .bind(recipe_id)
+        .execute(&mut **tx)
+        .await?;
+    insert_blocks(tx, recipe_id, &snapshot.ingredients, &snapshot.steps).await?;
+    invalidate_chart(tx, recipe_id).await
 }
 
 /// One note on a recipe, without its photo bytes.

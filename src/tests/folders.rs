@@ -1,6 +1,6 @@
 use crate::folders::{
     CUISINES, DISH_FOLDERS, Prototypes, STACK_TITLES, Shelf, cuisine_of, dish_folder, file_recipe,
-    filing, match_query, resolve, stacks, update_filing, update_library_view,
+    filing, match_query, resolve, sort_library, stacks, update_filing, update_library_view,
 };
 use crate::recipes::{LibraryCard, home};
 use crate::{AppError, HomeQuery, stamp};
@@ -352,4 +352,25 @@ async fn the_library_view_accepts_only_its_three_values() {
     )
     .await;
     assert!(matches!(result, Err(AppError::BadRequest(_))));
+}
+
+#[tokio::test]
+async fn sort_now_shows_only_with_a_sidecar_and_says_when_it_fails() {
+    let db = database().await;
+    crate::set_app_setting(&db, "u1", "library_view", "folders")
+        .await
+        .unwrap();
+    assert!(!library(&db, None).await.contains("/library/sort"));
+
+    // Nothing listens on port 9, so every embedding fails.
+    let mut app = state(db.clone());
+    std::sync::Arc::get_mut(&mut app).unwrap().embedder =
+        Some(crate::embeddings::Embedder::new("http://127.0.0.1:9"));
+    let response = sort_library(State(app), user("u1")).await.unwrap();
+    assert!(
+        response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .starts_with("recipe_flash=sort_failed;")
+    );
 }

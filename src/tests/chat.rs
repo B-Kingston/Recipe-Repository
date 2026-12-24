@@ -2,12 +2,12 @@ use super::body_text;
 use crate::chat::{
     Segment, accept_change, ask, change_summary, chat_prompt, clear, decline_change, divider_label,
     keep_answer, model_label, panel_fragment, proposal_view, return_target, sources_json,
-    toggle_drawer, valid_proposal, word_diff,
+    toggle_drawer, undo_offer, valid_proposal, word_diff,
 };
 use crate::htmx::Flash;
 use crate::recipes::{
-    AnswerProposal, ChatMessage, ProposalRow, chat_thread, fail_interrupted_chats,
-    finish_chat_answer, recipe_page, recipe_snapshot, start_chat_turn,
+    AnswerProposal, ChatMessage, ProposalRow, accept_chat_proposal, chat_thread,
+    fail_interrupted_chats, finish_chat_answer, recipe_page, recipe_snapshot, start_chat_turn,
 };
 use crate::{
     AppError, AppState, ChatDrawerForm, ChatForm, ChatPanelQuery, ChatProposal, ProposedIngredient,
@@ -111,6 +111,9 @@ fn row(id: &str, role: &str, content: &str, status: &str) -> ChatMessage {
         proposal_json: String::new(),
         proposal_base: String::new(),
         sources_json: String::new(),
+        offer: String::new(),
+        offered_by: String::new(),
+        saved_json: String::new(),
         created_at: stamp(),
     }
 }
@@ -414,41 +417,25 @@ async fn chats_are_private_to_the_account() {
 }
 
 #[tokio::test]
-async fn the_drawer_toggles_and_returns_to_the_view_it_was_opened_from() {
+async fn the_chat_panel_is_collapsed_until_opened_and_stays_as_left() {
     let db = database().await;
     let s = state(db.clone());
-    assert!(page(&s, "u1", "r").await.contains("aria-pressed=\"false\""));
-    assert!(!page(&s, "u1", "r").await.contains("id=\"recipe-chat\""));
+    let closed = "<details class=\"chat-disclosure\">";
+    let open = "<details class=\"chat-disclosure\" open>";
+    assert!(page(&s, "u1", "r").await.contains(closed));
 
-    let response = toggle_drawer(
-        State(s.clone()),
-        user("u1"),
-        Path("r".into()),
-        Form(ChatDrawerForm {
-            open: "on".into(),
-            back: "/recipes/r?view=chart&step=2".into(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        response.headers()["location"],
-        "/recipes/r?view=chart&step=2#recipe-chat"
-    );
-    let html = page(&s, "u1", "r").await;
-    assert!(html.contains("id=\"recipe-chat\""));
-    assert!(html.contains("aria-pressed=\"true\""));
-
-    let response = toggle_drawer(
-        State(s.clone()),
-        user("u1"),
-        Path("r".into()),
-        drawer("off"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.headers()["location"], "/recipes/r");
-    assert!(!page(&s, "u1", "r").await.contains("id=\"recipe-chat\""));
+    for (choice, shown) in [("on", open), ("off", closed)] {
+        let status = toggle_drawer(
+            State(s.clone()),
+            user("u1"),
+            Path("r".into()),
+            drawer(choice),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
+        assert!(page(&s, "u1", "r").await.contains(shown));
+    }
 }
 
 #[test]
@@ -550,6 +537,7 @@ async fn the_chat_poll_endpoint_returns_only_the_drawer_fragment() {
         user("u1"),
         Path("r".into()),
         Query(ChatPanelQuery {
+            run: String::new(),
             back: "/recipes/r?view=chart&step=2".into(),
         }),
     )
@@ -580,6 +568,7 @@ async fn the_chat_poll_endpoint_returns_only_the_drawer_fragment() {
         user("u2"),
         Path("r".into()),
         Query(ChatPanelQuery {
+            run: String::new(),
             back: "/recipes/r".into(),
         }),
     )
@@ -599,6 +588,7 @@ async fn the_chat_poll_endpoint_returns_only_the_drawer_fragment() {
         user("u1"),
         Path("r".into()),
         Query(ChatPanelQuery {
+            run: String::new(),
             back: "/recipes/r".into(),
         }),
     )
@@ -687,7 +677,7 @@ async fn htmx_clear_deny_and_keep_answer_with_the_drawer_fragment() {
     assert_drawer_fragment(&html);
     assert!(html.contains("Conversation cleared."), "{html}");
     assert!(!html.contains("What goes with it?"), "{html}");
-    assert!(!html.contains("Clear conversation"), "{html}");
+    assert!(!html.contains("/chat/clear\""), "{html}");
 }
 
 #[tokio::test]
@@ -701,7 +691,7 @@ async fn switching_the_chat_off_hides_it_and_closes_its_routes() {
     .execute(&db)
     .await
     .unwrap();
-    assert!(!page(&s, "u1", "r").await.contains("chat-toggle"));
+    assert!(!page(&s, "u1", "r").await.contains("id=\"recipe-chat\""));
     let asked = ask(
         State(s.clone()),
         user("u1"),
@@ -713,7 +703,7 @@ async fn switching_the_chat_off_hides_it_and_closes_its_routes() {
     assert!(matches!(asked, Err(AppError::NotFound)));
     assert!(thread_rows(&db, "u1", "r").await.is_empty());
     // The other account still has its chat.
-    assert!(page(&s, "u2", "r2").await.contains("chat-toggle"));
+    assert!(page(&s, "u2", "r2").await.contains("id=\"recipe-chat\""));
 }
 
 #[tokio::test]
@@ -2103,4 +2093,79 @@ fn the_prompt_says_which_earlier_proposals_were_not_saved() {
         prompt.contains("not saved") || prompt.contains("denied"),
         "{prompt}"
     );
+}
+
+#[tokio::test]
+async fn an_offer_stays_on_its_answer_and_becomes_undo_once_applied() {
+    let db = database().await;
+    let s = state(db.clone());
+    seed_blocks(&db).await;
+    let button = "<button class=\"compact is-offer\">Make it vegan</button>";
+    let offered = start_chat_turn(&db, "u1", "r", "Is it vegan?")
+        .await
+        .unwrap()
+        .unwrap();
+    finish_chat_answer(
+        &db,
+        "u1",
+        "r",
+        &offered,
+        "No.",
+        "",
+        AnswerProposal::Offer("Make it vegan"),
+    )
+    .await
+    .unwrap();
+    let later = start_chat_turn(&db, "u1", "r", "How long?")
+        .await
+        .unwrap()
+        .unwrap();
+    finish_chat_answer(&db, "u1", "r", &later, "An hour.", "", AnswerProposal::None)
+        .await
+        .unwrap();
+    assert!(page(&s, "u1", "r").await.contains(button));
+
+    // What pressing it does: a run, whose proposal is saved at once.
+    let before = snapshot_of(&db).await;
+    let run = seed_proposal(&db, "Made vegan", vegan).await;
+    sqlx::query("UPDATE recipe_chat_messages SET offered_by=? WHERE id=?")
+        .bind(&offered)
+        .bind(&run)
+        .execute(&db)
+        .await
+        .unwrap();
+    accept_chat_proposal(&db, "u1", "r", &run).await.unwrap();
+    let html = page(&s, "u1", "r").await;
+    assert!(!html.contains(button));
+    assert!(html.contains(&format!("/chat/{offered}/undo")), "{html}");
+    assert!(
+        !html.contains("chat-proposal"),
+        "the run is not shown: {html}"
+    );
+
+    // Another account cannot undo it.
+    let foreign = undo_offer(
+        State(s.clone()),
+        user("u2"),
+        Path(("r".into(), offered.clone())),
+        drawer(""),
+    )
+    .await;
+    assert!(matches!(foreign, Err(AppError::NotFound)));
+
+    undo_offer(
+        State(s.clone()),
+        user("u1"),
+        Path(("r".into(), offered.clone())),
+        drawer(""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot_of(&db).await, before);
+    assert!(page(&s, "u1", "r").await.contains(button));
+}
+
+async fn snapshot_of(db: &SqlitePool) -> RecipeSnapshot {
+    let mut conn = db.acquire().await.unwrap();
+    recipe_snapshot(&mut conn, "u1", "r").await.unwrap()
 }

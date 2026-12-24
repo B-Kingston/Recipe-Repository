@@ -10,6 +10,7 @@ mod groups;
 mod htmx;
 mod mail;
 mod media;
+mod model_updates;
 mod moments;
 mod notes;
 mod onboarding;

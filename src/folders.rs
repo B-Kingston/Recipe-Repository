@@ -15,6 +15,7 @@
 //! cuisines 45/48 with most dishes of no particular cuisine going to Other.
 
 use crate::embeddings::{self, Embedder, Input};
+use crate::htmx::flash_redirect;
 use crate::recipes::{self, LibraryCard};
 use crate::{AppError, AppState, AuthUser, Result, app_setting, set_app_setting};
 use axum::{
@@ -427,6 +428,31 @@ pub(crate) async fn update_library_view(
     };
     set_app_setting(&state.db, &user.id, VIEW_SETTING, view).await?;
     Ok(Redirect::to("/").into_response())
+}
+
+/// `POST /library/sort`: the Sort now button on Not sorted yet. A page never
+/// waits for the sidecar; this does, so the reload shows the recipes filed,
+/// or says why they are not.
+pub(crate) async fn sort_library(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+) -> Result<Response> {
+    let Some(embedder) = state.embedder.as_ref() else {
+        return Ok(flash_redirect("/", "sort_failed"));
+    };
+    let sorted = async {
+        let remaining = crate::search::refresh_user(&state, embedder, &user.id).await?;
+        prototypes(&embedder.interactive()).await?;
+        Ok::<_, String>(remaining)
+    };
+    Ok(match sorted.await {
+        Ok(0) => Redirect::to("/").into_response(),
+        Ok(_) => flash_redirect("/", "sort_waiting"),
+        Err(error) => {
+            warn!(%error, "Library sorting failed");
+            flash_redirect("/", "sort_failed")
+        }
+    })
 }
 
 /// The folder an open-folder link (`/?folder=`) names: a dish folder or a

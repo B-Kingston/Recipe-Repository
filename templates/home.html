@@ -47,6 +47,13 @@
   {# data-open-folder lets library.ts bring the folder back on Back or refresh. #}
   <div id="search-results"{% if let Some(folder) = open_folder %} data-open-folder="{{ folder.slug }}"{% endif %}>
   {% if notice != "" %}<p class="notice" role="status">{{ notice }}</p>{% endif %}
+  {% if let Some(update) = update %}
+  <form class="notice" method="post" action="/model-updates/dismiss" role="status">
+    {% if update.rebuild %}{{ update.newer }} is out. Rebuild the app to update Pi before you can choose it.
+    {% else %}A newer model is available on your connected account. <a href="/settings#settings-ai">Change model</a>{% endif %}
+    <button class="quiet compact">Dismiss</button>
+  </form>
+  {% endif %}
   {% if results %}<div class="actions"><a class="button" href="/">Show all recipes</a></div>{% endif %}
   {% if let Some(folder) = open_folder %}<div class="actions" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/"><a class="button" href="/"><span aria-hidden="true">←</span> All {{ folder.shelf|lower }}</a></div>
   {% if recipes.len() == 0 %}<div class="empty-state"><h2>Nothing in this folder.</h2><p>Recipes filed here will show up as you add them.</p></div>{% endif %}
@@ -76,6 +83,11 @@
 
   {# Folders and Cuisines: each folder is a stack of tickets on one pin; its
      top ticket lists the first few dishes, and opens the folder. #}
+  {% if can_sort %}
+  <form class="actions" method="post" action="/library/sort" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/" hx-disabled-elt="find button">
+    <button class="primary">Sort now</button>
+  </form>
+  {% endif %}
   {% if !stacks.is_empty() %}
   <div class="ticket-board stack-board" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/">
   {% for stack in stacks %}

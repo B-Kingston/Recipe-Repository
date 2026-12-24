@@ -249,7 +249,7 @@ export type ChatRow =
   | ChatAnswer;
 
 export interface ChatView {
-  /** The drawer is on the page (the chat is on and the drawer open). */
+  /** The chat panel is on the page and open. */
   open: boolean;
   notice: string;
   /** The poll token; "" when nothing is running. */
@@ -322,7 +322,7 @@ export function readChat(html: string): ChatView {
     }
   });
   return {
-    open: true,
+    open: /<details class="chat-disclosure" open>/.test(section),
     notice: text(section.match(/<p class="notice" role="status">([\s\S]*?)<\/p>/)?.[1] ?? ""),
     pollState: attribute(section.match(/<span hidden data-chat-state="[^"]*"/)?.[0] ?? "", "data-chat-state") ?? "",
     empty: section.includes("chat-empty"),

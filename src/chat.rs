@@ -22,6 +22,7 @@ use crate::recipes::{
     accept_chat_proposal, chat_answer_text, chat_notes, chat_thread, clear_chat,
     decline_chat_proposal, fail_chat_answer, find_recipe, find_version, finish_chat_answer,
     insert_note, kept_chat_answers, recipe_snapshot, recipe_versions, start_chat_turn,
+    start_offer_turn, undo_offered_change,
 };
 use crate::{
     AppError, AppState, AuthUser, ChatDrawerForm, ChatForm, ChatPanelQuery, ChatProposal, Recipe,
@@ -31,7 +32,7 @@ use crate::{
 use axum::{
     Form,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
 use base64::Engine;
@@ -43,8 +44,8 @@ use tracing::{error, warn};
 /// app_settings key of the user's recipe-chat switch (Settings). On unless
 /// switched off.
 pub(crate) const CHAT_SETTING: &str = "recipe_chat";
-/// app_settings key remembering whether the drawer is open, so it stays open
-/// across edits, views, and recipes until the cook closes it.
+/// app_settings key remembering whether the chat panel is open, so it stays
+/// open across edits, views, and recipes until the cook closes it.
 const DRAWER_SETTING: &str = "recipe_chat_drawer";
 
 pub(crate) const MAX_QUESTION_CHARS: usize = 1000;
@@ -59,6 +60,8 @@ const MAX_HISTORY_ROW_CHARS: usize = 1500;
 /// A divider label from the model is shown only when it is this short.
 const MAX_LABEL_WORDS: usize = 3;
 const MAX_LABEL_CHARS: usize = 24;
+/// An offered change longer than this does not fit a button and is dropped.
+const MAX_OFFER_CHARS: usize = 60;
 /// What the chat's tools can read: the newest notes, the newest photos among
 /// them, and the newest saved versions (plus any version a note is about).
 const CHAT_NOTES: i64 = 40;
@@ -111,6 +114,10 @@ pub(crate) struct ChatView {
     pub(crate) proposal: Option<ProposalView>,
     /// The web pages the answer relied on, shown in a Sources pill.
     pub(crate) sources: Vec<Source>,
+    /// The change the answer offers to make, shown as a button.
+    pub(crate) offer: String,
+    /// What the button does now (`offer_state`).
+    pub(crate) offer_state: &'static str,
     pub(crate) time: String,
     /// The answer was kept as a note on the recipe.
     pub(crate) kept: bool,
@@ -124,6 +131,8 @@ fn notice_text(key: &str) -> &'static str {
         "note_kept" => "Kept in this recipe's notes.",
         "change_applied" => "Change saved to the recipe.",
         "change_declined" => "Change denied. The recipe is as it was.",
+        "change_undone" => "Change undone.",
+        "undo_stale" => "The recipe changed since, so it was not undone.",
         "change_stale" => {
             "The recipe changed since this was proposed, so it was not saved. Ask again for a fresh proposal."
         }
@@ -132,7 +141,6 @@ fn notice_text(key: &str) -> &'static str {
 }
 
 /// The drawer for a recipe page, or None when the user has the chat off.
-/// The thread is read only while the drawer is open.
 pub(crate) async fn panel(
     state: &AppState,
     user: &AuthUser,
@@ -155,24 +163,55 @@ async fn load_panel(
     if !chat_enabled(&state.db, &user.id).await? {
         return Ok(None);
     }
-    let open = drawer_open(&state.db, &user.id).await?;
-    let (thread, kept) = if open {
-        (
-            chat_thread(&state.db, &user.id, &recipe.id).await?,
-            kept_chat_answers(&state.db, &user.id, &recipe.id).await?,
-        )
-    } else {
-        Default::default()
-    };
+    let notice = notice_text(notice_key);
+    // A notice is inside the panel, so it opens the panel to be seen.
+    let open = !notice.is_empty() || drawer_open(&state.db, &user.id).await?;
+    let thread = chat_thread(&state.db, &user.id, &recipe.id).await?;
+    let kept = kept_chat_answers(&state.db, &user.id, &recipe.id).await?;
     let poll_state = thread
         .iter()
         .filter(|row| row.status == "pending")
         .map(|row| row.id.as_str())
         .collect::<Vec<_>>()
         .join(",");
+    // The poll of an offer's run names it, so the card reloads once it saves.
+    let run = thread
+        .iter()
+        .find(|row| row.status == "pending" && !row.offered_by.is_empty())
+        .map(|row| format!("&run={}", row.id))
+        .unwrap_or_default();
+    let current = {
+        let mut conn = state.db.acquire().await?;
+        recipe_snapshot(&mut conn, &user.id, &recipe.id).await?
+    };
+    let offer_states: Vec<&'static str> = thread
+        .iter()
+        .map(|row| offer_state(&thread, &row.id, &current))
+        .collect();
+    // A pressed button speaks for its own run, so neither the question it
+    // asked nor the answer shows while that is pending or once it is saved. A
+    // run that saved nothing shows, to say why.
+    let quiet: Vec<bool> = thread
+        .iter()
+        .map(|row| {
+            !row.offered_by.is_empty() && (row.status == "pending" || !row.saved_json.is_empty())
+        })
+        .collect();
+    let shown: Vec<bool> = (0..thread.len())
+        .map(|at| {
+            let asked_by_button =
+                thread[at].role == "user" && quiet.get(at + 1).is_some_and(|quiet| *quiet);
+            !quiet[at] && !asked_by_button
+        })
+        .collect();
     let messages = thread
         .into_iter()
-        .map(|row| ChatView {
+        .zip(offer_states)
+        .zip(shown)
+        .filter_map(|(row, shown)| shown.then_some(row))
+        .map(|(row, offer_state)| ChatView {
+            offer: row.offer,
+            offer_state,
             proposal: (row.change_state == "ready")
                 .then(|| serde_json::from_str::<ChatProposal>(&row.proposal_json).ok())
                 .flatten()
@@ -189,7 +228,7 @@ async fn load_panel(
         })
         .collect();
     let poll_url = format!(
-        "/recipes/{}/chat?back={}",
+        "/recipes/{}/chat?back={}{run}",
         recipe.id,
         crate::auth::encode_query_value(&back)
     );
@@ -197,11 +236,32 @@ async fn load_panel(
         open,
         messages,
         poll_state,
-        notice: notice_text(notice_key),
+        notice,
         back,
         poll_url,
         max_question: MAX_QUESTION_CHARS,
     }))
+}
+
+/// What the offer button under answer `offer_id` does: "working" while its
+/// run is pending, "undo" while the recipe is what the run saved, "changed"
+/// once later edits moved past that, else "offer".
+fn offer_state(thread: &[ChatMessage], offer_id: &str, current: &RecipeSnapshot) -> &'static str {
+    let runs = || thread.iter().rev().filter(|row| row.offered_by == offer_id);
+    if runs().any(|row| row.status == "pending") {
+        return "working";
+    }
+    let Some(applied) = runs().find(|row| !row.saved_json.is_empty()) else {
+        return "offer";
+    };
+    let saved = serde_json::from_str::<RecipeSnapshot>(&applied.saved_json).ok();
+    if saved.as_ref() == Some(current) {
+        return "undo";
+    }
+    match serde_json::from_str::<ChatProposal>(&applied.proposal_json) {
+        Ok(proposal) if proposal.before == *current => "offer",
+        _ => "changed",
+    }
 }
 
 /// The drawer fragment for an htmx chat mutation: just `#recipe-chat`, with
@@ -257,10 +317,22 @@ pub(crate) async fn panel_fragment(
     ensure_enabled(&s.db, &user.id).await?;
     let recipe = find_recipe(&s.db, &user.id, &id).await?;
     let back = return_target(&recipe.id, &query.back);
+    let saved = !query.run.is_empty()
+        && chat_thread(&s.db, &user.id, &recipe.id)
+            .await?
+            .iter()
+            .any(|row| row.id == query.run && !row.saved_json.is_empty());
     let chat = load_panel(&s, &user, &recipe, back, "")
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(render(RecipeChatFragmentTemplate { recipe, chat })?.into_response())
+    let mut response = render(RecipeChatFragmentTemplate { recipe, chat })?.into_response();
+    // An offer's run changed the recipe, so the whole page is stale.
+    if saved {
+        response
+            .headers_mut()
+            .insert("hx-refresh", HeaderValue::from_static("true"));
+    }
+    Ok(response)
 }
 
 /// `back` when it is this recipe's own page (card or chart, any query), else
@@ -278,31 +350,20 @@ pub(crate) fn return_target(recipe_id: &str, back: &str) -> String {
     }
 }
 
-/// Opens or closes the chat drawer. The choice is the user's, not the
-/// recipe's, so the drawer stays as it is from recipe to recipe.
+/// Remembers that the cook opened or closed the chat panel (chat.ts posts it;
+/// the panel itself opens without script). The choice is the user's, not the
+/// recipe's, so the panel stays as it is from recipe to recipe.
 pub(crate) async fn toggle_drawer(
     State(s): State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
     Form(form): Form<ChatDrawerForm>,
-) -> Result<Response> {
+) -> Result<StatusCode> {
     ensure_enabled(&s.db, &user.id).await?;
     find_recipe(&s.db, &user.id, &id).await?;
-    let open = form.open == "on";
-    set_app_setting(
-        &s.db,
-        &user.id,
-        DRAWER_SETTING,
-        if open { "on" } else { "off" },
-    )
-    .await?;
-    let back = return_target(&id, &form.back);
-    let to = if open {
-        format!("{back}#recipe-chat")
-    } else {
-        back
-    };
-    Ok(Redirect::to(&to).into_response())
+    let open = if form.open == "on" { "on" } else { "off" };
+    set_app_setting(&s.db, &user.id, DRAWER_SETTING, open).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Asks the assistant a question about the recipe. The question and a pending
@@ -329,9 +390,15 @@ pub(crate) async fn ask(
     let Some(answer_id) = start_chat_turn(&s.db, &user.id, &recipe.id, &question).await? else {
         return chat_response(&s, &user, &recipe, &back, &headers, "chat_busy").await;
     };
-    let state = s.clone();
+    spawn_answer(&s, &user, &recipe.id, answer_id);
+    chat_response(&s, &user, &recipe, &back, &headers, "").await
+}
+
+/// Runs a pending answer on a background task, recording a failure in it.
+fn spawn_answer(state: &Arc<AppState>, user: &AuthUser, recipe_id: &str, answer_id: String) {
+    let state = state.clone();
     let task_user = user.clone();
-    let recipe_id = recipe.id.clone();
+    let recipe_id = recipe_id.to_string();
     tokio::spawn(async move {
         if let Err(error) = answer(&state, &task_user, &recipe_id, &answer_id).await {
             warn!(%error, "recipe chat answer failed");
@@ -350,7 +417,62 @@ pub(crate) async fn ask(
             }
         }
     });
+}
+
+/// Asks for the change an answer offered. Its proposal is saved as soon as it
+/// arrives, and the button then offers Undo.
+pub(crate) async fn run_offer(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((id, message_id)): Path<(String, String)>,
+    Form(form): Form<ChatDrawerForm>,
+) -> Result<Response> {
+    ensure_enabled(&s.db, &user.id).await?;
+    let recipe = find_recipe(&s.db, &user.id, &id).await?;
+    let thread = chat_thread(&s.db, &user.id, &recipe.id).await?;
+    let offer = thread
+        .iter()
+        .find(|row| row.id == message_id && !row.offer.is_empty())
+        .map(|row| row.offer.clone())
+        .ok_or(AppError::NotFound)?;
+    let current = {
+        let mut conn = s.db.acquire().await?;
+        recipe_snapshot(&mut conn, &user.id, &recipe.id).await?
+    };
+    let back = return_target(&recipe.id, &form.back);
+    set_app_setting(&s.db, &user.id, DRAWER_SETTING, "on").await?;
+    // Pressed twice (two tabs, say), the change is not made again.
+    if offer_state(&thread, &message_id, &current) != "offer" {
+        return chat_response(&s, &user, &recipe, &back, &headers, "").await;
+    }
+    let Some(answer_id) =
+        start_offer_turn(&s.db, &user.id, &recipe.id, &offer, &message_id).await?
+    else {
+        return chat_response(&s, &user, &recipe, &back, &headers, "chat_busy").await;
+    };
+    spawn_answer(&s, &user, &recipe.id, answer_id);
     chat_response(&s, &user, &recipe, &back, &headers, "").await
+}
+
+/// Undoes what an offer's button saved.
+pub(crate) async fn undo_offer(
+    State(s): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((id, message_id)): Path<(String, String)>,
+    Form(form): Form<ChatDrawerForm>,
+) -> Result<Response> {
+    ensure_enabled(&s.db, &user.id).await?;
+    let recipe = find_recipe(&s.db, &user.id, &id).await?;
+    let to = format!("{}#recipe-chat", return_target(&recipe.id, &form.back));
+    match undo_offered_change(&s.db, &user.id, &recipe.id, &message_id).await? {
+        AcceptOutcome::Applied => {
+            moments::spawn_recipe_refresh(&s, &user.id, &recipe.id);
+            Ok(flash_redirect(&to, "change_undone"))
+        }
+        AcceptOutcome::Stale => Ok(flash_redirect(&to, "undo_stale")),
+        AcceptOutcome::Gone => Ok(Redirect::to(&to).into_response()),
+    }
 }
 
 /// Deletes the user's conversation about this recipe.
@@ -401,7 +523,12 @@ pub(crate) async fn keep_answer(
 /// A proposal that passes `valid_proposal` is stored with the answer for the
 /// cook to accept or deny; one that fails it marks the answer's change as not
 /// made. A thread cleared meanwhile stops the run quietly.
-async fn answer(state: &AppState, user: &AuthUser, recipe_id: &str, answer_id: &str) -> Result<()> {
+async fn answer(
+    state: &Arc<AppState>,
+    user: &AuthUser,
+    recipe_id: &str,
+    answer_id: &str,
+) -> Result<()> {
     let thread = chat_thread(&state.db, &user.id, recipe_id).await?;
     let (snapshot, base) = {
         let mut conn = state.db.acquire().await?;
@@ -455,7 +582,10 @@ async fn answer(state: &AppState, user: &AuthUser, recipe_id: &str, answer_id: &
             json,
             base: &base,
         }),
-        None => AnswerProposal::None,
+        None => match offered(&reply.offer) {
+            "" => AnswerProposal::None,
+            offer => AnswerProposal::Offer(offer),
+        },
     };
     finish_chat_answer(
         &state.db,
@@ -466,7 +596,22 @@ async fn answer(state: &AppState, user: &AuthUser, recipe_id: &str, answer_id: &
         &sources_json,
         proposal,
     )
-    .await
+    .await?;
+    // The cook pressed a button for this change, so it is saved at once. A
+    // recipe edited meanwhile leaves it to Accept or Deny, as usual.
+    let pressed = thread
+        .iter()
+        .any(|row| row.id == answer_id && !row.offered_by.is_empty());
+    if pressed
+        && json.is_some()
+        && matches!(
+            accept_chat_proposal(&state.db, &user.id, recipe_id, answer_id).await?,
+            AcceptOutcome::Applied
+        )
+    {
+        moments::spawn_recipe_refresh(state, &user.id, recipe_id);
+    }
+    Ok(())
 }
 
 /// Most sources an answer keeps, and the longest title and URL kept.
@@ -704,8 +849,13 @@ pub(crate) fn chat_prompt(
         .filter_map(|row| match (row.role.as_str(), row.status.as_str()) {
             ("user", _) => Some(format!("Cook: {}", clip(&row.content, MAX_HISTORY_ROW_CHARS))),
             ("assistant", "done") => Some(format!(
-                "Assistant: {}{}",
+                "Assistant: {}{}{}",
                 clip(&row.content, MAX_HISTORY_ROW_CHARS),
+                if row.offer.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [Offered as a button: {}]", row.offer)
+                },
                 match row.change_state.as_str() {
                     "ready" => " [The changes proposed here await the cook's Accept or Deny; they are not in the recipe JSON above.]",
                     "discarded" => " [The cook denied the changes proposed here; they were not saved and are not in the recipe JSON above.]",
@@ -728,6 +878,9 @@ pub(crate) fn chat_prompt(
     }
     prompt.push_str("Latest question from the cook:\n");
     prompt.push_str(question);
+    if !thread[position].offered_by.is_empty() {
+        prompt.push_str("\n(The cook pressed your button for this. Make the edits. They are saved at once and the cook can undo them, so say only what changed and do not mention accepting or denying.)");
+    }
     Some(prompt)
 }
 
@@ -759,6 +912,16 @@ pub(crate) fn model_label(raw: &str) -> String {
         return String::new();
     }
     sentence_case(&label)
+}
+
+/// The model's offered change as a button can show it, or empty.
+fn offered(raw: &str) -> &str {
+    let offer = raw.trim().trim_end_matches(['.', '!', '?']);
+    if offer.chars().count() > MAX_OFFER_CHARS || offer.chars().any(char::is_control) {
+        ""
+    } else {
+        offer
+    }
 }
 
 /// `text` with its first letter upper-cased.

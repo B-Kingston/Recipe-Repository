@@ -171,7 +171,7 @@ async function main(): Promise<number> {
     drawerWasOpen = first.open;
     const opened = await owner.post(`/recipes/${recipeId}/chat/drawer`, { open: "on", back: `/recipes/${recipeId}` });
     if (opened.status === 404) throw new Error("the recipe chat is switched off for the test account (Settings → Recipe chat)");
-    if (opened.status !== 303) throw new Error(`opening the drawer answered ${opened.status}`);
+    if (opened.status !== 204) throw new Error(`opening the drawer answered ${opened.status}`);
     console.log(`\nTest recipe /recipes/${recipeId} ready in ${((Date.now() - setupStarted) / 1000).toFixed(0)}s.\n\nCases:`);
 
     const context: Context = { owner, other, recipeId, settings, saved: new Map(), warn: () => {} };

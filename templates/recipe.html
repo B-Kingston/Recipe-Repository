@@ -97,15 +97,6 @@
 <div class="card-actions">
   <div class="actions page-actions">
     {% if !chart_view && steps.len() > 0 %}<a class="button primary" href="/recipes/{{ recipe.id }}?view=chart&step=1{{ scale.query }}" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">Start cooking</a>{% endif %}
-    {% if let Some(chat) = chat %}
-    {# Opening scrolls to the drawer: in the card view it sits below the
-       ingredients, often off screen. #}
-    <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/drawer" hx-swap="innerHTML show:{% if chat.open %}none{% else %}#recipe-chat:top{% endif %}">
-      <input type="hidden" name="open" value="{% if chat.open %}off{% else %}on{% endif %}">
-      <input type="hidden" name="back" value="{{ chat.back }}">
-      <button class="chat-toggle{% if chat.open %} is-pressed{% endif %}" aria-pressed="{{ chat.open }}">Ask</button>
-    </form>
-    {% endif %}
     {% if read_only() %}
     <form class="inline" method="post" action="/recipes/{{ recipe.id }}/copy" data-busy-label="Saving…">
       <button class="quiet">Save a copy to my library</button>
@@ -137,9 +128,9 @@
     <a class="view-tab{% if chart_view %} is-active{% endif %}" data-recipe-view="chart" href="/recipes/{{ recipe.id }}?view=chart{{ scale.query }}"{% if chart_view %} aria-current="page"{% endif %}>Flow chart</a>
   </nav>
 </div>
-{# The card view puts the chat drawer under the ingredients; the chart
-   view keeps it under the actions. #}
-{% if chart_view %}{% if let Some(chat) = chat %}{% if chat.open %}{% include "recipe_chat.html" %}{% endif %}{% endif %}{% endif %}
+{# The card view puts the chat above the ingredients; the chart view keeps
+   it under the actions. #}
+{% if chart_view %}{% if let Some(chat) = chat %}{% include "recipe_chat.html" %}{% endif %}{% endif %}
 
 {% if !chart_view %}
 {% if edit_meta && !read_only() %}
@@ -161,6 +152,7 @@
 
 <div class="card-body">
 <div class="card-side">
+{% if let Some(chat) = chat %}{% include "recipe_chat.html" %}{% endif %}
 <section class="recipe-section ingredients-section">
   <h2 class="section-label">Ingredients</h2>
   {% if ingredients.is_empty() %}<p class="muted empty-section">No ingredients yet.{% if !read_only() %} Add the first one below.{% endif %}</p>{% endif %}
@@ -203,7 +195,6 @@
   </details>
   {% endif %}
 </section>
-{% if let Some(chat) = chat %}{% if chat.open %}{% include "recipe_chat.html" %}{% endif %}{% endif %}
 </div>
 
 <section class="recipe-section method-section">

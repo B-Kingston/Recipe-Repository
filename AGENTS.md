@@ -16,7 +16,7 @@ Binary crate `kindle-recipes` (edition 2024, no `lib.rs`):
 | `src/auth.rs` | Accounts and cookie sessions: `auth_middleware`, `AuthUser`, setup, sign-in/out, multi-account switching, password change, account deletion (`delete_user`), brute-force limits (`RateLimits`), `same_origin_only`. |
 | `src/settings.rs` | All queries on `app_settings`, `pi_credentials`, `ai_endpoints`, `web_search_keys`, and AI grants; `ai_account` resolution. Re-exported from `main.rs`, so callers use `crate::ai_provider` etc. |
 | `src/ai.rs` | Add-recipe card, drafts, generation (`pi_recipe`), chat and cleaner calls, worker runners (`run_node`, `run_worker`, `run_subscription_worker`), `run_with_retry`, login tracking, model catalogue, recipe prompts and `validate_generated`, the video import and media-debugger runs. |
-| `src/chat.rs` | The recipe chat (Ask drawer): questions, answers, proposals with Accept/Deny, Keep as note. |
+| `src/chat.rs` | The recipe chat (a collapsible panel above the ingredients): questions, answers, proposals with Accept/Deny, Keep as note. |
 | `src/notes.rs` | The cook's notes (text and/or photo, whole recipe or one version). |
 | `src/recipes.rs` | Recipe handlers and most SQL (recipes, blocks, versions, drafts, thumbnails, moments, search index, chat threads, notes); `begin_write`. |
 | `src/transfer.rs` | JSON export and import of recipes with their dish photo, notes, chat, and version history, never account data (Settings → Library data, `/recipes/{id}/export`); one format shared with the Android app's `domain/RecipeTransfer.kt`. |
@@ -25,6 +25,7 @@ Binary crate `kindle-recipes` (edition 2024, no `lib.rs`):
 | `src/sync.rs`, `src/sync/merge.rs` | Library sync hub (`/v1`, bearer device tokens, outside cookie auth and `same_origin_only`): change tracking by triggers into `sync_docs` (migration 0030), document build/apply, pairing (4-digit codes), Settings → Devices; pure merge rules. Design in `SYNC.md`, wire contract in `sync/SCHEMA.md`, shared merge fixtures in `sync/fixtures/merge/`. |
 | `src/cloud_sync.rs`, `src/cloud_sync/crypto.rs` | The server as a client of the cloud hub (`CLOUD_SYNC_URL`; block hidden when unset): link flow, background run per account, end-to-end encryption, Settings → Cloud sync and its three-stop Delete control. |
 | `cloud/` | The cloud hub: a Cloudflare Worker with Durable Objects and R2 (its own `package.json`, tests in Docker). It stores no email address, only a keyed hash. |
+| `src/model_updates.rs` | Daily models.dev and npm check for a newer model of each account's line; the library notice (`MODEL_UPDATE_CHECK=false` turns it off). |
 | `src/scale.rs`, `src/chart.rs` | Pure servings scaling and cooking-flow chart building. |
 | `src/media.rs`, `src/media_worker.rs` | Social video import (yt-dlp, ffmpeg, Whisper and OCR lanes, OCR cleaning), and the persistent Python worker client. |
 | `src/thumbs.rs`, `src/moments.rs` | Dish-photo candidates and video step moments. |
@@ -92,7 +93,7 @@ Request flow: handler (`State<Arc<AppState>>`, `AuthUser`, `Path`, `Form`, `Quer
 - IDs are `Uuid::new_v4().to_string()`; timestamps RFC3339 via `stamp()`.
 - Config: env read once in `main()` (`env_bool` for switches); user-visible settings live in `app_settings`, not env. Shared serde types stay in `main.rs`.
 - Migrations: any schema change is a new numbered file. NEVER edit an existing migration (sqlx checksums them).
-- `pi/*.ts` use erasable syntax only (no enums, namespaces, parameter properties); relative imports end in `.ts`. `@earendil-works/pi-ai` and `pi-coding-agent` stay pinned together.
+- `pi/*.ts` use erasable syntax only (no enums, namespaces, parameter properties); relative imports end in `.ts`. `@earendil-works/pi-ai` and `pi-coding-agent` move together. `docker build` installs their latest release and keeps it if the worker type check and tests pass; otherwise it builds with the versions in `package-lock.json`, the known-good fallback.
 - Pinned toolchains: `rust:1.88-slim`, `node:22.23.4-bookworm-slim` (never lower), TypeScript 5.9 (browser code targets ES5), htmx 1.9.12.
 
 ## Commands

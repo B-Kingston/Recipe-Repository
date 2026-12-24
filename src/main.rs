@@ -42,6 +42,7 @@ mod htmx;
 mod mail;
 mod media;
 mod media_worker;
+mod model_updates;
 mod moments;
 mod notes;
 mod recipes;
@@ -575,8 +576,12 @@ struct HomeTemplate {
     /// The Folders or Cuisines view's stacks; empty otherwise (and while a
     /// folder is open or a search runs).
     stacks: Vec<folders::Stack>,
+    /// Whether Not sorted yet offers Sort now.
+    can_sort: bool,
     /// The folder whose tickets `recipes` are.
     open_folder: Option<folders::OpenFolder>,
+    /// A newer model of the account's line, shown until dismissed.
+    update: Option<model_updates::Update>,
 }
 #[derive(Template)]
 #[template(path = "setup.html")]
@@ -1054,7 +1059,7 @@ struct SettingsTemplate {
     /// The units new recipes are generated in: "metric", "imperial" or "source".
     measurement: &'static str,
     units_notice: &'static str,
-    /// Whether the user has the recipe chat (the Ask drawer) on.
+    /// Whether the user has the recipe chat (the chat panel) on.
     recipe_chat: bool,
     /// Whether the embedding sidecar is configured (`EMBEDDING_URL`).
     embeddings_configured: bool,
@@ -1482,6 +1487,9 @@ struct ChatDrawerForm {
 struct ChatPanelQuery {
     #[serde(default)]
     back: String,
+    /// The pending answer of a pressed offer button, or empty.
+    #[serde(default)]
+    run: String,
 }
 /// Settings form for the video cleaner: a provider value ("" follows the
 /// active AI provider) and an optional model.
@@ -1581,6 +1589,9 @@ async fn main() -> anyhowless::Result<()> {
         tokio::spawn(search::backfill(state.clone()));
     }
     cloud_sync::start(state.clone());
+    if env_bool("MODEL_UPDATE_CHECK", true) {
+        tokio::spawn(model_updates::watch(state.clone()));
+    }
     let app = routes(state).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = env::var("APP_BIND")
         .unwrap_or_else(|_| "0.0.0.0:3000".into())
@@ -1649,6 +1660,7 @@ fn routes(state: Arc<AppState>) -> Router {
         .route("/onboarding/complete", post(onboarding_complete))
         .route("/settings/onboarding/restart", post(restart_onboarding))
         .route("/library/view", post(folders::update_library_view))
+        .route("/library/sort", post(folders::sort_library))
         .route("/recipes/{id}/filing", post(folders::update_filing))
         .route("/recipes/{id}/share", post(groups::update_share))
         .route("/recipes/{id}/copy", post(recipes::copy_recipe))
@@ -1700,6 +1712,14 @@ fn routes(state: Arc<AppState>) -> Router {
         .route(
             "/recipes/{id}/chat",
             get(chat::panel_fragment).post(chat::ask),
+        )
+        .route(
+            "/recipes/{id}/chat/{message_id}/offer",
+            post(chat::run_offer),
+        )
+        .route(
+            "/recipes/{id}/chat/{message_id}/undo",
+            post(chat::undo_offer),
         )
         .route("/recipes/{id}/chat/drawer", post(chat::toggle_drawer))
         .route("/recipes/{id}/chat/clear", post(chat::clear))
@@ -1813,6 +1833,7 @@ fn routes(state: Arc<AppState>) -> Router {
             post(authorise_codex_check),
         )
         .route("/settings/models", get(settings_models))
+        .route("/model-updates/dismiss", post(model_updates::dismiss))
         .route(
             "/settings/authorise-claude",
             get(authorise_claude_start).post(authorise_claude_exchange),
@@ -2088,11 +2109,7 @@ pub(crate) const PROVIDER_PRESETS: &[ProviderPreset] = &[
     preset("deepseek", "DeepSeek", "deepseek-v4-pro"),
     preset("openrouter", "OpenRouter", "anthropic/claude-sonnet-5.5"),
     preset("groq", "Groq", "openai/gpt-oss-120b"),
-    preset(
-        "together",
-        "Together AI",
-        "deepseek-ai/DeepSeek-V4-Pro-0813",
-    ),
+    preset("together", "Together AI", "moonshotai/Kimi-K3"),
     preset(
         "fireworks",
         "Fireworks",
@@ -2976,7 +2993,7 @@ async fn update_step_moments(
 }
 
 /// Switches the recipe chat on or off for the signed-in user. Off hides the
-/// Ask drawer on every recipe; stored conversations stay, so switching back
+/// chat panel on every recipe; stored conversations stay, so switching back
 /// on shows them again.
 async fn update_recipe_chat(
     State(s): State<Arc<AppState>>,
