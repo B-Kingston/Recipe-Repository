@@ -98,7 +98,9 @@
   <div class="actions page-actions">
     {% if !chart_view && steps.len() > 0 %}<a class="button primary" href="/recipes/{{ recipe.id }}?view=chart&step=1{{ scale.query }}" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">Start cooking</a>{% endif %}
     {% if let Some(chat) = chat %}
-    <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/drawer" hx-swap="innerHTML show:none">
+    {# Opening scrolls to the drawer: in the card view it sits below the
+       ingredients, often off screen. #}
+    <form class="inline" method="post" action="/recipes/{{ recipe.id }}/chat/drawer" hx-swap="innerHTML show:{% if chat.open %}none{% else %}#recipe-chat:top{% endif %}">
       <input type="hidden" name="open" value="{% if chat.open %}off{% else %}on{% endif %}">
       <input type="hidden" name="back" value="{{ chat.back }}">
       <button class="chat-toggle{% if chat.open %} is-pressed{% endif %}" aria-pressed="{{ chat.open }}">Ask</button>
