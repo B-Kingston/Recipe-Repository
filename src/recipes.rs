@@ -108,6 +108,10 @@ pub(crate) async fn home(
             "No problem — you can connect an AI provider anytime in Settings.".to_string()
         } else if flash.is("onboarding_completed") {
             "You’re all set. Happy cooking.".to_string()
+        } else if flash.is("sort_waiting") {
+            "Some recipes are still being indexed. Try Sort now again in a moment.".to_string()
+        } else if flash.is("sort_failed") {
+            "Couldn’t reach the sorting service. Try again shortly.".to_string()
         } else {
             String::new()
         };
@@ -131,7 +135,18 @@ pub(crate) async fn home(
     };
     attach_ingredients(&state.db, &user.id, &mut recipes).await?;
     stamp_added(&mut recipes);
+    let update = if query.is_empty() && open_folder.is_none() {
+        crate::model_updates::pending(&state, &user.id).await?
+    } else {
+        None
+    };
+    let can_sort = state.embedder.is_some()
+        && stacks
+            .iter()
+            .any(|stack| stack.slug == folders::UNSORTED.slug);
     render(HomeTemplate {
+        can_sort,
+        update,
         recipes,
         query,
         results,
@@ -1029,25 +1044,7 @@ pub(crate) async fn restore_version(
         tx.rollback().await?;
         return Ok(redirect_recipe(&id));
     }
-    // The stamp makes chat proposals read before the restore stale.
-    sqlx::query("UPDATE recipes SET title=?,plate_name=?,description=?,servings=?,prep_minutes=?,cook_minutes=?,updated_at=? WHERE user_id=? AND id=?")
-        .bind(&snapshot.title)
-        .bind(snapshot.plate_name.as_deref().unwrap_or_default())
-        .bind(&snapshot.description)
-        .bind(snapshot.servings)
-        .bind(snapshot.prep_minutes)
-        .bind(snapshot.cook_minutes)
-        .bind(stamp())
-        .bind(&user.id)
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM recipe_blocks WHERE recipe_id=?")
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-    insert_blocks(&mut tx, &id, &snapshot.ingredients, &snapshot.steps).await?;
-    invalidate_chart(&mut tx, &id).await?;
+    write_snapshot(&mut tx, &user.id, &id, &snapshot).await?;
     record_version(
         &mut tx,
         &user.id,
@@ -2576,29 +2573,128 @@ pub(crate) const DISH_PHOTO_FILTER: &str =
 /// dimensions for the JPEG encoder).
 pub(crate) const NOTE_PHOTO_FILTER: &str = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
+/// Plain text shown when an upload is not one of the accepted image formats.
+pub(crate) const PHOTO_REFUSED: &str = "That file is not an image this server can process.";
+
+/// Image formats accepted for photos, detected from their first bytes, with
+/// the ffmpeg demuxer each one is read through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageFormat {
+    Jpeg,
+    Png,
+    WebP,
+    Gif,
+    Heif,
+}
+
+impl ImageFormat {
+    fn demuxer(self) -> &'static str {
+        match self {
+            Self::Jpeg => "mjpeg",
+            Self::Png => "png_pipe",
+            Self::WebP => "webp_pipe",
+            Self::Gif => "gif",
+            Self::Heif => "mov",
+        }
+    }
+
+    fn is_jpeg(self) -> bool {
+        self == Self::Jpeg
+    }
+}
+
+/// Detects JPEG, PNG, WebP, GIF and HEIC/AVIF (ISO-BMFF image brands).
+pub(crate) fn detect_image_format(raw: &[u8]) -> Option<ImageFormat> {
+    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(ImageFormat::Png);
+    }
+    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        return Some(ImageFormat::WebP);
+    }
+    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if ftyp_is_heif(raw) {
+        return Some(ImageFormat::Heif);
+    }
+    None
+}
+
+fn is_heif_brand(brand: &[u8]) -> bool {
+    for accepted in [
+        b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+    ] {
+        if brand == accepted {
+            return true;
+        }
+    }
+    false
+}
+
+/// Accepts HEIF/HEIC/AVIF when the major brand is an image brand, the generic
+/// HEIF brand (`mif1`/`msf1`), or any compatible brand in the `ftyp` box is
+/// an image brand.
+fn ftyp_is_heif(raw: &[u8]) -> bool {
+    if raw.len() < 12 || &raw[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &raw[8..12];
+    if major == b"mif1" || major == b"msf1" || is_heif_brand(major) {
+        return true;
+    }
+    if raw.len() < 16 {
+        return false;
+    }
+    let declared = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if declared < 16 {
+        return false;
+    }
+    let end = declared.min(raw.len());
+    let mut at = 16usize;
+    while at + 4 <= end {
+        let brand = &raw[at..at + 4];
+        if is_heif_brand(brand) || brand == b"mif1" || brand == b"msf1" {
+            return true;
+        }
+        at += 4;
+    }
+    false
+}
+
+/// Whether bytes have one of the accepted image signatures (for sync photos,
+/// which are stored and served without another ffmpeg pass).
+pub(crate) fn is_supported_image(raw: &[u8]) -> bool {
+    detect_image_format(raw).is_some()
+}
+
 /// Converts an uploaded image to a JPEG through the local ffmpeg install with
-/// `filter`. When ffmpeg produces nothing (not installed, timed out, or the
-/// file does not decode), an upload that already is a JPEG is kept as-is if
-/// `keep_raw_jpeg` allows it, metadata and all; otherwise it is refused.
+/// `filter`, but only after checking its signature and forcing the matching
+/// demuxer. A JPEG upload is kept as-is only when ffmpeg itself is missing.
 pub(crate) async fn normalize_upload_jpeg(
     raw: &[u8],
     filter: &str,
     keep_raw_jpeg: bool,
 ) -> Result<Vec<u8>> {
+    let format = detect_image_format(raw).ok_or_else(refused_photo)?;
     let staged = raw.to_vec();
     let filter = filter.to_string();
-    let normalized = tokio::task::spawn_blocking(move || convert_upload(&staged, &filter))
+    let converted = tokio::task::spawn_blocking(move || convert_upload(&staged, &filter, format))
         .await
         .map_err(|_| AppError::Internal("The image converter stopped unexpectedly.".into()))??;
-    if let Some(jpeg) = normalized {
+    if let Some(jpeg) = converted {
         return Ok(jpeg);
     }
-    if keep_raw_jpeg && looks_like_jpeg(raw) {
+    if keep_raw_jpeg && format.is_jpeg() {
         return Ok(raw.to_vec());
     }
-    Err(AppError::BadRequest(
-        "That file is not an image this server can process.".into(),
-    ))
+    Err(refused_photo())
+}
+
+fn refused_photo() -> AppError {
+    AppError::BadRequest(PHOTO_REFUSED.into())
 }
 
 /// A scratch directory that is removed when dropped, whatever happened in it.
@@ -2610,10 +2706,11 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it;
-/// the directory goes on every outcome. None when ffmpeg is missing or
-/// could not read the file.
-fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
+/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it
+/// through the demuxer that matches its detected format, allowing only the
+/// `file` protocol needed to read the staged upload. The directory goes on
+/// every outcome.
+fn convert_upload(raw: &[u8], filter: &str, format: ImageFormat) -> Result<Option<Vec<u8>>> {
     let staging =
         |error: std::io::Error| AppError::Internal(format!("Could not stage the upload: {error}"));
     let dir = std::env::temp_dir().join(format!("kindle-recipes-upload-{}", Uuid::new_v4()));
@@ -2622,17 +2719,12 @@ fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
     let source = dir.0.join("in.img");
     let output = dir.0.join("out.jpg");
     std::fs::write(&source, raw).map_err(staging)?;
-    let args = vec![
-        "-i".into(),
-        source.to_string_lossy().to_string(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        filter.to_string(),
-        "-q:v".into(),
-        "3".into(),
-        output.to_string_lossy().to_string(),
-    ];
+    let args = upload_args(
+        format,
+        filter,
+        &source.to_string_lossy(),
+        &output.to_string_lossy(),
+    );
     let converted = crate::media::run_ffmpeg(&args, std::time::Duration::from_secs(60), 64 * 1024);
     Ok(converted
         .ok()
@@ -2640,8 +2732,31 @@ fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
         .filter(|bytes| bytes.len() > 2))
 }
 
-fn looks_like_jpeg(bytes: &[u8]) -> bool {
-    bytes.len() > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+/// The ffmpeg arguments for one staged image: only the matching demuxer, the
+/// `file` protocol for that staged path, and no external data references.
+fn upload_args(format: ImageFormat, filter: &str, source: &str, output: &str) -> Vec<String> {
+    let mut args = vec![
+        "-protocol_whitelist".to_string(),
+        "file".into(),
+        "-f".into(),
+        format.demuxer().into(),
+    ];
+    if format == ImageFormat::Heif {
+        args.push("-enable_drefs".into());
+        args.push("0".into());
+    }
+    args.extend([
+        "-i".into(),
+        source.into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        filter.into(),
+        "-q:v".into(),
+        "3".into(),
+        output.into(),
+    ]);
+    args
 }
 
 /// Copies the chosen frame candidate onto the recipe and clears the set, in
@@ -3231,6 +3346,13 @@ pub(crate) struct ChatMessage {
     pub(crate) proposal_base: String,
     /// The web pages the answer relied on (`Source` JSON array), or empty.
     pub(crate) sources_json: String,
+    /// A change the answer offers to make, as the cook would ask for it, or
+    /// empty.
+    pub(crate) offer: String,
+    /// The answer whose offer button asked for this one, or empty.
+    pub(crate) offered_by: String,
+    /// The recipe as this answer's applied change left it, or empty.
+    pub(crate) saved_json: String,
     pub(crate) created_at: String,
 }
 
@@ -3243,7 +3365,7 @@ pub(crate) async fn chat_thread(
     recipe_id: &str,
 ) -> Result<Vec<ChatMessage>> {
     Ok(sqlx::query_as(
-        "SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at
+        "SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,offer,offered_by,saved_json,created_at
          FROM recipe_chat_messages WHERE user_id=? AND recipe_id=? ORDER BY rowid",
     )
     .bind(user_id)
@@ -3260,6 +3382,18 @@ pub(crate) async fn start_chat_turn(
     user_id: &str,
     recipe_id: &str,
     question: &str,
+) -> Result<Option<String>> {
+    start_offer_turn(db, user_id, recipe_id, question, "").await
+}
+
+/// `start_chat_turn` for a question an offer button asked: `offered_by` is
+/// the answer that made the offer.
+pub(crate) async fn start_offer_turn(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+    question: &str,
+    offered_by: &str,
 ) -> Result<Option<String>> {
     let answer_id = Uuid::new_v4().to_string();
     let now = stamp();
@@ -3283,10 +3417,11 @@ pub(crate) async fn start_chat_turn(
     if asked == 0 {
         return Ok(None);
     }
-    sqlx::query("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,created_at)VALUES(?,?,?,'assistant','pending',?)")
+    sqlx::query("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,offered_by,created_at)VALUES(?,?,?,'assistant','pending',?,?)")
         .bind(&answer_id)
         .bind(user_id)
         .bind(recipe_id)
+        .bind(offered_by)
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -3306,6 +3441,8 @@ pub(crate) struct ProposalRow<'a> {
 pub(crate) enum AnswerProposal<'a> {
     /// It proposed no change.
     None,
+    /// It made no change but offers one, worded as the cook's request.
+    Offer(&'a str),
     /// It proposed one that `chat::valid_proposal` refused; the drawer says
     /// the change was not made.
     Refused,
@@ -3327,10 +3464,14 @@ pub(crate) async fn finish_chat_answer(
     let (label, json, base, change_state) = match &proposal {
         AnswerProposal::Ready(row) => (row.label, row.json, row.base, "ready"),
         AnswerProposal::Refused => ("", "", "", "failed"),
-        AnswerProposal::None => ("", "", "", ""),
+        AnswerProposal::None | AnswerProposal::Offer(_) => ("", "", "", ""),
+    };
+    let offer = match &proposal {
+        AnswerProposal::Offer(offer) => offer,
+        _ => "",
     };
     sqlx::query(
-        "UPDATE recipe_chat_messages SET content=?,status='done',sources_json=?,change_label=?,change_state=?,proposal_json=?,proposal_base=?
+        "UPDATE recipe_chat_messages SET content=?,status='done',sources_json=?,change_label=?,change_state=?,proposal_json=?,proposal_base=?,offer=?
          WHERE id=? AND user_id=? AND recipe_id=? AND status='pending'",
     )
     .bind(reply)
@@ -3339,6 +3480,7 @@ pub(crate) async fn finish_chat_answer(
     .bind(change_state)
     .bind(json)
     .bind(base)
+    .bind(offer)
     .bind(answer_id)
     .bind(user_id)
     .bind(recipe_id)
@@ -3593,9 +3735,12 @@ pub(crate) async fn accept_chat_proposal(
         .bind(stamp())
         .execute(&mut *tx)
         .await?;
+    let saved_json = serde_json::to_string(&saved)
+        .map_err(|error| AppError::Internal(format!("Could not encode the recipe: {error}")))?;
     sqlx::query(
-        "UPDATE recipe_chat_messages SET change_state='applied' WHERE id=? AND user_id=? AND recipe_id=?",
+        "UPDATE recipe_chat_messages SET change_state='applied',saved_json=? WHERE id=? AND user_id=? AND recipe_id=?",
     )
+    .bind(saved_json)
     .bind(answer_id)
     .bind(user_id)
     .bind(recipe_id)
@@ -3604,6 +3749,87 @@ pub(crate) async fn accept_chat_proposal(
     record_version(&mut tx, user_id, recipe_id, &format!("Chat: {label}")).await?;
     tx.commit().await?;
     Ok(AcceptOutcome::Applied)
+}
+
+/// Undoes the change the offer button of `offer_id` last saved, putting back
+/// the recipe the chat read. Stale once the recipe is no longer what that
+/// change left, so later edits are never lost; Gone when there is nothing to
+/// undo. The thread gets a divider and the history a version.
+pub(crate) async fn undo_offered_change(
+    db: &SqlitePool,
+    user_id: &str,
+    recipe_id: &str,
+    offer_id: &str,
+) -> Result<AcceptOutcome> {
+    let mut tx = begin_write(db).await?;
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT change_label,proposal_json,saved_json FROM recipe_chat_messages
+         WHERE offered_by=? AND user_id=? AND recipe_id=? AND saved_json<>''
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(offer_id)
+    .bind(user_id)
+    .bind(recipe_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((model_label, proposal, saved)) = row else {
+        return Ok(AcceptOutcome::Gone);
+    };
+    let unreadable = |error| AppError::Internal(format!("Could not read a chat proposal: {error}"));
+    let ChatProposal { before, .. } = serde_json::from_str(&proposal).map_err(unreadable)?;
+    let saved: RecipeSnapshot = serde_json::from_str(&saved).map_err(unreadable)?;
+    let current = recipe_snapshot(&mut tx, user_id, recipe_id).await?;
+    if current == before {
+        return Ok(AcceptOutcome::Gone);
+    }
+    if current != saved {
+        return Ok(AcceptOutcome::Stale);
+    }
+    write_snapshot(&mut tx, user_id, recipe_id, &before).await?;
+    let label = format!(
+        "Undone: {}",
+        crate::chat::divider_label(&model_label, &before, &saved)
+    );
+    sqlx::query("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,created_at)VALUES(?,?,?,'change',?,?)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(user_id)
+        .bind(recipe_id)
+        .bind(&label)
+        .bind(stamp())
+        .execute(&mut *tx)
+        .await?;
+    record_version(&mut tx, user_id, recipe_id, &label).await?;
+    tx.commit().await?;
+    Ok(AcceptOutcome::Applied)
+}
+
+/// Replaces the live recipe's details, ingredients, and steps with a
+/// snapshot's.
+async fn write_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    recipe_id: &str,
+    snapshot: &RecipeSnapshot,
+) -> Result<()> {
+    // The stamp makes chat proposals read before this stale.
+    sqlx::query("UPDATE recipes SET title=?,plate_name=?,description=?,servings=?,prep_minutes=?,cook_minutes=?,updated_at=? WHERE user_id=? AND id=?")
+        .bind(&snapshot.title)
+        .bind(snapshot.plate_name.as_deref().unwrap_or_default())
+        .bind(&snapshot.description)
+        .bind(snapshot.servings)
+        .bind(snapshot.prep_minutes)
+        .bind(snapshot.cook_minutes)
+        .bind(stamp())
+        .bind(user_id)
+        .bind(recipe_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM recipe_blocks WHERE recipe_id=?")
+        .bind(recipe_id)
+        .execute(&mut **tx)
+        .await?;
+    insert_blocks(tx, recipe_id, &snapshot.ingredients, &snapshot.steps).await?;
+    invalidate_chart(tx, recipe_id).await
 }
 
 /// One note on a recipe, without its photo bytes.
@@ -3964,15 +4190,25 @@ pub(crate) async fn apply_synced_recipe(
             .await?;
         }
     }
-    for (position, source) in synced.content.sources.iter().enumerate() {
+    sqlx::query("DELETE FROM recipe_sources WHERE recipe_id=?")
+        .bind(synced.id)
+        .execute(&mut **tx)
+        .await?;
+    let mut seen_urls = HashSet::new();
+    let mut position = 0i64;
+    for source in &synced.content.sources {
+        if !seen_urls.insert(source.url.as_str()) {
+            continue;
+        }
         sqlx::query("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)")
             .bind(Uuid::new_v4().to_string())
             .bind(synced.id)
-            .bind(position as i64)
+            .bind(position)
             .bind(&source.title)
             .bind(&source.url)
             .execute(&mut **tx)
             .await?;
+        position += 1;
     }
     Ok(())
 }
@@ -4308,11 +4544,171 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_sniffing_accepts_only_soi_prefixed_bytes() {
-        assert!(looks_like_jpeg(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]));
-        assert!(!looks_like_jpeg(&[0x89, b'P', b'N', b'G']));
-        assert!(!looks_like_jpeg(&[0xFF, 0xD8]));
-        assert!(!looks_like_jpeg(b""));
+    fn image_sniffing_accepts_only_known_image_signatures() {
+        assert_eq!(
+            detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x10\0\0\0WEBPVP8 "),
+            Some(ImageFormat::WebP)
+        );
+        assert_eq!(
+            detect_image_format(b"GIF89a\x01\0\x01\0"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x1cftypheic\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x1cftypavif\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x1cftypmif1\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x1cftypmsf1\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x18ftypisom\0\0\0\x0cheic\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x18ftypisom\0\0\0\x0cavif\0\0"),
+            Some(ImageFormat::Heif)
+        );
+        assert_eq!(detect_image_format(b"\0\0\0\x18ftypmp42\0\0"), None);
+        assert_eq!(
+            detect_image_format(b"\0\0\0\x18ftypisom\0\0\0\x0cmp42\0\0"),
+            None
+        );
+        assert_eq!(detect_image_format(b"#EXTM3U\n"), None);
+        assert_eq!(
+            detect_image_format(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"),
+            None
+        );
+        assert_eq!(detect_image_format(&[0xFF, 0xD8]), None);
+        assert_eq!(detect_image_format(b""), None);
+    }
+
+    async fn dish_upload(bytes: &[u8]) -> axum::extract::Multipart {
+        use axum::{
+            body::Body,
+            extract::FromRequest,
+            http::{Request, header},
+        };
+        let boundary = "dishboundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"dish.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let request = Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        axum::extract::Multipart::from_request(request, &())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dish_photo_upload_accepts_images_and_refuses_other_files() {
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        let db = crate::tests::memory_db().await;
+        let state = crate::tests::test_state(db.clone());
+        let now = stamp();
+        sqlx::query("INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('r','Test','u1',?,?)")
+            .bind(&now)
+            .bind(&now)
+            .execute(&db)
+            .await
+            .unwrap();
+        let uploader = crate::tests::user("u1");
+        let secret = crate::tests::secret_image(&crate::tests::sample_png());
+        for (name, bytes) in crate::tests::malicious_images(&secret) {
+            let refused = upload_thumbnail(
+                State(state.clone()),
+                crate::AuthUser {
+                    id: uploader.id.clone(),
+                },
+                Path("r".into()),
+                dish_upload(&bytes).await,
+            )
+            .await;
+            match refused {
+                Err(AppError::BadRequest(message)) => assert_eq!(message, PHOTO_REFUSED, "{name}"),
+                other => panic!("{name}: unexpected result {other:?}"),
+            }
+            let stored: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(stored.is_none(), "{name}");
+        }
+        for (name, bytes) in crate::tests::edge_images() {
+            let accepted = upload_thumbnail(
+                State(state.clone()),
+                crate::AuthUser {
+                    id: uploader.id.clone(),
+                },
+                Path("r".into()),
+                dish_upload(&bytes).await,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(accepted.status(), StatusCode::SEE_OTHER, "{name}");
+            let stored: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(stored.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]), "{name}");
+        }
+        let accepted = upload_thumbnail(
+            State(state),
+            uploader,
+            Path("r".into()),
+            dish_upload(&crate::tests::sample_png()).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(stored.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
+        let _ = std::fs::remove_file(secret);
+    }
+
+    #[test]
+    fn heif_upload_uses_mov_and_disables_external_references() {
+        let args = upload_args(ImageFormat::Heif, "scale=8:8", "in.img", "out.jpg");
+        assert_eq!(args[..4], ["-protocol_whitelist", "file", "-f", "mov"]);
+        assert!(args.windows(2).any(|pair| pair == ["-enable_drefs", "0"]));
+        let jpeg = upload_args(ImageFormat::Jpeg, "scale=8:8", "in.img", "out.jpg");
+        assert_eq!(jpeg[..4], ["-protocol_whitelist", "file", "-f", "mjpeg"]);
+        assert!(!jpeg.iter().any(|arg| arg == "-enable_drefs"));
     }
 
     #[test]

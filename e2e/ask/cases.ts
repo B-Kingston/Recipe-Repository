@@ -177,7 +177,7 @@ const NOTE_WORD = "Kalamansi";
 export const CASES: Case[] = [
   {
     name: "routes",
-    proves: "Signed in, every chat route exists on the deployed build: a GET on each POST-only route answers 405 (an unknown path would be 404), and the drawer toggle answers 303.",
+    proves: "Signed in, every chat route exists on the deployed build: a GET on each POST-only route answers 405 (an unknown path would be 404), and the panel toggle answers 204.",
     usesModel: false,
     async run(context) {
       const base = recipePath(context);
@@ -194,7 +194,9 @@ export const CASES: Case[] = [
       check(offPage.status === 400, `a question over 1000 characters answered ${offPage.status}`);
       const emptyQuestion = await context.owner.post(`${base}/chat`, { question: "   ", back: base });
       check(emptyQuestion.status === 400, `an empty question answered ${emptyQuestion.status}`);
-      const away = await context.owner.post(`${base}/chat/drawer`, { open: "on", back: "https://example.com/" });
+      const toggled = await context.owner.post(`${base}/chat/drawer`, { open: "on" });
+      check(toggled.status === 204, `opening the chat panel answered ${toggled.status}`);
+      const away = await context.owner.post(`${base}/chat/e2e/deny`, { back: "https://example.com/" });
       check(away.status === 303 && away.location === `${base}#recipe-chat`, `a foreign back target was followed: ${away.location}`);
       const settings = await context.owner.page("/settings");
       check(!/name="api_key"[^>]*value="[^"]+"/.test(settings), "Settings prints a search key into the form");

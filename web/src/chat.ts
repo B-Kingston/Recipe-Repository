@@ -9,6 +9,9 @@
  * htmx:beforeRequest), so the question shows before the server answers. A
  * swap from the ask form focuses the new question box when it is enabled.
  *
+ * The chat is a <details>; opening or closing it is posted to the server, so
+ * it stays that way on the next page.
+ *
  * Expand pops the drawer out into a dialog over the blurred page: the
  * drawer itself moves into an overlay, with a placeholder where it was, so
  * the drawer's own swaps (#recipe-chat) land in the dialog. It stays popped
@@ -109,6 +112,33 @@ namespace Recipes {
   function questionField(chat: HTMLElement | null): HTMLTextAreaElement | null {
     return chat ? chat.querySelector("[data-chat-question]") as HTMLTextAreaElement | null : null;
   }
+
+  function remember(recipeId: string, open: boolean): void {
+    const request = new XMLHttpRequest();
+    request.open("POST", "/recipes/" + recipeId + "/chat/drawer");
+    request.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+    request.send("open=" + (open ? "on" : "off"));
+  }
+
+  // The click lands before the browser toggles the panel, so its state is
+  // read afterwards. Browsers without <details> have no `open` to remember.
+  document.addEventListener("click", (event) => {
+    const summary = closest(event.target, "[data-chat-toggle]");
+    const chat = chatNode();
+    if (!summary || !chat) return;
+    // Popped out, the panel only closes through Close.
+    if (expandedFor) {
+      event.preventDefault();
+      return;
+    }
+    const panel = summary.parentNode as HTMLElement & { open?: boolean };
+    window.setTimeout(() => {
+      if (typeof panel.open !== "boolean") return;
+      remember(chat.getAttribute("data-chat-recipe") || "", panel.open);
+      // A closed panel cannot scroll, so the thread is placed once it opens.
+      if (panel.open) toLatest(chat);
+    }, 0);
+  });
 
   onPage(() => {
     const chat = chatNode();

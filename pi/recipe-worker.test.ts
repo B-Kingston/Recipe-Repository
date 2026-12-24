@@ -258,13 +258,14 @@ test("cleanedEvidence finds the JSON object between prose that contains braces",
 
 test("chatReply reads the answer and the change's label from the JSON reply", () => {
   const reply = chatReply("```json\n" + JSON.stringify({ reply: "Swapped the eggs for tofu.", label: "Egg-free" }) + "\n```");
-  assert.deepEqual(reply, { reply: "Swapped the eggs for tofu.", label: "Egg-free" });
+  assert.deepEqual(reply, { reply: "Swapped the eggs for tofu.", label: "Egg-free", offer: "" });
 });
 
 test("chatReply finds the JSON after prose that has braces of its own", () => {
   assert.deepEqual(chatReply('Sure {metric}: {"reply":"Use 200 g {not 7 oz}.","label":"Metric"}'), {
     reply: "Use 200 g {not 7 oz}.",
     label: "Metric",
+    offer: "",
   });
 });
 
@@ -272,7 +273,9 @@ test("chatReply takes prose that ignored the format as the answer", () => {
   assert.deepEqual(chatReply("Use about 1 kg of fresh tomatoes {chopped}."), {
     reply: "Use about 1 kg of fresh tomatoes {chopped}.",
     label: "",
+    offer: "",
   });
+  assert.equal(chatReply('{"reply":"It serves two.","offer":" Change it to serve 5 "}').offer, "Change it to serve 5");
 });
 
 test("chatReply refuses an empty answer as retryable output", () => {
@@ -938,7 +941,7 @@ test("completeViaPiAi sends the key and system prompt to a built-in provider", a
     return chatCompletionStream(RECIPE_REPLY);
   });
   const result = await completeViaPiAi(
-    { provider: "groq", apiKey: "gsk-test", model: "llama-3.3-70b-versatile", prompt: "Toast" },
+    { provider: "groq", apiKey: "gsk-test", model: "made-up-model", prompt: "Toast" },
     { systemPrompt: "Cook. Use an empty sources array.", reasoningEffort: "low" },
     piAiModels(),
     fetchImpl,
@@ -948,7 +951,7 @@ test("completeViaPiAi sends the key and system prompt to a built-in provider", a
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://api.groq.com/openai/v1/chat/completions");
   assert.equal(calls[0].headers.get("authorization"), "Bearer gsk-test");
-  assert.equal(calls[0].body.model, "llama-3.3-70b-versatile");
+  assert.equal(calls[0].body.model, "made-up-model");
   assert.match(JSON.stringify(calls[0].body.messages), /Use an empty sources array/);
 });
 
@@ -983,7 +986,7 @@ test("completeViaPiAi requires a model, and a key for built-in providers", async
 test("completeViaPiAi maps a provider error to a retryable WorkerError", async () => {
   const fetchImpl = fakeFetch(async () => new Response(JSON.stringify({ error: { message: "overloaded" } }), { status: 503, headers: { "Content-Type": "application/json" } }));
   await assert.rejects(
-    completeViaPiAi({ provider: "groq", apiKey: "k", model: "llama-3.3-70b-versatile", prompt: "p" }, { systemPrompt: "s", reasoningEffort: "low" }, piAiModels(), fetchImpl),
+    completeViaPiAi({ provider: "groq", apiKey: "k", model: "made-up-model", prompt: "p" }, { systemPrompt: "s", reasoningEffort: "low" }, piAiModels(), fetchImpl),
     (error) => error instanceof WorkerError && error.code === "worker" && error.retryable,
   );
 });
@@ -991,7 +994,9 @@ test("completeViaPiAi maps a provider error to a retryable WorkerError", async (
 test("listEndpointModels reads a built-in provider's catalogue without a request", async () => {
   const fetchImpl = fakeFetch(async () => { throw new Error("no network expected"); });
   const models = await listEndpointModels({ provider: "groq", apiKey: "k" }, fetchImpl);
-  assert.ok(models.includes("llama-3.3-70b-versatile"));
+  const catalogue = piAiModels().getModels("groq").map((model) => model.id);
+  assert.ok(models.length > 0);
+  assert.deepEqual([...models].sort(), [...new Set(catalogue)].sort());
 });
 
 test("listEndpointModels lists a keyless custom server without an Authorization header", async () => {
@@ -1417,11 +1422,11 @@ test("the answer tool finishes the turn, with edits called alongside it", async 
     calls += 1;
     return reply([
       toolCall("change_ingredient", { ingredient: 1, quantity: "1" }),
-      toolCall("answer", { reply: "Halved the salt.", label: "Less salt" }, "call-answer"),
+      toolCall("answer", { reply: "Halved the salt.", label: "Less salt", offer: "" }, "call-answer"),
     ], "toolUse");
   }, "s", "Too salty", chatLibrary({}), { log: () => {}, recipe });
   assert.equal(calls, 1, "no further model call after answer");
-  assert.deepEqual(chatReply(result.text), { reply: "Halved the salt.", label: "Less salt" });
+  assert.deepEqual(chatReply(result.text), { reply: "Halved the salt.", label: "Less salt", offer: "" });
   assert.deepEqual(result.toolCalls, ["change_ingredient"]);
   assert.equal(result.proposal?.ingredients[0].quantity, "1");
 

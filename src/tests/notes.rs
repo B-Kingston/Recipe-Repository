@@ -17,12 +17,10 @@ use axum::{
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
-/// A 4×4 grey PPM, which ffmpeg (installed in the test image) converts to a
+/// An 8×8 red PNG, which ffmpeg (installed in the test image) converts to a
 /// JPEG.
 fn photo() -> Vec<u8> {
-    let mut bytes = b"P6\n4 4\n255\n".to_vec();
-    bytes.resize(bytes.len() + 4 * 4 * 3, 0x80);
-    bytes
+    super::sample_png()
 }
 
 /// JPEG-shaped, but not an image ffmpeg can decode.
@@ -623,4 +621,139 @@ fn about_values_and_return_targets_are_checked() {
     ] {
         assert_eq!(return_target("r", outside), "/recipes/r", "{outside}");
     }
+}
+
+#[tokio::test]
+async fn every_accepted_image_format_converts_to_jpeg() {
+    for (extension, optional) in [
+        ("jpg", false),
+        ("png", false),
+        ("webp", false),
+        ("gif", false),
+        ("avif", true),
+        ("heic", true),
+    ] {
+        let sample = match super::ffmpeg_image(extension) {
+            Some(sample) => sample,
+            None if optional => continue,
+            None => panic!("ffmpeg could not make a {extension} sample"),
+        };
+        assert!(
+            crate::recipes::detect_image_format(&sample).is_some(),
+            "{extension}"
+        );
+        for (filter, keep_raw_jpeg) in [
+            (crate::recipes::NOTE_PHOTO_FILTER, false),
+            (crate::recipes::DISH_PHOTO_FILTER, true),
+        ] {
+            let converted = crate::recipes::normalize_upload_jpeg(&sample, filter, keep_raw_jpeg)
+                .await
+                .unwrap();
+            assert!(is_jpeg(&converted), "{extension}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn malicious_photos_are_refused_with_a_plain_message() {
+    let db = database().await;
+    let s = state(db.clone());
+    let secret = super::secret_image(&super::sample_png());
+    let cases = super::malicious_images(&secret);
+    for (name, bytes) in &cases {
+        for (filter, keep_raw_jpeg) in [
+            (crate::recipes::NOTE_PHOTO_FILTER, false),
+            (crate::recipes::DISH_PHOTO_FILTER, true),
+        ] {
+            let refused = crate::recipes::normalize_upload_jpeg(bytes, filter, keep_raw_jpeg)
+                .await
+                .unwrap_err();
+            match refused {
+                AppError::BadRequest(message) => {
+                    assert_eq!(message, crate::recipes::PHOTO_REFUSED, "{name}")
+                }
+                other => panic!("{name}: unexpected error {other:?}"),
+            }
+        }
+    }
+    for (name, bytes) in &cases {
+        let refused = add(
+            &s,
+            "u1",
+            "r",
+            &[("body", "Bad photo"), ("about", "")],
+            Some(bytes),
+        )
+        .await;
+        match refused {
+            Err(AppError::BadRequest(message)) => {
+                assert_eq!(message, crate::recipes::PHOTO_REFUSED, "{name}")
+            }
+            other => panic!("{name}: unexpected result {other:?}"),
+        }
+    }
+    assert!(note_rows(&db, "u1", "r").await.is_empty());
+    let _ = std::fs::remove_file(secret);
+}
+
+#[tokio::test]
+async fn images_with_trailing_bytes_or_no_end_marker_are_accepted_by_notes() {
+    let db = database().await;
+    let s = state(db.clone());
+    let cases = super::edge_images();
+    for (name, bytes) in &cases {
+        add(&s, "u1", "r", &[("body", name), ("about", "")], Some(bytes))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    }
+    let rows = note_rows(&db, "u1", "r").await;
+    assert_eq!(rows.len(), cases.len());
+    assert!(rows.iter().all(|(_, _, has_photo)| *has_photo));
+}
+
+#[tokio::test]
+async fn mixed_image_with_playlist_reads_only_the_image() {
+    let secret_bytes = super::ffmpeg_secret_video().expect("ffmpeg should make a secret video");
+    let secret = super::temp_secret_path("ts");
+    std::fs::write(&secret, &secret_bytes).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    let file = std::fs::File::options().write(true).open(&secret).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_accessed(old))
+        .unwrap();
+    drop(file);
+
+    let mixed = super::mixed_image_with_playlist(&secret);
+    let image_only = crate::recipes::normalize_upload_jpeg(
+        &super::sample_jpeg(),
+        crate::recipes::NOTE_PHOTO_FILTER,
+        false,
+    )
+    .await
+    .unwrap();
+    let converted =
+        crate::recipes::normalize_upload_jpeg(&mixed, crate::recipes::NOTE_PHOTO_FILTER, false)
+            .await
+            .unwrap();
+    assert!(is_jpeg(&converted));
+    assert_eq!(converted, image_only, "the frame came from the image only");
+    assert_eq!(
+        std::fs::metadata(&secret).unwrap().accessed().unwrap(),
+        old,
+        "the playlist's secret file was never opened"
+    );
+
+    let db = database().await;
+    let s = state(db.clone());
+    add(
+        &s,
+        "u1",
+        "r",
+        &[("body", "Mixed"), ("about", "")],
+        Some(&mixed),
+    )
+    .await
+    .unwrap();
+    assert_eq!(note_rows(&db, "u1", "r").await.len(), 1u64 as usize);
+    assert_eq!(std::fs::metadata(&secret).unwrap().accessed().unwrap(), old);
+    let _ = std::fs::remove_file(secret);
 }

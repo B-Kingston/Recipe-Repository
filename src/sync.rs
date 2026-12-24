@@ -755,6 +755,15 @@ fn sql_now() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
+/// Sync photos keep their bytes and hash, so only their signature is checked.
+fn check_sync_photo(bytes: &[u8]) -> Result<()> {
+    if recipes::is_supported_image(bytes) {
+        Ok(())
+    } else {
+        Err(AppError::SyncInvalidRequest(recipes::PHOTO_REFUSED.into()))
+    }
+}
+
 async fn insert_photo_index(
     conn: &mut SqliteConnection,
     user_id: &str,
@@ -1733,12 +1742,14 @@ pub(crate) async fn apply_prepared_in_tx(
                 updated_at,
             }) => {
                 let photo_bytes = match photo {
-                    Some(photo) => Some(
-                        loaded_blobs
+                    Some(photo) => {
+                        let bytes = loaded_blobs
                             .get(photo)
                             .map(Vec::as_slice)
-                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?,
-                    ),
+                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?;
+                        check_sync_photo(bytes)?;
+                        Some(bytes)
+                    }
                     None => None,
                 };
                 let synced = SyncedRecipe {
@@ -1787,12 +1798,14 @@ pub(crate) async fn apply_prepared_in_tx(
                 updated_at,
             }) => {
                 let photo_bytes = match photo {
-                    Some(photo) => Some(
-                        loaded_blobs
+                    Some(photo) => {
+                        let bytes = loaded_blobs
                             .get(photo)
                             .map(Vec::as_slice)
-                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?,
-                    ),
+                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?;
+                        check_sync_photo(bytes)?;
+                        Some(bytes)
+                    }
                     None => None,
                 };
                 let synced = SyncedNote {
@@ -2020,6 +2033,7 @@ async fn put_blob(
             "The blob id does not match the uploaded bytes.".into(),
         ));
     }
+    check_sync_photo(&body)?;
     sqlx::query(
         "INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?,?,?,?)
          ON CONFLICT(user_id,id) DO NOTHING",

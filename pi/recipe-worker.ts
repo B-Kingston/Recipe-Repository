@@ -6,7 +6,8 @@ import {
   ModelRuntime,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { Type, createProvider } from "@earendil-works/pi-ai";
+import { createProvider } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type {
   Api,
   AssistantMessage,
@@ -147,6 +148,9 @@ export interface ChatAnswer {
   reply: string;
   /** "" without a proposal. The host checks its length before showing it. */
   label: string;
+  /** A change the model offers to make, as the cook would ask for it; ""
+   * for none, and with a proposal. */
+  offer: string;
 }
 
 /** How a chat turn could search the web: the provider's own search
@@ -1241,7 +1245,7 @@ export async function answerChat(
     throw error;
   }
   const mode: ChatSearch = hostedSearch ? "hosted" : search ? "api" : "none";
-  return { ...answer, label: proposal ? answer.label : "", toolCalls, search: mode, proposal, sources };
+  return { ...answer, label: proposal ? answer.label : "", offer: proposal ? "" : answer.offer, toolCalls, search: mode, proposal, sources };
 }
 
 /** How the provider's own web search is asked one question. */
@@ -1472,6 +1476,7 @@ export const ANSWER_TOOL: Tool = {
   parameters: Type.Object({
     reply: Type.String({ minLength: 1, description: "Your answer to the cook, in plain text." }),
     label: Type.Optional(Type.String({ description: "A one- or two-word name for the edits you made, or empty without edits." })),
+    offer: Type.Optional(Type.String({ description: "A change you offer to make, worded as the cook's request in at most eight words; the app shows it as a button. Empty when you made edits or offer nothing." })),
     sources: Type.Optional(Type.Array(
       Type.Object({
         title: Type.String({ description: "The page's title." }),
@@ -1770,8 +1775,9 @@ export async function chatWithTools(
       // Edits called alongside the answer still count.
       runLastEdits(calls.filter((toolCall) => toolCall !== finish));
       const label = typeof finish.arguments.label === "string" ? finish.arguments.label : "";
+      const offer = trimmedString(finish.arguments.offer);
       return {
-        text: JSON.stringify({ reply: finish.arguments.reply, label }),
+        text: JSON.stringify({ reply: finish.arguments.reply, label, offer }),
         toolCalls,
         proposal: proposal(),
         sources: chatSources(finish.arguments.sources, seen),
@@ -1826,7 +1832,7 @@ export function chatReply(text: string): ChatAnswer {
   const plainReply = withoutCiteTags(reply);
   if (!plainReply) throw new WorkerError("output", "The model returned an empty chat answer.");
   const label = fields ? trimmedString(fields.label) : "";
-  return { reply: plainReply, label };
+  return { reply: plainReply, label, offer: fields ? trimmedString(fields.offer) : "" };
 }
 
 /** One model call through the request's backend: a subscription, a native

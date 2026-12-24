@@ -6,7 +6,7 @@
  * recipe the host sent, or null when the model added it), so the host can
  * keep the stored ingredient and step rows the proposal leaves in place.
  */
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ImageContent, Tool, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 
 export interface ProposedIngredient {

@@ -1,6 +1,6 @@
 # Ask end-to-end corpus
 
-Drives the recipe chat (the **Ask** drawer) on a running deployment over plain HTTP, the way the drawer's forms do, and checks what each step leaves behind: the 303 and its one-time notice, the drawer, the recipe's stored content (read from the card's edit forms, with block ids), its version tabs, and its notes.
+Drives the recipe chat (the panel above the ingredients) on a running deployment over plain HTTP, the way the drawer's forms do, and checks what each step leaves behind: the 303 and its one-time notice, the drawer, the recipe's stored content (read from the card's edit forms, with block ids), its version tabs, and its notes.
 
 It has no dependencies beyond Node 22 (`fetch`, `FormData`, and type stripping run `.ts` directly). Run it in the project's Node image, like everything else here.
 

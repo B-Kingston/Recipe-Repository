@@ -5,7 +5,27 @@ FROM node:22.23.4-bookworm-slim AS pi-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=kindle-recipes-npm,target=/root/.npm,sharing=locked \
-    npm ci --omit=dev --prefer-offline --cache=/root/.npm
+    npm ci --prefer-offline --cache=/root/.npm
+COPY pi ./pi
+# Every build moves Pi to its newest release, so new models show up without a
+# commit. BuildKit fetches this URL each time and reruns what follows only when
+# it changes. A release that fails the worker's type check or tests is dropped
+# for the versions in package-lock.json.
+ADD https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest /tmp/pi-latest.json
+RUN --mount=type=cache,id=kindle-recipes-npm,target=/root/.npm,sharing=locked \
+    version="$(node -p 'require("/tmp/pi-latest.json").version')" && \
+    cp package.json package-lock.json /tmp/ && \
+    if npm install --save-exact --cache=/root/.npm \
+            "@earendil-works/pi-ai@$version" "@earendil-works/pi-coding-agent@$version" \
+        && npx tsc -p pi && npm test; then \
+        echo "Using Pi $version"; \
+    else \
+        echo "WARNING: Pi $version failed its checks; using the locked version." >&2; \
+        cp /tmp/package.json /tmp/package-lock.json . && \
+        npm ci --prefer-offline --cache=/root/.npm; \
+    fi && \
+    npm prune --omit=dev --cache=/root/.npm && \
+    rm pi/*.test.ts
 
 # The browser scripts: web/*.ts compiled to one ES5 static/app.js, and htmx
 # lowered to ES5 as static/htmx.js (older Kindle browsers parse nothing newer).
@@ -71,7 +91,7 @@ WORKDIR /app
 COPY --from=builder /app/kindle-recipes /usr/local/bin/kindle-recipes
 COPY static /app/static
 COPY --from=web /app/static/app.js /app/static/htmx.js /app/static/
-COPY pi /app/pi
+COPY --from=pi-deps /app/pi /app/pi
 # Bake RapidOCR's tiny ONNX detector and recognizer into the image by running
 # the exact production OCR entrypoint on a text frame during the build; the
 # recognizer is loaded lazily, so the frame must contain readable text.

@@ -532,7 +532,7 @@ async fn push_is_all_or_nothing_with_conflicts_and_missing_blobs() {
 }
 
 fn jpeg_bytes(tag: u8) -> Vec<u8> {
-    vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, tag]
+    vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, tag, 0xff, 0xd9]
 }
 
 fn blob_id(bytes: &[u8]) -> String {
@@ -1781,5 +1781,284 @@ async fn deleting_an_account_empties_all_sync_tables() {
                 .await
                 .unwrap();
         assert_eq!(count, 0, "{table} still holds rows after deletion");
+    }
+}
+
+/// Pushing a recipe replaces its sources instead of colliding with the old
+/// rows. Duplicate URLs in one document keep the first occurrence.
+#[tokio::test]
+async fn push_replaces_recipe_sources_and_keeps_first_duplicate() {
+    let db = database().await;
+    create_user_row(&db, USER, "alice", None).await;
+    let token = device_token(&db, USER, "Phone").await;
+    let app = crate::routes(state(db.clone()));
+    let id = Uuid::new_v4().to_string();
+    let a = "https://example.com/a";
+    let b = "https://example.com/b";
+    let body_with_sources = |title: &str, rev_updated: &str, sources: Value| {
+        let mut body = recipe_body(title, rev_updated);
+        body["sources"] = sources;
+        body
+    };
+    let pushed = |body: Value, base_rev: i64| {
+        post_json(
+            "/v1/push",
+            Some(&token),
+            &json!({ "docs": [doc(&id, "recipe", base_rev, body)] }),
+        )
+    };
+    let source_rows = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT title,url FROM recipe_sources WHERE recipe_id=? ORDER BY position",
+        )
+        .bind(&id)
+        .fetch_all(&db)
+        .await
+        .unwrap()
+    };
+
+    // Create with two sources.
+    let created = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Soup",
+                "2026-01-02T00:00:00+00:00",
+                json!([{"title": "A", "url": a}, {"title": "B", "url": b}]),
+            ),
+            0,
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let rev = response_json(created).await["revs"][&id].as_i64().unwrap();
+    assert_eq!(
+        source_rows().await,
+        vec![("A".into(), a.into()), ("B".into(), b.into())]
+    );
+
+    // A change to the recipe while the two sources stay the same replaces
+    // them (this used to fail on UNIQUE(recipe_id, url)).
+    let changed = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Stew",
+                "2026-01-03T00:00:00+00:00",
+                json!([{"title": "A", "url": a}, {"title": "B", "url": b}]),
+            ),
+            rev,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![("A".into(), a.into()), ("B".into(), b.into())]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Change both source titles and URLs.
+    let changed = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Stew",
+                "2026-01-04T00:00:00+00:00",
+                json!([
+                    {"title": "A2", "url": "https://example.com/a2"},
+                    {"title": "B2", "url": "https://example.com/b2"}
+                ]),
+            ),
+            rev,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![
+            ("A2".into(), "https://example.com/a2".into()),
+            ("B2".into(), "https://example.com/b2".into())
+        ]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Remove one source.
+    let changed = send(
+        &app,
+        pushed(
+            body_with_sources(
+                "Stew",
+                "2026-01-05T00:00:00+00:00",
+                json!([{"title": "B2", "url": "https://example.com/b2"}]),
+            ),
+            rev,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![("B2".into(), "https://example.com/b2".into())]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Reorder and repeat the same source URL: keep the first occurrence.
+    let repeated = body_with_sources(
+        "Stew",
+        "2026-01-06T00:00:00+00:00",
+        json!([
+            {"title": "B3", "url": "https://example.com/b2"},
+            {"title": "A", "url": a},
+            {"title": "B first", "url": "https://example.com/b2"}
+        ]),
+    );
+    let changed = send(&app, pushed(repeated.clone(), rev)).await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![
+            ("B3".into(), "https://example.com/b2".into()),
+            ("A".into(), a.into())
+        ]
+    );
+    let rev = response_json(changed).await["revs"][&id].as_i64().unwrap();
+
+    // Pushing the same document again succeeds and keeps the same sources.
+    let repeated_push = send(&app, pushed(repeated, rev)).await;
+    assert_eq!(repeated_push.status(), StatusCode::OK);
+    assert_eq!(
+        source_rows().await,
+        vec![
+            ("B3".into(), "https://example.com/b2".into()),
+            ("A".into(), a.into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sync_photo_blobs_must_be_real_images() {
+    let db = database().await;
+    create_user_row(&db, USER, "alice", None).await;
+    let token = device_token(&db, USER, "Phone").await;
+    let app = crate::routes(state(db.clone()));
+
+    let mut accepted = 0i64;
+    for (extension, optional) in [
+        ("jpg", false),
+        ("png", false),
+        ("webp", false),
+        ("gif", false),
+        ("avif", true),
+        ("heic", true),
+    ] {
+        let sample = match super::ffmpeg_image(extension) {
+            Some(sample) => sample,
+            None if optional => continue,
+            None => panic!("ffmpeg could not make a {extension} sample"),
+        };
+        let id = put_blob(&app, &token, &sample).await;
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT jpeg FROM sync_blobs WHERE user_id=? AND id=?")
+                .bind(USER)
+                .bind(&id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(stored, sample, "{extension}");
+        accepted += 1;
+    }
+    assert!(accepted >= 4);
+
+    let secret = super::secret_image(&super::sample_png());
+    let cases = super::malicious_images(&secret);
+    for (name, bytes) in &cases {
+        let id = blob_id(bytes);
+        let response = send(
+            &app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/v1/blobs/{id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(bytes.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "invalid_request", "{name}");
+        assert_eq!(body["message"], crate::recipes::PHOTO_REFUSED, "{name}");
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_blobs WHERE user_id=?")
+        .bind(USER)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stored, accepted);
+
+    // A blob written by the cloud client bypasses PUT, so push refuses it too.
+    let (name, bad) = &cases[0];
+    let bad_id = blob_id(bad);
+    sqlx::query("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?,?,?,?)")
+        .bind(USER)
+        .bind(&bad_id)
+        .bind(bad)
+        .bind(stamp())
+        .execute(&db)
+        .await
+        .unwrap();
+    let recipe_id = Uuid::new_v4().to_string();
+    let mut body = recipe_body("Bad photo", "2026-01-02T00:00:00+00:00");
+    body["photo"] = json!(bad_id);
+    let refused = send(
+        &app,
+        post_json(
+            "/v1/push",
+            Some(&token),
+            &json!({ "docs": [doc(&recipe_id, "recipe", 0, body)] }),
+        ),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
+    let body = response_json(refused).await;
+    assert_eq!(body["code"], "invalid_request", "{name}");
+    assert_eq!(body["message"], crate::recipes::PHOTO_REFUSED, "{name}");
+    let recipes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recipes WHERE id=?")
+        .bind(&recipe_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(recipes, 0);
+    let _ = std::fs::remove_file(secret);
+}
+
+#[tokio::test]
+async fn sync_photos_with_trailing_bytes_or_no_end_marker_are_accepted() {
+    let db = database().await;
+    create_user_row(&db, USER, "alice", None).await;
+    let token = device_token(&db, USER, "Phone").await;
+    let app = crate::routes(state(db.clone()));
+    for (name, bytes) in super::edge_images() {
+        let blob_id = put_blob(&app, &token, &bytes).await;
+        let recipe_id = Uuid::new_v4().to_string();
+        let mut body = recipe_body(name, "2026-01-02T00:00:00+00:00");
+        body["photo"] = json!(blob_id);
+        let response = send(
+            &app,
+            post_json(
+                "/v1/push",
+                Some(&token),
+                &json!({ "docs": [doc(&recipe_id, "recipe", 0, body)] }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let stored: Vec<u8> = sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id=?")
+            .bind(&recipe_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(stored, bytes, "{name}");
     }
 }
