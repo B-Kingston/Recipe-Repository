@@ -392,20 +392,15 @@ async fn a_photo_that_does_not_convert_refuses_the_file() {
     use base64::Engine as _;
     let db = memory_db().await;
     seed_user(&db, "ann").await;
-    // JPEG-shaped but undecodable is refused.
+    // JPEG-shaped but undecodable: a dish photo keeps such an upload raw,
+    // a note photo never does.
     let junk =
         base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4]);
     let text = file(&format!(
         r#"{{"title":"A","photo":"{junk}","notes":[{{"body":"x","photo":"{junk}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}}]}}"#
     ));
     let errors = import_text(&db, "ann", &text).await.unwrap_err();
-    assert_eq!(
-        errors,
-        vec![
-            "Recipe 1: the photo could not be read.",
-            "Recipe 1: note 1's photo could not be read."
-        ]
-    );
+    assert_eq!(errors, vec!["Recipe 1: note 1's photo could not be read."]);
     assert_eq!(count(&db, "recipes").await, 0);
 }
 
@@ -434,4 +429,39 @@ async fn malicious_photos_refuse_the_import() {
         assert_eq!(count(&db, "recipes").await, 0, "{name}");
     }
     let _ = std::fs::remove_file(secret);
+}
+
+#[tokio::test]
+async fn images_with_trailing_bytes_or_no_end_marker_import() {
+    use base64::Engine as _;
+    let db = memory_db().await;
+    seed_user(&db, "ann").await;
+    let cases = super::edge_images();
+    for (name, bytes) in &cases {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let text = file(&format!(
+            r#"{{"title":"{name}","photo":"{encoded}","notes":[{{"body":"x","photo":"{encoded}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}}]}}"#
+        ));
+        import_text(&db, "ann", &text)
+            .await
+            .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
+    }
+    assert_eq!(count(&db, "recipes").await, cases.len() as i64);
+    let dish_photos: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT r.thumbnail_jpeg FROM recipes r JOIN recipe_notes n ON n.recipe_id=r.id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let note_photos: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT n.photo_jpeg FROM recipes r JOIN recipe_notes n ON n.recipe_id=r.id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(dish_photos.len(), cases.len());
+    assert_eq!(note_photos.len(), cases.len());
+    for photo in dish_photos.into_iter().chain(note_photos) {
+        assert!(photo.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
 }

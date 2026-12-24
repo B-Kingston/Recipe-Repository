@@ -2032,3 +2032,33 @@ async fn sync_photo_blobs_must_be_real_images() {
     assert_eq!(recipes, 0);
     let _ = std::fs::remove_file(secret);
 }
+
+#[tokio::test]
+async fn sync_photos_with_trailing_bytes_or_no_end_marker_are_accepted() {
+    let db = database().await;
+    create_user_row(&db, USER, "alice", None).await;
+    let token = device_token(&db, USER, "Phone").await;
+    let app = crate::routes(state(db.clone()));
+    for (name, bytes) in super::edge_images() {
+        let blob_id = put_blob(&app, &token, &bytes).await;
+        let recipe_id = Uuid::new_v4().to_string();
+        let mut body = recipe_body(name, "2026-01-02T00:00:00+00:00");
+        body["photo"] = json!(blob_id);
+        let response = send(
+            &app,
+            post_json(
+                "/v1/push",
+                Some(&token),
+                &json!({ "docs": [doc(&recipe_id, "recipe", 0, body)] }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let stored: Vec<u8> = sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id=?")
+            .bind(&recipe_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(stored, bytes, "{name}");
+    }
+}
