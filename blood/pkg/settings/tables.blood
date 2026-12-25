@@ -1,0 +1,505 @@
+/// Table accessors for per-account settings, credentials, endpoints, web search keys and grants.
+namespace settings;
+
+@derive(sql.Row, Eq)
+priv struct GrantRow {
+    priv granter_id: str,
+    priv username: str,
+}
+
+@derive(sql.Row, Eq)
+priv struct GranteeRow {
+    priv grantee_id: str,
+}
+
+@derive(sql.Row)
+priv struct UserIdRow {
+    priv id: str,
+}
+
+/// Every account id, in table order. Used by the daily newer-model check.
+pub fn all_user_ids() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id FROM users".query_as<UserIdRow>()?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for row in move rows { out.push(row.id) }
+    out
+}
+
+/// The stored subscription OAuth credential for a Pi provider id, if any.
+pub fn pi_credential(user_id: str, pi_provider: str) -> Option<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let json: Option<str> = sql"SELECT credential_json FROM pi_credentials WHERE user_id=$user_id AND provider=$pi_provider".scalar_opt<str>()?
+    match json {
+        .Some(text) => parse_json(text),
+        .None => .None,
+    }
+}
+
+/// Persists (or replaces) the credential for one user and provider id.
+pub fn store_pi_credential(user_id: str, pi_provider: str, credential: std.json.Value) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let json: str = canonical_json(credential)
+    let _ = sql.exec(
+        "INSERT INTO pi_credentials (user_id,provider,credential_json,updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id,provider) DO UPDATE SET
+           credential_json = excluded.credential_json,
+           updated_at = excluded.updated_at,
+           auth_failed_at = NULL",
+        [sql.text(user_id), sql.text(pi_provider), sql.text(json), sql.text(base.stamp())],
+    )?
+    ()
+}
+
+/// Writes back the token a worker run refreshed, but only over the credential the run started
+/// from (`started_from`). A refresh alone does not prove the login, so an earlier refusal stays.
+pub fn store_refreshed_pi_credential(
+    user_id: str,
+    pi_provider: str,
+    started_from: std.json.Value,
+    refreshed: std.json.Value,
+) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let stored: Option<str> = sql.scalar_opt<str>(
+        "SELECT credential_json FROM pi_credentials WHERE user_id=? AND provider=?",
+        [sql.text(user_id), sql.text(pi_provider)],
+    )?
+    let stored_text: str = match stored {
+        .Some(v) => v,
+        .None => return,
+    }
+    let matches: bool = match parse_json(stored_text) {
+        .Some(v) => canonical_json(v) == canonical_json(started_from),
+        .None => false,
+    }
+    if !matches { return }
+    let json: str = canonical_json(refreshed)
+    let _ = sql.exec(
+        "UPDATE pi_credentials SET credential_json=?, updated_at=?
+         WHERE user_id=? AND provider=? AND credential_json=?",
+        [sql.text(json), sql.text(base.stamp()), sql.text(user_id), sql.text(pi_provider), sql.text(stored_text)],
+    )?
+    ()
+}
+
+/// Removes one user's credential for a provider id.
+pub fn remove_pi_credential(user_id: str, pi_provider: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "DELETE FROM pi_credentials WHERE user_id=? AND provider=?",
+        [sql.text(user_id), sql.text(pi_provider)],
+    )?
+    ()
+}
+
+/// Records whether a provider refused a login: `true` stamps the failure, `false` clears an
+/// earlier one (a no-op when none is recorded).
+pub fn mark_login_refused(login: Login, refused: bool) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let failed_at: sql.Val = if refused { sql.text(base.stamp()) } else { sql.null() }
+    match login {
+        .Subscription { user_id, pi_provider } => {
+            let _ = sql.exec(
+                "UPDATE pi_credentials SET auth_failed_at=?
+                 WHERE user_id=? AND provider=? AND (? OR auth_failed_at IS NOT NULL)",
+                [failed_at, sql.text(user_id), sql.text(pi_provider), sql.bool(refused)],
+            )?
+        }
+        .Endpoint { id } => {
+            let _ = sql.exec(
+                "UPDATE ai_endpoints SET auth_failed_at=?
+                 WHERE id=? AND (? OR auth_failed_at IS NOT NULL)",
+                [failed_at, sql.text(id), sql.bool(refused)],
+            )?
+        }
+    }
+    ()
+}
+
+/// Whether the provider refused this subscription's login on its last use.
+pub fn subscription_login_refused(user_id: str, pi_provider: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let flag: Option<i64> = sql"SELECT auth_failed_at IS NOT NULL FROM pi_credentials WHERE user_id=$user_id AND provider=$pi_provider".scalar_opt<i64>()?
+    match flag {
+        .Some(v) => v != 0i64,
+        .None => false,
+    }
+}
+
+/// One of the user's app_settings values, if it has been saved.
+pub fn app_setting(user_id: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM app_settings WHERE user_id = $user_id AND key = $key".scalar_opt<str>()?
+}
+
+/// Saves one of the user's app_settings values, replacing any previous one.
+pub fn set_app_setting(user_id: str, key: str, value: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO app_settings (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        [sql.text(user_id), sql.text(key), sql.text(value), sql.text(base.stamp())],
+    )?
+    ()
+}
+
+/// One of the user's app_settings values; None when unsaved or blank.
+priv fn non_blank_setting(user_id: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, key)? {
+        .Some(value) => {
+            if scale.trim_unicode(value) == "" { .None } else { .Some(value) }
+        }
+        .None => .None,
+    }
+}
+
+/// One of the user's app_settings values when it is one of `choices`, else `default`.
+priv fn choice_setting(user_id: str, key: str, choices: [str], default: str) -> str needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, key)? {
+        .Some(value) => {
+            for choice in choices {
+                if value == choice { return choice.clone() }
+            }
+            default.clone()
+        }
+        .None => default.clone(),
+    }
+}
+
+/// The user's active AI provider: "pi" (Codex), "claude" or one of their endpoint ids.
+pub fn ai_provider(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, "ai_provider")? {
+        .Some(value) => value,
+        .None => PROVIDER_CODEX.clone(),
+    }
+}
+
+/// Whether one account's provider value can run with an API key: one of its endpoints
+/// with a key (a custom OpenAI-compatible server may have none). A subscription never
+/// counts as configured.
+pub fn provider_configured(user_id: str, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if pi_provider_for(provider.clone()).is_some() { return false }
+    match find_endpoint(user_id, provider)? {
+        .Some(endpoint) => scale.trim_unicode(endpoint.api_key) != "" || endpoint.spec == OPENAI_COMPATIBLE_SPEC,
+        .None => false,
+    }
+}
+
+/// Whether the account has an API-key AI setup of its own: its active provider is one
+/// of its endpoints that can run.
+pub fn own_ai_configured(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let endpoint: Option<ProviderEndpointRow> = sql"SELECT e.spec AS spec, e.api_key AS api_key FROM app_settings s
+         JOIN ai_endpoints e ON e.user_id = s.user_id AND e.id = s.value
+         WHERE s.user_id = $user_id AND s.key = 'ai_provider' AND s.value NOT IN ('pi', 'claude')".query_opt<ProviderEndpointRow>()?
+    match endpoint {
+        .Some(row) => scale.trim_unicode(row.api_key) != "" || row.spec == OPENAI_COMPATIBLE_SPEC,
+        .None => false,
+    }
+}
+
+@derive(sql.Row)
+priv struct ProviderEndpointRow {
+    priv spec: str,
+    priv api_key: str,
+}
+
+/// The members who let `user_id` use their AI logins, as (id, username), earliest grant first.
+pub fn ai_grants_received(user_id: str) -> Vec<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<GrantRow> = sql"SELECT g.granter_id, u.username FROM ai_grants g
+         JOIN group_members me ON me.user_id = g.grantee_id AND me.group_id = g.group_id
+         JOIN group_members them ON them.user_id = g.granter_id AND them.group_id = g.group_id
+         JOIN users u ON u.id = g.granter_id
+         WHERE g.grantee_id = $user_id
+         ORDER BY g.created_at, g.rowid".query_as<GrantRow>()?
+    let out: Vec<(str, str)> = Vec.with_capacity(rows.len())
+    for row in move rows { out.push((row.granter_id, row.username)) }
+    out
+}
+
+/// The members `granter_id` lets use its AI logins, by user id, under the same rule.
+pub fn ai_grantees(granter_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<GranteeRow> = sql"SELECT g.grantee_id FROM ai_grants g
+         JOIN group_members me ON me.user_id = g.granter_id AND me.group_id = g.group_id
+         JOIN group_members them ON them.user_id = g.grantee_id AND them.group_id = g.group_id
+         WHERE g.granter_id = $granter_id
+         ORDER BY g.created_at, g.rowid".query_as<GranteeRow>()?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for row in move rows { out.push(row.grantee_id) }
+    out
+}
+
+/// Replaces the members `granter_id` lets use its AI logins with `grantees`.
+pub fn set_ai_grants(group_id: str, granter_id: str, grantees: [str]) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = set_ai_grants_in_tx(group_id, granter_id, grantees)?;
+            ()
+        }
+    })?
+    ()
+}
+
+priv fn set_ai_grants_in_tx(group_id: str, granter_id: str, grantees: [str]) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows: Vec<GranteeRow> = sql.query_as<GranteeRow>(
+        "SELECT grantee_id FROM ai_grants WHERE granter_id = ?",
+        [sql.text(granter_id)],
+    )?
+    let existing: Vec<str> = Vec.with_capacity(rows.len())
+    for row in move rows { existing.push(row.grantee_id) }
+    for id in existing {
+        if !contains_str(grantees, id) {
+            let _ = sql.exec(
+                "DELETE FROM ai_grants WHERE granter_id = ? AND grantee_id = ?",
+                [sql.text(granter_id), sql.text(id)],
+            )?
+        }
+    }
+    for grantee in grantees {
+        if !contains_str(existing.view_of(), grantee) {
+            let _ = sql.exec(
+                "INSERT INTO ai_grants (group_id, granter_id, grantee_id, created_at)
+                 VALUES (?, ?, ?, ?)",
+                [sql.text(group_id), sql.text(granter_id), sql.text(grantee), sql.text(base.stamp())],
+            )?
+        }
+    }
+    ()
+}
+
+priv fn contains_str(xs: [str], want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+/// The account whose AI provider, subscriptions, API keys, models, effort, video cleaner, and
+/// search key serve `user_id`.
+pub fn ai_account(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    if own_ai_configured(user_id)? { return user_id.clone() }
+    let grants: Vec<(str, str)> = ai_grants_received(user_id)?
+    match app_setting(user_id, AI_SOURCE_SETTING)? {
+        .Some(picked) => {
+            let i: u64 = 0
+            while i < grants.len() {
+                if grants[i].0 == picked {
+                    let chosen: (str, str) = grants.remove(i) ?? ("", "")
+                    let _ = grants.insert(0u64, chosen) ?? ()
+                    break
+                }
+                i += 1u64
+            }
+        }
+        .None => (),
+    }
+    for grant in move grants {
+        let granter: str = grant.0.clone()
+        if own_ai_configured(granter)? { return granter }
+    }
+    user_id.clone()
+}
+
+/// Whether the AI setup serving `user_id` (own or shared) can run with an API key.
+pub fn ai_ready(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if own_ai_configured(user_id.clone())? { return true }
+    let ai_user: str = ai_account(user_id.clone())?
+    if ai_user == user_id { return false }
+    let provider: str = ai_provider(ai_user.clone())?
+    provider_configured(ai_user, provider)?
+}
+
+/// Whether the video cleaner serving `user_id` can run with its API-key provider.
+pub fn media_cleaner_ready(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let ai_user: str = ai_account(user_id)?
+    let provider: str = match media_cleaner_setting(ai_user.clone())? {
+        .Some(p) => p,
+        .None => ai_provider(ai_user.clone())?,
+    }
+    provider_configured(ai_user, provider)?
+}
+
+/// Whether `user_id`'s own chosen provider is a stored subscription login.
+priv fn own_subscription_login(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let provider: str = ai_provider(user_id.clone())?
+    match pi_provider_for(provider) {
+        .Some(pi_provider) => pi_credential(user_id, pi_provider)?.is_some(),
+        .None => false,
+    }
+}
+
+/// Whether an account should be sent to the guided AI setup: it never answered it and
+/// has an API-key provider, neither its own nor shared, and no stored legacy
+/// subscription login. Legacy subscription accounts (and borrowers whose lender has
+/// one) land on home as in Rust; the subscription is still not configured/ready for AI
+/// use anywhere else.
+pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match ai_onboarding_state(user_id.clone())? {
+        .Some(_) => return false,
+        .None => (),
+    }
+    if own_subscription_login(user_id.clone())? { return false }
+    let grants: Vec<(str, str)> = ai_grants_received(user_id.clone())?
+    for grant in grants {
+        if own_subscription_login(grant.0)? { return false }
+    }
+    let ai_user: str = ai_account(user_id)?
+    let provider: str = ai_provider(ai_user.clone())?
+    match pi_provider_for(provider.clone()) {
+        .Some(pi_provider) => pi_credential(ai_user, pi_provider)?.is_none(),
+        .None => !provider_configured(ai_user, provider)?,
+    }
+}
+
+pub fn selected_model(user_id: str, fallback: str) -> str needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, "model")? {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// The Claude subscription model; separate from the Codex `model` setting.
+pub fn selected_claude_model(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, "claude_model")? {
+        .Some(v) => v,
+        .None => DEFAULT_CLAUDE_MODEL.clone(),
+    }
+}
+
+pub fn selected_effort(user_id: str, fallback: str) -> str needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, "reasoning_effort")? {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// The video cleaner's own provider, or None to follow the active AI provider.
+pub fn media_cleaner_setting(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    non_blank_setting(user_id, MEDIA_CLEANER_PROVIDER_SETTING)?
+}
+
+/// The video cleaner's model; None uses its provider's model.
+pub fn media_cleaner_model(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    non_blank_setting(user_id, MEDIA_CLEANER_MODEL_SETTING)?
+}
+
+/// The user's measurement choice: "metric", "imperial" or "source".
+pub fn measurement_system(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    choice_setting(user_id, MEASUREMENT_SETTING, MEASUREMENT_SYSTEMS, MEASUREMENT_SOURCE)?
+}
+
+/// Whether the user's video imports capture, and their recipe pages show, step moments.
+pub fn step_moments_enabled(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, STEP_MOMENTS_SETTING)? {
+        .Some(v) => v != "off",
+        .None => true,
+    }
+}
+
+/// The account's guided AI setup state, if it answered the guide.
+pub fn ai_onboarding_state(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match app_setting(user_id, AI_ONBOARDING_SETTING)? {
+        .Some(v) => {
+            if v == AI_ONBOARDING_COMPLETED { .Some(AI_ONBOARDING_COMPLETED.clone()) }
+            else if v == AI_ONBOARDING_SKIPPED { .Some(AI_ONBOARDING_SKIPPED.clone()) }
+            else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Saves (or clears with an empty value) the account's guided AI setup state.
+pub fn set_ai_onboarding_state(user_id: str, state: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    set_app_setting(user_id, AI_ONBOARDING_SETTING, state)?
+}
+
+/// The user's own saved search choice: "embeddings", "bm25" or "shared".
+pub fn own_search_engine(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    choice_setting(user_id, SEARCH_ENGINE_SETTING, SEARCH_ENGINES, SEARCH_SHARED)?
+}
+
+/// The engine that runs the user's searches: their own choice, else that of the account whose
+/// AI logins they use, else search by meaning.
+pub fn search_engine(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let own: str = own_search_engine(user_id)?
+    if own != SEARCH_SHARED { return own }
+    let ai_user: str = ai_account(user_id)?
+    let followed: str = if ai_user == user_id {
+        SEARCH_SHARED.clone()
+    } else {
+        own_search_engine(ai_user)?
+    }
+    if followed == SEARCH_BM25 { SEARCH_BM25.clone() } else { SEARCH_EMBEDDINGS.clone() }
+}
+
+/// Whether the user's library searches use BM25 word search for every query.
+pub fn keyword_search_selected(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    search_engine(user_id)? == SEARCH_BM25
+}
+
+priv const ENDPOINT_COLUMNS: str = "id,name,spec,base_url,api_key,model,auth_failed_at IS NOT NULL AS auth_failed";
+
+/// All registered AI endpoints for one user, oldest first.
+pub fn list_endpoints(user_id: str) -> Vec<Endpoint> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,spec,base_url,api_key,model,auth_failed_at IS NOT NULL AS auth_failed FROM ai_endpoints WHERE user_id=$user_id ORDER BY created_at".query_as<Endpoint>()?
+}
+
+/// One registered AI endpoint for one user, if it exists.
+pub fn find_endpoint(user_id: str, id: str) -> Option<Endpoint> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id,name,spec,base_url,api_key,model,auth_failed_at IS NOT NULL AS auth_failed FROM ai_endpoints WHERE user_id=$user_id AND id=$id".query_opt<Endpoint>()?
+}
+
+/// Registers a new AI endpoint for one user; returns its id.
+pub fn insert_endpoint(
+    user_id: str,
+    name: str,
+    spec: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let id: str = try {
+        std.Uuid.v4()?.text()
+    } catch {
+        std.os.Errno { .. } => fail sql.Error.Internal,
+    }
+    let now: str = base.stamp()
+    let _ = sql.exec(
+        "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at)VALUES(?,?,?,?,?,?,?,?,?)",
+        [sql.text(id), sql.text(user_id), sql.text(name), sql.text(spec), sql.text(base_url), sql.text(api_key), sql.text(model), sql.text(now), sql.text(now)],
+    )?
+    id
+}
+
+/// Removes one of the user's endpoints with its key.
+pub fn remove_endpoint(user_id: str, id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "DELETE FROM ai_endpoints WHERE user_id=? AND id=?",
+        [sql.text(user_id), sql.text(id)],
+    )?
+    ()
+}
+
+/// Replaces the model of one user's endpoint.
+pub fn update_endpoint_model(user_id: str, id: str, model: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE ai_endpoints SET model=?, updated_at=? WHERE user_id=? AND id=?",
+        [sql.text(model), sql.text(base.stamp()), sql.text(user_id), sql.text(id)],
+    )?
+    ()
+}
+
+/// One account's own search API key, if it saved one.
+pub fn web_search_key(user_id: str) -> Option<WebSearchKey> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT provider,api_key FROM web_search_keys WHERE user_id=$user_id".query_opt<WebSearchKey>()?
+}
+
+/// Saves (or replaces) one account's search API key.
+pub fn store_web_search_key(user_id: str, provider: str, api_key: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = base.stamp()
+    let _ = sql.exec(
+        "INSERT INTO web_search_keys(user_id,provider,api_key,created_at,updated_at)VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET provider=excluded.provider, api_key=excluded.api_key, updated_at=excluded.updated_at",
+        [sql.text(user_id), sql.text(provider), sql.text(api_key), sql.text(now), sql.text(now)],
+    )?
+    ()
+}
+
+/// Removes one account's search API key.
+pub fn remove_web_search_key(user_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "DELETE FROM web_search_keys WHERE user_id=?",
+        [sql.text(user_id)],
+    )?
+    ()
+}

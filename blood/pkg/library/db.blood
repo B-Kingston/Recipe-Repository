@@ -1,0 +1,44 @@
+namespace library
+
+/// The current time as Rust's `stamp()` writes it (`to_rfc3339`, UTC).
+pub fn stamp_now() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall()) }
+
+pub fn stamp_of(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let out: str = std.time.format_date(dt.date)
+    out.push("T")
+    push_two(mut out, dt.time.hour.to_u64())
+    out.push(":")
+    push_two(mut out, dt.time.minute.to_u64())
+    out.push(":")
+    push_two(mut out, dt.time.second.to_u64())
+    let nano: u64 = dt.time.nano.to_u64()
+    if nano > 0u64 {
+        out.push(".")
+        if nano % 1_000_000u64 == 0u64 {
+            push_padded(mut out, nano / 1_000_000u64, 3u64)
+        } else if nano % 1000u64 == 0u64 {
+            push_padded(mut out, nano / 1000u64, 6u64)
+        } else {
+            push_padded(mut out, nano, 9u64)
+        }
+    }
+    out.push("+00:00")
+    out
+}
+
+priv fn push_two(mut out: str, n: u64) { push_padded(mut out, n, 2u64) }
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits: str = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// A fresh random id as Rust's `Uuid::new_v4().to_string()`.
+pub fn fresh_id() -> str needs { std.sys.Random } fails { sql.Error } {
+    match (try { std.Uuid.v4()? }) {
+        .Ok(id) => id.text(),
+        .Err(_) => fail sql.Error.Internal,
+    }
+}

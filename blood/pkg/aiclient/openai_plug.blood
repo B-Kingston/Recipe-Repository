@@ -1,0 +1,52 @@
+/// The OpenAI-way plug-in: build an OpenAI layer from a stored endpoint.
+namespace aiclient;
+
+/// Whether a stored endpoint uses the native Responses API (hosted web search)
+/// instead of Chat Completions. Only the native OpenAI address does.
+pub fn openai_uses_responses(ep: aiwire.EndpointInfo) -> bool {
+    let spec: str = mediatext.uni_trim(ep.spec)
+    let base_url: str = mediatext.uni_trim(ep.base_url)
+    if spec != "openai" { return false }
+    openai.is_native_openai(openai.resolve_base_url(spec, base_url))
+}
+
+/// The Fireworks account id known from a model path like
+/// `accounts/<account>/models/<name>`, or "" when the model does not carry one.
+priv fn fireworks_account_from_model(model: str) -> str {
+    let trimmed: str = mediatext.uni_trim(model)
+    if !trimmed.starts_with("accounts/") { return "" }
+    let rest_start: u64 = 9u64
+    if rest_start >= trimmed.len() { return "" }
+    let marker: Option<u64> = try {
+        Option.Some(trimmed.find_from("/models", rest_start)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let end: u64 = match marker {
+        .Some(v) => v,
+        .None => return "",
+    }
+    if end <= rest_start { return "" }
+    let account: str = trimmed[rest_start..end].clone()
+    for i in 0..account.len() {
+        let b: u8 = account.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return "" }
+    }
+    account
+}
+
+/// OpenAI options for a stored endpoint (the spec chooses the provider record and
+/// default base URL; an empty base URL uses the documented one). A Fireworks model
+/// path names the account for private-model listing when it is present.
+pub fn openai_options(ep: aiwire.EndpointInfo) -> openai.Options {
+    let spec: str = mediatext.uni_trim(ep.spec)
+    let account: str = if spec == "fireworks" { fireworks_account_from_model(ep.model.clone()) } else { "" }
+    openai.Options {
+        spec,
+        base_url: mediatext.uni_trim(ep.base_url),
+        api_key: ep.api_key.clone(),
+        fireworks_account: account,
+    }
+}

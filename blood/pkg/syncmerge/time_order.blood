@@ -1,0 +1,146 @@
+/// Timestamp ordering matching src/sync/merge.rs: chrono::DateTime::parse_from_rfc3339
+/// (chrono 0.4) compared as UTC instants, else Rust str byte order.
+namespace syncmerge
+
+@derive(Copy)
+priv struct UtcKey {
+    days: i64
+    secs: u32
+    frac: u64
+}
+
+
+priv fn two_digits(b: [u8], at: u64) -> Option<u32> {
+    if at + 2u64 > b.len { return .None }
+    let c0: u8 = b[at]
+    let c1: u8 = b[at + 1u64]
+    if !is_digit(c0) || !is_digit(c1) { return .None }
+    .Some((c0 - '0').to_u32() * 10u32 + (c1 - '0').to_u32())
+}
+
+priv fn four_digits(b: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > b.len { return .None }
+    let d0: u32 = two_digits(b, at)?
+    let d1: u32 = two_digits(b, at + 2u64)?
+    .Some(d0 * 100u32 + d1)
+}
+
+priv fn days_in_month_chrono(year: u32, month: u32) -> u32 {
+    match month {
+        1u32 | 3u32 | 5u32 | 7u32 | 8u32 | 10u32 | 12u32 => 31u32,
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32,
+        2u32 => {
+            let y: i64 = year.to_i64()
+            if (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64 { 29u32 } else { 28u32 }
+        },
+        _ => 0u32,
+    }
+}
+
+/// Parses a chrono-compatible RFC 3339 timestamp to a UTC comparison key.
+priv fn parse_chrono_rfc3339(text: str) -> Option<UtcKey> {
+    let b: [u8] = text
+    let n: u64 = b.len
+    if n < 19u64 { return .None }
+    let year: u32 = four_digits(b, 0u64)?
+    if b[4] != '-' { return .None }
+    let month: u32 = two_digits(b, 5u64)?
+    if b[7] != '-' { return .None }
+    let day: u32 = two_digits(b, 8u64)?
+    if month < 1u32 || month > 12u32 { return .None }
+    if day < 1u32 || day > days_in_month_chrono(year, month) { return .None }
+    let sep: u8 = b[10]
+    if !(sep == 'T' || sep == 't' || sep == ' ') { return .None }
+    let hour: u32 = two_digits(b, 11u64)?
+    if b[13] != ':' { return .None }
+    let minute: u32 = two_digits(b, 14u64)?
+    if b[16] != ':' { return .None }
+    let sec_raw: u32 = two_digits(b, 17u64)?
+    let sec: u32 = if sec_raw == 60u32 { 59u32 } else { sec_raw }
+    let extra: u64 = if sec_raw == 60u32 { 1_000_000_000u64 } else { 0u64 }
+    let at: u64 = 19u64
+    let nano_frac: u64 = 0u64
+    if at < n && b[at] == '.' {
+        at += 1u64
+        let value: u32 = 0u32
+        let kept: u64 = 0u64
+        while at < n && is_digit(b[at]) {
+            if kept < 9u64 {
+                value = value * 10u32 + (b[at] - '0').to_u32()
+                kept += 1u64
+            }
+            at += 1u64
+        }
+        if kept == 0u64 { return .None }
+        let scale: [u32; 10] = [0u32, 100_000_000u32, 10_000_000u32, 1_000_000u32, 100_000u32, 10_000u32, 1_000u32, 100u32, 10u32, 1u32]
+        nano_frac = value.to_u64() * scale[kept].to_u64()
+    }
+    let nano: u64 = extra + nano_frac
+    if hour >= 24u32 || minute >= 60u32 || sec_raw > 60u32 || nano >= 2_000_000_000u64 {
+        return .None
+    }
+    if nano >= 1_000_000_000u64 && sec != 59u32 { return .None }
+    if at >= n { return .None }
+    let offset: i64 = 0i64
+    let sign_z: u8 = b[at]
+    if (sign_z | 32u8) == 122u8 {
+        at += 1u64
+        offset = 0i64
+    } else {
+        let negative: bool = false
+        if b[at] == '+' {
+            negative = false
+            at += 1u64
+        } else if b[at] == '-' {
+            negative = true
+            at += 1u64
+        } else if at + 3u64 <= n && b[at] == 0xe2u8 && b[at + 1u64] == 0x88u8 && b[at + 2u64] == 0x92u8 {
+            negative = true
+            at += 3u64
+        } else {
+            return .None
+        }
+        let oh: u32 = two_digits(b, at)?
+        at += 2u64
+        if at >= n || b[at] != ':' { return .None }
+        at += 1u64
+        let om: u32 = two_digits(b, at)?
+        if om > 59u32 { return .None }
+        at += 2u64
+        let secs: i64 = oh.to_i64() * 3600i64 + om.to_i64() * 60i64
+        if secs <= -86400i64 || secs >= 86400i64 { return .None }
+        offset = if negative { 0i64 - secs } else { secs }
+    }
+    if at != n { return .None }
+    let date: std.time.Date = try {
+        std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?
+    } catch { std.Malformed { .. } => return .None }
+    let days: i64 = std.time.days_from_civil(date)
+    let local_secs: i64 = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + sec.to_i64()
+    let utc_secs: i64 = local_secs - offset
+    let day_shift: i64 = std.i64.div_floor(utc_secs, 86400i64)
+    let secs_of_day: i64 = utc_secs - day_shift * 86400i64
+    .Some(UtcKey { days: days + day_shift, secs: secs_of_day.to_u32(), frac: nano })
+}
+
+priv fn utc_cmp(a: UtcKey, b: UtcKey) -> std.Ordering {
+    if a.days < b.days { return .Less }
+    if a.days > b.days { return .Greater }
+    if a.secs < b.secs { return .Less }
+    if a.secs > b.secs { return .Greater }
+    if a.frac < b.frac { return .Less }
+    if a.frac > b.frac { return .Greater }
+    .Equal
+}
+
+/// Compares two timestamp strings as chrono does; malformed inputs fall back to byte order.
+priv fn timestamp_order(a: str, b: str) -> std.Ordering {
+    let pa: Option<UtcKey> = parse_chrono_rfc3339(a)
+    let pb: Option<UtcKey> = parse_chrono_rfc3339(b)
+    match (pa, pb) {
+        (.Some(x), .Some(y)) => utc_cmp(x, y),
+        _ => std.Ord.cmp(a, b),
+    }
+}
+
+priv fn newer(a: str, b: str) -> std.Ordering { timestamp_order(a, b) }

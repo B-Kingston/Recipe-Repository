@@ -1,0 +1,378 @@
+namespace library
+
+/// Schema version and constants shared with the Rust handlers.
+pub const SNAPSHOT_SCHEMA_VERSION: u8 = 1u8
+pub const TICKET_COLUMNS_AFTER: u64 = 8u64
+pub const TICKET_PHONE_ITEMS: u64 = 6u64
+pub const EMBEDDING_DIMENSIONS: u64 = 768u64
+pub const MAX_NOTE_CHARS: u64 = 4000u64
+pub const MAX_LABEL_WORDS: u64 = 3u64
+pub const MAX_LABEL_CHARS: u64 = 24u64
+pub const MAX_SOURCES: u64 = 8u64
+pub const MAX_SOURCE_TITLE_CHARS: u64 = 160u64
+pub const MAX_SOURCE_URL_CHARS: u64 = 600u64
+pub const CHAT_NOTES: i64 = 40i64
+
+/// One library ticket with the fields the home page renders.
+@derive(Eq)
+pub struct LibraryCard {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub has_thumbnail: bool
+    pub created_at: str
+    pub owner: str
+    pub ingredients: Vec<recipe.Block>
+    pub added: str
+}
+
+pub fn LibraryCard.packed(c: LibraryCard) -> bool {
+    c.ingredients.len() > TICKET_COLUMNS_AFTER
+}
+
+pub fn LibraryCard.phone_hidden(c: LibraryCard) -> u64 {
+    if c.ingredients.len() > TICKET_PHONE_ITEMS { c.ingredients.len() - TICKET_PHONE_ITEMS } else { 0u64 }
+}
+
+pub fn LibraryCard.serves(c: LibraryCard) -> str {
+    match c.servings {
+        .Some(servings) if servings > 0i64 => "Serves $servings",
+        _ => "",
+    }
+}
+
+pub fn LibraryCard.total_time(c: LibraryCard) -> str {
+    recipe.total_time(c.prep_minutes, c.cook_minutes)
+}
+
+/// The owner of a recipe a group member shared.
+@derive(Eq, Show)
+pub struct SharedOwner {
+    pub id: str
+    pub username: str
+}
+
+@derive(Eq, Show)
+pub struct VersionListRow {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub created_display: str
+}
+
+@derive(Eq)
+pub struct VersionDetail {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub snapshot: recipe.Snapshot
+}
+
+/// Why a stored version could not be read, keeping the JSON/schema details for the log.
+@derive(Eq, Show)
+pub enum VersionError {
+    Db(sql.Error),
+    InvalidJson(str),
+    UnsupportedSchema(i64),
+}
+
+pub fn VersionError.as_sql(e: VersionError) -> sql.Error {
+    match e {
+        .Db(inner) => inner,
+        .InvalidJson(_) | .UnsupportedSchema(_) => sql.Error.Decode,
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum VersionDeleteOutcome {
+    Deleted,
+    Newest,
+    NotFound,
+}
+
+/// What one stored draft carries.
+@derive(Eq)
+pub struct Draft {
+    pub recipe_json: str
+    pub sources_json: str
+    pub evidence_json: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThumbRow {
+    pub idx: i64
+    pub seconds: i64
+}
+
+/// One frame candidate to store (the scored fields from `thumbs` are not stored).
+@derive(Eq)
+pub struct ThumbCandidate {
+    pub seconds: u64
+    pub jpeg: Vec<u8>
+}
+
+@derive(Eq)
+pub struct RecipeNote {
+    pub id: str
+    pub version: Option<i64>
+    pub body: str
+    pub has_photo: bool
+    pub chat_message_id: Option<str>
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct ChatNoteRow {
+    pub version: Option<i64>
+    pub body: str
+    pub photo_jpeg: Option<Vec<u8>>
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct ChatMessage {
+    pub id: str
+    pub role: str
+    pub content: str
+    pub status: str
+    pub change_label: str
+    pub change_state: str
+    pub proposal_json: str
+    pub proposal_base: str
+    pub sources_json: str
+    pub offer: str
+    pub offered_by: str
+    pub saved_json: str
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct ProposalRow {
+    pub label: str
+    pub json: str
+    pub base: str
+}
+
+/// What a finished chat answer did about changing the recipe.
+pub enum AnswerProposal {
+    NoChange,
+    Offer(str),
+    Refused,
+    Ready(ProposalRow),
+}
+
+@derive(Copy, Eq, Show)
+pub enum AcceptOutcome {
+    Applied,
+    Stale,
+    Gone,
+}
+
+@derive(Eq)
+pub struct RecipePin {
+    pub id: str
+    pub folder: str
+    pub cuisine: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum MomentKind {
+    Audio,
+    Frame,
+}
+
+pub fn MomentKind.as_str(k: MomentKind) -> str {
+    match k {
+        MomentKind.Audio => "audio",
+        MomentKind.Frame => "frame",
+    }
+}
+
+pub fn MomentKind.parse(value: str) -> Option<MomentKind> {
+    match value {
+        "audio" => Option.Some(MomentKind.Audio),
+        "frame" => Option.Some(MomentKind.Frame),
+        _ => Option.None,
+    }
+}
+
+pub struct MomentVector {
+    pub kind: MomentKind
+    pub seconds: f64
+    pub vector: Vec<f32>
+}
+
+pub struct MomentStill {
+    pub seconds: u64
+    pub jpeg: Vec<u8>
+}
+
+pub struct MomentPool {
+    pub vectors: Vec<MomentVector>
+    pub stills: Vec<MomentStill>
+}
+
+@derive(Copy, Eq, Show)
+pub struct StepMoment {
+    pub step_index: u64
+    pub seconds: u64
+    pub source: MomentKind
+}
+
+@derive(Eq)
+pub struct IndexSource {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub blocks: Vec<recipe.Block>
+}
+
+@derive(Eq)
+pub struct IndexCandidate {
+    pub source: IndexSource
+    pub updated_at: str
+    pub stored: Option<str>
+    pub built_from: Option<str>
+}
+
+@derive(Eq)
+pub struct Indexed {
+    pub id: str
+    pub title: str
+    pub vector: Vec<f32>
+}
+
+@derive(Eq)
+pub struct VersionData {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub snapshot: recipe.Snapshot
+}
+
+@derive(Eq)
+pub struct ChatData {
+    pub role: str
+    pub content: str
+    pub status: str
+    pub change_label: str
+    pub change_state: str
+    pub sources: Vec<recipe.Source>
+    pub created_at: str
+}
+
+@derive(Eq)
+pub struct NoteData {
+    pub version: Option<i64>
+    pub body: str
+    pub photo: Option<Vec<u8>>
+    pub chat_message: Option<u64>
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq)
+pub struct RecipeData {
+    pub title: str
+    pub plate_name: str
+    pub description: str
+    pub servings: Option<i64>
+    pub serving_choices: Vec<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub folder: str
+    pub cuisine: str
+    pub ingredients: Vec<recipe.SnapshotIngredient>
+    pub steps: Vec<recipe.SnapshotStep>
+    pub sources: Vec<recipe.Source>
+    pub photo: Option<Vec<u8>>
+    pub versions: Vec<VersionData>
+    pub chat: Vec<ChatData>
+    pub notes: Vec<NoteData>
+}
+
+@derive(Eq)
+pub struct SyncedRecipe {
+    pub id: str
+    pub content: RecipeData
+    pub ingredient_ids: Vec<str>
+    pub step_ids: Vec<str>
+    pub chart_json: str
+    pub photo: Option<Vec<u8>>
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq)
+pub struct SyncedNote {
+    pub id: str
+    pub recipe_id: str
+    pub version: Option<i64>
+    pub body: str
+    pub photo: Option<Vec<u8>>
+    pub chat_message_id: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq)
+pub struct SyncedChat {
+    pub id: str
+    pub recipe_id: str
+    pub role: str
+    pub content: str
+    pub status: str
+    pub change_label: str
+    pub change_state: str
+    pub proposal_json: str
+    pub proposal_base: str
+    pub sources: Vec<recipe.Source>
+    pub created_at: str
+}
+
+pub enum SyncApplyOutcome {
+    Applied,
+    Invalid(str),
+}
+
+/// What applying a draft did.
+pub enum ApplyDraftOutcome {
+    Applied(str),
+    Gone,
+}
+
+/// Validated recipe details from the edit form.
+@derive(Eq)
+pub struct RecipeDetails {
+    pub title: str
+    pub plate_name: str
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>,
+}
+
+/// One block edit form's fields.
+@derive(Eq)
+pub struct BlockEdit {
+    pub text: str
+    pub quantity: Option<str>
+    pub unit: Option<str>
+    pub optional: bool
+    pub step_ingredients: Option<str>,
+}
+
+@derive(Eq)
+pub struct StepMomentEntry {
+    pub step_id: str,
+    pub moment: StepMoment,
+}
+
+@derive(Eq)
+pub struct StepText {
+    pub id: str,
+    pub text: str,
+}

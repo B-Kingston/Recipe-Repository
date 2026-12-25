@@ -1,0 +1,91 @@
+/// Database smoke test for push, changes, blobs and the test Library layer.
+namespace syncstore
+
+priv fn make_recipe_id() -> str { "11111111-1111-4111-8111-111111111111" }
+
+priv fn smoke_recipe_doc(id: str, title: str, updated: str) -> syncmerge.PushDoc {
+    let body: syncmerge.RecipeBody = syncmerge.RecipeBody {
+        title: title.clone(),
+        plate_name: "",
+        description: "Eggs in sauce",
+        servings: .Some(4i64),
+        serving_choices: [2i64, 4i64, 8i64],
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(20i64),
+        folder: "",
+        cuisine: "",
+        ingredients: [syncmerge.RecipeIngredient {
+            id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            name: "eggs",
+            quantity: "4",
+            unit: "",
+            optional: false,
+        }],
+        steps: [syncmerge.RecipeStep {
+            id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            text: "Cook.",
+            ingredients: ["4 eggs"],
+        }],
+        sources: [],
+        chart_json: "",
+        photo: .None,
+        created_at: "2026-01-01T00:00:00+00:00",
+        updated_at: updated.clone(),
+    }
+    syncmerge.PushDoc {
+        id: id.clone(),
+        kind: "recipe",
+        base_rev: 0i64,
+        deleted: false,
+        blobs: Vec.new<str>(),
+        body: .Some(syncmerge.RecipeBody.to_value(body)),
+    }
+}
+
+test "smoke: push a recipe, pull it, update it and delete it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x','2026-01-01T00:00:00+00:00')", [])?
+        let id: str = make_recipe_id()
+        let doc: syncmerge.PushDoc = smoke_recipe_doc(id.clone(), "Soup", "2026-01-02T00:00:00+00:00")
+        let outcome: PushOutcome = push("u1", [doc])?
+        assert outcome.next > 0i64
+        let rev: i64 = outcome.revs.get(id.clone())?
+        assert rev > 0i64
+        let updated_at: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id = ?", [sql.text(id.clone())])?
+        assert updated_at == "2026-01-02T00:00:00+00:00"
+        let page: ChangesPage = changes("u1", .Some("0"), .None)?
+        assert page.docs.len() == 1u64
+        assert page.docs[0].rev == rev
+        assert page.more == false && page.reset == false
+        let blocks: i64 = sql.scalar<i64>("SELECT count(*) FROM recipe_blocks WHERE recipe_id = ?", [sql.text(id.clone())])?
+        assert blocks == 2i64
+        let uses: i64 = sql.scalar<i64>("SELECT count(*) FROM recipe_step_ingredients", [])?
+        assert uses == 1i64
+        assert current_rev("u1")? == rev
+        // tombstone
+        let tomb: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: id.clone(),
+            kind: "recipe",
+            base_rev: rev,
+            deleted: true,
+            blobs: Vec.new<str>(),
+            body: .None,
+        }
+        let removed: PushOutcome = push("u1", [tomb])?
+        assert removed.next > rev
+        let left: i64 = sql.scalar<i64>("SELECT count(*) FROM recipes", [])?
+        assert left == 0i64
+        let deleted: i64 = sql.scalar<i64>("SELECT deleted FROM sync_docs WHERE doc_id = ?", [sql.text(id.clone())])?
+        assert deleted == 1i64
+    }
+}
+
+test "smoke empty push uses the transaction" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x','2026-01-01T00:00:00+00:00')", [])?
+        let o: PushOutcome = push("u1", Vec.new<syncmerge.PushDoc>())?
+        assert o.next == 0i64
+    }
+}

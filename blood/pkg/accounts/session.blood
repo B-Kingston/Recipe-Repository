@@ -1,0 +1,353 @@
+/// Session tokens, cookies, the browser's remembered accounts and the account menu.
+namespace accounts
+
+pub const SESSION_COOKIE: str = "recipe_session"
+pub const ACCOUNTS_COOKIE: str = "recipe_accounts"
+pub const MAX_BROWSER_ACCOUNTS: u64 = 8u64
+pub const SESSION_DAYS: i64 = 30i64
+pub const SESSION_REFRESH_HOURS: i64 = 24i64
+pub const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000i64
+
+/// SHA-256 in lowercase hex, as `sessions.token_hash` stores it.
+pub fn token_hash(token: str) -> str { web.token_hash(token) }
+
+/// `str` as Rust's `str::trim` does (Unicode whitespace).
+pub fn mail_recovery_enabled(cfg: base.Config) -> bool {
+    let key_on: bool = match cfg.resend_api_key {
+        .Some(k) => trim(k) != "",
+        .None => false,
+    }
+    if !key_on { return false }
+    match cfg.public_base_url {
+        .Some(url) => valid_public_base_url(trim(url).clone()),
+        .None => false,
+    }
+}
+
+/// `src/mail.rs::public_base_url`: non-blank, parses as http(s) with a non-empty host.
+priv fn valid_public_base_url(url: str) -> bool {
+    let rest: str = if url.starts_with("http://") {
+        url[7u64..url.len()].clone()
+    } else if url.starts_with("https://") {
+        url[8u64..url.len()].clone()
+    } else {
+        return false
+    }
+    if rest == "" { return false }
+    let slash: u64 = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority: str = rest[0u64..slash].clone()
+    // host non-empty (strip userinfo if any)
+    if authority == "" || authority == ":" { return false }
+    true
+}
+
+/// A new secret token: 32 random bytes in unpadded base64url (43 characters).
+pub fn new_token() -> str needs { std.sys.Random } fails { web.Error } {
+    let bytes: Vec<u8> = match (try { std.sys.Random.bytes(32u64)? }) {
+        .Ok(b) => b,
+        .Err(e) => fail web.Error.Internal("no randomness for a session token: $e"),
+    }
+    if bytes.len() != 32u64 { fail web.Error.Internal("no randomness for a session token") }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// Whether `token` has the shape of a session token: 43 base64url characters.
+pub fn is_token(token: str) -> bool {
+    if token.len() != 43u64 { return false }
+    for b in std.bytes.of_str(token) {
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn session_cookie(token: str) -> str { server.set_cookie(SESSION_COOKIE, token, SESSION_COOKIE_MAX_AGE) }
+
+/// The accounts cookie: remembers the browser's other signed-in accounts, or removes it.
+pub fn accounts_cookie(tokens: Vec<str>) -> str {
+    if tokens.len() == 0u64 { return server.set_cookie(ACCOUNTS_COOKIE, "", 0i64) }
+    let joined: str = ""
+    for i in 0u64..tokens.len() {
+        if i > 0u64 { joined.push(".") }
+        joined.push(tokens[i])
+    }
+    server.set_cookie(ACCOUNTS_COOKIE, joined, SESSION_COOKIE_MAX_AGE)
+}
+
+/// Two `Set-Cookie` values: active session first, then the other accounts.
+pub fn browser_cookies(active: str, others: Vec<str>) -> (str, str) {
+    (session_cookie(active), accounts_cookie(others))
+}
+
+/// Clears both cookies.
+pub fn cleared_cookies() -> (str, str) {
+    (server.set_cookie(SESSION_COOKIE, "", 0i64), accounts_cookie([]))
+}
+
+pub fn cookie_value(ctx: server.Ctx, name: str) -> Option<str> {
+    for value in ctx.cookie_all(name) {
+        if value != "" { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn session_token(ctx: server.Ctx) -> Option<str> { cookie_value(ctx, SESSION_COOKIE) }
+
+/// Tokens of the browser's other accounts: in cookie order, valid, unique, at most 7.
+pub fn remembered_tokens(ctx: server.Ctx) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: str = match cookie_value(ctx, ACCOUNTS_COOKIE) { .Some(v) => v, .None => return out }
+    for token in raw.split(".") {
+        if out.len() + 1u64 >= MAX_BROWSER_ACCOUNTS { break }
+        if !is_token(token) { continue }
+        if out.contains(token) { continue }
+        out.push(token.clone())
+    }
+    out
+}
+
+/// One live session this browser holds.
+@derive(std.Eq)
+pub struct BrowserSession {
+    pub token: str,
+    pub user_id: str,
+    pub expires_at: str,
+}
+
+/// The browser's live sessions: active first, then remembered ones in cookie order; each
+/// user once; expired and unknown tokens left out.
+pub fn browser_sessions(ctx: server.Ctx) -> Vec<BrowserSession> needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let now: str = base.stamp()
+    let out: Vec<BrowserSession> = []
+    let active: Option<str> = session_token(ctx)
+    let remembered: Vec<str> = remembered_tokens(ctx)
+    let ordered: Vec<str> = []
+    match active {
+        .Some(t) => ordered.push(t),
+        .None => (),
+    }
+    for t in move remembered { ordered.push(t) }
+    for token in ordered {
+        let hash: str = token_hash(token)
+        let got: Option<SessionRow> = db_ok("loading session", try { live_session(hash, now)? })?
+        match got {
+            .Some(row) => {
+                let seen: bool = false
+                for s in out {
+                    if s.user_id == row.user_id { seen = true; break }
+                }
+                if !seen {
+                    out.push(BrowserSession { token: token.clone(), user_id: row.user_id.clone(), expires_at: row.expires_at.clone() })
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// The browser's active account for pages outside the sign-in wall (invites).
+pub fn signed_in_user(ctx: server.Ctx) -> Option<str> needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let sessions: Vec<BrowserSession> = browser_sessions(ctx)?
+    if sessions.len() == 0u64 { return .None }
+    .Some(sessions[0u64].user_id.clone())
+}
+
+/// Whether a session was extended within the last 24 hours (Rust `extended_recently`).
+pub fn extended_recently(expires_at: str) -> bool needs { std.sys.Clock } {
+    let parsed: std.time.Timestamp = try { std.time.parse_rfc3339(expires_at)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    let now: i64 = std.sys.Clock.wall().ns
+    // full_expiry - 24h = now + 29 days, in nanoseconds, without trapping.
+    let threshold: i64 = add_days_saturating(now, 29i64)
+    parsed.ns > threshold
+}
+
+pub fn add_days_ns(now_ns: i64, days: i64) -> i64 {
+    // days * 86_400 * 1e9; finite small values used here.
+    let delta: i64 = days.saturating_mul(86_400i64).saturating_mul(1_000_000_000i64)
+    now_ns.saturating_add(delta)
+}
+
+priv fn add_days_saturating(now_ns: i64, days: i64) -> i64 {
+    add_days_ns(now_ns, days)
+}
+
+/// Starts a session for `user_id` and returns its token. Adds the hash to `web.LiveTokens`
+/// before returning, so the answer that carries the token passes the large-upload filter.
+pub fn start_session(user_id: str) -> str needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let token: str = new_token()?
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_text: str = base.stamp_of(now)
+    let expires_text: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
+    let hash: str = token_hash(token)
+    let _ = db_ok("creating session", try { insert_session(hash.clone(), user_id.clone(), now_text, expires_text)? })?
+    web.LiveTokens.add_owned(.Session, hash, user_id)
+    token
+}
+
+/// Starts a session only while `user_id`'s current password hash still equals `password_hash`
+/// (the hash sign-in checked). `None` means a concurrent password change, reset or deletion won,
+/// so the caller answers with the ordinary sign-in failure and no session exists.
+pub fn start_session_checked(user_id: str, password_hash: str) -> Option<str> needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let token: str = new_token()?
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_text: str = base.stamp_of(now)
+    let expires_text: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
+    let hash: str = token_hash(token)
+    let created: i64 = db_ok("creating session", try { insert_session_checked(hash.clone(), user_id, now_text, expires_text, password_hash)? })?
+    if created == 0i64 { return Option.None }
+    web.LiveTokens.add_owned(.Session, hash, user_id.clone())
+    Option.Some(token)
+}
+
+pub fn create_session_cookie(user_id: str) -> str needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    session_cookie(start_session(user_id)?)
+}
+
+/// Ends one session by token and removes its live-token entry.
+pub fn end_session(token: str) needs { sql.Db, web.LiveTokens } fails { web.Error } {
+    let hash: str = token_hash(token)
+    let _ = db_ok("ending session", try { delete_session(hash.clone())? })?
+    web.LiveTokens.remove(.Session, hash)
+}
+
+/// Gives a session a full new lifetime from now.
+pub fn extend_session(token: str) needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let expires: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, SESSION_DAYS) })
+    let _ = db_ok("extending session", try { update_session_expiry(token_hash(token), expires)? })?
+}
+
+/// Signs the browser in to `user_id` with a new session, keeping other accounts behind it
+/// up to 8 in all; an older session of the same user ends, as does the oldest over the cap.
+pub fn sign_in_browser(ctx: server.Ctx, user_id: str) -> (str, str) needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let previous: Vec<BrowserSession> = browser_sessions(ctx)?
+    let token: str = start_session(user_id.clone())?
+    let others: Vec<str> = []
+    for session in previous {
+        if session.user_id != user_id && others.len() + 1u64 < MAX_BROWSER_ACCOUNTS {
+            others.push(session.token.clone())
+        } else {
+            end_session(session.token)?
+        }
+    }
+    browser_cookies(token, others)
+}
+
+/// [[sign_in_browser]] for a sign-in that verified `password_hash`: the new session is inserted
+/// conditionally inside the database, and only after it commits are the browser's other sessions
+/// trimmed. `None` leaves every existing session untouched.
+pub fn sign_in_browser_checked(ctx: server.Ctx, user_id: str, password_hash: str) -> Option<(str, str)> needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let previous: Vec<BrowserSession> = browser_sessions(ctx)?
+    let token: Option<str> = start_session_checked(user_id.clone(), password_hash)?
+    let .Some(token) = token else { return Option.None }
+    let others: Vec<str> = []
+    for session in previous {
+        if session.user_id != user_id && others.len() + 1u64 < MAX_BROWSER_ACCOUNTS {
+            others.push(session.token.clone())
+        } else {
+            end_session(session.token)?
+        }
+    }
+    Option.Some(browser_cookies(token, others))
+}
+
+/// The header's account menu for the active account and the accounts this browser holds.
+pub fn load_account_menu(user_id: str, sessions: Vec<BrowserSession>) -> web.AccountMenu needs { sql.Db } fails { web.Error } {
+    let ids: Vec<str> = Vec.with_capacity(sessions.len())
+    for s in sessions { ids.push(s.user_id.clone()) }
+    let rows: Vec<UserNameRow> = db_ok("loading account menu", try { users_for_menu(ids)? })?
+    let username: str = ""
+    let others: Vec<web.MenuAccount> = []
+    for row in rows {
+        if row.id == user_id {
+            username = row.username.clone()
+        } else {
+            others.push(web.MenuAccount { id: row.id.clone(), username: row.username.clone(), initial: initial(row.username.clone()) })
+        }
+    }
+    web.AccountMenu {
+        username: username.clone(),
+        initial: initial(username),
+        others,
+        several_signed_in: sessions.len() > 1u64,
+    }
+}
+
+/// `next` when it is a path on this site, else the library. Absolute and `//host`/`/\host`
+/// forms and controls are refused.
+pub fn local_target(next: str) -> str {
+    let bs: [u8] = std.bytes.of_str(next)
+    let blen: u64 = bs.len()
+    if blen == 0u64 { return "/" }
+    if bs[0u64] != '/' { return "/" }
+    if blen >= 2u64 && (bs[1u64] == '/' || bs[1u64] == '\\') { return "/" }
+    for cp in next.chars() {
+        if is_control(cp) { return "/" }
+    }
+    next.clone()
+}
+
+/// Percent-encodes a path for a query value: unreserved and `/` stay, every other byte %XX.
+pub fn encode_query_value(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len)
+    for byte in std.bytes.of_str(value) {
+        let plain: bool = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_'
+            || byte == '~' || byte == '/'
+        if plain {
+            out.push_char(std.text.Char((byte & 127u8).to_u32()))
+        } else {
+            out.push("%")
+            out.push_char(std.text.Char(hex_upper(byte >> 4u8).to_u32()))
+            out.push_char(std.text.Char(hex_upper(byte & 15u8).to_u32()))
+        }
+    }
+    out
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// Full-page redirect for a signed-out visitor; a GET keeps its path and query in `next`.
+pub fn login_redirect(ctx: server.Ctx) -> server.Reply {
+    let path: str = ctx.path()
+    let query: str = ctx.raw_query()
+    let target: str = if query != "" { "${path}?${query}" } else { path }
+    let safe: bool = ctx.method() is http.Method.Get | http.Method.Head
+    if !safe || target == "/" {
+        return server.full_page_redirect(ctx, "/login")
+    }
+    server.full_page_redirect(ctx, "/login?next=${encode_query_value(target)}")
+}
+
+/// Loads every session hash into `web.LiveTokens` before the server listens (Rust's
+/// LiveTokens contract: load all rows at start; add/remove in step with every change).
+@derive(sql.Row)
+priv struct SessionHashOwnerRow {
+    priv token_hash: str,
+    priv user_id: str,
+}
+
+pub fn load_live_tokens() -> u64 needs { sql.Db, web.LiveTokens, std.sys.Clock } fails { sql.Error } {
+    let rows: Vec<SessionHashOwnerRow> = sql.query_as<SessionHashOwnerRow>("SELECT token_hash,user_id FROM sessions", [])?
+    let expired: Vec<str> = expired_session_hashes(base.stamp())?
+    let live: u64 = 0u64
+    for row in rows {
+        if expired.contains(row.token_hash.clone()) { continue }
+        web.LiveTokens.add_owned(.Session, row.token_hash.clone(), row.user_id.clone())
+        live += 1u64
+    }
+    live
+}
+
+/// Removes expired session hashes from `web.LiveTokens` (the session rows stay for Rust's
+/// sign-in cleanup, but dead tokens must stop admitting large uploads). Called by the hourly
+/// prune loop.
+pub fn prune_live_tokens() -> u64 needs { sql.Db, web.LiveTokens, std.sys.Clock } fails { sql.Error } {
+    let expired: Vec<str> = expired_session_hashes(base.stamp())?
+    for hash in expired.clone() { web.LiveTokens.remove(.Session, hash) }
+    expired.len()
+}

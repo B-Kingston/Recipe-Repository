@@ -1,0 +1,80 @@
+/// Starting dish-photo recompute and step-moment capture belongs to the media
+/// package; this is the service boundary the photo routes call. `None` answers
+/// the validation paths without starting work; the media package provides a
+/// live layer with the real extractor, its job slots and its embedder.
+namespace photos
+
+/// A source link that is a supported Facebook/Instagram URL, as
+/// `media::canonical_social_url` accepts it. Full URL canonicalisation lives in
+/// the media package's live `PhotoJobs` layer; this default answers the common
+/// https forms. `None` reports itself not ready and `main` refuses to start with it.
+pub fn social_source_of(sources: Vec<recipe.Source>) -> Option<str> {
+    for source in sources {
+        let url: str = scale.trim_unicode(source.url)
+        if is_social_url(url) { return .Some(url) }
+    }
+    .None
+}
+
+priv fn is_social_url(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let rest: str = url[8u64..url.len()].clone()
+    if rest.contains("@") { return false }
+    let host_end: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { host_end = i; break }
+    }
+    let raw_host: str = rest[0u64..host_end].clone()
+    let host: str = std.text.ascii_lower_str(raw_host)
+    if host.contains(":") { return false }
+    let path_end: u64 = rest.len()
+    let path_start: u64 = rest.len()
+    for i in host_end..rest.len() {
+        let b: u8 = rest.byte(i)
+        if path_start == rest.len() && b == '/' { path_start = i }
+        if b == '?' || b == '#' { path_end = i; break }
+    }
+    let path: str = if path_start < path_end {
+        let raw_path: str = rest[path_start..path_end].clone()
+        std.text.ascii_lower_str(raw_path)
+    } else {
+        ""
+    }
+    match host {
+        "facebook.com" | "www.facebook.com" | "m.facebook.com" => {
+            path.contains("/reel/") || path.contains("/reels/") || path.contains("/watch")
+                || path.contains("/videos/") || path.contains("/share/")
+        },
+        "fb.watch" | "www.fb.watch" => path.len() > 1u64,
+        "instagram.com" | "www.instagram.com" | "m.instagram.com" => {
+            path.contains("/p/") || path.contains("/reel/") || path.contains("/reels/") || path.contains("/tv/")
+        },
+        _ => false,
+    }
+}
+
+pub shareable service PhotoJobs default PhotoJobs.None {
+    /// Whether a real provider is installed. `main` refuses to start when false.
+    fn ready() -> bool;
+    /// `thumbs::enabled()` (THUMBNAILS_ENABLED, default true).
+    fn thumbs_enabled() -> bool;
+    /// Whether an embeddings sidecar is configured (EMBEDDING_URL).
+    fn embedder_available() -> bool;
+    /// The first source that is a supported social-video post, canonicalised.
+    fn social_source(sources: Vec<recipe.Source>) -> Option<str>;
+    /// Claims the recipe's recompute slot and starts the background job; false is
+    /// answered with the ordinary redirect too (the slot was already held).
+    fn start_recompute(user_id: str, recipe_id: str, title: str, video_url: str) -> bool;
+    /// Claims the recipe's moment slot and starts the background capture.
+    fn start_moments(user_id: str, recipe_id: str, video_url: str) -> bool;
+}
+
+pub layer PhotoJobs.None: PhotoJobs needs { base.Settings } {
+    fn ready() -> bool { false }
+    fn thumbs_enabled() -> bool { base.Settings.config().thumbnails }
+    fn embedder_available() -> bool { base.Settings.config().embedding_url is .Some(_) }
+    fn social_source(sources: Vec<recipe.Source>) -> Option<str> { social_source_of(sources) }
+    fn start_recompute(_user_id: str, _recipe_id: str, _title: str, _video_url: str) -> bool { false }
+    fn start_moments(_user_id: str, _recipe_id: str, _video_url: str) -> bool { false }
+}

@@ -1,0 +1,274 @@
+/// The live sign-in tokens, in memory, so a large upload from a stranger is refused before its body
+/// is read. This is only a filter: [[Gate.admit]] and the `/v1` bearer check still decide.
+///
+/// The accounts and sync packages keep it equal to their tables: load every row before the server
+/// listens, [[LiveTokens.add]] after the insert and before the answer that carries the token, and
+/// [[LiveTokens.remove]] with every delete. An entry left too long lets a body be read and refused
+/// afterwards; a missing one refuses uploads over [[SMALL_BODY]] and nothing else.
+namespace web
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TokenKind {
+    /// `sessions.token_hash`
+    Session,
+    /// `sync_devices.token_hash`
+    Device,
+}
+
+pub shareable service LiveTokens {
+    fn add(kind: TokenKind, hash: str);
+    fn add_owned(kind: TokenKind, hash: str, owner: str);
+    fn set_owner(kind: TokenKind, hash: str, owner: str);
+    fn owner(kind: TokenKind, hash: str) -> Option<str>;
+    fn remove(kind: TokenKind, hash: str);
+    fn has(kind: TokenKind, hash: str) -> bool;
+    /// Associates a live SSE connection with the token that opened it, so revoking that
+    /// token closes the stream at once.
+    fn watch(kind: TokenKind, hash: str, conn: http.ConnId);
+    /// Forgets the token association when `conn` closes.
+    fn unwatch(conn: http.ConnId);
+}
+
+priv struct LiveWatch {
+    priv kind: TokenKind,
+    priv hash: str,
+    priv conn: http.ConnId,
+}
+
+pub layer LiveTokens.Memory: LiveTokens {
+    let sessions: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
+    let devices: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
+    let session_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
+    let device_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
+    let watches: std.sync.Mutex<Map<u64, LiveWatch>> = std.sync.Mutex.new<Map<u64, LiveWatch>>(Map.new<u64, LiveWatch>())
+
+    fn add(kind: TokenKind, hash: str) {
+        match kind {
+            .Session => std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
+            .Device => std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
+        }
+    }
+    fn add_owned(kind: TokenKind, hash: str, owner: str) {
+        match kind {
+            .Session => {
+                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
+            },
+            .Device => {
+                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
+            },
+        }
+    }
+    fn set_owner(kind: TokenKind, hash: str, owner: str) {
+        match kind {
+            .Session => {
+                let live: bool = std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
+                if live { std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
+            },
+            .Device => {
+                let live: bool = std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
+                if live { std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
+            },
+        }
+    }
+    fn owner(kind: TokenKind, hash: str) -> Option<str> {
+        match kind {
+            .Session => std.sync.Mutex.with<Map<str, str>, Option<str>>(session_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
+            .Device => std.sync.Mutex.with<Map<str, str>, Option<str>>(device_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
+        }
+    }
+    fn remove(kind: TokenKind, hash: str) {
+        match kind {
+            .Session => {
+                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
+            },
+            .Device => {
+                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
+            },
+        }
+        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
+            let keys: Vec<u64> = w.keys_view().to_vec()
+            for key in keys {
+                match w.get_cloned(key) {
+                    .Some(item) => if item.kind == kind && item.hash == hash { let _ = w.remove(key) },
+                    .None => (),
+                }
+            }
+        })
+    }
+    fn has(kind: TokenKind, hash: str) -> bool {
+        match kind {
+            .Session => std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash) }),
+            .Device => std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash) }),
+        }
+    }
+    fn watch(kind: TokenKind, hash: str, conn: http.ConnId) {
+        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
+            let _ = w.insert(conn.raw(), LiveWatch { kind, hash: hash.clone(), conn })
+        })
+    }
+    fn unwatch(conn: http.ConnId) {
+        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| { let _ = w.remove(conn.raw()) })
+    }
+}
+
+/// Production LiveTokens layer that also closes an open SSE stream when its token is revoked.
+pub layer LiveTokens.Hub(handle: http.ServerHandle): LiveTokens needs { http.SseHub, server.Peers } {
+    let sessions: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
+    let devices: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
+    let session_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
+    let device_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
+    let watches: std.sync.Mutex<Map<u64, LiveWatch>> = std.sync.Mutex.new<Map<u64, LiveWatch>>(Map.new<u64, LiveWatch>())
+
+    fn add(kind: TokenKind, hash: str) {
+        match kind {
+            .Session => std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
+            .Device => std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
+        }
+    }
+    fn add_owned(kind: TokenKind, hash: str, owner: str) {
+        match kind {
+            .Session => {
+                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
+            },
+            .Device => {
+                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
+            },
+        }
+    }
+    fn set_owner(kind: TokenKind, hash: str, owner: str) {
+        match kind {
+            .Session => {
+                let live: bool = std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
+                if live { std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
+            },
+            .Device => {
+                let live: bool = std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
+                if live { std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
+            },
+        }
+    }
+    fn owner(kind: TokenKind, hash: str) -> Option<str> {
+        match kind {
+            .Session => std.sync.Mutex.with<Map<str, str>, Option<str>>(session_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
+            .Device => std.sync.Mutex.with<Map<str, str>, Option<str>>(device_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
+        }
+    }
+    fn remove(kind: TokenKind, hash: str) {
+        match kind {
+            .Session => {
+                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
+            },
+            .Device => {
+                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
+                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
+            },
+        }
+        let closing: Vec<http.ConnId> = []
+        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
+            let keys: Vec<u64> = w.keys_view().to_vec()
+            for key in keys {
+                match w.get_cloned(key) {
+                    .Some(item) => {
+                        if item.kind == kind && item.hash == hash {
+                            let _ = w.remove(key)
+                            closing.push(item.conn)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        })
+        if closing.len() > 0u64 {
+            for i in 0..closing.len() {
+                let conn: http.ConnId = closing[i]
+                http.SseHub.unsubscribe_all(conn)
+                server.Peers.shutdown_token(conn.raw())
+            }
+            handle.wake()
+        }
+    }
+    fn has(kind: TokenKind, hash: str) -> bool {
+        match kind {
+            .Session => std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash) }),
+            .Device => std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash) }),
+        }
+    }
+    fn watch(kind: TokenKind, hash: str, conn: http.ConnId) {
+        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
+            let _ = w.insert(conn.raw(), LiveWatch { kind, hash: hash.clone(), conn })
+        })
+    }
+    fn unwatch(conn: http.ConnId) {
+        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| { let _ = w.remove(conn.raw()) })
+    }
+}
+
+/// SHA-256 in lower-case hex, the form both tables store.
+pub fn token_hash(token: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(token)
+    let out: str = ""
+    for b in digest {
+        for d in [b >> 4u8, b & 15u8] { out.push_byte((if d < 10u8 { d + '0' } else { d - 10u8 + 'a' }) & 127u8) }
+    }
+    out
+}
+
+/// The token of `Authorization: Bearer ...`, read as `sync::bearer_auth` does.
+pub fn bearer_token(header: str) -> Option<str> {
+    let at: u64 = header.find(" ") ?? return .None
+    if !header[0u64..at].eq_ignore_ascii_case("bearer") { return .None }
+    let token: str = header[at + 1u64..header.len()].trim()
+    if token.len() == 0u64 { .None } else { .Some(token) }
+}
+
+/// The account id of the live token the request presents, or `None` when it has no net.
+/// Empty text means a live token registered without an owner (tests only).
+priv fn live_owner(req: http.Request, access: Access) -> Option<str> needs { LiveTokens } {
+    match access {
+        .Public | .RawOpen => Option.None,
+        .Raw => match bearer_token(req.header("Authorization") ?? "") {
+            .Some(t) => {
+                let hash: str = token_hash(t)
+                if LiveTokens.has(.Device, hash.clone()) {
+                    Option.Some(LiveTokens.owner(.Device, hash) ?? "")
+                } else {
+                    Option.None
+                }
+            },
+            .None => Option.None,
+        },
+        .Session => {
+            for t in server.request_cookie_all(req, "recipe_session") {
+                let hash: str = token_hash(t)
+                if LiveTokens.has(.Session, hash.clone()) { return Option.Some(LiveTokens.owner(.Session, hash) ?? "") }
+            }
+            let tried: u64 = 0u64
+            for list in server.request_cookie_all(req, "recipe_accounts") {
+                for t in list.split(".") {
+                    if tried == 7u64 { return Option.None }
+                    tried += 1u64
+                    let hash: str = token_hash(t)
+                    if LiveTokens.has(.Session, hash.clone()) { return Option.Some(LiveTokens.owner(.Session, hash) ?? "") }
+                }
+            }
+            Option.None
+        },
+    }
+}
+
+/// Whether the request presents a live token for its access level: any session of the browser
+/// (`recipe_session`, or one of the 7 in `recipe_accounts`), or the device token on `/v1`.
+priv fn presents_token(req: http.Request, access: Access) -> bool needs { LiveTokens } {
+    match access {
+        // Routes before sign-in carry no token before their small body is read.
+        .Public | .RawOpen => false,
+        .Raw | .Session => live_owner(req, access).is_some(),
+    }
+}

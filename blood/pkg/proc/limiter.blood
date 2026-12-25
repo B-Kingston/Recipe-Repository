@@ -1,0 +1,344 @@
+/// A counting limiter with waiting and cancellation (the AI worker slots, media permit and
+/// per-login turns), plus a keyed limiter for per-credential single-flight.
+namespace proc;
+
+/// How long one parked wait slice is before re-checking scope cancellation and deadlines.
+priv const WAIT_SLICE_NS: u64 = 20_000_000u64;
+
+/// A counting limiter built on `std.sync.Semaphore`. It is `Portable + Shareable`, so a `scope`
+/// may lend it to several worker threads. Acquiring returns a linear [[LimiterPermit]]; releasing
+/// consumes that permit (`Limiter.release(l, move permit)`), so a double release does not compile
+/// and a spurious release with no permit is impossible. [[Limiter.with_permit]] and
+/// [[Limiter.with_permit_or_cancel]] keep the same caller-facing API.
+pub struct Limiter {
+    priv sem: std.sync.Semaphore,
+    priv cap: u64,
+    priv held: std.sync.Atomic<u64>,
+    priv owner: u64,
+}
+
+/// One checked-out permit. Linear: consume it with `Limiter.release(l, move permit)`.
+pub linear struct LimiterPermit {
+    priv owner: u64,
+}
+
+/// A limiter with `permits` permits available.
+pub fn Limiter.new(permits: u64) -> Limiter {
+    let stamp: u64 = std.perf.now_ns()
+    let owner: u64 = if stamp == 0u64 { 1u64 } else { stamp }
+    Limiter {
+        sem: std.sync.Semaphore.new(permits),
+        cap: permits,
+        held: std.sync.Atomic.new<u64>(0u64),
+        owner,
+    }
+}
+
+/// How many permits can be acquired now.
+pub fn Limiter.available(l: Limiter) -> u64 {
+    l.sem.available_permits()
+}
+
+/// The total number of permits this limiter counts.
+pub fn Limiter.capacity(l: Limiter) -> u64 {
+    l.cap
+}
+
+/// How many permits are currently checked out.
+pub fn Limiter.held(l: Limiter) -> u64 {
+    l.held.load(std.sync.Ordering.Acquire)
+}
+
+/// Takes one permit without waiting, or returns `None` when the limiter is full.
+pub fn Limiter.try_acquire(l: Limiter) -> Option<LimiterPermit> {
+    if l.sem.try_acquire(1u64) {
+        let _ = l.held.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        Option.Some { value: LimiterPermit { owner: l.owner } }
+    } else {
+        Option.None
+    }
+}
+
+/// Returns the owned permit `p` to `l` and consumes it. A permit from another limiter is
+/// rejected (it has no effect on `l`), and a second release cannot be written because the first
+/// consumed the linear permit.
+pub fn Limiter.release(l: Limiter, move p: LimiterPermit) {
+    let LimiterPermit { owner } = move p
+    if owner != l.owner { return }
+    let matched: bool = loop {
+        let cur: u64 = l.held.load(std.sync.Ordering.Acquire)
+        if cur == 0u64 { break false }
+        let (_, won) = l.held.compare_exchange(cur, cur - 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break true }
+    };
+    if matched {
+        l.sem.release(1u64)
+    }
+}
+
+priv fn scope_or_cancel_cancelled(cancel: || -> bool) -> bool {
+    if std.tasks.scope_cancelled() { return true }
+    cancel()
+}
+
+priv fn wait_sem(sem: std.sync.Semaphore, cancel: || -> bool, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline: u64 = if timeout_ns == 0u64 {
+        0u64
+    } else {
+        std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    }
+    // This loop ends when a permit is acquired, the deadline passes, the caller cancels, or the
+    // enclosing task scope is cancelled. Each wait parks on the semaphore for at most 20 ms.
+    loop {
+        if scope_or_cancel_cancelled(cancel) { break false }
+        if sem.try_acquire(1u64) { break true }
+        let now: u64 = std.sys.Clock.now()
+        if deadline != 0u64 && now >= deadline { break false }
+        let slice: u64 = WAIT_SLICE_NS
+        if deadline != 0u64 {
+            let rem: u64 = deadline - now
+            if rem < slice { slice = rem }
+        }
+        if sem.acquire_timeout(1u64, std.time.Duration { ns: slice.to_i64() }) { break true }
+    }
+}
+
+priv fn wait_one(l: Limiter, cancel: || -> bool, timeout_ns: u64) -> Option<LimiterPermit> needs { std.sys.Clock } {
+    if scope_or_cancel_cancelled(cancel) { return Option.None }
+    match l.try_acquire() {
+        Option.Some { value: p } => return Option.Some { value: p },
+        Option.None => (),
+    }
+    if wait_sem(l.sem, cancel, timeout_ns) {
+        let _ = l.held.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        Option.Some { value: LimiterPermit { owner: l.owner } }
+    } else {
+        Option.None
+    }
+}
+
+/// Waits for one permit until `timeout_ns` (0 means no limit), also ending when the enclosing
+/// task scope is cancelled. Returns the owned permit, or `None` on timeout or cancellation.
+pub fn Limiter.acquire(l: Limiter, timeout_ns: u64) -> Option<LimiterPermit> needs { std.sys.Clock } {
+    wait_one(l, || -> bool { false }, timeout_ns)
+}
+
+/// Waits for one permit until `timeout_ns`, `cancel` is cancelled, or the enclosing task scope
+/// is cancelled. Returns the owned permit, or `None` when cancelled or timed out.
+pub fn Limiter.acquire_or_cancel(l: Limiter, cancel: std.tasks.CancelSource, timeout_ns: u64) -> Option<LimiterPermit> needs { std.sys.Clock } {
+    wait_one(l, || -> bool { std.tasks.CancelSource.is_cancelled(cancel) }, timeout_ns)
+}
+
+/// Runs `body` while holding one permit, releasing it on every exit. Returns `Some` with the
+/// body's result, or `None` if the deadline passed or the scope was cancelled first.
+pub fn Limiter.with_permit<R: ?Discard, E>(
+    l: Limiter,
+    timeout_ns: u64,
+    body: || -> R from { body } fails E,
+) -> Option<R> needs { std.sys.Clock } fails E {
+    match l.acquire(timeout_ns) {
+        Option.None => Option.None,
+        Option.Some { value: permit } => {
+            defer l.release(move permit)
+            Option.Some { value: body()? }
+        },
+    }
+}
+
+/// Runs `body` while holding one permit, releasing it on every exit. Returns `None` when
+/// cancelled or when the deadline passed.
+pub fn Limiter.with_permit_or_cancel<R: ?Discard, E>(
+    l: Limiter,
+    cancel: std.tasks.CancelSource,
+    timeout_ns: u64,
+    body: || -> R from { body } fails E,
+) -> Option<R> needs { std.sys.Clock } fails E {
+    match l.acquire_or_cancel(cancel, timeout_ns) {
+        Option.None => Option.None,
+        Option.Some { value: permit } => {
+            defer l.release(move permit)
+            Option.Some { value: body()? }
+        },
+    }
+}
+
+priv struct KeyedEntry {
+    key: str,
+    sem: std.sync.Semaphore,
+    users: u64,
+}
+
+priv struct KeyedState {
+    entries: Vec<KeyedEntry>,
+}
+
+/// One checked-out keyed permit; release it with [[KeyedLimiters.release]] or
+/// [[keyed_with_permit]].
+pub linear struct KeyedPermit {
+    priv key: str,
+}
+
+/// Per-key counting limiters (one subscription credential at a time): different keys run
+/// concurrently, one key serializes, and entries with no holder or waiter are dropped as they
+/// finish (Rust's `keyed()` prunes them on the next acquisition). Provide [[KeyedLimiters.Live]].
+pub shareable service KeyedLimiters {
+    /// Acquires `key`'s permit, creating its limiter with `permits` permits on first use.
+    fn acquire(key: str, permits: u64, timeout_ns: u64) -> Option<KeyedPermit>;
+    /// Like [[KeyedLimiters.acquire]], also ending when `cancel` is cancelled or the enclosing
+    /// task scope is cancelled.
+    fn acquire_or_cancel(key: str, permits: u64, cancel: std.tasks.CancelSource, timeout_ns: u64) -> Option<KeyedPermit>;
+    /// Releases one permit.
+    fn release(move permit: KeyedPermit);
+    /// The number of keys currently in the map.
+    fn key_count() -> u64;
+    /// Whether `key` is currently in the map.
+    fn has_key(key: str) -> bool;
+}
+
+pub layer KeyedLimiters.Live: KeyedLimiters needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<KeyedState>> =
+        std.sync.Shared.new_mutex<KeyedState>(KeyedState { entries: Vec.new<KeyedEntry>() })
+    fn acquire(key: str, permits: u64, timeout_ns: u64) -> Option<KeyedPermit> {
+        keyed_acquire(state, key, permits, || -> bool { false }, timeout_ns)
+    }
+    fn acquire_or_cancel(key: str, permits: u64, cancel: std.tasks.CancelSource, timeout_ns: u64) -> Option<KeyedPermit> {
+        keyed_acquire(state, key, permits, || -> bool { std.tasks.CancelSource.is_cancelled(cancel) }, timeout_ns)
+    }
+    fn release(move permit: KeyedPermit) {
+        let KeyedPermit { key } = move permit
+        keyed_release(state, key)
+    }
+    fn key_count() -> u64 {
+        std.sync.Shared.with_mutex<KeyedState, u64>(state, |mut st: KeyedState| -> u64 {
+            st.entries.len()
+        })
+    }
+    fn has_key(key: str) -> bool {
+        std.sync.Shared.with_mutex<KeyedState, bool>(state, |mut st: KeyedState| -> bool {
+            for i in 0..st.entries.len() {
+                match st.entries.get_view(i) {
+                    Option.Some { value: e } => if e.key == key { break true },
+                    Option.None => (),
+                }
+            } else { false }
+        })
+    }
+}
+
+/// Tries to take one permit for `key`, creating its semaphore with `permits` permits when first
+/// seen, and counts this caller as a user of the entry. A found caller counts as a user until
+/// [[keyed_release]] (if acquired) or [[keyed_done]] (if only waiting).
+priv fn keyed_try(state: std.sync.Shared<std.sync.Mutex<KeyedState>>, key: str, permits: u64) -> bool {
+    std.sync.Shared.with_mutex<KeyedState, bool>(state, |mut st: KeyedState| -> bool {
+        let idx: Option<u64> = Option.None
+        for i in 0..st.entries.len() {
+            match st.entries.get_view(i) {
+                Option.Some { value: e } => if e.key == key {
+                    idx = Option.Some { value: i }
+                    break
+                },
+                Option.None => (),
+            }
+        }
+        match idx {
+            Option.Some { value: at } => {
+                let got: bool = st.entries[at].sem.try_acquire(1u64)
+                let users: u64 = st.entries[at].users
+                st.entries[at].users = users.wrapping_add(1u64)
+                got
+            },
+            Option.None => {
+                let sem: std.sync.Semaphore = std.sync.Semaphore.new(permits)
+                let got: bool = sem.try_acquire(1u64)
+                st.entries.push(KeyedEntry { key: key.clone(), sem, users: 1u64 })
+                got
+            },
+        }
+    })
+}
+
+/// Gives back a waiting caller's user count without releasing a permit.
+priv fn keyed_done(state: std.sync.Shared<std.sync.Mutex<KeyedState>>, key: str) {
+    keyed_unref(state, key, false)
+}
+
+priv fn keyed_release(state: std.sync.Shared<std.sync.Mutex<KeyedState>>, key: str) {
+    keyed_unref(state, key, true)
+}
+
+priv fn keyed_unref(state: std.sync.Shared<std.sync.Mutex<KeyedState>>, key: str, release_permit: bool) {
+    std.sync.Shared.with_mutex<KeyedState, ()>(state, |mut st: KeyedState| -> () {
+        let idx: Option<u64> = Option.None
+        for i in 0..st.entries.len() {
+            match st.entries.get_view(i) {
+                Option.Some { value: e } => if e.key == key {
+                    idx = Option.Some { value: i }
+                    break
+                },
+                Option.None => (),
+            }
+        }
+        match idx {
+            Option.Some { value: at } => {
+                if release_permit { st.entries[at].sem.release(1u64) }
+                let users: u64 = st.entries[at].users
+                let left: u64 = if users > 1u64 { users - 1u64 } else { 0u64 }
+                if left == 0u64 {
+                    let _ = st.entries.try_remove(at)
+                } else {
+                    st.entries[at].users = left
+                }
+            },
+            Option.None => (),
+        }
+    })
+}
+
+priv fn keyed_acquire(
+    state: std.sync.Shared<std.sync.Mutex<KeyedState>>,
+    key: str,
+    permits: u64,
+    cancel: || -> bool,
+    timeout_ns: u64,
+) -> Option<KeyedPermit> needs { std.sys.Clock } {
+    let deadline: u64 = if timeout_ns == 0u64 {
+        0u64
+    } else {
+        std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    }
+    // This loop ends when a permit is acquired, the deadline passes, the caller cancels, or the
+    // enclosing task scope is cancelled. Each retry sleeps at most 20 ms, checking cancellation.
+    loop {
+        if scope_or_cancel_cancelled(cancel) { return Option.None }
+        let now: u64 = std.sys.Clock.now()
+        if deadline != 0u64 && now >= deadline { return Option.None }
+        if keyed_try(state, key, permits) {
+            return Option.Some { value: KeyedPermit { key: key.clone() } }
+        }
+        // keyed_try counted us as a user while probing; give that claim back and wait a slice.
+        keyed_done(state, key)
+        let slice: u64 = WAIT_SLICE_NS
+        if deadline != 0u64 {
+            let rem: u64 = deadline - now
+            if rem < slice { slice = rem }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+    }
+}
+
+/// Runs `body` while holding the permit for `key`, releasing it on every exit. Returns `None`
+/// when cancelled or timed out before a permit could be taken.
+pub fn keyed_with_permit<R: ?Discard, E>(
+    key: str,
+    permits: u64,
+    timeout_ns: u64,
+    body: || -> R from { body } fails E,
+) -> Option<R> needs { KeyedLimiters } fails E {
+    match KeyedLimiters.acquire(key, permits, timeout_ns) {
+        Option.None => Option.None,
+        Option.Some { value: permit } => {
+            defer KeyedLimiters.release(move permit)
+            Option.Some { value: body()? }
+        },
+    }
+}

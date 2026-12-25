@@ -1,0 +1,1484 @@
+/// Tests and stubs for the API-key-only Settings and onboarding pages. Where a Rust
+/// test exercised subscription sign-in that was removed on purpose, the port checks
+/// the API-key behaviour or the refusal instead.
+namespace setup
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") {
+            .Some(user) if user != "" => web.Admit.Pass(web.Session { user_id: user, menu: .None, cookies: [] }),
+            _ => {
+                let path: str = ctx.path()
+                let query: str = ctx.raw_query()
+                let target: str = if query != "" { "${path}?${query}" } else { path }
+                let safe: bool = ctx.method() is http.Method.Get | http.Method.Head
+                let to: str = if safe && target != "/" { "/login?next=${accounts.encode_query_value(target)}" } else { "/login" }
+                web.Admit.Answer(server.full_page_redirect(ctx, to))
+            }
+        }
+    }
+}
+
+priv enum ModelMode {
+    Ok(Vec<str>)
+    Refused
+    Unverified
+    Failed
+}
+
+priv struct StubState {
+    mode: ModelMode
+    seen: Vec<str>
+    forgotten: Vec<str>
+}
+
+priv shareable service ModelStub {
+    fn set(mode: ModelMode);
+    fn seen() -> Vec<str>;
+    fn forgotten() -> Vec<str>;
+}
+
+/// Stub model service for tests: answers the configured mode and records endpoint ids.
+priv layer TestModels: ModelStub, EndpointModels {
+    let state: std.sync.Mutex<StubState> = std.sync.Mutex.new<StubState>(StubState { mode: ModelMode.Ok([]), seen: [], forgotten: [] })
+
+    fn ready() -> bool { true }
+
+    fn set(mode: ModelMode) {
+        std.sync.Mutex.with<StubState, ()>(state, |mut st: StubState| { st.mode = mode.clone() })
+    }
+
+    fn seen() -> Vec<str> {
+        std.sync.Mutex.with<StubState, Vec<str>>(state, |mut st: StubState| -> Vec<str> { st.seen.clone() })
+    }
+
+    fn forgotten() -> Vec<str> {
+        std.sync.Mutex.with<StubState, Vec<str>>(state, |mut st: StubState| -> Vec<str> { st.forgotten.clone() })
+    }
+
+    fn forget_models(key: str) {
+        std.sync.Mutex.with<StubState, ()>(state, |mut st: StubState| { st.forgotten.push(key.clone()) })
+    }
+
+    fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, ModelProbeError> {
+        std.sync.Mutex.with<StubState, Result<Vec<str>, ModelProbeError>>(state, |mut st: StubState| -> Result<Vec<str>, ModelProbeError> {
+            st.seen.push(endpoint.id.clone())
+            match st.mode {
+                .Ok(models) => .Ok(models.clone()),
+                .Refused => .Err(.Refused),
+                .Unverified => .Err(.Failed),
+                .Failed => .Err(.Failed),
+            }
+        })
+    }
+
+    fn check_key(_endpoint: settings.Endpoint) -> LoginCheck {
+        std.sync.Mutex.with<StubState, LoginCheck>(state, |mut st: StubState| -> LoginCheck {
+            match st.mode {
+                .Ok(_) => .Works,
+                .Refused => .Refused,
+                .Unverified => .Unverified,
+                .Failed => .Failed,
+            }
+        })
+    }
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+
+priv fn find_or_zero(text: str, needle: str) -> u64 {
+    let found: Option<u64> = try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+    found ?? 0u64
+}
+
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+
+priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
+    out
+}
+
+priv fn location(r: http.TestRes) -> str { header_of(r, "Location") }
+
+priv fn flash_cookie(r: http.TestRes) -> str {
+    for line in headers_of(r, "Set-Cookie") {
+        if line.starts_with("recipe_flash=") {
+            let pair: str = line.split(";")[0u64].clone()
+            return pair[13u64..pair.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn req_get(path: str, user: str) -> http.TestReq {
+    http.TestReq.get(path).host("recipes.local:3000").header("Cookie", "recipe_session=$user")
+}
+
+priv fn req_get_flash(path: str, user: str, flash: str) -> http.TestReq {
+    http.TestReq.get(path).host("recipes.local:3000")
+        .header("Cookie", "recipe_session=$user; recipe_flash=$flash")
+}
+
+priv fn req_post(path: str, user: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).host("recipes.local:3000")
+        .header("Cookie", "recipe_session=$user")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+}
+
+priv fn send(req: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(req) }
+
+priv fn form_url(value: str) -> str {
+    value.replace("%", "%25").replace("&", "%26").replace("=", "%3D").replace("+", "%2B").replace(" ", "+")
+}
+
+priv fn assert_flash(r: http.TestRes, path: str, key: str) {
+    assert r.status == 303u16
+    assert location(r) == path
+    assert flash_cookie(r) == key
+}
+
+priv fn seed_user(id: str, username: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,?2,'',?3)",
+        [sql.text(id), sql.text(username), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+    ()
+}
+
+priv fn seed_endpoint(id: str, user_id: str, name: str, spec: str, base_url: str, key: str, model: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')",
+        [
+            sql.text(id), sql.text(user_id), sql.text(name), sql.text(spec),
+            sql.text(base_url), sql.text(key), sql.text(model),
+        ],
+    )?
+    ()
+}
+
+priv fn set_setting(user_id: str, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO app_settings(user_id,key,value,updated_at) VALUES(?1,?2,?3,'2026-01-01T00:00:00+00:00')
+         ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        [sql.text(user_id), sql.text(key), sql.text(value)],
+    )?
+    ()
+}
+
+priv fn setting_of(user_id: str, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM app_settings WHERE user_id=?1 AND key=?2", [sql.text(user_id), sql.text(key)])?
+}
+
+priv fn endpoint_field(id: str, column: str) -> str needs { sql.Db } fails { sql.Error } {
+    let query: str = "SELECT $column FROM ai_endpoints WHERE id=?1"
+    sql.scalar_opt<str>(query, [sql.text(id)])? ?? ""
+}
+
+priv fn add_group(group_id: str, members: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES(?1,'2026-01-01T00:00:00+00:00')", [sql.text(group_id)])?
+    for m in members {
+        let _ = sql.exec(
+            "INSERT INTO group_members(user_id,group_id,joined_at) VALUES(?1,?2,'2026-01-01T00:00:00+00:00')",
+            [sql.text(m), sql.text(group_id)],
+        )?
+    }
+    ()
+}
+
+priv fn grant_ai(group_id: str, granter: str, grantee: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO ai_grants(group_id,granter_id,grantee_id,created_at) VALUES(?1,?2,?3,'2026-03-01T00:00:00+00:00')",
+        [sql.text(group_id), sql.text(granter), sql.text(grantee)],
+    )?
+    ()
+}
+
+priv fn settings_body(user: str) -> str needs { http.Exchange } {
+    text_of(send(req_get("/settings", user)))
+}
+
+priv fn other_user_endpoint(id: str, user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE ai_endpoints SET user_id=?1 WHERE id=?2", [sql.text(user_id), sql.text(id)])?
+    ()
+}
+
+// src/tests/settings.rs: settings_belong_to_each_user
+test "settings_belong_to_each_user" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("id-a", "u1", "A", "openai", "https://api.example.com/v1", "sk-1", "")?
+        let saved: http.TestRes = send(req_post("/settings", "u1", "provider=id-a&reasoning_effort=high"))
+        assert_flash(saved, "/settings#settings-ai", "provider_saved")
+        assert setting_of("u1", "ai_provider")? == .Some("id-a")
+        assert setting_of("u2", "ai_provider")? is .None
+        assert setting_of("u1", "reasoning_effort")? == .Some("high")
+        assert setting_of("u2", "reasoning_effort")? is .None
+    }
+}
+
+// src/tests/settings.rs: the_media_cleaner_follows_the_ai_provider_until_one_is_chosen
+test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("groq", "u1", "Groq", "groq", "", "gsk-key", "")?
+        let r: http.TestRes = send(req_post("/settings/media-cleaner", "u1", "provider=groq&model=+llama-3.1-8b-instant+"))
+        assert_flash(r, "/settings#settings-cleaner", "cleaner_saved")
+        assert setting_of("u1", "media_cleaner_provider")? == .Some("groq")
+        assert setting_of("u1", "media_cleaner_model")? == .Some("llama-3.1-8b-instant")
+        let back: http.TestRes = send(req_post("/settings/media-cleaner", "u1", "provider=&model="))
+        assert_flash(back, "/settings#settings-cleaner", "cleaner_saved")
+        assert setting_of("u1", "media_cleaner_provider")? == .Some("")
+        assert setting_of("u1", "media_cleaner_model")? == .Some("")
+    }
+}
+
+// src/tests/settings.rs: the_media_cleaner_rejects_unknown_and_foreign_providers
+test "the_media_cleaner_rejects_unknown_and_foreign_providers" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("foreign", "u2", "Groq", "groq", "", "gsk-key", "")?
+        for provider in ["missing-id", "foreign", "pi", "claude"] {
+            let r: http.TestRes = send(req_post("/settings/media-cleaner", "u1", "provider=$provider&model="))
+            assert r.status == 400u16
+        }
+        assert setting_of("u1", "media_cleaner_provider")? is .None
+    }
+}
+
+// src/tests/settings.rs: deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider
+test "deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("groq", "u1", "Groq", "groq", "", "gsk-key", "")?
+        assert_flash(send(req_post("/settings/media-cleaner", "u1", "provider=groq&model=llama")), "/settings#settings-cleaner", "cleaner_saved")
+        assert_flash(send(req_post("/settings/endpoints/groq/delete", "u1", "")), "/settings#settings-ai", "provider_removed")
+        assert setting_of("u1", "media_cleaner_provider")? == .Some("")
+        assert setting_of("u1", "media_cleaner_model")? == .Some("")
+    }
+}
+
+// src/tests/settings.rs: saving_an_endpoint_switches_the_provider
+test "saving_an_endpoint_switches_the_provider" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("claude-id", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        assert_flash(send(req_post("/settings", "u1", "provider=claude-id")), "/settings#settings-ai", "provider_saved")
+        assert setting_of("u1", "ai_provider")? == .Some("claude-id")
+        assert setting_of("u1", "model")? is .None
+    }
+}
+
+// src/tests/settings.rs: saving_an_endpoint_stores_its_model_only_from_its_own_field
+test "saving_an_endpoint_stores_its_model_only_from_its_own_field" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("shown", "u1", "Shown", "anthropic", "https://api.anthropic.com", "sk-ant-a", "")?
+        seed_endpoint("picked", "u1", "Picked", "openai", "https://api.example.com/v1", "sk-b", "")?
+        assert_flash(send(req_post("/settings", "u1", "provider=picked&endpoint_model=claude-opus-5-5&endpoint_model_for=shown")), "/settings#settings-ai", "provider_saved")
+        assert endpoint_field("picked", "model")? == ""
+        assert endpoint_field("shown", "model")? == ""
+        assert_flash(send(req_post("/settings", "u1", "provider=shown&endpoint_model=+claude-opus-5-5+&endpoint_model_for=shown")), "/settings#settings-ai", "provider_saved")
+        assert endpoint_field("shown", "model")? == "claude-opus-5-5"
+        assert_flash(send(req_post("/settings", "u1", "provider=shown&endpoint_model=&endpoint_model_for=shown")), "/settings#settings-ai", "provider_saved")
+        assert endpoint_field("shown", "model")? == "claude-opus-5-5"
+    }
+}
+
+// src/tests/settings.rs: switching_back_to_codex_keeps_the_endpoint_row
+test "switching_back_to_codex_keeps_the_endpoint_row" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("claude-id", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        set_setting("u1", "ai_provider", "claude-id")?
+        // Subscription providers are refused now; the stored provider and endpoint row stay.
+        let r: http.TestRes = send(req_post("/settings", "u1", "provider=pi"))
+        assert r.status == 400u16
+        assert setting_of("u1", "ai_provider")? == .Some("claude-id")
+        assert endpoint_field("claude-id", "name")? == "Claude"
+    }
+}
+
+// src/tests/settings.rs: unknown_or_foreign_provider_is_rejected
+test "unknown_or_foreign_provider_is_rejected" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("foreign", "u2", "Other", "openai", "https://api.example.com/v1", "sk-x", "")?
+        for provider in ["missing-id", "foreign", "pi", "claude"] {
+            let r: http.TestRes = send(req_post("/settings", "u1", "provider=$provider"))
+            assert r.status == 400u16
+        }
+        assert setting_of("u1", "ai_provider")? is .None
+    }
+}
+
+// src/tests/settings.rs: adding_a_named_provider_needs_only_its_key_and_makes_it_active
+test "adding_a_named_provider_needs_only_its_key_and_makes_it_active" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        assert_flash(send(req_post("/settings/endpoints", "u1", "provider=google&base_url=https%3A%2F%2Fevil.example&api_key=AIza-key&model=x")), "/settings#settings-ai", "provider_added")
+        let endpoints = settings.list_endpoints("u1")?
+        assert endpoints.len() == 1u64
+        let e = endpoints[0u64]
+        assert e.name == "Google Gemini" && e.spec == "google" && e.base_url == "" && e.api_key == "AIza-key" && e.model == ""
+        assert settings.endpoint_model(e) == "gemini-3.8-flash"
+        assert setting_of("u1", "ai_provider")? == .Some(e.id.clone())
+    }
+}
+
+// src/tests/settings.rs: adding_native_providers_stores_their_base_url_and_numbers_repeats
+test "adding_native_providers_stores_their_base_url_and_numbers_repeats" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        assert_flash(send(req_post("/settings/endpoints", "u1", "provider=anthropic&api_key=sk-ant-1")), "/settings#settings-ai", "provider_added")
+        assert_flash(send(req_post("/settings/endpoints", "u1", "provider=anthropic&api_key=sk-ant-2")), "/settings#settings-ai", "provider_added")
+        let endpoints = settings.list_endpoints("u1")?
+        assert endpoints.len() == 2u64
+        assert endpoints[0u64].name == "Anthropic" && endpoints[1u64].name == "Anthropic 2"
+        assert endpoints[0u64].base_url == "https://api.anthropic.com" && endpoints[1u64].base_url == "https://api.anthropic.com"
+    }
+}
+
+// src/tests/settings.rs: adding_a_custom_server_takes_its_url_and_model_and_allows_no_key
+test "adding_a_custom_server_takes_its_url_and_model_and_allows_no_key" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        assert_flash(send(req_post("/settings/endpoints", "u1", "provider=custom-openai&base_url=http%3A%2F%2Follama%3A11434%2Fv1%2F&api_key=&model=llama3.3")), "/settings#settings-ai", "provider_added")
+        let endpoints = settings.list_endpoints("u1")?
+        assert endpoints.len() == 1u64
+        let e = endpoints[0u64]
+        assert e.name == "ollama:11434" && e.spec == "openai-compatible"
+        assert e.base_url == "http://ollama:11434/v1" && e.api_key == "" && e.model == "llama3.3"
+    }
+}
+
+// src/tests/settings.rs: adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls
+test "adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        let cases: Vec<str> = [
+            "provider=",
+            "provider=not-a-provider&api_key=sk-test",
+            "provider=openai&api_key=",
+            "provider=custom-anthropic&api_key=sk-test",
+            "provider=custom-anthropic&base_url=api.example.com%2Fv1&api_key=sk-test",
+            "provider=custom-anthropic&base_url=https%3A%2F%2Fapi.example.com&api_key=",
+            "provider=custom-openai&base_url=http%3A%2F%2F&api_key=",
+            "provider=custom-openai&base_url=ftp%3A%2F%2Ffiles.example.com&api_key=",
+            "provider=openai&api_key=sk+two+words",
+            "provider=anthropic&api_key=sk-ant%07bell",
+            "provider=custom-openai&base_url=http%3A%2F%2Follama%3A11434%2Fv1&api_key=key%C3%A9",
+        ]
+        for body in cases {
+            let r: http.TestRes = send(req_post("/settings/endpoints", "u1", body))
+            assert r.status == 400u16
+        }
+        assert settings.list_endpoints("u1")?.len() == 0u64
+        assert setting_of("u1", "ai_provider")? is .None
+    }
+}
+
+// src/tests/settings.rs: a_custom_anthropic_server_is_listed_without_web_research
+test "a_custom_anthropic_server_is_listed_without_web_research" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        assert_flash(send(req_post("/settings/endpoints", "u1", "provider=anthropic&api_key=sk-ant-native")), "/settings#settings-ai", "provider_added")
+        assert !settings_body("u1").contains("No web research.")
+        assert_flash(send(req_post("/settings/endpoints", "u1", "provider=custom-anthropic&base_url=https%3A%2F%2Fapi.example.com%2Fanthropic&api_key=sk-x")), "/settings#settings-ai", "provider_added")
+        let body: str = settings_body("u1")
+        let parts: Vec<str> = body.split("No web research.")
+        assert parts.len() == 2u64
+    }
+}
+
+test "deleting an endpoint clears both cached model catalogues" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("ep-del", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        ModelStore.store_at("ep-del", ["cached-model"], 1u64)
+        assert ModelStore.cached("ep-del") == ["cached-model"]
+        assert_flash(send(req_post("/settings/endpoints/ep-del/delete", "u1", "")), "/settings#settings-ai", "provider_removed")
+        assert ModelStore.cached("ep-del").len() == 0u64
+        assert ModelStub.forgotten() == ["ep-del"]
+    }
+}
+
+// src/tests/settings.rs: deleting_the_active_endpoint_falls_back_to_codex
+test "deleting_the_active_endpoint_falls_back_to_codex" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("claude-id", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        set_setting("u1", "ai_provider", "claude-id")?
+        assert_flash(send(req_post("/settings/endpoints/claude-id/delete", "u1", "")), "/settings#settings-ai", "provider_removed")
+        assert settings.find_endpoint("u1", "claude-id")? is .None
+        assert setting_of("u1", "ai_provider")? == .Some("pi")
+    }
+}
+
+// src/tests/settings.rs: deleting_an_inactive_endpoint_keeps_the_provider
+test "deleting_an_inactive_endpoint_keeps_the_provider" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("active", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        seed_endpoint("inactive", "u1", "Other", "openai", "https://api.example.com/v1", "sk-x", "")?
+        set_setting("u1", "ai_provider", "active")?
+        assert_flash(send(req_post("/settings/endpoints/inactive/delete", "u1", "")), "/settings#settings-ai", "provider_removed")
+        assert setting_of("u1", "ai_provider")? == .Some("active")
+    }
+}
+
+// src/tests/settings.rs: deleting_another_users_endpoint_does_nothing
+test "deleting_another_users_endpoint_does_nothing" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("id-1", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        other_user_endpoint("id-1", "u2")?
+        assert_flash(send(req_post("/settings/endpoints/id-1/delete", "u1", "")), "/settings#settings-ai", "provider_removed")
+        assert settings.find_endpoint("u2", "id-1")? is .Some(_)
+    }
+}
+
+// src/tests/settings.rs: reasoning_effort_persists_in_endpoint_mode
+test "reasoning_effort_persists_in_endpoint_mode" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("claude-id", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-test", "")?
+        assert_flash(send(req_post("/settings", "u1", "provider=claude-id&reasoning_effort=medium")), "/settings#settings-ai", "provider_saved")
+        assert setting_of("u1", "reasoning_effort")? == .Some("medium")
+    }
+}
+
+// src/tests/settings.rs: blank_effort_defaults_to_low
+test "blank_effort_defaults_to_low" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("id-1", "u1", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
+        assert_flash(send(req_post("/settings", "u1", "provider=id-1&reasoning_effort=")), "/settings#settings-ai", "provider_saved")
+        assert setting_of("u1", "reasoning_effort")? == .Some("low")
+    }
+}
+
+// src/tests/settings.rs: unsupported_effort_is_rejected
+test "unsupported_effort_is_rejected" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("id-1", "u1", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
+        let r: http.TestRes = send(req_post("/settings", "u1", "provider=id-1&reasoning_effort=extreme"))
+        assert r.status == 400u16
+        assert setting_of("u1", "reasoning_effort")? is .None
+    }
+}
+
+// src/tests/settings.rs: the_cleaner_model_is_a_select_that_keeps_the_saved_model
+test "the_cleaner_model_is_a_select_that_keeps_the_saved_model" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("ep", "u1", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
+        set_setting("u1", "ai_provider", "ep")?
+        set_setting("u1", "media_cleaner_model", "my-small-model")?
+        let html: str = settings_body("u1")
+        assert html.contains(r#"<select id="cleaner_model" name="model" data-ai-provider="ep">"#)
+        assert html.contains(r#"<option value="">Provider's model</option>"#)
+        assert html.contains(r#"<option value="my-small-model" selected>my-small-model</option>"#)
+    }
+}
+
+test "settings without an AI provider needs a key before listing cleaner models" {
+    provide {
+        web.Live.None,
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        let html: str = settings_body("u1")
+        assert !html.contains("data-ai-provider=\"pi\"")
+        assert html.contains(r#"<select id="cleaner_model" name="model">"#)
+        assert html.contains("<option value=\"\">Add an API key first.</option>")
+        assert html.contains("AI needs an API key.")
+        assert html.contains("Add one from OpenRouter, OpenAI, Anthropic or another service.")
+        assert !html.contains("ChatGPT and Claude subscription sign-in")
+    }
+}
+
+// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed
+test "a_search_key_is_saved_masked_replaced_and_removed" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        for body in [
+            "provider=bing&api_key=key-123456",
+            "provider=exa&api_key=++",
+            "provider=&api_key=key-123456",
+            "provider=exa&api_key=two+words",
+            "provider=exa&api_key=key%07bell",
+        ] {
+            let r: http.TestRes = send(req_post("/settings/web-search", "u1", body))
+            assert r.status == 400u16
+        }
+        assert settings.web_search_key("u1")? is .None
+        assert settings_body("u1").contains("Built-in only")
+        assert_flash(send(req_post("/settings/web-search", "u1", "provider=exa&api_key=+exa-secret-key-9876+")), "/settings#settings-web-search", "web_search_saved")
+        let html: str = text_of(send(req_get_flash("/settings", "u1", "web_search_saved")))
+        assert html.contains("Search key saved.")
+        assert html.contains("Brave Search") || html.contains("Exa")
+        assert html.contains("&#10003; Exa")
+        assert html.contains("key ••••9876")
+        assert !html.contains("exa-secret-key")
+        assert_flash(send(req_post("/settings/web-search", "u1", "provider=brave&api_key=brave-key-1111")), "/settings#settings-web-search", "web_search_saved")
+        let key: settings.WebSearchKey = settings.web_search_key("u1")? ?? (fail sql.Error.NotFound)
+        assert key.provider == "brave" && key.api_key == "brave-key-1111"
+        assert_flash(send(req_post("/settings/web-search/delete", "u1", "")), "/settings#settings-web-search", "web_search_removed")
+        assert settings.web_search_key("u1")? is .None
+    }
+}
+
+// src/tests/settings.rs: a_group_member_generates_with_shared_ai_logins_until_connecting_their_own
+test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        assert api_account("u2")? == "u2"
+        add_group("g1", ["u1", "u2"])?
+        grant_ai("g1", "u1", "u2")?
+        assert api_account("u2")? == "u2"
+        seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-oat-x", "")?
+        set_setting("u1", "ai_provider", "alice-ep")?
+        assert api_account("u2")? == "u1"
+        assert api_ready("u2")
+        let body: str = settings_body("u2")
+        assert body.contains("alice's AI logins")
+        assert body.contains("Claude · claude-sonnet-5-5")
+        assert body.contains("Connect your own below")
+        assert body.contains("Add a provider with an API key")
+        assert !body.contains("id=\"settings-cleaner\"")
+        assert !body.contains("sk-ant")
+        let own: str = settings_body("u1")
+        assert own.contains("Shared with chosen group members.")
+        seed_endpoint("bob-ep", "u2", "OpenAI", "openai", "https://api.openai.com/v1", "sk-b", "")?
+        set_setting("u2", "ai_provider", "bob-ep")?
+        assert api_account("u2")? == "u2"
+        assert !settings_body("u2").contains("alice's AI logins")
+        assert setting_of("u1", "ai_provider")? == .Some("alice-ep")
+        assert_flash(send(req_post("/settings/endpoints/bob-ep/delete", "u2", "")), "/settings#settings-ai", "provider_removed")
+        assert api_account("u2")? == "u1"
+    }
+}
+
+test "group changes and revoked grants take effect immediately while a model cache is warm" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        add_group("g1", ["u1", "u2"])?
+        grant_ai("g1", "u1", "u2")?
+        seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-key", "")?
+        set_setting("u1", "ai_provider", "alice-ep")?
+        ModelStore.store_at("alice-ep", ["cached-model"], 1u64)
+        assert api_account("u2")? == "u1"
+        let shared: str = settings_body("u2")
+        assert shared.contains("alice's AI logins") && shared.contains("Claude · claude-sonnet-5-5")
+        // Revoking the grant is read from the database at once, despite the warm cache.
+        settings.set_ai_grants("g1", "u1", [])?
+        assert api_account("u2")? == "u2"
+        let after_revoke: str = settings_body("u2")
+        assert !after_revoke.contains("alice's AI logins")
+        let models: http.TestRes = send(req_get("/settings/models?provider=alice-ep", "u2"))
+        assert models.status == 400u16
+        // Restore the grant, then have the granter leave the group: grants vanish at once.
+        grant_ai("g1", "u1", "u2")?
+        assert api_account("u2")? == "u1"
+        let left: Result<(), sql.Error> = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } { groups.leave_group_in_tx("u1")? }
+            })?
+        }
+        match left { .Ok(_) => (), .Err(e) => fail base.db_error("leaving group", e) }
+        assert api_account("u2")? == "u2"
+        assert !settings_body("u2").contains("alice's AI logins")
+        // The endpoint still exists and its owner keeps the valid catalogue.
+        assert ModelStore.cached("alice-ep") == ["cached-model"]
+        assert api_account("u1")? == "u1"
+    }
+}
+
+// src/tests/settings.rs: members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override
+test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        add_group("g1", ["u1", "u2"])?
+        seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-key", "")?
+        set_setting("u1", "ai_provider", "alice-ep")?
+        grant_ai("g1", "u1", "u2")?
+        assert !settings.keyword_search_selected("u1")?
+        assert !settings.keyword_search_selected("u2")?
+        assert_flash(send(req_post("/settings/search-engine", "u1", "engine=bm25")), "/settings#settings-search", "search_saved")
+        assert settings.keyword_search_selected("u1")?
+        assert settings.keyword_search_selected("u2")?
+        let body: str = settings_body("u2")
+        assert body.contains(r#"value="shared" checked><span>Same as alice</span><span class="muted">Word search</span>"#)
+        assert_flash(send(req_post("/settings/search-engine", "u2", "engine=embeddings")), "/settings#settings-search", "search_saved")
+        assert !settings.keyword_search_selected("u2")?
+        assert_flash(send(req_post("/settings/search-engine", "u2", "engine=shared")), "/settings#settings-search", "search_saved")
+        assert settings.keyword_search_selected("u2")?
+        let page: str = settings_body("u1")
+        assert !page.contains(r#"value="shared""#)
+        assert page.contains(r#"value="bm25" checked"#)
+        let bad: http.TestRes = send(req_post("/settings/search-engine", "u1", "engine=vectors"))
+        assert bad.status == 400u16
+    }
+}
+
+// src/tests/settings.rs: a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts
+test "a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("groq-id", "u1", "Groq", "groq", "", "gsk-test-1234", "")?
+        set_setting("u1", "ai_provider", "groq-id")?
+        add_group("g1", ["u1", "u2"])?
+        grant_ai("g1", "u1", "u2")?
+        ModelStub.set(.Refused)
+        assert_flash(send(req_post("/settings/endpoints/groq-id/check", "u1", "")), "/settings#settings-ai", "login_refused")
+        let e = settings.find_endpoint("u1", "groq-id")? ?? (fail sql.Error.NotFound)
+        assert e.auth_failed
+        let body: str = settings_body("u1")
+        assert body.contains("Key rejected")
+        assert body.contains("action=\"/settings/endpoints/groq-id/check\"")
+        let shared: str = settings_body("u2")
+        assert shared.contains("alice's API key was rejected")
+        ModelStub.set(.Ok(["m1", "m2"]))
+        assert_flash(send(req_post("/settings/endpoints/groq-id/check", "u1", "")), "/settings#settings-ai", "endpoint_key_works")
+        let e2 = settings.find_endpoint("u1", "groq-id")? ?? (fail sql.Error.NotFound)
+        assert !e2.auth_failed
+        assert !settings_body("u2").contains("API key was rejected")
+    }
+}
+
+// src/tests/settings.rs: login_checks_flash_their_outcome_in_the_ai_block
+test "login_checks_flash_their_outcome_in_the_ai_block" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        for pair in [
+            (LoginCheck.Works, "endpoint_key_works"),
+            (LoginCheck.Refused, "endpoint_key_works"),
+            (LoginCheck.Unverified, "endpoint_key_works"),
+            (LoginCheck.Failed, "endpoint_key_works"),
+        ] {
+            let check: LoginCheck = pair.0
+            let r: server.Reply = login_check_redirect(check, pair.1)
+            match r {
+                .Response(res) => assert res.status == 303u16,
+                .Sse { .. } => assert false,
+            }
+        }
+        for pair in [
+            ("endpoint_key_works", "The API key works."),
+            ("endpoint_key_unverified", "The server answered; the key itself could not be checked."),
+            ("login_refused", "The API key was refused."),
+            ("login_check_failed", "could not be checked right now"),
+        ] {
+            let body: str = text_of(send(req_get_flash("/settings", "u1", pair.0)))
+            assert body.contains(pair.1)
+        }
+    }
+}
+
+// src/tests/settings.rs: checking_an_unknown_login_is_not_found
+test "checking_an_unknown_login_is_not_found" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("groq-id", "u1", "Groq", "groq", "", "gsk-test-1234", "")?
+        assert send(req_post("/settings/endpoints/groq-id/check", "u2", "")).status == 404u16
+        assert send(req_post("/settings/endpoints/missing/check", "u1", "")).status == 404u16
+        // Subscription sign-in routes are gone.
+        assert send(req_post("/settings/check/codex", "u1", "")).status == 404u16
+        assert send(req_post("/settings/check/claude", "u1", "")).status == 404u16
+        assert send(req_post("/settings/disconnect/codex", "u1", "")).status == 404u16
+        assert send(req_get("/settings/authorise-codex", "u1")).status == 404u16
+        assert send(req_get("/settings/authorise-claude", "u1")).status == 404u16
+    }
+}
+
+// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed (shared part)
+test "an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_form" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        add_group("g1", ["u1", "u2"])?
+        seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-key", "")?
+        set_setting("u1", "ai_provider", "alice-ep")?
+        grant_ai("g1", "u1", "u2")?
+        let html: str = settings_body("u2")
+        assert html.contains("Chat web search: built-in only.")
+        assert_flash(send(req_post("/settings/web-search", "u1", "provider=tavily&api_key=tvly-shared-4321")), "/settings#settings-web-search", "web_search_saved")
+        let html2: str = settings_body("u2")
+        assert html2.contains("alice's Tavily key")
+        assert !html2.contains("settings-web-search")
+        assert !html2.contains("4321")
+        assert settings_body("u1").contains("without built-in search. Shared.")
+    }
+}
+
+// src/tests/settings.rs: a stored subscription today shows an API-key notice and keeps its credential
+test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        let credential: str = "{\"type\":\"oauth\",\"access\":\"sk-ant-secret-1234\",\"refresh\":\"r\",\"expires\":1}"
+        let _ = sql.exec(
+            "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','anthropic',?1,'2026-01-01T00:00:00+00:00')",
+            [sql.text(credential.clone())],
+        )?
+        set_setting("u1", "ai_provider", "claude")?
+        let body: str = settings_body("u1")
+        assert body.contains("AI needs an API key.")
+        assert body.contains("Add one from OpenRouter, OpenAI, Anthropic or another service.")
+        assert !body.contains("ChatGPT and Claude subscription sign-in")
+        assert body.contains("href=\"/onboarding/api-key\"")
+        assert !body.contains("sk-ant-secret-1234")
+        assert !body.contains("authorise-claude")
+        assert !body.contains("authorise-codex")
+        assert !body.contains("claude-selected")
+        // The stored credential is still in the database after viewing the page.
+        let stored: Option<str> = sql.scalar_opt<str>("SELECT credential_json FROM pi_credentials WHERE user_id='u1' AND provider='anthropic'", [])?
+        assert stored == .Some(credential)
+        assert !needs_ai_onboarding("u1")?
+        assert setting_of("u1", "ai_onboarding")? is .None
+        assert !api_ready("u1")
+        // Saved subscription settings cannot be chosen again; the credential stays.
+        let r: http.TestRes = send(req_post("/settings", "u1", "provider=claude"))
+        assert r.status == 400u16
+        assert setting_of("u1", "ai_provider")? == .Some("claude")
+    }
+}
+
+// src/tests/settings.rs: settings_models (API-key endpoints only)
+test "settings_models lists an endpoint catalogue and rejects unknown providers" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("ep", "u1", "Custom", "openai-compatible", "http://stubs:8081/v1", "key", "stub-model")?
+        other_user_endpoint("other", "u2")?
+        ModelStub.set(.Ok(["stub-model-2", "stub-model-1"]))
+        let r: http.TestRes = send(req_get("/settings/models?provider=ep", "u1"))
+        assert r.status == 200u16
+        assert header_of(r, "Content-Type") == "application/json"
+        assert text_of(r) == "{\"models\":[\"stub-model-2\",\"stub-model-1\"],\"selected\":\"stub-model\"}"
+        // Second request uses the fresh cache, not the service.
+        let r2: http.TestRes = send(req_get("/settings/models?provider=ep", "u1"))
+        assert r2.status == 200u16
+        assert ModelStub.seen().len() == 1u64
+        for bad in ["", "pi", "claude", "missing", "other"] {
+            let rb: http.TestRes = send(req_get("/settings/models?provider=$bad", "u1"))
+            assert rb.status == 400u16
+        }
+    }
+}
+
+// src/tests/settings.rs: unknown_or_foreign_provider_is_rejected (model endpoint ownership)
+test "a_foreign_endpoint_cannot_be_checked_or_listed" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_endpoint("bob-ep", "u2", "Bob", "openai", "https://api.example.com/v1", "sk-bob", "")?
+        assert send(req_post("/settings/endpoints/bob-ep/check", "u1", "")).status == 404u16
+        assert send(req_get("/settings/models?provider=bob-ep", "u1")).status == 400u16
+    }
+}
+
+// src/tests/onboarding.rs: api_key_onboarding_connects_provider_and_returns_to_success
+test "api_key_onboarding_connects_provider_and_returns_to_success" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        let raw_key: str = "AIza-secret-key-1234"
+        let form_page: http.TestRes = send(req_get("/onboarding/api-key", "alice-id"))
+        assert form_page.status == 200u16
+        let html: str = text_of(form_page)
+        assert html.contains("Step 2 of 3")
+        assert html.contains("action=\"/onboarding/endpoint\"")
+        assert html.contains("name=\"api_key\"")
+        assert !html.contains("value=\"AIza")
+        // OpenRouter is offered among the first onboarding presets.
+        let openrouter: u64 = find_or_zero(html, "value=\"openrouter\"")
+        let openai: u64 = find_or_zero(html, "value=\"openai\"")
+        assert openrouter < openai
+        let connected: http.TestRes = send(req_post("/onboarding/endpoint", "alice-id", "provider=google&api_key=$raw_key"))
+        assert_flash(connected, "/onboarding", "onboarding_key_added")
+        assert setting_of("alice-id", "ai_onboarding")? == .Some("completed")
+        let endpoints = settings.list_endpoints("alice-id")?
+        assert endpoints.len() == 1u64
+        let endpoint = endpoints[0u64]
+        assert endpoint.name == "Google Gemini" && endpoint.spec == "google" && endpoint.api_key == raw_key
+        assert setting_of("alice-id", "ai_provider")? == .Some(endpoint.id.clone())
+        let success: http.TestRes = send(req_get_flash("/onboarding", "alice-id", "onboarding_key_added"))
+        assert success.status == 200u16
+        let html2: str = text_of(success)
+        assert html2.contains("Step 3 of 3")
+        assert html2.contains("Your provider is ready to cook")
+        assert html2.contains("Start cooking")
+        assert html2.contains("action=\"/onboarding/complete\"")
+        assert html2.contains("Google Gemini")
+        assert !html2.contains(raw_key)
+        let s: str = settings_body("alice-id")
+        assert s.contains("••••1234")
+        assert !s.contains(raw_key)
+    }
+}
+
+// src/tests/onboarding.rs: api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely
+test "api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        let invalid: http.TestRes = send(req_post("/onboarding/endpoint", "alice-id", "provider=custom-openai&base_url=ftp%3A%2F%2Fbad&model=llama3.3&api_key=sk-never-echo"))
+        assert invalid.status == 200u16
+        let html: str = text_of(invalid)
+        assert html.contains("Step 2 of 3")
+        assert html.contains("Server URL must be a web address")
+        assert html.contains("value=\"ftp://bad\"")
+        assert html.contains("value=\"llama3.3\"")
+        assert !html.contains("sk-never-echo")
+        assert settings.list_endpoints("alice-id")?.len() == 0u64
+        // A failed connect does not mark onboarding complete.
+        assert setting_of("alice-id", "ai_onboarding")? is .None
+        let connected: http.TestRes = send(req_post("/onboarding/endpoint", "alice-id", "provider=custom-openai&base_url=http%3A%2F%2Follama%3A11434%2Fv1%2F&model=llama3.3&api_key="))
+        assert_flash(connected, "/onboarding", "onboarding_key_added")
+        let endpoints = settings.list_endpoints("alice-id")?
+        assert endpoints.len() == 1u64
+        let e = endpoints[0u64]
+        assert e.spec == "openai-compatible" && e.base_url == "http://ollama:11434/v1" && e.model == "llama3.3" && e.api_key == ""
+        assert setting_of("alice-id", "ai_provider")? == .Some(e.id.clone())
+    }
+}
+
+// src/tests/onboarding.rs: htmx_api_key_connect_returns_whole_page_with_flash
+test "htmx_api_key_connect_returns_whole_page_with_flash" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        let req: http.TestReq = req_post("/onboarding/endpoint", "alice-id", "provider=openai&api_key=sk-htmx-123456").header("hx-request", "true")
+        let r: http.TestRes = send(req)
+        assert r.status == 200u16
+        assert header_of(r, "hx-redirect") == "/onboarding"
+        assert flash_cookie(r) == "onboarding_key_added"
+        assert setting_of("alice-id", "ai_onboarding")? == .Some("completed")
+        let list = settings.list_endpoints("alice-id")?
+        assert list.len() == 1u64 && setting_of("alice-id", "ai_provider")? == .Some(list[0u64].id.clone())
+    }
+}
+
+// src/tests/onboarding.rs: onboarding_mutations_refuse_cross_origin_and_stay_account_scoped
+test "onboarding_mutations_refuse_cross_origin_and_stay_account_scoped" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        seed_user("bob-id", "bob")?
+        let cross_skip: http.TestRes = send(req_post("/onboarding/skip", "alice-id", "").header("sec-fetch-site", "cross-site"))
+        assert cross_skip.status == 403u16
+        assert setting_of("alice-id", "ai_onboarding")? is .None
+        let cross_key: http.TestRes = send(req_post("/onboarding/endpoint", "bob-id", "provider=openai&api_key=sk-cross-origin").header("sec-fetch-site", "cross-site"))
+        assert cross_key.status == 403u16
+        assert settings.list_endpoints("bob-id")?.len() == 0u64
+        assert setting_of("bob-id", "ai_provider")? is .None
+        assert_flash(send(req_post("/onboarding/endpoint", "bob-id", "provider=openai&api_key=sk-bob-123456")), "/onboarding", "onboarding_key_added")
+        assert settings.list_endpoints("alice-id")?.len() == 0u64
+        assert setting_of("alice-id", "ai_onboarding")? is .None
+        assert setting_of("bob-id", "ai_onboarding")? == .Some("completed")
+        set_setting("alice-id", "ai_onboarding", "skipped")?
+        assert text_of(send(req_get("/settings", "alice-id"))).contains("Continue AI setup")
+    }
+}
+
+// src/tests/onboarding.rs: completing_and_restarting_the_guide_from_settings
+test "completing_and_restarting_the_guide_from_settings" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        assert setting_of("alice-id", "ai_onboarding")? is .None
+        assert needs_ai_onboarding("alice-id")?
+        assert_flash(send(req_post("/onboarding/complete", "alice-id", "")), "/", "onboarding_completed")
+        assert setting_of("alice-id", "ai_onboarding")? == .Some("completed")
+        assert !needs_ai_onboarding("alice-id")?
+        let html: str = settings_body("alice-id")
+        let ai_block: u64 = find_or_zero(html, "id=\"settings-ai\"")
+        let restart: u64 = find_or_zero(html, "action=\"/settings/onboarding/restart\"")
+        assert ai_block < restart
+        assert html.contains("Open AI setup guide")
+        assert_flash(send(req_post("/settings/onboarding/restart", "alice-id", "")), "/onboarding", "onboarding_restarted")
+        assert settings.ai_onboarding_state("alice-id")? is .None
+        assert needs_ai_onboarding("alice-id")?
+        let guide: str = text_of(send(req_get_flash("/onboarding", "alice-id", "onboarding_restarted")))
+        assert guide.contains("Let&#39;s get your AI connected. Choose a provider below.")
+        // A configured API endpoint is never blocked by the guide.
+        seed_endpoint("ep", "alice-id", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
+        set_setting("alice-id", "ai_provider", "ep")?
+        assert !needs_ai_onboarding("alice-id")?
+        assert settings_body("alice-id").contains("Reopen AI setup guide")
+    }
+}
+
+// src/tests/onboarding.rs: skipping_sticks_per_account_and_opens_the_library_with_a_notice
+test "skipping_sticks_per_account_and_opens_the_library_with_a_notice" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        seed_user("bob-id", "bob")?
+        assert_flash(send(req_post("/onboarding/skip", "alice-id", "")), "/", "onboarding_skipped")
+        assert setting_of("alice-id", "ai_onboarding")? == .Some("skipped")
+        assert setting_of("bob-id", "ai_onboarding")? is .None
+        assert !needs_ai_onboarding("alice-id")?
+        assert needs_ai_onboarding("bob-id")?
+        let page: str = text_of(send(req_get("/onboarding", "alice-id")))
+        assert page.contains("Your provider is ready to cook") || page.contains("Let’s connect your AI")
+    }
+}
+
+// Proof: 300 generated requests cannot trap or cross account scoping.
+test "300 random settings and onboarding requests stay account scoped" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id", "alice")?
+        seed_user("bob-id", "bob")?
+        seed_endpoint("alice-ep", "alice-id", "Alice", "openai", "https://api.example.com/v1", "sk-alice-secret", "")?
+        seed_endpoint("bob-ep", "bob-id", "Bob", "openai", "https://api.example.com/v1", "sk-bob-key", "")?
+        set_setting("alice-id", "ai_provider", "alice-ep")?
+        set_setting("alice-id", "measurement_system", "metric")?
+        let preset_keys: Vec<str> = ["openai", "anthropic", "google", "mistral", "openrouter"]
+        let keys: Vec<str> = ["sk-ok-123", "AIza-1234", "gsk-abc-9876", "xai-key-1234"]
+        let efforts: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+        let systems: Vec<str> = ["metric", "imperial", "source"]
+        let engines: Vec<str> = ["embeddings", "bm25", "shared"]
+        let search_keys: Vec<str> = ["brave-key-1234", "exa-secret-9876", "tvly-key-4321"]
+        let routes: Vec<str> = [
+            "/settings", "/settings/media-cleaner", "/settings/step-moments", "/settings/measurements",
+            "/settings/recipe-chat", "/settings/web-search", "/settings/web-search/delete",
+            "/settings/search-engine", "/settings/endpoints", "/settings/endpoints/missing/delete",
+            "/onboarding/endpoint", "/onboarding/skip", "/onboarding/complete", "/settings/onboarding/restart",
+        ]
+        let state: u64 = 12345u64
+        let i: u64 = 0u64
+        while i < 300u64 {
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let route: str = routes[state % routes.len()].clone()
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let preset: str = preset_keys[state % preset_keys.len()].clone()
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let key: str = keys[state % keys.len()].clone()
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let effort: str = efforts[state % efforts.len()].clone()
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let system: str = systems[state % systems.len()].clone()
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let engine: str = engines[state % engines.len()].clone()
+            state = (state.wrapping_mul(1103515245u64).wrapping_add(12345u64)) % 2147483647u64
+            let sk: str = search_keys[state % search_keys.len()].clone()
+            let body: str = if route == "/settings" {
+                "provider=bob-ep&reasoning_effort=$effort"
+            } else if route == "/settings/endpoints" || route == "/onboarding/endpoint" {
+                "provider=$preset&api_key=$key&base_url=&model=model-$i"
+            } else if route == "/settings/web-search" {
+                "provider=brave&api_key=$sk"
+            } else if route == "/settings/search-engine" {
+                "engine=$engine"
+            } else if route == "/settings/measurements" {
+                "system=$system"
+            } else {
+                "provider=bob-ep&model=model-$i&enabled=on"
+            }
+            let r: http.TestRes = send(req_post(route.clone(), "bob-id", body))
+            assert r.status == 303u16 || r.status == 200u16
+            i += 1u64
+        }
+        // Alice's endpoint and settings were never touched by Bob's requests.
+        let alice_ep = settings.find_endpoint("alice-id", "alice-ep")? ?? (fail sql.Error.NotFound)
+        assert alice_ep.name == "Alice" && alice_ep.api_key == "sk-alice-secret"
+        assert setting_of("alice-id", "ai_provider")? == .Some("alice-ep")
+        assert setting_of("alice-id", "measurement_system")? == .Some("metric")
+        assert settings_body("alice-id").contains("Alice")
+        assert !settings_body("alice-id").contains("sk-alice-secret")
+        // Bob's many endpoints all belong to Bob.
+        assert settings.list_endpoints("alice-id")?.len() == 1u64
+    }
+}
+
+// Proof for the full-page answer of POST /settings/group/invite.
+test "group invite answers with the full settings page" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        accounts.Passwords.Unavailable, SettingsPageHandler,
+        web.Feature.End, Settings, groups.Groups, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        let r: http.TestRes = send(req_post("/settings/group/invite", "u1", "email=bob%40example.com"))
+        assert r.status == 200u16
+        let page: str = text_of(r)
+        assert page.contains("id=\"settings-ai\"")
+        assert page.contains("id=\"settings-group\"")
+        assert page.contains("Invite for b***@example.com")
+        assert page.contains("once, 7 days, shown only now")
+        assert page.contains("Copy this link and send it yourself.")
+        assert !page.contains("mail_enabled")
+        let rows: Vec<StrRow> = sql.query_as<StrRow>("SELECT email_masked AS value FROM group_invites", [])?
+        assert rows.len() == 1u64 && rows[0u64].value == "b***@example.com"
+    }
+}
+
+@derive(sql.Row)
+priv struct StrRow { priv value: str }
+
+test "setup.missing_hooks names the unready hook layers" {
+    provide { EndpointModels.Unavailable, DevicesPanel.Unavailable } {
+        assert !EndpointModels.ready() && !DevicesPanel.ready()
+        assert missing_hooks() == ["EndpointModels", "DevicesPanel"]
+    }
+    provide { TestModels, DevicesPanel.None } {
+        assert EndpointModels.ready() && !DevicesPanel.ready()
+        assert missing_hooks() == ["DevicesPanel"]
+    }
+}
+
+priv layer FixedClockAt(ns: u64): std.sys.Clock {
+    fn now() -> u64 { ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+// Audit breaks 7-10, 30: each Settings handler saves its own key and the page reflects it.
+test "settings switches measurements and page reflect what was saved" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { embedding_url: .Some("http://embeddings:8080") }),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        assert_flash(send(req_post("/settings/measurements", "u1", "system=metric")), "/settings#settings-units", "units_saved")
+        assert setting_of("u1", "measurement_system")? == .Some("metric")
+        let page: str = settings_body("u1")
+        assert page.contains("Metric") && page.contains("value=\"metric\" checked")
+        let bad: http.TestRes = send(req_post("/settings/measurements", "u1", "system=bogus"))
+        assert bad.status == 400u16
+        assert setting_of("u1", "measurement_system")? == .Some("metric")
+
+        assert_flash(send(req_post("/settings/step-moments", "u1", "")), "/settings#settings-moments", "moments_saved")
+        assert setting_of("u1", "step_moments")? == .Some("off")
+        assert settings_body("u1").contains("Off</span>")
+        assert_flash(send(req_post("/settings/step-moments", "u1", "enabled=on")), "/settings#settings-moments", "moments_saved")
+        assert setting_of("u1", "step_moments")? == .Some("on")
+        assert setting_of("u1", "step_moments")? != .Some("off")
+
+        assert_flash(send(req_post("/settings/recipe-chat", "u1", "")), "/settings#settings-chat", "chat_saved")
+        assert setting_of("u1", "recipe_chat")? == .Some("off")
+        assert setting_of("u1", "recipe_chat_drawer")? is .None
+        assert settings_body("u1").contains("id=\"settings-chat\"") && settings_body("u1").contains("Off</span>")
+        assert_flash(send(req_post("/settings/recipe-chat", "u1", "enabled=on")), "/settings#settings-chat", "chat_saved")
+        assert setting_of("u1", "recipe_chat")? == .Some("on")
+    }
+}
+
+// Audit breaks 1 and 3: bad endpoint specs are refused before any setting is written.
+test "update settings rejects non-preset endpoint specs and saves nothing" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("odd", "u1", "Odd", "mystery", "https://api.example.com/v1", "sk-1", "")?
+        let r: http.TestRes = send(req_post("/settings", "u1", "provider=odd&reasoning_effort=max&endpoint_model=x&endpoint_model_for=odd"))
+        assert r.status == 400u16
+        assert setting_of("u1", "ai_provider")? is .None
+        assert setting_of("u1", "reasoning_effort")? is .None
+        assert endpoint_field("odd", "model")? == ""
+        let r2: http.TestRes = send(req_post("/settings", "u1", "provider=missing&reasoning_effort=max"))
+        assert r2.status == 400u16
+        assert setting_of("u1", "reasoning_effort")? is .None
+    }
+}
+
+// Audit break 28: the group member picked in ai_source serves the account.
+test "api account honors the picked ai source" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_user("u2", "bob")?
+        seed_user("u3", "carol")?
+        add_group("g1", ["u1", "u2", "u3"])?
+        seed_endpoint("a-ep", "u1", "A", "openai", "https://api.example.com/v1", "sk-a", "")?
+        seed_endpoint("b-ep", "u3", "B", "openai", "https://api.example.com/v1", "sk-b", "")?
+        set_setting("u1", "ai_provider", "a-ep")?
+        set_setting("u3", "ai_provider", "b-ep")?
+        grant_ai("g1", "u1", "u2")?
+        grant_ai("g1", "u3", "u2")?
+        assert api_account("u2")? == "u1"
+        set_setting("u2", "ai_source", "u3")?
+        assert api_account("u2")? == "u3"
+        set_setting("u2", "ai_source", "missing")?
+        assert api_account("u2")? == "u1"
+    }
+}
+
+// Audit breaks 26 and 27: model discovery keeps a non-empty cache on an empty reply,
+// and a cached catalogue expires after 15 minutes.
+test "model cache keeps nonempty entries and expires after fifteen minutes" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, FixedClockAt(900_000_000_000u64), std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        seed_endpoint("ep", "u1", "Custom", "openai-compatible", "http://stubs:8081/v1", "key", "stub-model")?
+        // refreshed_ns 0 is stale at now 900_000_000_000; refreshed_ns 1 is fresh.
+        ModelStore.store_at("stale", ["old"], 0u64)
+        ModelStore.store_at("fresh", ["new"], 1u64)
+        assert ModelStore.fresh("stale") is .None
+        assert ModelStore.fresh("fresh") == .Some(["new"])
+        // A stale cache survives an empty discovery reply.
+        ModelStore.store_at("ep", ["cached"], 0u64)
+        ModelStub.set(.Ok([]))
+        let r: http.TestRes = send(req_get("/settings/models?provider=ep", "u1"))
+        assert r.status == 200u16
+        assert text_of(r) == "{\"models\":[\"cached\"],\"selected\":\"stub-model\"}"
+        assert ModelStore.cached("ep") == ["cached"]
+    }
+}
+
+// F3: repeated form fields are refused by every settings and onboarding form.
+test "repeated form fields are refused with 422" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1", "alice")?
+        let cases: Vec<(str, str, str)> = [
+            ("/settings", "provider=a&provider=b", "provider"),
+            ("/settings/media-cleaner", "provider=a&provider=b", "provider"),
+            ("/settings/media-cleaner", "provider=&model=a&model=b", "model"),
+            ("/settings/step-moments", "enabled=on&enabled=off", "enabled"),
+            ("/settings/recipe-chat", "enabled=on&enabled=off", "enabled"),
+            ("/onboarding/endpoint", "provider=openai&provider=openai&api_key=x", "provider"),
+            ("/onboarding/endpoint", "provider=openai&api_key=x&base_url=a&base_url=b", "base_url"),
+            ("/settings/web-search", "provider=brave&provider=exa&api_key=x", "provider"),
+            ("/settings/web-search", "provider=brave&api_key=x&api_key=y", "api_key"),
+            ("/settings/search-engine", "engine=bm25&engine=embeddings", "engine"),
+            ("/settings/measurements", "system=metric&system=imperial", "system"),
+            ("/settings/endpoints", "provider=openai&provider=anthropic&api_key=x", "provider"),
+            ("/settings/endpoints", "provider=openai&api_key=x&model=a&model=b", "model"),
+        ]
+        for c in cases {
+            let r: http.TestRes = send(req_post(c.0.clone(), "u1", c.1.clone()))
+            assert r.status == 422u16
+            assert text_of(r) == "Failed to deserialize form body: duplicate field `${c.2}`"
+        }
+        // None of the refused forms wrote settings or endpoints.
+        assert setting_of("u1", "measurement_system")? is .None
+        assert setting_of("u1", "step_moments")? is .None
+        assert setting_of("u1", "recipe_chat")? is .None
+        assert setting_of("u1", "media_cleaner_provider")? is .None
+        assert setting_of("u1", "search_engine")? is .None
+        assert settings.list_endpoints("u1")?.len() == 0u64
+        assert settings.web_search_key("u1")? is .None
+    }
+}

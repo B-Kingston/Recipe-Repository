@@ -1,0 +1,656 @@
+namespace secure;
+
+/// Argon2 variant selector for the full Argon2 API.
+@derive(Copy, std.Eq, std.Show)
+pub enum Argon2Variant {
+    Argon2d,
+    Argon2i,
+    Argon2id,
+}
+
+/// Sanitised cryptography failure. It never carries key, password, plaintext, salt, tag or
+/// other secret bytes. `Busy` means no Argon2 work was done (permit queue full): it is not a
+/// failed sign-in and must not count against sign-in rate limits (answer 503 instead).
+@derive(Copy, std.Eq, std.Show)
+pub enum CryptoError {
+    Argon2Parameters,
+    Argon2Failed,
+    MalformedPhc,
+    UnsupportedPhc,
+    InvalidKeyLength,
+    InvalidNonceLength,
+    AuthenticationFailed,
+    InputTooLong,
+    InvalidBase64,
+    InvalidHex,
+    RandomFailed,
+    InvalidLength,
+    Busy,
+}
+
+/// Password hashing and authenticated encryption over Blood's `std.crypto`, with a live layer
+/// that bounds concurrent Argon2 calls.
+///
+/// `hash_password` produces a `$argon2id$v=19$m=19456,t=2,p=1$...$...` PHC string matching the
+/// Rust app's `argon2` default. `verify_password_checked` returns false for a wrong password or
+/// any malformed/unsupported PHC string and never treats input as a trap; it fails only with
+/// `Busy` when the waiting queue is full (neither a failure nor a rate-limit hit).
+pub shareable service Crypto {
+    fn hash_password(password: str) -> str fails { CryptoError };
+    /// Checks `password` against a stored PHC hash, surfacing `CryptoError.Busy` when too many
+    /// sign-ins are already queued. `Busy` is not a failed sign-in and must not count for the
+    /// sign-in rate limits.
+    fn verify_password_checked(password: str, stored: str) -> bool fails { CryptoError };
+    /// Sign-in check with a dummy Argon2 cost for an unknown account (`None`), like
+    /// `auth.rs`'s `check_password`: `stored` first, password second.
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { CryptoError };
+
+    fn argon2(
+        password: [u8],
+        salt: [u8],
+        secret: [u8],
+        associated_data: [u8],
+        variant: Argon2Variant,
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { CryptoError };
+    fn argon2id(
+        password: [u8],
+        salt: [u8],
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { CryptoError };
+
+    fn seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError };
+    fn open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError };
+    fn seal_with_nonce(key: [u8], aad: [u8], plaintext: [u8], nonce: [u8]) -> Vec<u8> fails { CryptoError };
+    fn open_sealed(key: [u8], sealed: [u8], aad: [u8]) -> Vec<u8> fails { CryptoError };
+    /// Seals with a fresh random 12-byte nonce, returning `nonce || ciphertext || tag` for
+    /// `open_sealed` (the same layout as the Rust `crypto.rs` helpers).
+    fn seal_random(key: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError };
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32];
+    fn hmac_sha256_hex(key: [u8], data: [u8]) -> str;
+    fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError };
+    fn hkdf_sha384(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError };
+    fn sha256(data: [u8]) -> [u8; 32];
+    fn sha256_hex(data: [u8]) -> str;
+    fn sha384(data: [u8]) -> [u8; 48];
+    fn sha384_hex(data: [u8]) -> str;
+    fn random_bytes(len: u64) -> Vec<u8> fails { CryptoError };
+    fn constant_time_eq(a: [u8], b: [u8]) -> bool;
+
+    fn base64_encode(data: [u8], alphabet: Base64Alphabet, padded: bool) -> str;
+    fn base64_decode(text: str, alphabet: Base64Alphabet, padded: bool) -> Vec<u8> fails { CryptoError };
+    fn hex_encode(data: [u8]) -> str;
+    fn hex_decode(text: str) -> Vec<u8> fails { CryptoError };
+}
+
+/// Observability for the live layers' Argon2 concurrency bound.
+pub shareable service CryptoStats {
+    fn in_flight() -> u64;
+    fn max_in_flight() -> u64;
+    /// Callers currently queued for either Argon2 pool.
+    fn waiting() -> u64;
+}
+
+/// Default concurrency limit for Argon2 operations (19 MiB each at the password hashing default).
+pub const ARGON2_DEFAULT_MAX_CONCURRENT: u64 = 2u64;
+/// Hard ceiling accepted by the layer constructor.
+pub const ARGON2_HARD_MAX_CONCURRENT: u64 = 32u64;
+/// Largest Argon2 memory cost this package accepts (256 MiB), before working memory allocation.
+pub const ARGON2_MAX_MEM_KIB: u32 = 262_144u32;
+/// Largest iteration count this package accepts.
+pub const ARGON2_MAX_ITERATIONS: u32 = 16u32;
+/// Largest parallelism this package accepts.
+pub const ARGON2_MAX_PARALLELISM: u32 = 16u32;
+/// Largest Argon2 output length this package accepts.
+pub const ARGON2_MAX_OUT_LEN: u64 = 64u64;
+/// Largest accepted salt input length.
+pub const ARGON2_MAX_SALT_LEN: u64 = 64u64;
+/// Largest accepted password/secret/AAD length (1 MiB).
+pub const INPUT_MAX_BYTES: u64 = 1_048_576u64;
+
+/// Password hashing parameters matching `argon2` crate 0.5 `Argon2::default()`.
+pub const PASSWORD_MEM_KIB: u32 = 19_456u32;
+pub const PASSWORD_ITERATIONS: u32 = 2u32;
+pub const PASSWORD_PARALLELISM: u32 = 1u32;
+pub const PASSWORD_SALT_BYTES: u64 = 16u64;
+pub const PASSWORD_TAG_BYTES: u64 = 32u64;
+
+/// Cloud library-key derivation parameters matching `cloud_sync::crypto::{WRAP_M,WRAP_T,WRAP_P}`.
+/// `argon2id` accepts only this parameter set, a 16-byte salt and a 32-byte output.
+pub const KEY_DERIVATION_MEM_KIB: u32 = 65_536u32;
+pub const KEY_DERIVATION_ITERATIONS: u32 = 3u32;
+pub const KEY_DERIVATION_PARALLELISM: u32 = 1u32;
+pub const KEY_DERIVATION_SALT_LEN: u64 = 16u64;
+pub const KEY_DERIVATION_OUT_LEN: u64 = 32u64;
+
+/// Most sign-in/key-derivation callers that may wait for an Argon2 permit before `Busy`.
+pub const MAX_WAITING_ARGON2: u64 = 16u64;
+
+/// Live `Crypto` layer with the default concurrency limit of two Argon2 operations.
+priv fn update_max(max_seen: std.sync.Atomic<u64>, cur: u64) {
+    loop (seen: u64 = std.sync.Atomic.load(max_seen, std.sync.Ordering.Acquire)) {
+        if cur <= seen { break }
+        let (_, won) = std.sync.Atomic.compare_exchange(max_seen, seen, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break }
+        continue(seen)
+    }
+}
+
+priv fn begin_gate(
+    sem: std.sync.Semaphore,
+    waiters: std.sync.Atomic<u64>,
+    active: std.sync.Atomic<u64>,
+    max_seen: std.sync.Atomic<u64>,
+) fails { CryptoError } {
+    let queued: u64 = std.sync.Atomic.fetch_add(waiters, 1u64, std.sync.Ordering.Acquire).wrapping_add(1u64)
+    if queued > MAX_WAITING_ARGON2 {
+        let _ = std.sync.Atomic.fetch_sub(waiters, 1u64, std.sync.Ordering.Release)
+        fail CryptoError.Busy
+    }
+    defer { let _ = std.sync.Atomic.fetch_sub(waiters, 1u64, std.sync.Ordering.Release) }
+    sem.acquire(1u64)
+    let cur: u64 = std.sync.Atomic.fetch_add(active, 1u64, std.sync.Ordering.Acquire).wrapping_add(1u64)
+    update_max(max_seen, cur)
+}
+
+priv fn end_gate(sem: std.sync.Semaphore, active: std.sync.Atomic<u64>) {
+    let _ = std.sync.Atomic.fetch_sub(active, 1u64, std.sync.Ordering.Release)
+    sem.release(1u64)
+}
+
+pub layer Crypto.Live: Crypto, CryptoStats needs { std.sys.Random } {
+    let signin_sem: std.sync.Semaphore = std.sync.Semaphore.new(ARGON2_DEFAULT_MAX_CONCURRENT)
+    let signin_waiters: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let key_sem: std.sync.Semaphore = std.sync.Semaphore.new(1u64)
+    let key_waiters: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let max_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn hash_password(password: str) -> str fails { CryptoError } {
+        begin_gate(signin_sem, signin_waiters, active, max_seen)?
+        defer end_gate(signin_sem, active)
+        hash_password_core(password)?
+    }
+
+    fn verify_password_checked(password: str, stored: str) -> bool fails { CryptoError } {
+        verify_password_checked_gated(password, stored, signin_sem, signin_waiters, active, max_seen)?
+    }
+
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { CryptoError } {
+        begin_gate(signin_sem, signin_waiters, active, max_seen)?
+        defer end_gate(signin_sem, active)
+        match stored {
+            .Some(hash) => verify_password_core(password, hash),
+            .None => verify_or_dummy_core(password),
+        }
+    }
+
+    fn argon2(
+        password: [u8],
+        salt: [u8],
+        secret: [u8],
+        associated_data: [u8],
+        variant: Argon2Variant,
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { CryptoError } {
+        begin_gate(key_sem, key_waiters, active, max_seen)?
+        defer end_gate(key_sem, active)
+        argon2_core(password, salt, secret, associated_data, variant, mem_kib, iterations, parallelism, out_len)?
+    }
+
+    fn argon2id(
+        password: [u8],
+        salt: [u8],
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { CryptoError } {
+        validate_key_derivation_params(salt, mem_kib, iterations, parallelism, out_len)?
+        begin_gate(key_sem, key_waiters, active, max_seen)?
+        defer end_gate(key_sem, active)
+        argon2_core(password, salt, b"", b"", Argon2Variant.Argon2id, mem_kib, iterations, parallelism, out_len)?
+    }
+
+    fn seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+        seal_core(key, nonce, aad, plaintext)?
+    }
+
+    fn open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        open_core(key, nonce, aad, sealed)?
+    }
+
+    fn seal_with_nonce(key: [u8], aad: [u8], plaintext: [u8], nonce: [u8]) -> Vec<u8> fails { CryptoError } {
+        seal_with_nonce_core(key, aad, plaintext, nonce)?
+    }
+
+    fn open_sealed(key: [u8], sealed: [u8], aad: [u8]) -> Vec<u8> fails { CryptoError } {
+        open_sealed_core(key, sealed, aad)?
+    }
+
+    fn seal_random(key: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+        seal_random_core(key, aad, plaintext)?
+    }
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+        std.crypto.hmac_sha256(key, data)
+    }
+
+    fn hmac_sha256_hex(key: [u8], data: [u8]) -> str {
+        let tag: [u8; 32] = std.crypto.hmac_sha256(key, data)
+        defer std.mem.volatile_zero(mut tag)
+        std.enc.hex_str(tag)
+    }
+
+    fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        hkdf_sha256_core(salt, ikm, info, len)?
+    }
+
+    fn hkdf_sha384(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        hkdf_sha384_core(salt, ikm, info, len)?
+    }
+
+    fn sha256(data: [u8]) -> [u8; 32] {
+        std.crypto.sha256(data)
+    }
+
+    fn sha256_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha256(data))
+    }
+
+    fn sha384(data: [u8]) -> [u8; 48] {
+        std.crypto.sha384(data)
+    }
+
+    fn sha384_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha384(data))
+    }
+
+    fn random_bytes(len: u64) -> Vec<u8> fails { CryptoError } {
+        random_bytes_core(len)?
+    }
+
+    fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+        constant_time_eq_core(a, b)
+    }
+
+    fn base64_encode(data: [u8], alphabet: Base64Alphabet, padded: bool) -> str {
+        secure.base64_encode(data, alphabet, padded)
+    }
+
+    fn base64_decode(text: str, alphabet: Base64Alphabet, padded: bool) -> Vec<u8> fails { CryptoError } {
+        secure.base64_decode(text, alphabet, padded)?
+    }
+
+    fn hex_encode(data: [u8]) -> str {
+        secure.hex_encode(data)
+    }
+
+    fn hex_decode(text: str) -> Vec<u8> fails { CryptoError } {
+        secure.hex_decode(text)?
+    }
+    fn in_flight() -> u64 {
+        std.sync.Atomic.load(active, std.sync.Ordering.Acquire)
+    }
+    fn max_in_flight() -> u64 {
+        std.sync.Atomic.load(max_seen, std.sync.Ordering.Acquire)
+    }
+    fn waiting() -> u64 {
+        std.u64.saturating_add(
+            std.sync.Atomic.load(signin_waiters, std.sync.Ordering.Acquire),
+            std.sync.Atomic.load(key_waiters, std.sync.Ordering.Acquire),
+        )
+    }
+}
+
+/// Live `Crypto` layer with an explicit Argon2 concurrency ceiling (`1..=32`; `0` is treated as
+/// `1`, values above the hard ceiling are clamped).
+pub layer Crypto.LiveWithLimit(limit: u64): Crypto, CryptoStats needs { std.sys.Random } {
+    let permits: u64 = clamp_concurrency(limit)
+    let signin_sem: std.sync.Semaphore = std.sync.Semaphore.new(permits)
+    let signin_waiters: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let key_sem: std.sync.Semaphore = std.sync.Semaphore.new(1u64)
+    let key_waiters: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let max_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn hash_password(password: str) -> str fails { CryptoError } {
+        begin_gate(signin_sem, signin_waiters, active, max_seen)?
+        defer end_gate(signin_sem, active)
+        hash_password_core(password)?
+    }
+
+    fn verify_password_checked(password: str, stored: str) -> bool fails { CryptoError } {
+        verify_password_checked_gated(password, stored, signin_sem, signin_waiters, active, max_seen)?
+    }
+
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { CryptoError } {
+        begin_gate(signin_sem, signin_waiters, active, max_seen)?
+        defer end_gate(signin_sem, active)
+        match stored {
+            .Some(hash) => verify_password_core(password, hash),
+            .None => verify_or_dummy_core(password),
+        }
+    }
+
+    fn argon2(
+        password: [u8],
+        salt: [u8],
+        secret: [u8],
+        associated_data: [u8],
+        variant: Argon2Variant,
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { CryptoError } {
+        begin_gate(key_sem, key_waiters, active, max_seen)?
+        defer end_gate(key_sem, active)
+        argon2_core(password, salt, secret, associated_data, variant, mem_kib, iterations, parallelism, out_len)?
+    }
+
+    fn argon2id(
+        password: [u8],
+        salt: [u8],
+        mem_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        out_len: u64,
+    ) -> Vec<u8> fails { CryptoError } {
+        validate_key_derivation_params(salt, mem_kib, iterations, parallelism, out_len)?
+        begin_gate(key_sem, key_waiters, active, max_seen)?
+        defer end_gate(key_sem, active)
+        argon2_core(password, salt, b"", b"", Argon2Variant.Argon2id, mem_kib, iterations, parallelism, out_len)?
+    }
+
+    fn seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+        seal_core(key, nonce, aad, plaintext)?
+    }
+
+    fn open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+        open_core(key, nonce, aad, sealed)?
+    }
+
+    fn seal_with_nonce(key: [u8], aad: [u8], plaintext: [u8], nonce: [u8]) -> Vec<u8> fails { CryptoError } {
+        seal_with_nonce_core(key, aad, plaintext, nonce)?
+    }
+
+    fn open_sealed(key: [u8], sealed: [u8], aad: [u8]) -> Vec<u8> fails { CryptoError } {
+        open_sealed_core(key, sealed, aad)?
+    }
+
+    fn seal_random(key: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+        seal_random_core(key, aad, plaintext)?
+    }
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+        std.crypto.hmac_sha256(key, data)
+    }
+
+    fn hmac_sha256_hex(key: [u8], data: [u8]) -> str {
+        let tag: [u8; 32] = std.crypto.hmac_sha256(key, data)
+        defer std.mem.volatile_zero(mut tag)
+        std.enc.hex_str(tag)
+    }
+
+    fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        hkdf_sha256_core(salt, ikm, info, len)?
+    }
+
+    fn hkdf_sha384(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+        hkdf_sha384_core(salt, ikm, info, len)?
+    }
+
+    fn sha256(data: [u8]) -> [u8; 32] {
+        std.crypto.sha256(data)
+    }
+
+    fn sha256_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha256(data))
+    }
+
+    fn sha384(data: [u8]) -> [u8; 48] {
+        std.crypto.sha384(data)
+    }
+
+    fn sha384_hex(data: [u8]) -> str {
+        std.enc.hex_str(std.crypto.sha384(data))
+    }
+
+    fn random_bytes(len: u64) -> Vec<u8> fails { CryptoError } {
+        random_bytes_core(len)?
+    }
+
+    fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+        constant_time_eq_core(a, b)
+    }
+
+    fn base64_encode(data: [u8], alphabet: Base64Alphabet, padded: bool) -> str {
+        secure.base64_encode(data, alphabet, padded)
+    }
+
+    fn base64_decode(text: str, alphabet: Base64Alphabet, padded: bool) -> Vec<u8> fails { CryptoError } {
+        secure.base64_decode(text, alphabet, padded)?
+    }
+
+    fn hex_encode(data: [u8]) -> str {
+        secure.hex_encode(data)
+    }
+
+    fn hex_decode(text: str) -> Vec<u8> fails { CryptoError } {
+        secure.hex_decode(text)?
+    }
+    fn in_flight() -> u64 {
+        std.sync.Atomic.load(active, std.sync.Ordering.Acquire)
+    }
+    fn max_in_flight() -> u64 {
+        std.sync.Atomic.load(max_seen, std.sync.Ordering.Acquire)
+    }
+    fn waiting() -> u64 {
+        std.u64.saturating_add(
+            std.sync.Atomic.load(signin_waiters, std.sync.Ordering.Acquire),
+            std.sync.Atomic.load(key_waiters, std.sync.Ordering.Acquire),
+        )
+    }
+}
+
+priv fn verify_password_checked_gated(
+    password: str,
+    stored: str,
+    sem: std.sync.Semaphore,
+    waiters: std.sync.Atomic<u64>,
+    active: std.sync.Atomic<u64>,
+    max_seen: std.sync.Atomic<u64>,
+) -> bool fails { CryptoError } {
+    begin_gate(sem, waiters, active, max_seen)?
+    defer end_gate(sem, active)
+    verify_password_core(password, stored)
+}
+
+priv fn validate_key_derivation_params(salt: [u8], mem_kib: u32, iterations: u32, parallelism: u32, out_len: u64) fails { CryptoError } {
+    if salt.len != KEY_DERIVATION_SALT_LEN
+        || mem_kib != KEY_DERIVATION_MEM_KIB
+        || iterations != KEY_DERIVATION_ITERATIONS
+        || parallelism != KEY_DERIVATION_PARALLELISM
+        || out_len != KEY_DERIVATION_OUT_LEN {
+        fail CryptoError.Argon2Parameters
+    }
+}
+
+priv const UNKNOWN_USER_SALT: [u8; 16] = [0u8; 16];
+
+priv fn verify_or_dummy_core(password: str) -> bool {
+    let computed: Vec<u8> = try {
+        argon2_core(
+            password,
+            UNKNOWN_USER_SALT,
+            b"",
+            b"",
+            Argon2Variant.Argon2id,
+            PASSWORD_MEM_KIB,
+            PASSWORD_ITERATIONS,
+            PASSWORD_PARALLELISM,
+            PASSWORD_TAG_BYTES,
+        )?
+    } catch { CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InvalidKeyLength | CryptoError.InvalidNonceLength | CryptoError.AuthenticationFailed | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.InvalidHex | CryptoError.RandomFailed | CryptoError.InvalidLength | CryptoError.Busy => return false }
+    defer std.crypto.Wipe.wipe_in_place(mut computed)
+    false
+}
+
+priv fn random_bytes_core(len: u64) -> Vec<u8> needs { std.sys.Random } fails { CryptoError } {
+    if len > INPUT_MAX_BYTES { fail CryptoError.InputTooLong }
+    try { std.sys.Random.bytes(len)? } catch { _ => fail CryptoError.RandomFailed }
+}
+
+priv fn constant_time_eq_core(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn seal_random_core(key: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> needs { std.sys.Random } fails { CryptoError } {
+    if key.len != 32u64 { fail CryptoError.InvalidKeyLength }
+    let nonce: Vec<u8> = try {
+        std.sys.Random.bytes(12u64)?
+    } catch { _ => fail CryptoError.RandomFailed }
+    if nonce.len() != 12u64 { fail CryptoError.RandomFailed }
+    seal_with_nonce_core(key, aad, plaintext, nonce.view_of())?
+}
+
+priv fn clamp_concurrency(limit: u64) -> u64 {
+    if limit == 0u64 { 1u64 } else if limit > ARGON2_HARD_MAX_CONCURRENT { ARGON2_HARD_MAX_CONCURRENT } else { limit }
+}
+
+priv fn validate_argon2_inputs(
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    associated_data: [u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out_len: u64,
+) fails { CryptoError } {
+    if mem_kib == 0u32 || mem_kib > ARGON2_MAX_MEM_KIB { fail CryptoError.Argon2Parameters }
+    if iterations == 0u32 || iterations > ARGON2_MAX_ITERATIONS { fail CryptoError.Argon2Parameters }
+    if parallelism == 0u32 || parallelism > ARGON2_MAX_PARALLELISM { fail CryptoError.Argon2Parameters }
+    if mem_kib.to_u64() < parallelism.to_u64() * 8u64 { fail CryptoError.Argon2Parameters }
+    if out_len < 4u64 || out_len > ARGON2_MAX_OUT_LEN { fail CryptoError.Argon2Parameters }
+    if salt.len < 8u64 || salt.len > ARGON2_MAX_SALT_LEN { fail CryptoError.Argon2Parameters }
+    if password.len > INPUT_MAX_BYTES || secret.len > INPUT_MAX_BYTES || associated_data.len > INPUT_MAX_BYTES {
+        fail CryptoError.InputTooLong
+    }
+}
+
+priv fn argon2_core(
+    password: [u8],
+    salt: [u8],
+    secret: [u8],
+    associated_data: [u8],
+    variant: Argon2Variant,
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out_len: u64,
+) -> Vec<u8> fails { CryptoError } {
+    validate_argon2_inputs(password, salt, secret, associated_data, mem_kib, iterations, parallelism, out_len)?
+    let v: std.crypto.Argon2Variant = match variant {
+        Argon2Variant.Argon2d => std.crypto.Argon2Variant.Argon2d,
+        Argon2Variant.Argon2i => std.crypto.Argon2Variant.Argon2i,
+        Argon2Variant.Argon2id => std.crypto.Argon2Variant.Argon2id,
+    }
+    let params = std.crypto.Argon2Params {
+        mem_kib,
+        iterations,
+        parallelism,
+        variant: v,
+    }
+    try {
+        std.crypto.argon2(password, salt, secret, associated_data, params, out_len)?
+    } catch {
+        std.crypto.Argon2Error.InvalidParallelism
+            | std.crypto.Argon2Error.InvalidIterations
+            | std.crypto.Argon2Error.MemoryTooSmall
+            | std.crypto.Argon2Error.SaltTooShort
+            | std.crypto.Argon2Error.TagTooShort
+            | std.crypto.Argon2Error.TagTooLong => fail CryptoError.Argon2Parameters,
+        _ => fail CryptoError.Argon2Failed,
+    }
+}
+
+priv fn seal_core(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+    if key.len != 32u64 { fail CryptoError.InvalidKeyLength }
+    if nonce.len() != 12u64 { fail CryptoError.InvalidNonceLength }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.crypto.aes_gcm_seal(key, nonce, aad, plaintext, mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength => fail CryptoError.InvalidLength,
+        std.crypto.AeadError.InputTooLong => fail CryptoError.InputTooLong,
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn open_core(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { CryptoError } {
+    if key.len != 32u64 { fail CryptoError.InvalidKeyLength }
+    if nonce.len() != 12u64 { fail CryptoError.InvalidNonceLength }
+    if sealed.len < 16u64 { fail CryptoError.AuthenticationFailed }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag => fail CryptoError.AuthenticationFailed,
+        std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength => fail CryptoError.InvalidLength,
+        std.crypto.AeadError.InputTooLong => fail CryptoError.InputTooLong,
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn seal_with_nonce_core(key: [u8], aad: [u8], plaintext: [u8], nonce: [u8]) -> Vec<u8> fails { CryptoError } {
+    if key.len != 32u64 { fail CryptoError.InvalidKeyLength }
+    if nonce.len() != 12u64 { fail CryptoError.InvalidNonceLength }
+    if plaintext.len > std.u64.MAX - 28u64 { fail CryptoError.InputTooLong }
+    let sealed: Vec<u8> = seal_core(key, nonce, aad, plaintext)?
+    let out: Vec<u8> = Vec.with_capacity_u8(12u64 + sealed.len())
+    out.push_bytes(nonce)
+    out.push_bytes(sealed.view_of())
+    out
+}
+
+priv fn open_sealed_core(key: [u8], sealed: [u8], aad: [u8]) -> Vec<u8> fails { CryptoError } {
+    if key.len != 32u64 { fail CryptoError.InvalidKeyLength }
+    if sealed.len < 28u64 { fail CryptoError.AuthenticationFailed }
+    open_core(key, sealed[0u64..12u64], aad, sealed[12u64..sealed.len()])?
+}
+
+priv fn hkdf_sha256_core(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+    if len > std.crypto.HKDF_SHA256_MAX_LEN { fail CryptoError.InputTooLong }
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(salt, ikm)
+    defer std.mem.volatile_zero(mut prk)
+    try {
+        std.crypto.hkdf_sha256_expand(prk, info, len)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail CryptoError.InputTooLong,
+    }
+}
+
+priv fn hkdf_sha384_core(salt: [u8], ikm: [u8], info: [u8], len: u64) -> Vec<u8> fails { CryptoError } {
+    if len > std.crypto.HKDF_SHA384_MAX_LEN { fail CryptoError.InputTooLong }
+    let prk: [u8; 48] = std.crypto.hkdf_sha384_extract(salt, ikm)
+    defer std.mem.volatile_zero(mut prk)
+    try {
+        std.crypto.hkdf_sha384_expand(prk, info, len)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail CryptoError.InputTooLong,
+    }
+}

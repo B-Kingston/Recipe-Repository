@@ -1,0 +1,74 @@
+/// The example feature works, and `pkg/web/README.md` shows only code that is really in it.
+namespace server_demo
+
+priv fn signed_in(move r: http.TestReq) -> http.TestReq { r.header("Cookie", "recipe_session=$DEMO_TOKEN") }
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn post_form(path: str, body: str) -> http.TestReq {
+    signed_in(http.TestReq.post(path)).header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+priv fn post_photo(body: str) -> http.TestReq {
+    signed_in(http.TestReq.post("/notes/photo")).header("Content-Type", "multipart/form-data; boundary=b").body_text(body)
+}
+
+test "the example feature: page, form, flash, fragment, upload, stream and job" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null, http.SseHub.None, server.Peers.None,
+        web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, NoteStore.Memory,
+        web.JobWork.End, NoteWork, web.Feature.End, Notes, DemoGate, DemoErrors, web.Web.Exchange(false),
+    } {
+        web.LiveTokens.add(.Session, web.token_hash(DEMO_TOKEN))
+        assert header_of(http.call_exchange(http.TestReq.get("/notes")), "Location") == "/login"
+
+        let added: http.TestRes = http.call_exchange(post_form("/notes", "text=salt+%3C+pepper"))
+        assert added.status == 303u16 && header_of(added, "Location") == "/notes#notes" && header_of(added, "Set-Cookie").starts_with("recipe_flash=added;")
+        let page: str = text_of(http.call_exchange(http.TestReq.get("/notes").header("Cookie", "recipe_session=$DEMO_TOKEN; recipe_flash=added")))
+        assert page.contains("Note added.") && page.contains("<li>salt &lt; pepper</li>")
+        assert text_of(http.call_exchange(signed_in(http.TestReq.get("/notes/list")))) == "<ul id=\"notes\"><li>salt &lt; pepper</li></ul>"
+        let empty: http.TestRes = http.call_exchange(post_form("/notes", "text=++").header("HX-Request", "true"))
+        assert empty.status == 400u16 && text_of(empty).contains("Write something first.") && header_of(empty, "hx-retarget") == ".app-shell"
+
+        let photo: http.TestRes = http.call_exchange(post_photo("--b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.jpg\"\r\n\r\n${"x".repeat(100_000u64)}\r\n--b--\r\n"))
+        assert photo.status == 303u16 && NoteStore.all("ann")[1] == "A photo of 100000 bytes"
+        assert text_of(http.call_exchange(post_photo("--b--\r\n"))).contains("Choose a photo first.")
+        assert text_of(http.call_exchange(post_photo("--b\r\nbroken"))).contains("could not be read")
+        assert http.call_exchange(post_form("/notes/photo", "image=1")).status == 400u16
+        assert header_of(http.call_exchange(signed_in(http.TestReq.get("/notes/live"))), "Content-Type").starts_with("text/event-stream")
+
+        let started: str = header_of(http.call_exchange(signed_in(http.TestReq.post("/notes/count"))), "Location")
+        assert started.starts_with("/notes/count/count-")
+        assert text_of(http.call_exchange(signed_in(http.TestReq.get(started)))).contains("every 3s")
+        // A second click while it runs starts nothing new.
+        assert header_of(http.call_exchange(signed_in(http.TestReq.post("/notes/count"))), "Location") == "/notes"
+        scope {
+            let runners = fork { web.run_jobs() }
+            assert web.Jobs.wait(started.replace("/notes/count/", ""), 5_000_000_000u64) == .Some(web.JobState.Done("2 notes"))
+            assert text_of(http.call_exchange(signed_in(http.TestReq.get(started)))) == "<p id=\"count\">2 notes</p>"
+            assert http.call_exchange(signed_in(http.TestReq.get("/notes/count/nope"))).status == 404u16
+            web.Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "every example in the pkg/web README is code of this package" {
+    provide { std.sys.SystemFs } {
+        let code: str = "\n"
+        for name in ["notes", "gate", "main", "notes_tests"] { code.push(std.sys.Fs.read_text("pkg/server_demo/$name.blood")?) }
+        let blocks: Vec<str> = std.sys.Fs.read_text("pkg/web/README.md")?.split("```")
+        let checked: u64 = 0u64
+        for i in 0u64..blocks.len() {
+            if i % 2u64 == 0u64 || !blocks[i].starts_with("blood\n") { continue }
+            // A block may leave lines out where it says `// …`.
+            let block: str = blocks[i][6u64..blocks[i].len()].clone()
+            for part in block.split("// …\n") {
+                assert part == "" || code.contains("\n$part")
+                checked += 1u64
+            }
+        }
+        assert checked >= 9u64
+    }
+}

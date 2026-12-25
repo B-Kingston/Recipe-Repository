@@ -1,0 +1,55 @@
+namespace openai;
+
+/// The README OpenRouter example is real compiled code and runs through Chat.
+test "README OpenRouter example compiles and uses the documented endpoint" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("Try a lemon chickpea salad."))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or-test-key")) } {
+        let answer: str = openrouter_example("sk-or-test-key")?
+        assert answer == "Try a lemon chickpea salad."
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "https://openrouter.ai/api/v1/chat/completions"
+        assert fake_header(seen[0], "authorization") == "Bearer sk-or-test-key"
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        assert field_str(sent, "model") == .Some("tencent/hy4.1-flash")
+    }
+}
+
+test "every README blood block line appears in compiled package code" {
+    provide { std.sys.SystemFs } {
+        let readme: str = std.sys.Fs.read_text("pkg/openai/README.md")?
+        let code: str = std.sys.Fs.read_text("pkg/openai/readme_example.blood")?
+        let blocks: Vec<str> = readme.split("```")
+        let checked: u64 = 0u64
+        for i in 0u64..blocks.len() {
+            if i % 2u64 == 0u64 || !blocks[i].starts_with("blood\n") { continue }
+            let lines: Vec<str> = blocks[i].split("\n")
+            for line in lines {
+                let t: str = line.trim()
+                if t.is_empty() || t == "blood" || t.starts_with("//") { continue }
+                assert code.contains(t)
+                checked += 1u64
+            }
+        }
+        assert checked >= 5u64
+    }
+}
+
+/// The README Responses example is real compiled code and uses native OpenAI Responses.
+test "README Responses example compiles and uses the native Responses endpoint" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("Try a lemon chickpea salad."))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test-key")) } {
+        let answer: str = responses_example("sk-test-key")?
+        assert answer == "Try a lemon chickpea salad."
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "https://api.openai.com/v1/responses"
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        assert field_str(sent, "model") == .Some("gpt-5.6-luna")
+        let tools: Vec<std.json.Value> = get_items(sent, "tools") ?? []
+        assert tools.len() == 1u64
+        assert field_str(tools[0].clone(), "type") == .Some("web_search")
+        let inc: Vec<std.json.Value> = get_items(sent, "include") ?? []
+        assert inc.len() == 1u64
+    }
+}

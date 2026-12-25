@@ -1,0 +1,112 @@
+namespace recipe;
+
+/// The longest plate name that still reads in the plate's well.
+pub const PLATE_NAME_MAX: u64 = 16u64
+/// Titles up to this many characters run around the top of the recipe page's plate rim.
+priv const RIM_TITLE_MAX: u64 = 26u64
+
+/// Prep plus cook time, such as "35 min" or "1 h 10 min"; empty when neither is set.
+pub fn total_time(prep_minutes: Option<i64>, cook_minutes: Option<i64>) -> str {
+    let prep: i64 = match prep_minutes { .Some(v) if v > 0i64 => v, _ => 0i64 }
+    let cook: i64 = match cook_minutes { .Some(v) if v > 0i64 => v, _ => 0i64 }
+    let minutes: i64 = std.i64.wrapping_add(prep, cook)
+    let hours: i64 = minutes / 60i64
+    let rest: i64 = minutes % 60i64
+    if hours == 0i64 && rest == 0i64 { ""
+    } else if hours == 0i64 { "${rest} min"
+    } else if rest == 0i64 { "${hours} h"
+    } else { "${hours} h ${rest} min" }
+}
+
+/// The first letter or digit of a title, upper-cased, or empty when it has neither.
+pub fn plate_initial(title: str) -> str {
+    let at: u64 = 0u64
+    let n: u64 = title.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(title, at)
+        let cp: u32 = d.c
+        if scale.char_is_alphanumeric(cp) { return scale.upper_unicode_char(cp) }
+        at += d.len
+    }
+    ""
+}
+
+/// A plate name as stored: whitespace collapsed, at most two words and
+/// `PLATE_NAME_MAX` characters, else empty.
+pub fn clean_plate_name(name: str) -> str {
+    let words: Vec<str> = scale.split_whitespace(name)
+    let joined: str = std.text.join(words, " ")
+    if words.len() > 2u64 || std.text.char_count(joined) > PLATE_NAME_MAX { "" } else { joined }
+}
+
+/// The size of a plate name relative to a single initial.
+pub fn plate_name_scale(name: str) -> f32 {
+    let words: Vec<str> = scale.split_whitespace(name)
+    let longest: u64 = 0u64
+    for word in words {
+        let n: u64 = std.text.char_count(word)
+        if n > longest { longest = n }
+    }
+    if longest <= 1u64 { return 1.0f32 }
+    std.f32.clamp(1.65f32 / (0.68f32 * longest.to_f32()), 0.24f32, 0.62f32)
+}
+
+/// The letter a title is filed under as a one-character string: its first
+/// alphanumeric ASCII letter upper-cased, or '#'.
+pub fn file_letter(title: str) -> str {
+    let at: u64 = 0u64
+    let n: u64 = title.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(title, at)
+        let cp: u32 = d.c
+        if scale.char_is_alphanumeric(cp) {
+            if cp >= 97u32 && cp <= 122u32 {
+                return std.text.from_scalar(cp - 32u32)
+            }
+            if cp >= 65u32 && cp <= 90u32 {
+                return std.text.from_scalar(cp)
+            }
+            return "#"
+        }
+        at += d.len
+    }
+    "#"
+}
+
+/// The order the library files a title in: by letter, then lower-cased title.
+pub fn a_to_z_key(title: str) -> (str, str) {
+    (file_letter(title), scale.lower_unicode(title))
+}
+
+/// What the plate's well shows when there is no dish photo.
+pub fn plate_text(recipe: Recipe) -> str {
+    if recipe.plate_name.is_empty() {
+        plate_initial(recipe.title)
+    } else {
+        recipe.plate_name.clone()
+    }
+}
+
+/// The well's text size as a two-decimal CSS `em` fraction.
+pub fn plate_text_scale(recipe: Recipe) -> str {
+    let text: str = plate_text(recipe)
+    let value: f32 = plate_name_scale(text)
+    let out: str = ""
+    out.push_f32_ties_even(value, 2u8)
+    out
+}
+
+/// The title as printed around the top of the plate rim, or empty when too long.
+pub fn rim_title(title: str) -> str {
+    let trimmed: str = scale.trim_unicode(title)
+    if std.text.char_count(trimmed) > RIM_TITLE_MAX { "" } else { scale.upper_unicode(trimmed) }
+}
+
+/// Servings and total time as printed around the bottom of the rim.
+pub fn rim_facts(serves: Option<i64>, prep_minutes: Option<i64>, cook_minutes: Option<i64>) -> str {
+    let facts: Vec<str> = []
+    if serves is .Some(s) { facts.push("SERVES ${s}") }
+    let time: str = total_time(prep_minutes, cook_minutes)
+    if !time.is_empty() { facts.push(scale.upper_unicode(time)) }
+    std.text.join(facts, "  ★  ")
+}

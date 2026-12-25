@@ -1,0 +1,13 @@
+namespace llm;
+
+/// The README example compiled as part of this package.
+pub fn ask() -> str needs { Model } fails { Error } {
+    let request: llm.Request = llm.Request {
+        model: "gpt-5.6-luna",
+        system: "Answer in one short sentence.",
+        messages: [llm.Message.user("What can I cook with chickpeas and lemon?")],
+        effort: .Low,
+    }
+    let reply: llm.Reply = llm.send(request)?
+    reply.text()
+}

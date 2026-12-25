@@ -1,0 +1,625 @@
+/// Pure Messages API encoding, thinking plan, reply parsing and model list decoding.
+namespace claude;
+
+/// Non-streaming requests stay below the documented 21,333-token bound.
+priv const ADAPTIVE_MAX_TOKENS: u64 = 21_332u64;
+priv const OUTPUT_HEADROOM: u64 = 8_192u64;
+priv const MAX_CONTINUATIONS: u64 = 5u64;
+priv const MODEL_LIST_MAX_PAGES: u64 = 20u64;
+priv const MODEL_LIST_TIMEOUT_MS: u64 = 30_000u64;
+priv const WEB_SEARCH_TOOL_TYPE: str = "web_search_20250305";
+
+@derive(Copy, Eq)
+priv struct Generation {
+    pub major: f64
+    pub minor: f64
+}
+
+@derive(Copy, Eq)
+priv enum ThinkingMode {
+    Adaptive,
+    Enabled { budget_tokens: u64 }
+}
+
+@derive(Eq)
+priv struct ThinkingPlan {
+    pub max_tokens: u64
+    pub mode: ThinkingMode
+    /// Effort sent in output_config.effort for adaptive thinking; "" when absent.
+    pub effort: str
+}
+
+@derive(Eq)
+priv struct ParsedStop {
+    pub stop: llm.Stop
+    pub raw: str
+}
+
+priv struct ApiReply {
+    pub reply: llm.Reply
+    /// Raw response content blocks in order, for exact pause_turn replay.
+    pub raw_blocks: Vec<std.json.Value>
+}
+
+/// A base URL without trailing slashes. Empty means the public API.
+priv fn effective_base_url(base_url: str) -> str {
+    if base_url.trim().is_empty() { return DEFAULT_BASE_URL.clone() }
+    let end: u64 = base_url.len()
+    let e: u64 = end
+    while e > 0u64 && base_url.byte(e - 1u64) == '/' { e -= 1u64 }
+    base_url[0..e].clone()
+}
+
+/// `{base}/v1/<path>`, or `{base}/<path>` when the base already ends in `/v1`
+/// (case-insensitive, like pi/recipe-worker.ts anthropicUrl).
+priv fn api_url(base_url: str, path: str) -> str {
+    let base: str = effective_base_url(base_url)
+    let out: str = ""
+    out.push(base)
+    if has_v1_suffix(base) {
+        out.push("/")
+        out.push(path)
+        return out
+    }
+    out.push("/v1/")
+    out.push(path)
+    out
+}
+
+priv fn has_v1_suffix(base: str) -> bool {
+    if base.len() < 3u64 { return false }
+    let n: u64 = base.len()
+    base.byte(n - 3u64) == '/' && lower_at(base, n - 2u64) == 'v' && base.byte(n - 1u64) == '1'
+}
+
+/// Parses the Claude generation in a model id: `claude-sonnet-5-5`,
+/// `claude-opus-4-5-20251101`, `claude-3-7-sonnet-20250219`, with or without a
+/// platform prefix. Returns None for aliases without a generation.
+priv fn claude_generation(model_id: str) -> Option<Generation> {
+    let id: str = model_id.lower()
+    // Node tries the named regex over the whole id first, then the legacy regex.
+    let named: Option<Generation> = find_generation(id, true)
+    match named {
+        .Some(g) => return Option.Some(g),
+        .None => find_generation(id, false),
+    }
+}
+
+priv fn find_generation(id: str, named: bool) -> Option<Generation> {
+    let at: u64 = 0u64
+    while at < id.len() {
+        match find_lower(id, "claude-", at) {
+            .Some(pos) => {
+                let parsed: Option<Generation> = if named {
+                    parse_named(id, pos + 7u64)
+                } else {
+                    parse_legacy(id, pos + 7u64)
+                }
+                match parsed {
+                    .Some(g) => return Option.Some(g),
+                    .None => at = pos + 7u64,
+                }
+            },
+            .None => break,
+        }
+    }
+    Option.None
+}
+priv fn find_lower(s: str, needle: str, from: u64) -> Option<u64> {
+    if from >= s.len() { return Option.None }
+    let found: Option<u64> = try {
+        Option.Some(s.find_from(needle, from)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    match found {
+        .Some(pos) => Option.Some(pos),
+        .None => Option.None,
+    }
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { (b.to_u64() + 32u64).to_u8() } else { b }
+}
+
+priv fn lower_at(s: str, i: u64) -> u8 {
+    if i >= s.len() { return 0u8 }
+    lower_byte(s.byte(i))
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_letter(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+/// `claude-<letters>-<digits>[-<digit><boundary>]` starting at `at` (after
+/// `claude-`), matching the first Node regex.
+priv fn parse_named(s: str, at: u64) -> Option<Generation> {
+    let i: u64 = at
+    while i < s.len() && is_ascii_letter(s.byte(i)) { i += 1u64 }
+    if i == at || i >= s.len() || s.byte(i) != '-' { return Option.None }
+    let dstart: u64 = i + 1u64
+    let d: u64 = dstart
+    while d < s.len() && is_ascii_digit(s.byte(d)) { d += 1u64 }
+    if d == dstart { return Option.None }
+    let major: Option<f64> = parse_digits(s, dstart, d)
+    match major {
+        .None => return Option.None,
+        .Some(m) => {
+            let minor: f64 = 0.0
+            if d + 1u64 < s.len() && s.byte(d) == '-' && is_ascii_digit(s.byte(d + 1u64)) {
+                let after: u64 = d + 2u64
+                let boundary: bool = after >= s.len()
+                    || s.byte(after) == '-'
+                    || s.byte(after) == '@'
+                    || s.byte(after) == '.'
+                    || s.byte(after) == ':'
+                if boundary {
+                    minor = (s.byte(d + 1u64) - '0').to_f64()
+                }
+            }
+            return Option.Some(Generation { major: m, minor })
+        },
+    }
+}
+
+/// `claude-<digits>[-<digit>]-<letter>` starting at `at`, matching the second Node regex.
+priv fn parse_legacy(s: str, at: u64) -> Option<Generation> {
+    let dstart: u64 = at
+    let d: u64 = dstart
+    while d < s.len() && is_ascii_digit(s.byte(d)) { d += 1u64 }
+    if d == dstart { return Option.None }
+    let major: Option<f64> = parse_digits(s, dstart, d)
+    match major {
+        .None => return Option.None,
+        .Some(m) => {
+            let minor: f64 = 0.0
+            let p: u64 = d
+            if p + 2u64 < s.len() && s.byte(p) == '-' && is_ascii_digit(s.byte(p + 1u64)) && s.byte(p + 2u64) == '-' {
+                minor = (s.byte(p + 1u64) - '0').to_f64()
+                p += 2u64
+            }
+            if p < s.len() && s.byte(p) == '-' && p + 1u64 < s.len() && is_ascii_letter(s.byte(p + 1u64)) {
+                return Option.Some(Generation { major: m, minor })
+            }
+            Option.None
+        },
+    }
+}
+
+priv fn parse_digits(s: str, from: u64, to: u64) -> Option<f64> {
+    if from >= to { return Option.None }
+    for i in from..to {
+        if !is_ascii_digit(s.byte(i)) { return Option.None }
+    }
+    // JS Number(): correctly rounded decimal, Infinity on overflow.
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(s[from..to].clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+/// The thinking fields of a Messages request: adaptive effort from 4.6 on,
+/// effort-scaled budgets before it (pi/recipe-worker.ts anthropicThinking).
+priv fn thinking_plan(model_id: str, effort: llm.Effort) -> ThinkingPlan {
+    let text: str = match effort {
+        .Default | .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .XHigh => "xhigh"
+        .Max => "max"
+    }
+    let generation: Option<Generation> = claude_generation(model_id)
+    let adaptive: bool = match generation {
+        .None => true,
+        .Some(g) => g.major > 4.0f64 || (g.major == 4.0f64 && g.minor >= 6.0f64),
+    }
+    if adaptive {
+        let no_xhigh: bool = match generation {
+            .Some(g) => g.major == 4.0f64 && g.minor == 6.0f64,
+            .None => false,
+        }
+        let sent: str = if text == "xhigh" && no_xhigh { "max" } else { text }
+        return ThinkingPlan {
+            max_tokens: ADAPTIVE_MAX_TOKENS,
+            mode: ThinkingMode.Adaptive,
+            effort: sent.clone(),
+        }
+    }
+    let budget: u64 = match effort {
+        .Default | .Low => 1_024u64,
+        .Medium => 4_096u64,
+        .High | .XHigh | .Max => 8_192u64,
+    }
+    ThinkingPlan {
+        max_tokens: budget + OUTPUT_HEADROOM,
+        mode: ThinkingMode.Enabled { budget_tokens: budget },
+        effort: "",
+    }
+}
+
+priv fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn j_u64(n: u64) -> std.json.Value {
+    let s: str = ""
+    s.push_u64(n)
+    .Number { value: std.json.Number { text: s } }
+}
+priv fn j_bool(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object()
+    for e in entries { b.push(e.0, e.1) }
+    b.finish()
+}
+
+/// Encodes one shared content block as a Messages API input block.
+priv fn encode_content(c: llm.Content) -> std.json.Value {
+    match c {
+        .Text { text } => obj([("type", j_str("text")), ("text", j_str(text))]),
+        .Image { media_type, data } => obj([
+            ("type", j_str("image")),
+            ("source", obj([
+                ("type", j_str("base64")),
+                ("media_type", j_str(media_type)),
+                ("data", j_str(data)),
+            ])),
+        ]),
+        .ToolUse { id, name, input } => {
+            let inp: std.json.Value = match input {
+                .Object { .. } => input.clone(),
+                _ => obj([]),
+            }
+            obj([
+                ("type", j_str("tool_use")),
+                ("id", j_str(id)),
+                ("name", j_str(name)),
+                ("input", inp),
+            ])
+        },
+        .ToolResult { tool_use_id, is_error, content } => {
+            let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..content.len() {
+                match content[i] {
+                    .Text { text } => parts.push(obj([("type", j_str("text")), ("text", j_str(text))])),
+                    .Image { media_type, data } => parts.push(obj([
+                        ("type", j_str("image")),
+                        ("source", obj([
+                            ("type", j_str("base64")),
+                            ("media_type", j_str(media_type)),
+                            ("data", j_str(data)),
+                        ])),
+                    ])),
+                    _ => (),
+                }
+            }
+            obj([
+                ("type", j_str("tool_result")),
+                ("tool_use_id", j_str(tool_use_id)),
+                ("is_error", j_bool(is_error)),
+                ("content", .List { items: parts }),
+            ])
+        },
+        .Refusal { text } => obj([("type", j_str("text")), ("text", j_str(text))]),
+        .Thinking { text, signature } => obj([
+            ("type", j_str("thinking")),
+            ("thinking", j_str(text)),
+            ("signature", j_str(signature)),
+        ]),
+        .Provider { kind: _, json } => json.clone(),
+    }
+}
+
+priv fn encode_message(m: llm.Message) -> std.json.Value {
+    let role: str = match m.role { .User => "user", .Assistant => "assistant" }
+    if m.content.len() == 1 && m.content[0] is .Text {
+        match m.content[0] {
+            .Text { text } => return obj([("role", j_str(role)), ("content", j_str(text))]),
+            _ => (),
+        }
+    }
+    let blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..m.content.len() {
+        blocks.push(encode_content(m.content[i]))
+    }
+    obj([("role", j_str(role)), ("content", .List { items: blocks })])
+}
+
+priv fn encode_tool(t: llm.Tool) -> std.json.Value {
+    let schema: std.json.Value = match t.schema {
+        .Object { .. } => t.schema.clone(),
+        _ => obj([("type", j_str("object")), ("properties", obj([]))]),
+    }
+    obj([
+        ("name", j_str(t.name)),
+        ("description", j_str(t.description)),
+        ("input_schema", schema),
+    ])
+}
+
+/// Builds the Messages API JSON body. `raw_continuation` is the paused
+/// assistant content sent back unchanged after a pause_turn, if any.
+priv fn request_body(req: llm.Request, raw_continuation: Vec<std.json.Value>) -> std.json.Value {
+    let plan: ThinkingPlan = thinking_plan(req.model, req.effort)
+    let max_tokens: u64 = if req.max_tokens > 0u64 { req.max_tokens } else { plan.max_tokens }
+    let entries: Vec<(str, std.json.Value)> = []
+    entries.push(("model", j_str(req.model)))
+    entries.push(("max_tokens", j_u64(max_tokens)))
+    // Anthropic rejects max_tokens <= budget_tokens; a caller override smaller
+    // than an enabled budget still sends the caller's value.
+    match plan.mode {
+        .Adaptive => entries.push(("thinking", obj([("type", j_str("adaptive"))]))),
+        .Enabled { budget_tokens } => entries.push(("thinking", obj([
+            ("type", j_str("enabled")),
+            ("budget_tokens", j_u64(budget_tokens)),
+        ]))),
+    }
+    let format: std.json.Value = match req.output {
+        .Text => .Null,
+        .Json { schema, name: _ } => obj([
+            ("type", j_str("json_schema")),
+            ("schema", schema.clone()),
+        ]),
+    }
+    let out_cfg: Vec<(str, std.json.Value)> = []
+    if plan.effort.len() > 0u64 {
+        out_cfg.push(("effort", j_str(plan.effort)))
+    }
+    if !(format is .Null) {
+        out_cfg.push(("format", format))
+    }
+    if out_cfg.len() > 0u64 {
+        entries.push(("output_config", obj(out_cfg)))
+    }
+    let sys: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    sys.push(obj([
+        ("type", j_str("text")),
+        ("text", j_str(req.system)),
+        ("cache_control", obj([("type", j_str("ephemeral"))])),
+    ]))
+    entries.push(("system", .List { items: sys }))
+    let msgs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..req.messages.len() {
+        msgs.push(encode_message(req.messages[i]))
+    }
+    if raw_continuation.len() > 0u64 {
+        let blocks: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..raw_continuation.len() { blocks.push(raw_continuation[i].clone()) }
+        msgs.push(obj([
+            ("role", j_str("assistant")),
+            ("content", .List { items: blocks }),
+        ]))
+    }
+    entries.push(("messages", .List { items: msgs }))
+    let tools: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..req.tools.len() {
+        tools.push(encode_tool(req.tools[i]))
+    }
+    if req.search.enabled {
+        let search: Vec<(str, std.json.Value)> = [
+            ("type", j_str(WEB_SEARCH_TOOL_TYPE)),
+            ("name", j_str("web_search")),
+        ]
+        if req.search.max_uses > 0u64 {
+            search.push(("max_uses", j_u64(req.search.max_uses)))
+        }
+        tools.push(obj(search))
+    }
+    if tools.len() > 0u64 {
+        entries.push(("tools", .List { items: tools }))
+    }
+    obj(entries)
+}
+
+priv fn parse_stop(value: Option<std.json.Value>) -> ParsedStop {
+    let raw: str = match value {
+        .Some(v) => match v {
+            .Str { value: text } => text.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+    let stop: llm.Stop = if raw == "end_turn" {
+        llm.Stop.EndTurn
+    } else if raw == "tool_use" {
+        llm.Stop.ToolUse
+    } else if raw == "max_tokens" {
+        llm.Stop.MaxTokens
+    } else if raw == "stop_sequence" {
+        llm.Stop.StopSequence
+    } else if raw == "refusal" {
+        llm.Stop.Refusal
+    } else if raw == "pause_turn" {
+        llm.Stop.Pause
+    } else if raw == "model_context_window_exceeded" {
+        llm.Stop.ContextLimit
+    } else {
+        llm.Stop.Other { raw: raw.clone() }
+    }
+    ParsedStop { stop, raw }
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> u64 {
+    match aiwire_like_field(v, key) {
+        .Some(x) => match x {
+            .Number { value } => {
+                let parsed: Option<u64> = try {
+                    Option.Some(std.num.parse_u64(value.text)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => Option.None,
+                }
+                match parsed {
+                    .Some(n) => n,
+                    .None => 0u64,
+                }
+            },
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn aiwire_like_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i: u64 = n
+            while i > 0u64 {
+                let idx: u64 = i - 1u64
+                if keys.get(idx) == key { return Option.Some(values.get(idx).clone()) }
+                i -= 1u64
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    match aiwire_like_field(v, key) {
+        .Some(.Str { value }) => Option.Some(value),
+        _ => Option.None,
+    }
+}
+
+priv fn parse_usage(data: std.json.Value) -> llm.Usage {
+    let u: std.json.Value = match aiwire_like_field(data, "usage") {
+        .Some(x) => x,
+        .None => .Null,
+    }
+    let thinking: u64 = match aiwire_like_field(u, "output_tokens_details") {
+        .Some(d) => u64_field(d, "thinking_tokens"),
+        .None => 0u64,
+    }
+    llm.Usage {
+        input_tokens: u64_field(u, "input_tokens"),
+        output_tokens: u64_field(u, "output_tokens"),
+        cache_read_tokens: u64_field(u, "cache_read_input_tokens"),
+        cache_write_tokens: u64_field(u, "cache_creation_input_tokens"),
+        reasoning_tokens: thinking,
+    }
+}
+
+priv fn parse_reply(data: std.json.Value, requested_model: str) -> ApiReply {
+    let content: Vec<llm.Content> = []
+    let raw_blocks: Vec<std.json.Value> = []
+    let citations: Vec<llm.Citation> = []
+    let searched: bool = false
+    let stop: ParsedStop = parse_stop(aiwire_like_field(data, "stop_reason"))
+    let blocks: Vec<std.json.Value> = []
+    match aiwire_like_field(data, "content") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { blocks.push(items.get(i).clone()) }
+        },
+        _ => (),
+    }
+    for bi in 0..blocks.len() {
+        let block: std.json.Value = blocks[bi].clone()
+        let kind: Option<str> = str_field(block, "type")
+        match kind {
+            .Some(k) if k == "text" => {
+                match str_field(block, "text") {
+                    .Some(text) => content.push(llm.Content.Text { text }),
+                    .None => (),
+                }
+                match aiwire_like_field(block, "citations") {
+                    .Some(.List { items }) => {
+                        for i in 0..items.len() {
+                            add_citation(mut citations, items.get(i).clone(), "web_search_result_location")
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .Some(k) if k == "tool_use" => {
+                let id: str = str_field(block, "id") ?? ""
+                let name: str = str_field(block, "name") ?? ""
+                let input: std.json.Value = aiwire_like_field(block, "input") ?? .Null
+                content.push(llm.Content.ToolUse { id, name, input })
+            },
+            .Some(k) if k == "thinking" => {
+                let text: str = str_field(block, "thinking") ?? ""
+                let sig: str = str_field(block, "signature") ?? ""
+                content.push(llm.Content.Thinking { text, signature: sig })
+            },
+            .Some(k) if k == "redacted_thinking" => {
+                content.push(llm.Content.Provider { kind: k, json: block.clone() })
+            },
+            .Some(k) if k == "web_search_tool_result" => {
+                searched = true
+                match aiwire_like_field(block, "content") {
+                    .Some(.List { items }) => {
+                        for i in 0..items.len() {
+                            add_citation(mut citations, items.get(i).clone(), "web_search_result")
+                        }
+                    },
+                    _ => (),
+                }
+                content.push(llm.Content.Provider { kind: k, json: block.clone() })
+            },
+            .Some(k) => {
+                content.push(llm.Content.Provider { kind: k, json: block.clone() })
+            },
+            .None => (),
+        }
+        raw_blocks.push(block)
+    }
+    let model: str = str_field(data, "model") ?? requested_model.clone()
+    ApiReply {
+        reply: llm.Reply {
+            content,
+            stop: stop.stop,
+            usage: parse_usage(data),
+            model,
+            served_search: searched,
+            citations,
+            raw_stop: stop.raw,
+        },
+        raw_blocks,
+    }
+}
+
+priv fn add_citation(mut citations: Vec<llm.Citation>, v: std.json.Value, want_type: str) {
+    let kind: str = str_field(v, "type") ?? ""
+    if kind != want_type { return }
+    let url_raw: str = str_field(v, "url") ?? ""
+    let url: Option<str> = llm.normalize_source_url(url_raw)
+    match url {
+        .None => return,
+        .Some(u) => {
+            let title: str = str_field(v, "title") ?? ""
+            for i in 0..citations.len() {
+                if citations[i].url == u {
+                    citations[i].title = title.clone()
+                    return
+                }
+            }
+            citations.push(llm.Citation { url: u, title })
+        },
+    }
+}
+
+/// Model ids from one Models API page: data[].id, first occurrence wins.
+priv fn parse_models_page(data: std.json.Value) -> (Vec<str>, Option<str>) {
+    let unique: Vec<str> = []
+    match aiwire_like_field(data, "data") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match str_field(items.get(i).clone(), "id") {
+                    .Some(id) => if !mediatext.uni_trim(id.clone()).is_empty() && !unique.contains(id.clone()) { unique.push(id) },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    let has_more: bool = match aiwire_like_field(data, "has_more") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let next: Option<str> = if has_more {
+        match str_field(data, "last_id") {
+            .Some(id) => if id.is_empty() { Option.None } else { Option.Some(id) },
+            .None => Option.None,
+        }
+    } else { Option.None }
+    (unique, next)
+}

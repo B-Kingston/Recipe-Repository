@@ -1,0 +1,46 @@
+namespace secure;
+
+/// RFC 4648 base64 alphabets.
+@derive(Copy, std.Eq, std.Show)
+pub enum Base64Alphabet {
+    Standard,
+    UrlSafe,
+}
+
+/// Encodes bytes as base64 in either RFC 4648 alphabet, with or without `=` padding.
+/// `Standard` uses `+` and `/`; `UrlSafe` uses `-` and `_`.
+pub fn base64_encode(data: [u8], alphabet: Base64Alphabet, padded: bool) -> str {
+    let choice: std.enc.Base64 = match alphabet {
+        Base64Alphabet.Standard => if padded { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad },
+        Base64Alphabet.UrlSafe => if padded { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad },
+    }
+    std.enc.base64_str(data, choice)
+}
+
+/// Decodes strict canonical RFC 4648 base64. Padding must match `padded`; non-zero unused
+/// trailing bits and characters outside the alphabet are refused without trapping.
+pub fn base64_decode(text: str, alphabet: Base64Alphabet, padded: bool) -> Vec<u8> fails { CryptoError } {
+    let choice: std.enc.Base64 = match alphabet {
+        Base64Alphabet.Standard => if padded { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad },
+        Base64Alphabet.UrlSafe => if padded { std.enc.Base64.Url } else { std.enc.Base64.UrlNoPad },
+    }
+    try {
+        std.enc.base64_decode_vec(text, choice)?
+    } catch {
+        std.Malformed { .. } => fail CryptoError.InvalidBase64,
+    }
+}
+
+/// Lowercase hexadecimal encoding.
+pub fn hex_encode(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+/// Decodes hexadecimal of either letter case. Odd length and non-hex bytes fail.
+pub fn hex_decode(text: str) -> Vec<u8> fails { CryptoError } {
+    try {
+        std.enc.hex_decode_vec(text)?
+    } catch {
+        std.Malformed { .. } => fail CryptoError.InvalidHex,
+    }
+}

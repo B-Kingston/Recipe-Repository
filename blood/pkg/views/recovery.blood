@@ -1,0 +1,17 @@
+/// Standalone password/email recovery page (templates/recovery.html).
+namespace views
+
+@derive(std.Json)
+pub struct RecoveryView {
+    pub state: str
+    pub token: str
+    pub error: str
+}
+
+pub fn RecoveryView.to_value(move view: RecoveryView) -> html_template.Value {
+    html_template.Value.map([
+        ("state", v_str(view.state)),
+        ("token", v_url_trusted(view.token)),
+        ("error", v_str(view.error)),
+    ])
+}

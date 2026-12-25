@@ -1,0 +1,13 @@
+/// `web`: how feature packages plug into the server. Each registers its own routes and answers
+/// them; sign-in, the htmx layer, the same-origin check, errors, live events and background jobs
+/// are shared. Start with README.md.
+Package {
+    name: "web"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["getpeername"] }
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

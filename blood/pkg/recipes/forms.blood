@@ -1,0 +1,155 @@
+/// Query, path and form decoding for the recipe routes, with axum's rejection statuses.
+namespace recipes
+
+pub struct RecipeQuery {
+    pub edit: Option<str>
+    pub edit_meta: Option<str>
+    pub view: Option<str>
+    pub step: Option<u64>
+    pub serves: Option<i64>
+}
+
+pub struct RecipeForm {
+    pub title: str
+    pub plate_name: str
+    pub description: str
+    pub servings: str
+    pub prep_minutes: str
+    pub cook_minutes: str
+}
+
+pub struct BlockForm {
+    pub section: Option<str>
+    pub text: str
+    pub quantity: Option<str>
+    pub unit: Option<str>
+    pub optional: bool
+    pub step_ingredients: Option<str>
+}
+
+fn form_required(f: web.Form, name: str) -> str fails { web.Error } {
+    match web.Form.get(f, name) {
+        .Some(v) => v,
+        .None => fail web.Error.Rejected { status: 422u16, message: "Failed to deserialize form body: missing field `$name`" },
+    }
+}
+
+/// Rust's `str::parse::<usize>()`: leading `+` allowed, digits only, in u64 range.
+pub fn parse_usize(text: str) -> Option<u64> {
+    let n: u64 = text.len()
+    if n == 0u64 { return .None }
+    let at: u64 = if text.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if at >= n { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = at
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+fn lenient_usize(raw: Option<str>) -> Option<u64> {
+    match raw {
+        .Some(text) => parse_usize(scale.trim_unicode(text)),
+        .None => .None,
+    }
+}
+
+fn lenient_i64(raw: Option<str>) -> Option<i64> {
+    match raw {
+        .Some(text) => {
+            let t: str = scale.trim_unicode(text)
+            if t.is_empty() { .None } else { base.parse_i64(t) }
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_recipe_query(ctx: server.Ctx) -> RecipeQuery fails { web.Error } {
+    let f: server.Fields = ctx.query_fields()
+    web.validate_query(f, ["edit", "edit_meta", "view", "step", "serves"], [])?
+    let edit: Option<str> = f.get("edit")
+    let edit_meta: Option<str> = f.get("edit_meta")
+    let view: Option<str> = f.get("view")
+    let step_raw: Option<str> = f.get("step")
+    let serves_raw: Option<str> = f.get("serves")
+    RecipeQuery {
+        edit,
+        edit_meta,
+        view,
+        step: lenient_usize(step_raw),
+        serves: lenient_i64(serves_raw),
+    }
+}
+
+pub fn parse_url_query(ctx: server.Ctx) -> str fails { web.Error } {
+    let f: server.Fields = ctx.query_fields()
+    web.validate_query(f, ["url"], [])?
+    f.get("url") ?? ""
+}
+
+pub fn parse_recipe_form(call: web.Call) -> RecipeForm fails { web.Error } {
+    let f: web.Form = call.form()?
+    web.Form.validate(f, ["title", "plate_name", "description", "servings", "prep_minutes", "cook_minutes"], ["title", "description", "servings", "prep_minutes", "cook_minutes"])?
+    let title: str = form_required(f, "title")?
+    let plate_name: str = web.Form.get(f, "plate_name") ?? ""
+    let description: str = form_required(f, "description")?
+    let servings: str = form_required(f, "servings")?
+    let prep_minutes: str = form_required(f, "prep_minutes")?
+    let cook_minutes: str = form_required(f, "cook_minutes")?
+    RecipeForm { title, plate_name, description, servings, prep_minutes, cook_minutes }
+}
+
+pub fn parse_block_form(call: web.Call) -> BlockForm fails { web.Error } {
+    let f: web.Form = call.form()?
+    web.Form.validate(f, ["section", "text", "quantity", "unit", "optional", "step_ingredients"], [])?
+    let section: Option<str> = web.Form.get(f, "section")
+    let text: str = web.Form.get(f, "text") ?? ""
+    let quantity: Option<str> = web.Form.get(f, "quantity")
+    let unit: Option<str> = web.Form.get(f, "unit")
+    let optional: bool = web.Form.get(f, "optional") is .Some(_)
+    let step_ingredients: Option<str> = web.Form.get(f, "step_ingredients")
+    BlockForm { section, text, quantity, unit, optional, step_ingredients }
+}
+
+
+/// Lenient form decode for the move route: axum ignores a rejected form there, so a wrong
+/// content type or a repeated field reads as no edit rather than an error.
+pub fn parse_block_form_opt(call: web.Call) -> Option<BlockForm> {
+    let kind: str = call.ctx.header("Content-Type") ?? ""
+    if !web.is_form_content_type(kind) { return .None }
+    if call.ctx.body_len() > web.DEFAULT_BODY { return .None }
+    let f = call.ctx.form_fields()
+    let section_all = f.all("section")
+    let text_all = f.all("text")
+    let quantity_all = f.all("quantity")
+    let unit_all = f.all("unit")
+    let optional_all = f.all("optional")
+    let uses_all = f.all("step_ingredients")
+    if section_all.len() > 1u64 || text_all.len() > 1u64 || quantity_all.len() > 1u64
+        || unit_all.len() > 1u64 || optional_all.len() > 1u64 || uses_all.len() > 1u64
+    {
+        return .None
+    }
+    let section: Option<str> = if section_all.len() == 1u64 { .Some(section_all[0u64].clone()) } else { .None }
+    let text: str = if text_all.len() == 1u64 { text_all[0u64].clone() } else { "" }
+    let quantity: Option<str> = if quantity_all.len() == 1u64 { .Some(quantity_all[0u64].clone()) } else { .None }
+    let unit: Option<str> = if unit_all.len() == 1u64 { .Some(unit_all[0u64].clone()) } else { .None }
+    let optional: bool = optional_all.len() == 1u64
+    let step_ingredients: Option<str> = if uses_all.len() == 1u64 { .Some(uses_all[0u64].clone()) } else { .None }
+    .Some(BlockForm { section, text, quantity, unit, optional, step_ingredients })
+}
+
+/// Axum's `Path<i64>` failure for a non-integer `{version}` segment.
+pub fn path_version(call: web.Call) -> i64 fails { web.Error } {
+    let raw: str = call.param("version")?
+    match base.parse_i64(raw) {
+        .Some(v) => v,
+        .None => fail web.Error.Rejected { status: 400u16, message: "Invalid URL: Cannot parse value at index 1 with value `$raw` to a `i64`" },
+    }
+}

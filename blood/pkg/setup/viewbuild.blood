@@ -1,0 +1,239 @@
+/// Builds the typed Settings and onboarding views from the database and request flash.
+namespace setup
+
+pub fn settings_view(
+    user_id: str,
+    flash: str,
+    extras: views.GroupExtras,
+) -> views.SettingsView needs { sql.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, std.Log } fails { web.Error } {
+    let cfg: base.Config = base.Settings.config()
+    let ai_user: str = db_ok("reading the AI account", try { api_account(user_id.clone())? })?
+    let uses_shared_ai: bool = ai_user != user_id
+    let shared_ai_owner: str = if uses_shared_ai {
+        let loaded: Result<Option<str>, sql.Error> = try { accounts.username_of(ai_user.clone())? }
+        match loaded {
+            .Ok(name) => name ?? "",
+            .Err(e) => fail base.db_error("loading username", e),
+        }
+    } else {
+        ""
+    }
+    let shared_ai_summary: str = if uses_shared_ai {
+        db_ok("reading the shared AI setup", try { ai_summary(ai_user.clone(), cfg.model.clone())? })?
+    } else {
+        ""
+    }
+    let ai_ready: bool = api_ready(user_id.clone())
+    let owns_shared_ai: bool = db_ok("reading AI grants", try { settings.ai_grantees(user_id.clone())? })?.len() > 0u64
+    let provider: str = db_ok("reading the AI provider", try { settings.ai_provider(user_id.clone())? })?
+    let endpoints: Vec<views.EndpointRow> = []
+    for e in db_ok("loading endpoints", try { settings.list_endpoints(user_id.clone())? })? {
+        let cached: Vec<str> = ModelStore.cached(e.id.clone())
+        endpoints.push(views.EndpointRow {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            key_masked: settings.mask_key(e.api_key.clone()),
+            web_search: settings.endpoint_has_web_search(e.spec.clone(), e.base_url.clone()),
+            model: e.model.clone(),
+            default_model: settings.spec_default_model(e.spec.clone()),
+            model_options: cached,
+            selected: e.id == provider,
+            auth_failed: e.auth_failed,
+        })
+    }
+    let own_web_search: Option<settings.WebSearchKey> = db_ok("loading the search key", try { settings.web_search_key(user_id.clone())? })?
+    let web_search_label: str = match own_web_search.clone() {
+        .Some(key) => settings.web_search_label(key.provider.clone()),
+        .None => "",
+    }
+    let web_search_key_masked: str = match own_web_search {
+        .Some(key) => settings.mask_key(key.api_key.clone()),
+        .None => "",
+    }
+    let shared_web_search: str = if uses_shared_ai {
+        match db_ok("loading the shared search key", try { settings.web_search_key(ai_user.clone())? })? {
+            .Some(key) => settings.web_search_label(key.provider),
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let cleaner_configured: bool = media_cleaner_configured_key(user_id.clone())
+    let cleaner_provider_opt: Option<str> = db_ok("loading the cleaner provider", try { settings.media_cleaner_setting(user_id.clone())? })?
+    let cleaner_provider: str = cleaner_provider_opt ?? ""
+    let cleaner_model_opt: Option<str> = db_ok("loading the cleaner model", try { settings.media_cleaner_model(user_id.clone())? })?
+    let cleaner_model: str = cleaner_model_opt ?? ""
+    let cleaner_cache: Vec<str> = ModelStore.cached(cleaner_cache_key(cleaner_provider.clone(), provider.clone()))
+    let cleaner_model_options: Vec<views.SelectOption> = select_options(mut cleaner_cache, cleaner_model.clone())
+    let model: str = db_ok("loading the model", try { settings.selected_model(user_id.clone(), cfg.model.clone())? })?
+    let claude_model: str = db_ok("loading the Claude model", try { settings.selected_claude_model(user_id.clone())? })?
+    let effort_current: str = db_ok("loading reasoning effort", try {
+        settings.selected_effort(user_id.clone(), settings.DEFAULT_REASONING_EFFORT.clone())?
+    })?
+    let own_search: str = db_ok("loading the search engine", try { settings.own_search_engine(user_id.clone())? })?
+    let search_choice: str = if own_search == settings.SEARCH_SHARED && !uses_shared_ai {
+        settings.SEARCH_EMBEDDINGS.clone()
+    } else {
+        own_search
+    }
+    let shared_search_bm25: bool = uses_shared_ai
+        && db_ok("loading the shared search engine", try { settings.own_search_engine(ai_user.clone())? })? == settings.SEARCH_BM25
+    let group: views.GroupPanel = db_ok("building the group panel", try { groups.panel(user_id.clone(), flash.clone(), extras)? })?
+    let devices: views.DevicesPanel = DevicesPanel.panel(user_id.clone(), flash.clone(), DeviceExtras { pairing: Option.None, error: "" })?
+    let onboarding_skipped: bool = match db_ok("loading onboarding state", try { settings.ai_onboarding_state(user_id.clone())? })? {
+        .Some(state) => state == settings.AI_ONBOARDING_SKIPPED,
+        .None => false,
+    }
+    let presets: Vec<views.ProviderPreset> = Vec.with_capacity(settings.PROVIDER_PRESETS.len())
+    for p in settings.PROVIDER_PRESETS { presets.push(view_preset(p.clone())) }
+    let ai_notice: str = match flash {
+        "provider_saved" => "Settings saved.",
+        "provider_added" => "Provider added.",
+        "provider_removed" => "Provider removed.",
+        "disconnected" => "Subscription disconnected.",
+        "claude_connected" => "Claude connected.",
+        "codex_connected" => "ChatGPT (Codex) connected.",
+        "codex_login_works" => "ChatGPT (Codex) sign-in works.",
+        "claude_login_works" => "Claude sign-in works.",
+        "endpoint_key_works" => "The API key works.",
+        "endpoint_key_unverified" => "The server answered; the key itself could not be checked.",
+        _ => "",
+    }
+    let ai_error: str = match flash {
+        "claude_code_missing" => "Paste the code Claude showed you.",
+        "claude_expired" => "This sign-in expired. Start the authorisation again.",
+        "login_refused" => "The API key was refused.",
+        "login_check_failed" => "That sign-in could not be checked right now. It may still work; check again later.",
+        _ => "",
+    }
+    let account_notice: str = match flash {
+        "password_changed" => "Password changed.",
+        "email_sent" => "We sent a link to the new address. Follow it within 24 hours to make it your recovery email.",
+        "email_removed" => "Recovery email removed.",
+        _ => "",
+    }
+    let web_search_notice: str = match flash {
+        "web_search_saved" => "Search key saved.",
+        "web_search_removed" => "Search key removed.",
+        _ => "",
+    }
+    views.SettingsView {
+        account_menu: Option.None,
+        shared_ai_owner,
+        owns_shared_ai,
+        uses_shared_ai,
+        shared_ai_summary,
+        ai_ready,
+        model_options: model_options([], model.clone(), settings.MODEL_OPTIONS),
+        claude_model_options: model_options([], claude_model.clone(), settings.CLAUDE_MODEL_OPTIONS),
+        effort_options: effort_options(effort_current),
+        codex_authorised: false,
+        codex_selected: provider == settings.PROVIDER_CODEX,
+        claude_authorised: false,
+        claude_selected: provider == settings.PROVIDER_CLAUDE,
+        endpoints,
+        presets,
+        cleaner_configured,
+        cleaner_provider,
+        ai_provider: provider,
+        cleaner_model,
+        cleaner_model_options,
+        ai_notice,
+        ai_error,
+        cleaner_notice: if flash == "cleaner_saved" { "Video cleaner saved." } else { "" },
+        moments_notice: if flash == "moments_saved" { "Step moments saved." } else { "" },
+        chat_notice: if flash == "chat_saved" { "Recipe chat saved." } else { "" },
+        web_search_notice,
+        search_notice: if flash == "search_saved" { "Search saved." } else { "" },
+        account_notice,
+        recovery_email: Option.None,
+        web_search_providers: web_search_providers(),
+        web_search_label,
+        web_search_key_masked,
+        shared_web_search,
+        step_moments: db_ok("loading step moments", try { settings.step_moments_enabled(user_id.clone())? })?,
+        measurement: db_ok("loading measurement units", try { settings.measurement_system(user_id.clone())? })?,
+        units_notice: if flash == "units_saved" { "Units saved." } else { "" },
+        recipe_chat: db_ok("loading recipe chat", try { chat_enabled(user_id.clone())? })?,
+        embeddings_configured: embeddings_configured(),
+        search_choice,
+        shared_search_bm25,
+        codex_refused: false,
+        claude_refused: false,
+        active_login_refused: db_ok("loading login health", try { active_login_refused(ai_user.clone())? })?,
+        onboarding_skipped,
+        group,
+        devices,
+        cloud: Option.None,
+    }
+}
+
+pub fn onboarding_view(
+    user_id: str,
+    requested: str,
+    flash: str,
+    error: str,
+    selected_preset: str,
+    custom_base_url: str,
+    custom_model: str,
+) -> views.OnboardingView needs { sql.Db, base.Settings, std.Log } fails { web.Error } {
+    let cfg: base.Config = base.Settings.config()
+    let success_kind: str = if requested == "choose" && flash == "onboarding_key_added" { "key" } else { "" }
+    let view: str = if success_kind != "" { "success" } else { requested.clone() }
+    let notice: str = if view != "success" && flash == "onboarding_restarted" {
+        "Let's get your AI connected. Choose a provider below."
+    } else {
+        ""
+    }
+    let provider: str = db_ok("reading the AI provider", try { settings.ai_provider(user_id.clone())? })?
+    let endpoints: Vec<settings.Endpoint> = db_ok("loading endpoints", try { settings.list_endpoints(user_id.clone())? })?
+    let ai_ready: bool = api_ready(user_id.clone())
+    let ai_user: str = db_ok("reading the AI account", try { api_account(user_id.clone())? })?
+    let shared_ai_owner: str = if ai_user != user_id {
+        let loaded: Result<Option<str>, sql.Error> = try { accounts.username_of(ai_user.clone())? }
+        match loaded {
+            .Ok(name) => name ?? "",
+            .Err(e) => fail base.db_error("loading username", e),
+        }
+    } else {
+        ""
+    }
+    let active_summary: str = if ai_ready {
+        db_ok("reading the AI setup", try { ai_summary(ai_user.clone(), cfg.model.clone())? })?
+    } else {
+        ""
+    }
+    let api_key_active: bool = ai_ready && !is_subscription_provider(provider.clone())
+    let presets_list: Vec<settings.ProviderPreset> = onboarding_presets()
+    let chosen: str = if selected_preset == "" {
+        match presets_list.get_cloned(0u64) {
+            .Some(p) => p.key.clone(),
+            .None => "",
+        }
+    } else {
+        selected_preset
+    }
+    let presets: Vec<views.ProviderPreset> = Vec.with_capacity(presets_list.len())
+    for p in presets_list { presets.push(view_preset(p)) }
+    views.OnboardingView {
+        account_menu: Option.None,
+        view: view.clone(),
+        success_kind: success_kind.clone(),
+        active_summary,
+        active_provider: provider.clone(),
+        ai_ready,
+        codex_authorised: false,
+        codex_refused: false,
+        claude_authorised: false,
+        claude_refused: false,
+        api_key_active,
+        endpoint_count: endpoints.len(),
+        shared_ai_owner,
+        presets,
+        selected_preset: chosen,
+        custom_base_url: custom_base_url.clone(),
+        custom_model: custom_model.clone(),
+        notice: notice.clone(),
+        error: error.clone(),
+    }
+}

@@ -1,0 +1,93 @@
+/// Backup manifests stay quiet for real library actions that do not bump updated_at.
+namespace library
+
+priv fn backup_repo_root() -> str needs { std.sys.Fs } {
+    for candidate in [".", "..", "../..", "../../..", "../../../.."] {
+        let path: str = "${candidate}/pi/backup-db.py"
+        match (try std.sys.Fs.exists(path)) {
+            .Ok(true) => return candidate.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn assert_backup_quiet(root: str, db: str, dir: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, "${root}/pi/backup-db.py")
+    std.sys.arg(mut cmd, "backup")
+    std.sys.arg(mut cmd, db)
+    std.sys.arg(mut cmd, dir)
+    let ran: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let out: std.sys.Output = match move ran {
+        .Ok(v) => move v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let err: str = out.stderr
+    let ok: bool = match out.status {
+        std.sys.Exit.Code { code: 0 } => true,
+        _ => false,
+    }
+    assert ok
+    assert !err.contains("warning:")
+}
+
+test "backup actions draft apply sharing folder pin moments thumbnail recompute are quiet" {
+    provide { SeqClock, SeqRandom, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let root: str = backup_repo_root()
+        assert root.len() > 0u64
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("backup-actions")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let db: str = "${dir}/app.sqlite3"
+        let backups: str = "${dir}/backups"
+        provide { sqlite.Open(db, .{}), sqlite.SqlDb } {
+            let _ = sqlite.migrate_embedded()?
+            seed_user("u1")?
+            seed_recipe("r", "u1", "Test")?
+            let step_id: str = add_block("u1", "r", "step", "stir", .None, .None, false, .None)?
+            assert_backup_quiet(root, db, backups)
+            set_recipe_pin("u1", "r", "breakfast", "thai")?
+            assert_backup_quiet(root, db, backups)
+            set_recipe_shared("u1", "r", true)?
+            assert_backup_quiet(root, db, backups)
+            set_recipe_shared("u1", "r", false)?
+            assert_backup_quiet(root, db, backups)
+            let _ = update_recipe("u1", "r", RecipeDetails {
+                title: "Changed", plate_name: "Bowl", description: "d",
+                servings: .Some(4i64), prep_minutes: .Some(5i64), cook_minutes: .Some(6i64),
+            })?
+            assert_backup_quiet(root, db, backups)
+            store_recipe_thumbnails("r", [ThumbCandidate { seconds: 2u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }])?
+            assert_backup_quiet(root, db, backups)
+            choose_thumbnail("u1", "r", 0i64)?
+            assert_backup_quiet(root, db, backups)
+            set_uploaded_thumbnail("u1", "r", [0xFFu8, 0xD8u8, 2u8])?
+            assert_backup_quiet(root, db, backups)
+            remove_recipe_thumbnail("u1", "r")?
+            assert_backup_quiet(root, db, backups)
+            let pool = MomentPool {
+                vectors: [MomentVector { kind: .Audio, seconds: 1.5f64, vector: vector_blob(0.25f32) }],
+                stills: [MomentStill { seconds: 2u64, jpeg: [7u8, 8u8] }],
+            }
+            store_recipe_moment_pool("r", pool)?
+            assert_backup_quiet(root, db, backups)
+            replace_recipe_step_moments("r", [
+                StepMomentEntry { step_id: step_id, moment: StepMoment { step_index: 0u64, seconds: 12u64, source: MomentKind.Audio } },
+            ])?
+            assert_backup_quiet(root, db, backups)
+            let did: str = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00")?
+            let outcome = apply_draft("u1", did, sample_generated("Toast"), [], "{}", .None)?
+            assert outcome is ApplyDraftOutcome.Applied { .. }
+            assert_backup_quiet(root, db, backups)
+        }
+    }
+}

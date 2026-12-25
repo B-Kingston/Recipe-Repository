@@ -1,0 +1,370 @@
+namespace https;
+
+/// Outgoing HTTP(S) client capability. `Https.Live` is backed by `pkg/http`; `Https.Stub` is
+/// deterministic and in-memory for tests.
+///
+/// `send` performs exactly one exchange and returns any 3xx response as a normal response. The
+/// package-level `send_following` / `send_approved` helpers add redirect handling with a per-call
+/// policy and operate identically over live and stub layers.
+pub shareable service Https {
+    fn send(req: Request, cancel: Option<std.tasks.CancelToken>) -> Response fails { Error };
+}
+
+/// Default strict `http.Client.Reactor` configuration for wiring `Https.Live`: cleartext HTTP is
+/// permitted (local sidecars/health checks and opted-in requests), and private addresses are
+/// refused by `pkg/http` after DNS resolution.
+pub fn strict_client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(false)
+        // Blood's `http.Client.Reactor` can hand back an idle connection the server has already
+        // closed, losing a POST/PUT/DELETE. Never leave connections idle in the pool.
+        .with_max_idle_per_host(0u64)
+}
+
+/// One single-hop request, no redirect following. `Https.send` returns the response for any 3xx.
+pub fn send(req: Request) -> Response needs { Https } fails { Error } {
+    Https.send(req, Option<std.tasks.CancelToken>.None)?
+}
+
+/// One single-hop request with an explicit cross-thread cancellation token.
+pub fn send_with_cancel(req: Request, cancel: std.tasks.CancelToken) -> Response needs { Https } fails { Error } {
+    Https.send(req, Option.Some(cancel))?
+}
+
+/// Follows up to `max_redirects` redirects (`301`/`302`/`303`/`307`/`308`). Redirects to any
+/// scheme other than http/https, or from https down to http, fail. Sensitive headers are stripped
+/// on cross-origin hops; 303 and 301/302 POST become GET without body. One deadline covers every
+/// hop, connect, resolver and body read.
+pub fn send_following(req: Request, max_redirects: u32) -> Response needs { Https, std.sys.Clock } fails { Error } {
+    send_approved(req, max_redirects, { _hop => true })?
+}
+
+/// Follows redirects with an approval callback invoked for each hop. Returning false stops and
+/// returns the current 3xx response unchanged. `max_redirects` is still a hard ceiling.
+pub fn send_approved(
+    req: Request,
+    max_redirects: u32,
+    approve: RedirectHop -> bool,
+) -> Response needs { Https, std.sys.Clock } fails { Error } {
+    send_approved_cancel(req, max_redirects, approve, Option<std.tasks.CancelToken>.None)?
+}
+
+/// `send_approved` with explicit cross-thread cancellation carried across every hop.
+pub fn send_approved_cancel(
+    req: Request,
+    max_redirects: u32,
+    approve: RedirectHop -> bool,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Response needs { Https, std.sys.Clock } fails { Error } {
+    let start: u64 = std.sys.Clock.now()
+    let total_ns: u64 = std.u64.saturating_mul(req.total_timeout_ms, 1_000_000u64)
+    let deadline: Option<u64> = if req.total_timeout_ms == 0u64 {
+        Option.None
+    } else {
+        Option.Some(std.u64.saturating_add(start, total_ns))
+    }
+    loop (cur: Request = req.clone(), hops: u32 = 0u32) {
+        let hop_req: Request = request_until(cur.clone(), deadline)?
+        let resp: Response = Https.send(hop_req, cancel)?
+        if !http.is_redirect(resp.status) { break resp }
+        if hops >= max_redirects { fail Error.TooManyRedirects { max: max_redirects } }
+        let location: str = match redirect_location(resp) {
+            .Some(loc) => loc,
+            .None => break resp,
+        }
+        let next_url: str = resolve_redirect_url(cur.url, location)?
+        if is_https_url(cur.url) && !is_https_url(next_url) {
+            fail Error.Downgrade
+        }
+        let hop: RedirectHop = RedirectHop {
+            previous: hops + 1u32,
+            from_url: cur.url.clone(),
+            to_url: next_url.clone(),
+            status: resp.status,
+        }
+        if !approve(hop) { break resp }
+        let cross_origin: bool = try {
+            let from: std.url.Url = std.url.parse(cur.url)?
+            let to: std.url.Url = std.url.parse(next_url)?
+            !std.text.eq_ignore_ascii_case(from.scheme, to.scheme)
+                || !std.text.eq_ignore_ascii_case(from.host, to.host)
+                || effective_port(from) != effective_port(to)
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidUrl,
+        }
+        cur = redirect_request(cur, move next_url, resp.status, cross_origin)
+        continue(cur, hops + 1u32)
+    }
+}
+
+priv fn effective_port(u: std.url.Url) -> u16 {
+    match u.port {
+        .Some(p) => p,
+        .None => if std.text.eq_ignore_ascii_case(u.scheme, "https") { 443u16 } else { 80u16 },
+    }
+}
+
+priv fn request_until(move cur: Request, deadline: Option<u64>) -> Request needs { std.sys.Clock } fails { Error } {
+    let out: Request = move cur
+    match deadline {
+        .None => out,
+        .Some(at) => {
+            let now: u64 = std.sys.Clock.now()
+            if now >= at { fail Error.Timeout { phase: TimeoutPhase.Total } }
+            let rem_ms: u64 = ns_to_ms_ceil(at - now)
+            out.total_timeout_ms = rem_ms
+            if out.connect_timeout_ms > rem_ms { out.connect_timeout_ms = rem_ms }
+        },
+    }
+    out
+}
+
+/// Rounds a positive nanosecond remainder up to milliseconds so a sub-millisecond remainder
+/// does not become an immediate zero timeout.
+priv fn ns_to_ms_ceil(ns: u64) -> u64 {
+    if ns == 0u64 { return 1u64 }
+    let whole: u64 = ns / 1_000_000u64
+    if whole.wrapping_mul(1_000_000u64) == ns { whole } else { whole.wrapping_add(1u64) }
+}
+
+/// Normalises a request URL through the WHATWG parser (escaping spaces/non-ASCII/quotes/`|`,
+/// dot-segment removal, lowercase scheme/host, default-port removal) and drops any fragment.
+priv fn canonical_url(raw: str) -> str fails { Error } {
+    let u: std.url.Url = try {
+        std.url.parse(raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUrl,
+    }
+    let href: str = u.href()
+    let hash: Option<u64> = try {
+        Option.Some(href.find("#")?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let clean: str = match hash {
+        .Some(at) => href[0..at].clone(),
+        .None => href,
+    }
+    wire_safe_url(clean)
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn path_byte_safe(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+        || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')'
+        || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+        || b == ':' || b == '@' || b == '/'
+}
+
+priv fn query_byte_safe(b: u8) -> bool {
+    path_byte_safe(b) || b == '?' || b == '[' || b == ']'
+}
+
+priv fn push_pct_byte(mut out: str, b: u8) {
+    let digits: [u8; 16] = [48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,65u8,66u8,67u8,68u8,69u8,70u8]
+    out.push_byte(37u8)
+    out.push_byte(digits[(b >> 4u8).to_u64()] & 127u8)
+    out.push_byte(digits[(b & 15u8).to_u64()] & 127u8)
+}
+
+/// `pkg/http` accepts only strict RFC 3986 request targets, while WHATWG leaves a few bytes
+/// (notably `|`) literal. Percent-encode those path/query bytes so the URL is accepted.
+priv fn wire_safe_url(href: str) -> str {
+    let bs: [u8] = href
+    let n: u64 = href.len
+    let sep: u64 = try {
+        href.find("://")?
+    } catch {
+        std.NotFound { .. } => return href.clone(),
+    }
+    let out: str = std.text.with_capacity(std.u64.saturating_add(n, 16u64))
+    let i: u64 = 0u64
+    let auth_end: u64 = std.u64.saturating_add(sep, 3u64)
+    while auth_end < n {
+        let b: u8 = bs[auth_end]
+        if b == '/' || b == '?' { break }
+        auth_end += 1u64
+    }
+    while i < auth_end && i < n {
+        let b: u8 = bs[i]
+        if b < 128u8 {
+            out.push_byte(b & 127u8)
+        } else {
+            push_pct_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    let in_query: bool = false
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '?' && !in_query {
+            in_query = true
+            out.push_byte(b & 127u8)
+            i += 1u64
+            continue
+        }
+        if b == '%' && n >= 3u64 && i <= n - 3u64
+            && is_hex_digit(bs[i + 1u64]) && is_hex_digit(bs[i + 2u64]) {
+            out.push_byte(b & 127u8)
+            out.push_byte(bs[i + 1u64] & 127u8)
+            out.push_byte(bs[i + 2u64] & 127u8)
+            i += 3u64
+            continue
+        }
+        let safe: bool = if in_query { query_byte_safe(b) } else { path_byte_safe(b) }
+        if b < 128u8 && safe {
+            out.push_byte(b & 127u8)
+        } else {
+            push_pct_byte(mut out, b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Resolves a Location value with WHATWG URL resolution and validates it as an http/https URL.
+priv fn resolve_redirect_url(base_url: str, location: str) -> str fails { Error } {
+    let base: std.url.Url = try {
+        std.url.parse(base_url)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUrl,
+    }
+    let next: std.url.Url = try {
+        base.resolve(location)?
+    } catch {
+        std.Malformed { .. } => fail Error.BadRedirect,
+    }
+    if !std.text.eq_ignore_ascii_case(next.scheme, "http")
+        && !std.text.eq_ignore_ascii_case(next.scheme, "https") {
+        fail Error.UnsupportedScheme
+    }
+    let href: str = next.href()
+    let hash: Option<u64> = try {
+        Option.Some(href.find("#")?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let clean: str = match hash {
+        .Some(at) => href[0..at].clone(),
+        .None => href,
+    }
+    let wire: str = wire_safe_url(clean)
+    try {
+        let _: http.Url = http.parse_url(wire)?
+    } catch {
+        http.BadUrl { .. } => fail Error.BadRedirect,
+    }
+    wire
+}
+
+priv fn is_https_url(url: str) -> bool {
+    try {
+        let u: std.url.Url = std.url.parse(url)?
+        std.text.eq_ignore_ascii_case(u.scheme, "https")
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn redirect_location(resp: Response) -> Option<str> {
+    let found: bool = false
+    let value: str = ""
+    for i in 0..resp.headers.len() {
+        if std.text.eq_ignore_ascii_case(resp.headers[i].name, "location") {
+            if found { return Option.None }
+            found = true
+            let text: Option<str> = try {
+                Option.Some(std.text.from_utf8_slice(resp.headers[i].value.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            if text is .Some(v) { value = v }
+        }
+    }
+    if !found || value.len == 0u64 { return Option.None }
+    Option.Some(value)
+}
+
+priv fn strip_sensitive_headers(mut headers: Vec<Header>) {
+    let kept: Vec<Header> = []
+    let old: Vec<Header> = std.mem.take(mut headers)
+    for h in move old {
+        if std.text.eq_ignore_ascii_case(h.name, "authorization")
+            || std.text.eq_ignore_ascii_case(h.name, "proxy-authorization")
+            || std.text.eq_ignore_ascii_case(h.name, "x-api-key")
+            || std.text.eq_ignore_ascii_case(h.name, "cookie") {
+            // dropped
+        } else {
+            kept.push(move h)
+        }
+    }
+    headers = move kept
+}
+
+priv fn strip_representation_headers(mut headers: Vec<Header>) {
+    let kept: Vec<Header> = []
+    let old: Vec<Header> = std.mem.take(mut headers)
+    for h in move old {
+        if std.text.eq_ignore_ascii_case(h.name, "content-length")
+            || std.text.eq_ignore_ascii_case(h.name, "content-type")
+            || std.text.eq_ignore_ascii_case(h.name, "content-encoding")
+            || std.text.eq_ignore_ascii_case(h.name, "content-language")
+            || std.text.eq_ignore_ascii_case(h.name, "content-location")
+            || std.text.eq_ignore_ascii_case(h.name, "expect")
+            || std.text.eq_ignore_ascii_case(h.name, "trailer")
+            || std.text.eq_ignore_ascii_case(h.name, "transfer-encoding") {
+            // dropped
+        } else {
+            kept.push(move h)
+        }
+    }
+    headers = move kept
+}
+
+priv fn redirect_request(move req: Request, move next_url: str, status: u16, cross_origin: bool) -> Request {
+    let to_get: bool = http.redirects_to_get(status, to_http_method(req.method))
+    let headers: Vec<Header> = move req.headers
+    if cross_origin { strip_sensitive_headers(mut headers) }
+    if to_get {
+        strip_representation_headers(mut headers)
+        Request {
+            method: Method.Get,
+            url: next_url,
+            headers: move headers,
+            body: [],
+            connect_timeout_ms: req.connect_timeout_ms,
+            total_timeout_ms: req.total_timeout_ms,
+            max_response_bytes: req.max_response_bytes,
+            allow_private_ips: if cross_origin { false } else { req.allow_private_ips },
+        }
+    } else {
+        Request {
+            method: req.method,
+            url: next_url,
+            headers: move headers,
+            body: move req.body,
+            connect_timeout_ms: req.connect_timeout_ms,
+            total_timeout_ms: req.total_timeout_ms,
+            max_response_bytes: req.max_response_bytes,
+            allow_private_ips: if cross_origin { false } else { req.allow_private_ips },
+        }
+    }
+}
+
+priv fn to_http_method(m: Method) -> http.Method {
+    match m {
+        Method.Get => http.Method.Get,
+        Method.Head => http.Method.Head,
+        Method.Post => http.Method.Post,
+        Method.Put => http.Method.Put,
+        Method.Delete => http.Method.Delete,
+        Method.Patch => http.Method.Patch,
+        Method.Options => http.Method.Options,
+        Method.Trace => http.Method.Trace,
+    }
+}

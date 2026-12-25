@@ -1,0 +1,17 @@
+/// `embed`: client of the EmbeddingGemma 2 sidecar (`src/embeddings.rs`), with pure
+/// prompt/vector helpers and a service seam (HTTP layer plus deterministic test layer).
+Package {
+    name: "embed"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "https", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "scale", source: .Path { path: "../scale" }, caps: [] }
+        Dep { name: "mediatext" }
+    ]
+    batches: [
+        Batch { name: "embed", include: ["pkg/embed/*.blood"], exclude: ["pkg/embed/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/embed/*_tests.blood"] }
+    ]
+}

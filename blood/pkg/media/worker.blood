@@ -1,0 +1,854 @@
+/// Persistent Python line workers (`pi/local-media.py serve`), one per kind, kept warm
+/// between requests. Mirrors `src/media_worker.rs`: one JSON line each way, a request id,
+/// bounded response size, stderr tail, kill-and-replace on timeout/protocol failure, and one
+/// replacement when a warm worker died.
+namespace media;
+
+/// The worker kinds and their production command (`python3 pi/local-media.py serve`).
+pub shareable service Workers default Workers.Live {
+    fn transcribe(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str>;
+    fn ocr(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str>;
+}
+
+/// Worker launch description (kept in a service layer so tests supply fake programs).
+pub struct WorkerSpec {
+    pub label: str
+    pub program: str
+    pub args: Vec<str> = Vec.new()
+    pub max_response_bytes: u64 = 8_388_608u64
+}
+
+priv const STDERR_LINE_MAX_BYTES: u64 = 2_048u64;
+priv const STDERR_TAIL_LINES: u64 = 12u64;
+priv const STDERR_TAIL_MAX_CHARS: u64 = 500u64;
+priv const WAIT_SLICE_NS: u64 = 2_000_000u64;
+
+struct StderrSink {
+    label: str,
+    raw: std.bytes.Bytes,
+    line: std.bytes.Bytes,
+    tail: Vec<str>,
+    open: bool,
+}
+
+struct LiveWorker {
+    label: str,
+    pid: i32,
+    child: std.sys.IoChild,
+    served: u32,
+    max_response_bytes: u64,
+    out_raw: std.bytes.Bytes,
+    out_line: std.bytes.Bytes,
+    err: StderrSink,
+    out_open: bool,
+}
+
+struct WorkerSlot {
+    worker: Option<LiveWorker>,
+    next_id: u64,
+}
+
+struct WorkerState {
+    gate: std.sync.Shared<std.sync.Semaphore>,
+    slot: std.sync.Shared<std.sync.Mutex<WorkerSlot>>,
+}
+
+priv fn worker_state_new() -> WorkerState {
+    WorkerState {
+        gate: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64)),
+        slot: std.sync.Shared.new_mutex<WorkerSlot>(WorkerSlot { worker: Option.None, next_id: 1u64 }),
+    }
+}
+
+pub layer Workers.Live: Workers needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    let transcribe_state: WorkerState = worker_state_new()
+    defer worker_state_close(move transcribe_state)
+    let ocr_state: WorkerState = worker_state_new()
+    defer worker_state_close(move ocr_state)
+    let transcribe_spec: WorkerSpec = WorkerSpec {
+        label: "transcription",
+        program: "python3",
+        args: ["pi/local-media.py", "serve"],
+    }
+    let ocr_spec: WorkerSpec = WorkerSpec {
+        label: "OCR",
+        program: "python3",
+        args: ["pi/local-media.py", "serve"],
+    }
+    fn transcribe(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str> {
+        worker_request(transcribe_state, transcribe_spec, request, timeout_ns)
+    }
+    fn ocr(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str> {
+        worker_request(ocr_state, ocr_spec, request, timeout_ns)
+    }
+}
+
+/// Test layer: the transcription and OCR kinds run the supplied fake programs.
+pub layer Workers.TestSpec(transcribe: WorkerSpec, ocr: WorkerSpec): Workers needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    let transcribe_state: WorkerState = worker_state_new()
+    defer worker_state_close(move transcribe_state)
+    let ocr_state: WorkerState = worker_state_new()
+    defer worker_state_close(move ocr_state)
+    fn transcribe(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str> {
+        worker_request(transcribe_state, transcribe, request, timeout_ns)
+    }
+    fn ocr(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str> {
+        worker_request(ocr_state, ocr, request, timeout_ns)
+    }
+}
+
+/// Rust's `std::io::Error` Display text for an operating-system error.
+pub fn io_error_text(kind: std.sys.IoKind, path: str) -> str {
+    let _ = path
+    let code: i32 = match kind {
+        std.sys.IoKind.NotFound => 2i32,
+        std.sys.IoKind.Denied => 13i32,
+        std.sys.IoKind.Exists => 17i32,
+        std.sys.IoKind.NotDir => 20i32,
+        std.sys.IoKind.IsDir => 21i32,
+        std.sys.IoKind.Invalid => 22i32,
+        std.sys.IoKind.NotEmpty => 39i32,
+        std.sys.IoKind.TimedOut => 110i32,
+        std.sys.IoKind.BrokenPipe => 32i32,
+        std.sys.IoKind.UnexpectedEof => 5i32,
+        std.sys.IoKind.WouldBlock => 11i32,
+        std.sys.IoKind.Other { code } => code,
+    }
+    let base: str = kind.message()
+    let out: str = ""
+    out.push(base)
+    out.push(" (os error ")
+    out.push_i64(code.to_i64())
+    out.push(")")
+    out
+}
+
+priv fn sleep_ns(ns: u64) needs { std.sys.Clock } {
+    if ns > 0u64 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+}
+
+priv fn worker_env() -> Vec<str> needs { std.sys.ProcSys } {
+    let src: Vec<str> = std.sys.inherited_env()
+    let out: Vec<str> = Vec.with_capacity(src.len() + 1u64)
+    for entry in src {
+        if entry.starts_with("PYTHONUNBUFFERED=") { continue }
+        out.push(entry.clone())
+    }
+    out.push("PYTHONUNBUFFERED=1")
+    out
+}
+
+priv const GUARDIAN_SCRIPT: str = r#"
+prog="$1"
+shift
+exec 3<&0
+"$prog" "$@" <&3 &
+child=$!
+exec 3<&-
+exec 0<&- 1>&- 2>&-
+trap 'kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; if [ -n "${nap:-}" ]; then kill -TERM "$nap" 2>/dev/null; wait "$nap" 2>/dev/null; fi; exit 0' TERM INT
+wait "$child"
+while :; do
+  sleep 3600 &
+  nap=$!
+  wait "$nap"
+done
+"#;
+
+priv fn make_worker_cmd(spec: WorkerSpec) -> std.sys.Command needs { std.sys.ProcSys } {
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, GUARDIAN_SCRIPT)
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, spec.program)
+    for i in 0..spec.args.len() {
+        std.sys.arg(mut cmd, spec.args[i])
+    }
+    cmd.env = Option.Some { value: worker_env() }
+    cmd
+}
+
+priv fn new_live_worker(spec: WorkerSpec, move child: std.sys.IoChild) -> LiveWorker {
+    LiveWorker {
+        label: spec.label.clone(),
+        pid: std.sys.IoChild.pid(child).to_i32(),
+        child,
+        served: 0u32,
+        max_response_bytes: spec.max_response_bytes,
+        out_raw: std.bytes.Bytes.new(),
+        out_line: std.bytes.Bytes.new(),
+        err: StderrSink {
+            label: spec.label.clone(),
+            raw: std.bytes.Bytes.new(),
+            line: std.bytes.Bytes.new(),
+            tail: Vec.new(),
+            open: true,
+        },
+        out_open: true,
+    }
+}
+
+/// Rust Debug formatting for a worker program path (quotes and controls escaped).
+priv fn debug_quote(text: str) -> str {
+    let out: str = "\""
+    for ch: u32 in text.chars() {
+        if ch == 34u32 { out.push("\\\"") }
+        else if ch == 92u32 { out.push("\\\\") }
+        else if ch == 10u32 { out.push("\\n") }
+        else if ch == 13u32 { out.push("\\r") }
+        else if ch == 9u32 { out.push("\\t") }
+        else if ch < 32u32 || ch == 127u32 {
+            out.push("\\u{")
+            let hex: str = ""
+            let value: u32 = ch
+            let digit: bool = false
+            let shifts: [u32; 8] = [28u32, 24u32, 20u32, 16u32, 12u32, 8u32, 4u32, 0u32]
+            for shift in shifts {
+                let d: u32 = (value >> shift) & 15u32
+                if d != 0u32 || digit || shift == 0u32 {
+                    digit = true
+                    out.push_scalar(if d < 10u32 { 48u32 + d } else { 87u32 + d })
+                }
+            }
+            out.push("}")
+        } else {
+            out.push_scalar(ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn start_worker(spec: WorkerSpec) -> std.Result<LiveWorker, str> needs {
+    std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs, proc.Observer,
+} {
+    if spec.program.starts_with("/") {
+        let exists: bool = try { std.sys.Fs.exists(spec.program.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return std.Result.Err { error: "could not start the ${spec.label} worker ${debug_quote(spec.program.clone())}: NotFound (os error 2)" }
+        }
+    }
+    let cmd: std.sys.Command = make_worker_cmd(spec)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    let spawn_res: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match spawn_res {
+        std.Result.Ok { value: child } => {
+            let pid: i32 = std.sys.IoChild.pid(child).to_i32()
+            proc.Observer.log_info("media worker started", [
+                ("worker", spec.label.clone()),
+                ("pid", "$pid"),
+            ])
+            std.Result.Ok { value: new_live_worker(spec, move child) }
+        },
+        std.Result.Err { error: e } => {
+            let detail: str = io_error_text(e.kind, e.path.clone())
+            let msg: str = "could not start the ${spec.label} worker ${debug_quote(spec.program.clone())}: $detail"
+            std.Result.Err { error: msg }
+        },
+    }
+}
+
+priv fn push_stderr_line(mut sink: StderrSink, text: str) needs { proc.Observer } {
+    let trimmed: str = mediatext.uni_trim(text)
+    if trimmed.len() == 0u64 { return }
+    let warn: bool = trimmed.starts_with("request failed:") || trimmed.starts_with("{\"error\"")
+    proc.Observer.stderr_line(sink.label.clone(), trimmed.clone(), warn)
+    if sink.tail.len() >= STDERR_TAIL_LINES {
+        let old: Vec<str> = std.mem.take(mut sink.tail)
+        for i in 1u64..old.len() { sink.tail.push(old[i].clone()) }
+    }
+    sink.tail.push(trimmed)
+}
+
+priv fn stderr_consume(mut sink: StderrSink) needs { proc.Observer } {
+    loop {
+        let view: [u8] = sink.raw.view_of()
+        if view.len() == 0u64 { break }
+        let nl: Option<u64> = Option.None
+        for i in 0..view.len {
+            if view[i] == 10u8 { nl = Option.Some { value: i }; {
+                break
+            } }
+        }
+        match nl {
+            Option.Some { value: at } => {
+                let room: u64 = if sink.line.len() >= STDERR_LINE_MAX_BYTES { 0u64 } else { STDERR_LINE_MAX_BYTES - sink.line.len() }
+                let take: u64 = if at < room { at } else { room }
+                if take > 0u64 { sink.line.push_bytes(view[0..take]) }
+                let text: str = std.text.from_utf8_lossy(sink.line.view_of())
+                push_stderr_line(mut sink, text)
+                sink.line.clear()
+                sink.raw.consume(std.u64.saturating_add(at, 1u64))
+            },
+            Option.None => {
+                let room: u64 = if sink.line.len() >= STDERR_LINE_MAX_BYTES { 0u64 } else { STDERR_LINE_MAX_BYTES - sink.line.len() }
+                let take: u64 = if view.len() < room { view.len() } else { room }
+                if take > 0u64 { sink.line.push_bytes(view[0..take]) }
+                sink.raw.consume(view.len())
+                break
+            },
+        }
+    }
+}
+
+priv fn flush_stderr_line(mut sink: StderrSink) needs { proc.Observer } {
+    if sink.line.len() > 0u64 {
+        let text: str = std.text.from_utf8_lossy(sink.line.view_of())
+        push_stderr_line(mut sink, text)
+        sink.line.clear()
+    }
+}
+
+priv fn pump_stderr(mut w: LiveWorker) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks, proc.Observer } {
+    if !w.err.open { return }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: std.Result<u64, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.IoChild.read_stderr_within(mut w.child, mut chunk, 0u64)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match r {
+        std.Result.Ok { value } => {
+            if value == 0u64 {
+                w.err.open = false
+                stderr_consume(mut w.err)
+                flush_stderr_line(mut w.err)
+            } else {
+                w.err.raw.push_bytes(chunk.view_of())
+                stderr_consume(mut w.err)
+            }
+        },
+        std.Result.Err { error } => {
+            if !(error.kind is std.sys.IoKind.TimedOut) {
+                w.err.open = false
+                stderr_consume(mut w.err)
+                flush_stderr_line(mut w.err)
+            }
+        },
+    }
+}
+
+priv fn tail_text(lines: Vec<str>) -> str {
+    let joined: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { joined.push(" | ") }
+        joined.push(lines[i].clone())
+    }
+    let kept: str = ""
+    let count: u64 = 0u64
+    let more: bool = for ch: u32 in joined.chars() {
+        if count >= STDERR_TAIL_MAX_CHARS { break true }
+        kept.push_scalar(ch)
+        count = count.wrapping_add(1u64)
+    } else { false }
+    if more { kept.push("…") }
+    kept
+}
+
+priv fn worker_alive_pid(pid: i32) -> bool needs { std.sys.ProcSys } {
+    try {
+        match std.sys.peek_child_exit(pid)? {
+            Option.None => true,
+            Option.Some { .. } => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn terminate_pid(pid: i32) needs { std.sys.ProcSys, std.sys.Clock } {
+    if !worker_alive_pid(pid) { return }
+    let _ = std.sys.ProcSys.kill(0i32 - pid, 15i32)
+    let waited: u64 = 0u64
+    while waited < 100_000_000u64 && worker_alive_pid(pid) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+        waited = waited.wrapping_add(5_000_000u64)
+    }
+    if worker_alive_pid(pid) {
+        let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+    }
+}
+
+priv fn terminate_worker(move w: LiveWorker) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let LiveWorker { label: _, pid, child, served: _, max_response_bytes: _, out_raw: _, out_line: _, err: _, out_open: _ } = move w
+    terminate_pid(pid)
+    try { let _ = std.sys.IoChild.wait(move child)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn worker_state_close(move st: WorkerState) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let WorkerState { gate, slot } = move st
+    std.sync.Shared.release<std.sync.Semaphore>(move gate)
+    match std.sync.Shared.try_unwrap_mutex<WorkerSlot>(move slot) {
+        std.Result.Ok { value: ws } => {
+            let ws: WorkerSlot = ws
+            match move ws.worker {
+                Option.Some { value: w } => terminate_worker(move w),
+                Option.None => (),
+            }
+        },
+        std.Result.Err { error: err } => std.sync.Shared.release_mutex_with<WorkerSlot>(move err, |move ws: WorkerSlot| {
+            match move ws.worker {
+                Option.Some { value: w } => terminate_worker(move w),
+                Option.None => (),
+            }
+        }),
+    }
+}
+
+priv fn drain_stderr_to_eof(mut w: LiveWorker) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks, proc.Observer } {
+    let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000u64)
+    while w.err.open && std.sys.Clock.now() < deadline {
+        pump_stderr(mut w)
+        if w.err.open { sleep_ns(1_000_000u64) }
+    }
+    if w.err.open {
+        stderr_consume(mut w.err)
+        flush_stderr_line(mut w.err)
+    }
+}
+
+priv fn finish_worker(move w: LiveWorker) -> str needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer } {
+    terminate_pid(w.pid)
+    drain_stderr_to_eof(mut w)
+    let LiveWorker {
+        label: _,
+        pid: _,
+        child,
+        served: _,
+        max_response_bytes: _,
+        out_raw: _,
+        out_line: _,
+        err,
+        out_open: _,
+    } = move w
+    try { let _ = std.sys.IoChild.wait(move child)? } catch { std.sys.IoError { .. } => () }
+    tail_text(err.tail)
+}
+
+priv fn worker_alive(mut w: LiveWorker) -> bool needs { std.sys.Process, std.sys.ProcSys } {
+    try {
+        match std.sys.peek_child_exit(w.pid)? {
+            Option.None => true,
+            Option.Some { .. } => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Sorts a request object's keys and inserts `id`, matching serde_json's BTreeMap encoding.
+priv fn encode_request(move request: std.json.Value, id: u64, label: str) -> std.Result<Vec<u8>, str> {
+    match move request {
+        std.json.Value.Object { keys, values } => {
+            let all_keys: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+            let have_id: bool = false
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                if k == "id" {
+                    have_id = true
+                }
+                if !all_keys.contains(k.clone()) { all_keys.push(k) }
+            }
+            if !have_id { all_keys.push("id") }
+            all_keys.sort()
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for k in all_keys {
+                if k == "id" {
+                    ob.push(k, std.json.Value.from_u64(id))
+                } else {
+                    let idx: u64 = 0u64
+                    for j in 0..keys.len() {
+                        if keys.get(j) == k { idx = j }
+                    }
+                    ob.push(k, values.get(idx).clone())
+                }
+            }
+            let encoded: str = std.json.encode(ob.finish())
+            let out: Vec<u8> = Vec.with_capacity(encoded.len() + 1u64)
+            out.push_bytes(encoded)
+            out.push(10u8)
+            std.Result.Ok { value: out }
+        },
+        _ => std.Result.Err { error: "a ${label} request must be a JSON object" },
+    }
+}
+
+/// Strict serde_json-compatible parse of one worker response line: rejects lone
+/// surrogates and nesting past serde_json's 128-level ceiling.
+priv fn parse_strict_json(line: [u8]) -> std.Result<std.json.Value, std.json.Bad> {
+    let parsed: std.Result<std.json.Doc, std.json.Bad> = try {
+        std.Result.Ok(std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject })?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match parsed {
+        std.Result.Ok { value: doc } => {
+            let root: std.json.DocNode = doc.root()
+            std.Result.Ok { value: root.to_value() }
+        },
+        std.Result.Err { error } => std.Result.Err { error },
+    }
+}
+
+/// serde_json syntax error wording for malformed response lines.
+priv fn syntax_error_text(line: [u8]) -> str {
+    let n: u64 = line.len()
+    let parsed: std.Result<std.json.Value, std.json.Bad> = parse_strict_json(line)
+    let error: std.json.Bad = match parsed {
+        std.Result.Ok { value: _ } => return "",
+        std.Result.Err { error: e } => e,
+    }
+    let loc: std.json.Location = std.json.Bad.location(error, line)
+    let column: u64 = loc.column
+    let eof: bool = match error.found { std.json.Token.End => true, _ => false }
+    let eof_col: u64 = if eof { if column > 1u64 { column - 1u64 } else { 0u64 } } else { column }
+    let at_end: bool = match error.found { std.json.Token.End => true, _ => false }
+    let exp: str = error.expected.clone()
+    if exp == "end of input" || exp == "one complete JSON value in UTF-8, with only whitespace after it" {
+        return "trailing characters at line ${loc.line} column $column"
+    }
+    if exp == "a JSON value" || exp == "a raw JSON value in UTF-8" {
+        if at_end {
+            return "EOF while parsing a value at line ${loc.line} column $eof_col"
+        }
+        return "expected value at line ${loc.line} column $column"
+    }
+    if exp == "`:`" {
+        if at_end { return "EOF while parsing an object at line ${loc.line} column $eof_col" }
+        return "expected `:` at line ${loc.line} column $column"
+    }
+    if exp == "`,` or `}`" {
+        if at_end { return "EOF while parsing an object at line ${loc.line} column $eof_col" }
+        return "expected `,` or `}` at line ${loc.line} column $column"
+    }
+    if exp == "`,` or `]`" {
+        if at_end { return "EOF while parsing a list at line ${loc.line} column $eof_col" }
+        return "expected `,` or `]` at line ${loc.line} column $column"
+    }
+    if exp == "str" {
+        if at_end { return "EOF while parsing an object at line ${loc.line} column $eof_col" }
+        return "key must be a string at line ${loc.line} column $column"
+    }
+    if error.expected.contains("levels of nesting") {
+        return "recursion limit exceeded at line ${loc.line} column $column"
+    }
+    let _ = n
+    if at_end { "EOF while parsing a value at line ${loc.line} column $eof_col" }
+    else { "expected value at line ${loc.line} column $column" }
+}
+
+priv enum WorkerExchange {
+    Answer { ok: bool, value: std.json.Value, error: str },
+    Died,
+    Broken { message: str },
+}
+
+priv fn check_worker_response(line: [u8], id: u64, label: str) -> WorkerExchange {
+    let parsed: std.Result<std.json.Value, std.json.Bad> = parse_strict_json(line)
+    let value: std.json.Value = match parsed {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => {
+            let detail: str = syntax_error_text(line)
+            return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: $detail" }
+        },
+    }
+    if !(value is std.json.Value.Object { .. }) {
+        return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: not a JSON object" }
+    }
+    match ju64(value.clone(), "id") {
+        Option.Some { value: got } => if got != id {
+            return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: the response id does not match the request" }
+        },
+        Option.None => return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: the response id does not match the request" },
+    }
+    match jbool(value.clone(), "ok") {
+        Option.Some { value: ok } => if ok {
+            match jget(value, "result") {
+                Option.Some { value: result } => WorkerExchange.Answer { ok: true, value: result, error: "" },
+                Option.None => WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: an ok response has no result" },
+            }
+        } else {
+            let message: str = jstr(value, "error") ?? "the worker reported an unspecified error"
+            WorkerExchange.Answer { ok: false, value: .Null, error: message }
+        },
+        Option.None => WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: the response has no ok flag" },
+    }
+}
+
+/// Pulls one complete newline-terminated response line from `w.out_raw` into `w.out_line`.
+/// Returns `Some(true)` for a line, `None` when more bytes are needed, or `Some(false)` when
+/// the line exceeded the response cap.
+priv fn take_response_line(mut w: LiveWorker) -> Option<bool> {
+    let view: [u8] = w.out_raw.view_of()
+    if view.len() == 0u64 { return Option.None }
+    let nl: Option<u64> = Option.None
+    for i in 0..view.len {
+        if view[i] == 10u8 { nl = Option.Some { value: i }; break }
+    }
+    match nl {
+        Option.Some { value: at } => {
+            let cap: u64 = w.max_response_bytes
+            if cap > 0u64 && std.u64.saturating_add(w.out_line.len(), at) > cap {
+                w.out_line.clear()
+                w.out_raw.consume(std.u64.saturating_add(at, 1u64))
+                return Option.Some { value: false }
+            }
+            if at > 0u64 { w.out_line.push_bytes(view[0..at]) }
+            w.out_raw.consume(std.u64.saturating_add(at, 1u64))
+            Option.Some { value: true }
+        },
+        Option.None => {
+            let cap: u64 = w.max_response_bytes
+            if cap > 0u64 && std.u64.saturating_add(w.out_line.len(), view.len()) > cap {
+                w.out_line.clear()
+                w.out_raw.clear()
+                return Option.Some { value: false }
+            }
+            w.out_line.push_bytes(view)
+            w.out_raw.clear()
+            Option.None
+        },
+    }
+}
+
+priv fn exchange(
+    mut w: LiveWorker,
+    line: [u8],
+    id: u64,
+    deadline_ns: u64,
+    label: str,
+) -> WorkerExchange needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.tasks.Tasks, proc.Observer } {
+    let at: u64 = 0u64
+    let write_failed: bool = false
+    while at < line.len {
+        if proc.Observer.work_stopped() {
+            return WorkerExchange.Broken { message: "the $label worker was stopped" }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return WorkerExchange.Broken { message: "the $label worker timed out and was stopped" }
+        }
+        let r: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.IoChild.write_some(mut w.child, line[at..line.len])?)
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match r {
+            std.Result.Ok { value } => {
+                if value == 0u64 { sleep_ns(WAIT_SLICE_NS) } else { at = std.u64.saturating_add(at, value) }
+            },
+            std.Result.Err { error } => if error.kind is std.sys.IoKind.WouldBlock {
+                sleep_ns(WAIT_SLICE_NS)
+            } else {
+                write_failed = true
+                break
+            },
+        }
+    }
+    if write_failed { return WorkerExchange.Died }
+    loop {
+        if proc.Observer.work_stopped() {
+            return WorkerExchange.Broken { message: "the $label worker was stopped" }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return WorkerExchange.Broken { message: "the $label worker timed out and was stopped" }
+        }
+        // A line may already be buffered (including output printed early by a one-shot worker).
+        match take_response_line(mut w) {
+            Option.Some { value: true } => {
+                let raw_line: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut w.out_line, std.bytes.Bytes.new())
+                let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw_line)
+                return check_worker_response(bytes.view_of(), id, label)
+            },
+            Option.Some { value: false } => {
+                return WorkerExchange.Broken { message: "the $label worker response exceeded ${w.max_response_bytes} bytes" }
+            },
+            Option.None => (),
+        }
+        if !w.out_open { return WorkerExchange.Died }
+        pump_stderr(mut w)
+        // Read stdout bytes for this slice (2 ms keeps stderr pumping responsive).
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let r: std.Result<u64, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.IoChild.read_stdout_within(mut w.child, mut chunk, WAIT_SLICE_NS)?)
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match r {
+            std.Result.Ok { value } => {
+                if value == 0u64 { w.out_open = false } else { w.out_raw.push_bytes(chunk.view_of()) }
+            },
+            std.Result.Err { error } => if error.kind is std.sys.IoKind.TimedOut {
+                // Check whether the leader died (peek also handles a writer that never closed).
+                let exited: bool = try {
+                    match std.sys.peek_child_exit(w.pid)? {
+                        Option.Some { .. } => true,
+                        Option.None => false,
+                    }
+                } catch {
+                    std.sys.IoError { .. } => true,
+                }
+                if exited {
+                    // Drain whatever the dead worker left, then treat as closed.
+                    loop {
+                        let more: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let got: std.Result<u64, std.sys.IoError> = try {
+                            std.Result.Ok(std.sys.IoChild.read_stdout_within(mut w.child, mut more, WAIT_SLICE_NS)?)
+                        } catch {
+                            e => std.Result.Err { error: e },
+                        }
+                        match got {
+                            std.Result.Ok { value: n } => if n == 0u64 { break } else { w.out_raw.push_bytes(more.view_of()) },
+                            std.Result.Err { error: e2 } => if e2.kind is std.sys.IoKind.TimedOut { break } else { break },
+                        }
+                        match take_response_line(mut w) {
+                            Option.Some { value: true } => {
+                                let raw_line: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut w.out_line, std.bytes.Bytes.new())
+                                let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw_line)
+                                return check_worker_response(bytes.view_of(), id, label)
+                            },
+                            Option.Some { value: false } => return WorkerExchange.Broken { message: "the $label worker response exceeded ${w.max_response_bytes} bytes" },
+                            Option.None => (),
+                        }
+                    }
+                    return WorkerExchange.Died
+                }
+            } else {
+                w.out_open = false
+            },
+        }
+        // Re-check after reading for a line that just completed.
+        match take_response_line(mut w) {
+            Option.Some { value: true } => {
+                let raw_line: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut w.out_line, std.bytes.Bytes.new())
+                let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw_line)
+                return check_worker_response(bytes.view_of(), id, label)
+            },
+            Option.Some { value: false } => return WorkerExchange.Broken { message: "the $label worker response exceeded ${w.max_response_bytes} bytes" },
+            Option.None => (),
+        }
+    }
+}
+
+priv fn worker_request(
+    state: WorkerState,
+    spec: WorkerSpec,
+    request: std.json.Value,
+    timeout_ns: u64,
+) -> std.Result<std.json.Value, str> needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    let started: u64 = std.sys.Clock.now()
+    let deadline: u64 = std.u64.saturating_add(started, timeout_ns)
+    let dur: std.time.Duration = std.time.Duration { ns: if timeout_ns > 9_223_372_036_854_775_807u64 { 9_223_372_036_854_775_807i64 } else { timeout_ns.to_i64() } }
+    let got_gate: bool = state.gate.with<std.sync.Semaphore, bool>(|s: std.sync.Semaphore| -> bool {
+        s.acquire_timeout(1u64, dur)
+    })
+    if !got_gate {
+        let secs: u64 = timeout_ns / 1_000_000_000u64
+        return std.Result.Err { error: "the previous ${spec.label} request did not finish within $secs seconds" }
+    }
+    defer state.gate.with<std.sync.Semaphore, ()>(|s: std.sync.Semaphore| { s.release(1u64) })
+    let outcome: std.Result<std.json.Value, str> = std.sync.Shared.with_mutex<WorkerSlot, std.Result<std.json.Value, str>>(state.slot, |mut slot: WorkerSlot| -> std.Result<std.json.Value, str> {
+        if !(request is std.json.Value.Object { .. }) {
+            return std.Result.Err { error: "a ${spec.label} request must be a JSON object" }
+        }
+        let id: u64 = slot.next_id
+        slot.next_id = slot.next_id.wrapping_add(1u64)
+        let line: Vec<u8> = match encode_request(request.clone(), id, spec.label.clone()) {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error } => return std.Result.Err { error },
+        }
+        let replaced: bool = false
+        loop {
+            if proc.Observer.work_stopped() {
+                return std.Result.Err { error: "the ${spec.label} worker was stopped" }
+            }
+            if std.sys.Clock.now() >= deadline {
+                return std.Result.Err { error: "the ${spec.label} request ran out of time before it was sent" }
+            }
+            let old: Option<LiveWorker> = std.mem.replace<Option<LiveWorker>>(mut slot.worker, Option.None)
+            let existing: Option<LiveWorker> = match old {
+                Option.None => Option.None,
+                Option.Some { value: w } => {
+                    let wm: LiveWorker = w
+                    if worker_alive(mut wm) {
+                        Option.Some { value: wm }
+                    } else {
+                        let _ = finish_worker(move wm)
+                        Option.None
+                    }
+                },
+            }
+            let live: LiveWorker = match existing {
+                Option.Some { value: wl } => wl,
+                Option.None => match start_worker(spec) {
+                    std.Result.Ok { value: wl } => wl,
+                    std.Result.Err { error } => return std.Result.Err { error },
+                },
+            }
+            let warm: bool = live.served > 0u32
+            let wl: LiveWorker = live
+            let outcome: WorkerExchange = exchange(mut wl, line.view_of(), id, deadline, spec.label.clone())
+            match outcome {
+                WorkerExchange.Answer { ok, value, error } => {
+                    wl.served = wl.served.wrapping_add(1u32)
+                    let elapsed_ms: u64 = std.u64.saturating_sub(std.sys.Clock.now(), started) / 1_000_000u64
+                    proc.Observer.log_info("media worker request finished", [
+                        ("worker", spec.label.clone()),
+                        ("elapsed_ms", "$elapsed_ms"),
+                        ("reused", if warm { "true" } else { "false" }),
+                    ])
+                    // Reap a one-shot worker promptly (a short wait; warm workers stay).
+                    let gone: bool = false
+                    let waited: u64 = 0u64
+                    while waited < 20_000_000u64 {
+                        if !worker_alive(mut wl) { gone = true; break }
+                        sleep_ns(1_000_000u64)
+                        waited = waited.wrapping_add(1_000_000u64)
+                    }
+                    if gone {
+                        let _ = finish_worker(move wl)
+                    } else {
+                        let old_worker: Option<LiveWorker> = std.mem.replace<Option<LiveWorker>>(mut slot.worker, Option.Some { value: wl })
+                        match old_worker {
+                            Option.Some { value: old_w } => terminate_worker(move old_w),
+                            Option.None => (),
+                        }
+                    }
+                    if ok { return std.Result.Ok { value } }
+                    return std.Result.Err { error }
+                },
+                WorkerExchange.Died => {
+                    let detail: str = finish_worker(move wl)
+                    if warm && !replaced {
+                        replaced = true
+                        proc.Observer.log_warn("media worker had exited; starting a replacement", [
+                            ("worker", spec.label.clone()),
+                            ("detail", detail.clone()),
+                        ])
+                        continue
+                    }
+                    let msg: str = if detail.len() == 0u64 {
+                        "the ${spec.label} worker exited before answering"
+                    } else {
+                        "the ${spec.label} worker exited before answering: $detail"
+                    }
+                    return std.Result.Err { error: msg }
+                },
+                WorkerExchange.Broken { message } => {
+                    let _ = finish_worker(move wl)
+                    return std.Result.Err { error: message }
+                },
+            }
+        }
+    })
+    outcome
+}

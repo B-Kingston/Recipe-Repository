@@ -1,0 +1,116 @@
+namespace prompts;
+
+/// What an Add recipe prompt starts.
+@derive(Eq)
+pub enum PromptRoute {
+    /// No video link: research the prompt as written.
+    Research
+    /// One Facebook or Instagram video, read from the video. The rest of the text, other
+    /// links included, becomes the import notes.
+    Video { url: str, notes: str }
+    /// More than one different video link.
+    TooManyVideos(u64)
+}
+
+@inline
+priv fn is_link_leading_punctuation(b: u8) -> bool {
+    b == '(' || b == '<' || b == '"' || b == '\''
+}
+
+@inline
+priv fn is_link_trailing_punctuation(b: u8) -> bool {
+    b == ',' || b == '.' || b == ')' || b == ';' || b == '>' || b == '"' || b == '\''
+        || b == '!' || b == '?'
+}
+
+/// The link a prompt word holds, without the punctuation around it.
+pub fn prompt_link(word: str) -> Option<view str> {
+    let n: u64 = word.len()
+    let start: u64 = 0
+    while start < n && is_link_leading_punctuation(word.byte(start)) { start += 1 }
+    let end: u64 = n
+    while end > start && is_link_trailing_punctuation(word.byte(end - 1)) { end -= 1 }
+    let url: view str = word[start..end]
+    if std.text.starts_with(url, "http://") || std.text.starts_with(url, "https://") {
+        Option.Some(url)
+    } else {
+        Option.None
+    }
+}
+
+priv fn join_words(words: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(words[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn vec_str_contains(v: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == wanted { return true }
+        i += 1
+    }
+    false
+}
+
+/// Sorts the links in a prompt as the Add recipe card's slips do: a link
+/// `canonical_social_url` accepts is a video, any other is a page for the recipe model.
+/// The video link can sit anywhere in the text; the same video pasted twice counts once.
+pub fn route_prompt(prompt: str) -> PromptRoute {
+    let videos: Vec<str> = Vec.new()
+    let lines: Vec<str> = Vec.new()
+    let input_lines: Vec<str> = scale.lines_unicode(prompt)
+    let li: u64 = 0
+    while li < input_lines.len() {
+        let kept: Vec<str> = Vec.new()
+        let words: Vec<str> = scale.split_whitespace(input_lines[li].clone())
+        let wi: u64 = 0
+        while wi < words.len() {
+            let word: str = words[wi].clone()
+            let video_opt: Option<str> = match prompt_link(word) {
+                .Some(url) => {
+                    let captured: Option<str> = try {
+                        .Some(mediatext.canonical_social_url(url.to_owned())?)
+                    } catch {
+                        mediatext.UrlError.TooLong | mediatext.UrlError.Invalid | mediatext.UrlError.NotHttps | mediatext.UrlError.Credentials | mediatext.UrlError.Unsupported => .None,
+                    }
+                    captured
+                },
+                .None => .None,
+            }
+            match video_opt {
+                .Some(video) => {
+                    if !vec_str_contains(videos, video) { videos.push(video) }
+                },
+                .None => kept.push(word),
+            }
+            wi += 1
+        }
+        if !kept.is_empty() { lines.push(join_words(kept)) }
+        li += 1
+    }
+    let count: u64 = videos.len()
+    if count == 0 {
+        PromptRoute.Research
+    } else if count == 1 {
+        PromptRoute.Video { url: videos[0].clone(), notes: join_lines(lines) }
+    } else {
+        PromptRoute.TooManyVideos(count)
+    }
+}

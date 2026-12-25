@@ -1,0 +1,293 @@
+namespace mediatext;
+
+/// Longest social URL accepted by the Add recipe card and import form.
+pub const MAX_IMPORT_URL_CHARS: u64 = 2_000;
+
+/// Why a social URL was refused. `message` is the exact reader-facing text.
+@derive(Copy, Eq)
+pub enum UrlError {
+    TooLong
+    Invalid
+    NotHttps
+    Credentials
+    Unsupported
+}
+
+pub fn UrlError.message(e: UrlError) -> str {
+    match e {
+        .TooLong => "Keep the URL under 2000 characters.",
+        .Invalid => "Paste a valid Facebook or Instagram URL.",
+        .NotHttps => "Use an https:// Facebook or Instagram URL.",
+        .Credentials => "The social URL cannot contain login details or a custom port.",
+        .Unsupported => "Paste a Facebook Reel or an Instagram post/reel URL.",
+    }
+}
+
+/// The lower-cased host when it is one of the social sites this importer accepts.
+priv fn social_host_of(host: str) -> Option<str> {
+    let end: u64 = host.len()
+    while end > 0 && host.byte(end - 1) == 46 { end -= 1 }
+    let h: str = std.text.ascii_lower_str(host[0..end].clone())
+    let ok: bool = h == "facebook.com"
+        || h == "www.facebook.com"
+        || h == "m.facebook.com"
+        || h == "fb.watch"
+        || h == "www.fb.watch"
+        || h == "instagram.com"
+        || h == "www.instagram.com"
+        || h == "m.instagram.com"
+    if ok { .Some(h) } else { .None }
+}
+
+/// Whether `url` is an https social URL with no login details or custom port. Used as the
+/// redirect policy boundary so a page fetch or redirect never reaches another host.
+pub fn is_safe_social_url(url: std.url.Url) -> bool {
+    if url.scheme != "https" { return false }
+    if url.userinfo.len() > 0 { return false }
+    if url.port is .Some(_) { return false }
+    social_host_of(url.host) is .Some(_)
+}
+
+@inline
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 255 }
+}
+
+/// Rust form_urlencoded decoding (`+` as space, lenient `%XX` escapes, lossy UTF-8).
+priv fn form_decode(raw: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let n: u64 = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '+' {
+            out.push(32)
+            i += 1
+        } else if b == '%' && i + 2 < n {
+            let h1: u8 = hex_digit(raw[i + 1])
+            let h2: u8 = hex_digit(raw[i + 2])
+            if h1 < 16 && h2 < 16 {
+                out.push((h1 << 4) | h2)
+                i += 3
+            } else {
+                out.push(b)
+                i += 1
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn safe_video_id(query: Option<str>) -> Option<str> {
+    let Some(q) = query else { return .None }
+    let qb: [u8] = q
+    let n: u64 = qb.len()
+    let at: u64 = 0
+    while at <= n {
+        let start: u64 = at
+        while at < n && qb[at] != '&' { at += 1 }
+        let end: u64 = at
+        if end > start {
+            let eq: u64 = start
+            while eq < end && qb[eq] != '=' { eq += 1 }
+            let key: str = form_decode(qb[start..eq])
+            if key == "v" {
+                let value: str = if eq < end { form_decode(qb[eq + 1..end]) } else { "" }
+                if !value.is_empty() && value.len() <= 100 {
+                    let vb: [u8] = value
+                    let ok: bool = for b in vb {
+                        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_') {
+                            break false
+                        }
+                    } else { true }
+                    if ok { return .Some(value) }
+                }
+            }
+        }
+        if at >= n { break }
+        at += 1
+    }
+    .None
+}
+
+
+/// WHATWG input preprocessing used only by the non-special-scheme fallback parser: trim
+/// leading/trailing C0 controls and spaces and drop ASCII tab/LF/CR anywhere.
+priv fn url_preprocess(raw: str) -> str {
+    let n: u64 = raw.len()
+    let start: u64 = 0
+    while start < n {
+        let b: u8 = raw.byte(start)
+        if b <= 32 { start += 1 } else { break }
+    }
+    let end: u64 = n
+    while end > start {
+        let b: u8 = raw.byte(end - 1)
+        if b <= 32 { end -= 1 } else { break }
+    }
+    let out: str = ""
+    let at: u64 = start
+    while at < end {
+        let (cp, len) = decode_at(raw, at)
+        if cp != 9 && cp != 10 && cp != 13 { push_cp(mut out, cp) }
+        at += len
+    }
+    out
+}
+
+/// Rust's URL parser treats a backslash after a non-special host's colon as the end of an
+/// empty/valid port and the start of the path; Blood's std.url rejects it as a bad port.
+/// Retry only that shape with the backslash replaced by '/', which is enough to classify the
+/// scheme (non-https -> NotHttps) exactly as Rust does.
+priv fn parse_non_special_port_backslash(raw: str) -> Option<std.url.Url> {
+    let cleaned: str = url_preprocess(raw)
+    let n: u64 = cleaned.len()
+    if n == 0 { return .None }
+    let first: u8 = cleaned.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return .None }
+    let colon: Option<u64> = .None
+    let i: u64 = 1
+    while i < n {
+        let b: u8 = cleaned.byte(i)
+        if b == 58 { colon = .Some(i); break }
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+        if !ok { return .None }
+        i += 1
+    }
+    let .Some(colon_at) = colon else { return .None }
+    let scheme: str = std.text.ascii_lower_str(cleaned[0..colon_at].clone())
+    if is_special_scheme(scheme) { return .None }
+    if colon_at + 2 >= n { return .None }
+    if cleaned.byte(colon_at + 1) != 47 || cleaned.byte(colon_at + 2) != 47 { return .None }
+    let auth_start: u64 = colon_at + 3
+    let auth_end: u64 = n
+    let p: u64 = auth_start
+    while p < n {
+        let b: u8 = cleaned.byte(p)
+        if b == 47 || b == 63 || b == 35 { auth_end = p; break }
+        p += 1
+    }
+    let host_start: u64 = auth_start
+    let q: u64 = auth_start
+    while q < auth_end {
+        if cleaned.byte(q) == 64 { host_start = q + 1 }
+        q += 1
+    }
+    let h: u64 = host_start
+    if h < auth_end && cleaned.byte(h) == 91 {
+        while h < auth_end && cleaned.byte(h) != 93 { h += 1 }
+        if h >= auth_end { return .None }
+        h += 1
+    }
+    let port_at: Option<u64> = .None
+    while h < auth_end {
+        if cleaned.byte(h) == 58 { port_at = .Some(h); break }
+        h += 1
+    }
+    let .Some(pc) = port_at else { return .None }
+    let k: u64 = pc + 1
+    while k < auth_end && cleaned.byte(k) >= 48 && cleaned.byte(k) <= 57 { k += 1 }
+    if k >= auth_end || cleaned.byte(k) != 92 { return .None }
+    let alt: str = ""
+    alt.push(cleaned[0..k].clone())
+    alt.push("/")
+    if k + 1 < n { alt.push(cleaned[k + 1..n].clone()) }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(alt)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    parsed
+}
+
+/// Accept only social URLs that the media extractor knows how to handle. This is both a
+/// useful user-facing validation and an SSRF boundary: arbitrary URLs never reach yt-dlp or
+/// the server-side HTML fetch.
+///
+/// Known wording-only divergence from Rust (review item 9): Blood's `std.url` rejects about
+/// 12,919 Unicode scalars that Rust's UTS #46 tables accept (mostly unassigned characters).
+/// Those inputs are still refused, but as `Invalid` rather than `NotHttps`/`Unsupported`;
+/// acceptance decisions, canonical URLs and `is_safe_social_url` match Rust.
+pub fn canonical_social_url(raw: str) -> str fails { UrlError } {
+    let trimmed: str = scale.trim_unicode(raw)
+    if std.text.char_count(trimmed) > MAX_IMPORT_URL_CHARS { fail UrlError.TooLong }
+    let parsed_opt: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let url: std.url.Url = match parsed_opt {
+        .Some(u) => u,
+        .None => match parse_non_special_port_backslash(trimmed) {
+            .Some(u) => u,
+            .None => fail UrlError.Invalid,
+        },
+    }
+    if !host_parse_ok(url.host, url.scheme) { fail UrlError.Invalid }
+    if url.scheme != "https" { fail UrlError.NotHttps }
+    if url.userinfo.len() > 0 || url.port is .Some(_) { fail UrlError.Credentials }
+    let host: str = social_host_of(url.host) ?? ""
+    let path: str = std.text.ascii_lower_str(url.path)
+    let valid: bool = if host == "facebook.com" || host == "www.facebook.com" || host == "m.facebook.com" {
+        path.contains("/reel/")
+            || path.contains("/reels/")
+            || path.contains("/watch")
+            || path.contains("/videos/")
+            || path.contains("/share/")
+    } else if host == "fb.watch" || host == "www.fb.watch" {
+        !uni_trim_chars(path, "/").is_empty()
+    } else if host == "instagram.com" || host == "www.instagram.com" || host == "m.instagram.com" {
+        path.contains("/p/")
+            || path.contains("/reel/")
+            || path.contains("/reels/")
+            || path.contains("/tv/")
+    } else {
+        false
+    }
+    if !valid { fail UrlError.Unsupported }
+    let video_id: Option<str> = if host.len() >= 12
+        && (host == "facebook.com" || host == "www.facebook.com" || host == "m.facebook.com")
+        && path.contains("/watch")
+    {
+        safe_video_id(url.query)
+    } else {
+        .None
+    }
+    // Clear the fragment and query, keeping only the opaque Facebook /watch video id.
+    let href: str = std.url.Url.href(url)
+    let hb: [u8] = href
+    let cut: u64 = 0
+    while cut < hb.len() {
+        if hb[cut] == '?' || hb[cut] == '#' { break }
+        cut += 1
+    }
+    let base: str = href[0..cut].clone()
+    if video_id is .Some(id) {
+        let out: str = "" 
+        out.push(base)
+        out.push("?v=")
+        out.push(id)
+        out
+    } else {
+        base
+    }
+}
+
+/// Removes every leading and trailing `cut` byte/character from `s` (Rust `trim_matches('/')`).
+priv fn uni_trim_chars(s: str, cut: str) -> str {
+    let cb: [u8] = cut
+    let c: u8 = if cb.len > 0 { cb[0] } else { 0 }
+    let n: u64 = s.len()
+    let a: u64 = 0
+    let b: u64 = n
+    while a < b && s.byte(a) == c { a += 1 }
+    while b > a && s.byte(b - 1) == c { b -= 1 }
+    s[a..b].clone()
+}

@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Lemon Pancakes · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: alice">
+            <span class="account-avatar" aria-hidden="true">A</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: alice</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">A</span>
+                <p><span class="account-name">alice</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="u2">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">B</span>
+                      <span class="account-name">bob</span>
+                    </button>
+                  </form>
+                </li>
+                
+              </ul>
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of alice</button>
+                </form>
+                
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<a class="back-link" href="/"><span aria-hidden="true">←</span> Recipes</a>
+
+<nav class="version-tabs" id="version-history" aria-label="Recipe versions">
+  <span class="version-tab is-current" aria-current="page">Current</span>
+  
+  <a class="version-tab" href="/recipes/r1/versions/2" title="Less salt, 1 Jan 2026, 00:00"><span class="version-tab-label">v2 · Less salt</span></a>
+  
+  <a class="version-tab" href="/recipes/r1/versions/1" title="First try, 31 Dec 2025, 00:00"><span class="version-tab-label">v1 · First try</span></a>
+  
+</nav>
+
+<article class="recipe-sheet">
+<header class="page-header">
+  
+  
+  
+  <a class="hero-plate photo-plate-trigger" href="/recipes/r1#dish-photo" data-photo-trigger aria-label="Add dish photo">
+  
+    <div class="plate-disc">
+      <div class="plate-well">
+        <span class="plate-initial" aria-hidden="true" style="font-size: 0.30em">Pancakes</span>
+        
+      </div>
+    </div>
+    
+    <svg class="plate-rim-text" viewBox="0 0 240 240" aria-hidden="true" focusable="false">
+      <defs>
+        <path id="rim-top" d="M 21,120 A 99,99 0 0 1 219,120"/>
+        <path id="rim-bottom" d="M 8,120 A 112,112 0 0 0 232,120"/>
+      </defs>
+      <text font-size="13.5"><textPath href="#rim-top" xlink:href="#rim-top" startOffset="50%" text-anchor="middle">LEMON PANCAKES</textPath></text>
+      <text class="rim-facts" font-size="11"><textPath href="#rim-bottom" xlink:href="#rim-bottom" startOffset="50%" text-anchor="middle">SERVES 6  ★  35 MIN</textPath></text>
+    </svg>
+    
+  
+  </a>
+  
+  <div class="page-header-copy">
+    <h1>Lemon Pancakes</h1>
+    <p class="deck">Fluffy &#60;pancakes&#62; &#38; maple &#34;syrup&#34;</p>
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-info">
+  
+  <div class="recipe-facts">
+    
+    <nav class="serves-picker" aria-label="Scale to servings" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+      <span class="serves-picker-label">Serves</span>
+      
+      <a class="serves-choice" href="/recipes/r1?serves=2">2</a>
+      
+      <a class="serves-choice" href="/recipes/r1?serves=3">3</a>
+      
+      <a class="serves-choice" href="/recipes/r1?serves=4" title="As written">4</a>
+      
+      <a class="serves-choice" href="/recipes/r1?serves=5">5</a>
+      
+      <a class="serves-choice is-active" href="/recipes/r1?serves=6" aria-current="true">6</a>
+      
+    </nav>
+    
+    
+    <dl class="fact-list">
+      <div><dt>Prep</dt><dd>10 min</dd></div>
+      <div><dt>Cook</dt><dd>25 min</dd></div>
+    </dl>
+    
+  </div>
+  
+  <p class="muted serves-note">Amounts scaled from 4 servings. Pan size and cooking times may need adjusting.</p>
+  
+  <div class="recipe-meta">
+    
+    
+
+<details class="source-disclosure">
+  <summary>1 source</summary>
+  <ol class="source-popover">
+    
+    <li><a href="https://example.com/recipe?a=1&#38;b=2" target="_blank" rel="noopener noreferrer">Original recipe</a></li>
+    
+  </ol>
+</details>
+
+    
+    
+    <details class="source-disclosure filing-disclosure">
+      <summary><svg class="filing-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>Dinner</summary>
+      <form class="source-popover filing-form" method="post" action="/recipes/r1/filing" hx-target="closest .filing-disclosure" hx-select=".filing-disclosure" hx-swap="outerHTML show:none" hx-push-url="false">
+        <label>Folder
+          <select name="folder">
+            <option value="">Automatic (Desserts)</option>
+            <option value="dinner" selected>Dinner</option><option value="dessert">Dessert</option>
+          </select>
+        </label>
+        <label>Cuisine
+          <select name="cuisine">
+            <option value="">Automatic (Other)</option>
+            <option value="french">French</option><option value="other">Other</option>
+          </select>
+        </label>
+        <p class="actions"><button class="primary compact">Save</button></p>
+      </form>
+    </details>
+    
+  </div>
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    <a class="button primary" href="/recipes/r1?view=chart&step=1&#38;serves=6" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">Start cooking</a>
+    
+    
+    <details class="action-menu" data-action-menu>
+      <summary class="button quiet action-menu-toggle" title="More actions" aria-label="More actions"><span aria-hidden="true">⋯</span></summary>
+      <div class="action-menu-panel">
+        
+        
+        <a href="/recipes/r1?edit_meta=1&#38;serves=6#recipe-details">Edit</a>
+        <a href="/recipes/r1/export" hx-boost="false">Export</a>
+        <a class="danger-link" href="/recipes/r1/delete">Delete</a>
+      </div>
+    </details>
+    
+  </div>
+  
+  <nav class="view-toggle" aria-label="Recipe view" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+    <a class="view-tab is-active" data-recipe-view="standard" href="/recipes/r1?serves=6" aria-current="page">Card</a>
+    <a class="view-tab" data-recipe-view="chart" href="/recipes/r1?view=chart&#38;serves=6">Flow chart</a>
+  </nav>
+</div>
+
+
+
+
+
+
+<div class="card-body">
+<div class="card-side">
+
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="r1" hx-indicator="this">
+  <details class="chat-disclosure" open>
+  <summary data-chat-toggle><h2 id="recipe-chat-title" class="section-label">Recipe chat</h2></summary>
+  <div class="chat-head">
+    <details class="chat-help">
+      <summary title="About recipe chat" aria-label="About recipe chat"><svg class="chat-help-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="8.25"/><path d="M7.6 7.7a2.5 2.5 0 1 1 4 2c-.9.6-1.6 1-1.6 2.1"/><circle class="chat-help-dot" cx="10" cy="14.3" r=".95"/></svg></summary>
+      <p class="chat-help-text">Ask about substitutions, timing, or scaling, or request a change to accept or deny.</p>
+    </details>
+    <div class="chat-head-actions">
+    
+    <form class="inline" method="post" action="/recipes/r1/chat/clear" data-confirm="Clear this conversation? It cannot be undone." hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+      <input type="hidden" name="back" value="/recipes/r1">
+      <button class="quiet compact">Clear</button>
+    </form>
+    
+    <button type="button" class="quiet compact" data-chat-expand hidden>Expand</button>
+    </div>
+  </div>
+  <p class="notice" role="status">Kept in this recipe&#39;s notes.</p>
+  
+  <ol class="chat-thread" data-chat-thread>
+    
+    
+    <li class="chat-turn chat-question"><p class="chat-bubble">Can I use oat milk?</p></li>
+    
+    
+    
+    <li class="chat-change">
+      <span class="chat-change-line" aria-hidden="true"></span>
+      <span class="chat-change-label" title="Saved 1 Jan"><span class="visually-hidden">Recipe changed here: </span>Saved: less salt</span>
+      <span class="chat-change-line" aria-hidden="true"></span>
+    </li>
+    
+    
+    
+    <li class="chat-turn chat-answer">
+      
+      <p class="chat-bubble">Yes, use oat milk.</p>
+      
+      
+      <details class="chat-sources">
+        <summary>1 source</summary>
+        <ol class="chat-source-list">
+          
+          <li><a href="https://example.org/milk" target="_blank" rel="noopener noreferrer">Milk guide</a></li>
+          
+        </ol>
+      </details>
+      
+      
+      <form class="chat-keep" method="post" action="/recipes/r1/chat/m3/note" data-busy-label="Keeping…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+        <input type="hidden" name="back" value="/recipes/r1">
+        <button class="quiet compact">Keep as note</button>
+      </form>
+      
+      
+      <div class="chat-proposal">
+        <p class="chat-proposal-label">Reduce sugar</p>
+        
+        
+        <p class="muted chat-proposal-summary">1 ingredient · 1 step</p>
+        
+        <h3 class="chat-diff-heading">Details</h3>
+        <ul class="chat-diff">
+          
+          <li class="chat-diff-item chat-diff-detail is-changed"><span class="chat-diff-place">Servings</span> <del>4</del> <span class="chat-diff-arrow" aria-hidden="true">→</span><span class="visually-hidden">becomes</span> <ins>6</ins></li>
+          
+        </ul>
+        
+        
+        <h3 class="chat-diff-heading">Ingredients</h3>
+        <ul class="chat-diff">
+          
+<li class="chat-diff-item is-changed">
+  <span class="chat-diff-mark" aria-hidden="true">~</span>
+  <span class="visually-hidden">Changed: </span>
+  <span class="chat-diff-body">
+    
+    <span class="chat-diff-text">Use <del>sugar</del> <ins>honey</ins></span>
+    
+    <span class="chat-diff-uses"><span class="muted">Uses:</span> <ins>1 tbsp honey</ins></span>
+    
+  </span>
+</li>
+        </ul>
+        
+        
+        <h3 class="chat-diff-heading">Method</h3>
+        <ul class="chat-diff">
+          
+<li class="chat-diff-item is-moved">
+  <span class="chat-diff-mark" aria-hidden="true">↕</span>
+  <span class="visually-hidden">Moved: </span>
+  <span class="chat-diff-body">
+    <span class="chat-diff-place">Step 2 <span class="muted">(was step 3)</span></span>
+    <span class="chat-diff-text">Cook</span>
+    
+  </span>
+</li>
+        </ul>
+        
+        
+        <div class="chat-proposal-actions">
+          
+          <form class="inline" method="post" action="/recipes/r1/chat/m3/accept" data-busy-label="Saving…" data-chat-collapse hx-swap="innerHTML show:none">
+            <input type="hidden" name="back" value="/recipes/r1">
+            <button class="primary compact">Accept</button>
+          </form>
+          
+          <form class="inline" method="post" action="/recipes/r1/chat/m3/deny" data-busy-label="Denying…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+            <input type="hidden" name="back" value="/recipes/r1">
+            <button class="compact">Deny</button>
+          </form>
+        </div>
+        
+        
+      </div>
+      
+      
+    </li>
+    
+    
+  </ol>
+  
+  
+  
+  <p class="muted chat-waiting">The assistant is working on it. <a href="/recipes/r1#recipe-chat">Check again</a><span hidden data-chat-state="m3" hx-get="/recipes/r1/chat?back=%2Frecipes%2Fr1" hx-trigger="every 1500ms" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="m3"]' data-poll-unless-editing></span></p>
+  
+  <form class="chat-ask" method="post" action="/recipes/r1/chat" data-busy-label="Asking…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+    <input type="hidden" name="back" value="/recipes/r1">
+    <label class="visually-hidden" for="chat-question">Question about this recipe</label>
+    <textarea id="chat-question" name="question" rows="2" maxlength="500" required placeholder="Ask a question, or ask for a change" data-chat-question disabled></textarea>
+    <button class="primary" disabled>Ask</button>
+  </form>
+  </details>
+</section>
+<section class="recipe-section ingredients-section">
+  <h2 class="section-label">Ingredients</h2>
+  
+  <ul class="ingredient-list">
+    
+    <li>
+      
+      <a class="block-link ingredient-row" data-edit-block="b1" hx-boost="false" href="/recipes/r1?edit=b1&#38;serves=6#edit-b1">
+        <span class="ingredient-qty">200 g</span>
+        <span class="block-text">plain flour</span>
+      </a>
+      <form id="edit-b1" class="edit-form" method="post" action="/recipes/r1/blocks/b1" hx-swap="innerHTML show:none" hidden>
+        <label>Name<input name="text" value="plain flour" required></label>
+        <label class="inline">Quantity <input name="quantity" value="200"></label>
+        <label class="inline">Unit <input name="unit" value="g"></label>
+        <label><input type="checkbox" name="optional" > Optional</label>
+        <p class="actions"><button>Save</button><button class="move" formaction="/recipes/r1/blocks/b1/move/up" aria-label="Move ingredient up">↑</button><button class="move" formaction="/recipes/r1/blocks/b1/move/down" aria-label="Move ingredient down">↓</button><a class="button quiet" href="/recipes/r1?serves=6" data-edit-cancel="b1" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="/recipes/r1/blocks/b1/delete" data-confirm="Delete this ingredient? This cannot be undone.">Delete ingredient</button></p>
+      </form>
+      
+    </li>
+    
+    <li>
+      
+      <a class="block-link ingredient-row" data-edit-block="b2" hx-boost="false" href="/recipes/r1?edit=b2&#38;serves=6#edit-b2">
+        <span class="ingredient-qty">200 g</span>
+        <span class="block-text">milk</span>
+      </a>
+      <form id="edit-b2" class="edit-form" method="post" action="/recipes/r1/blocks/b2" hx-swap="innerHTML show:none" hidden>
+        <label>Name<input name="text" value="milk" required></label>
+        <label class="inline">Quantity <input name="quantity" value="200"></label>
+        <label class="inline">Unit <input name="unit" value="g"></label>
+        <label><input type="checkbox" name="optional" > Optional</label>
+        <p class="actions"><button>Save</button><button class="move" formaction="/recipes/r1/blocks/b2/move/up" aria-label="Move ingredient up">↑</button><button class="move" formaction="/recipes/r1/blocks/b2/move/down" aria-label="Move ingredient down">↓</button><a class="button quiet" href="/recipes/r1?serves=6" data-edit-cancel="b2" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="/recipes/r1/blocks/b2/delete" data-confirm="Delete this ingredient? This cannot be undone.">Delete ingredient</button></p>
+      </form>
+      
+    </li>
+    
+  </ul>
+  
+  <details class="add-block">
+    <summary>Add ingredient</summary>
+    <form class="add-form" method="post" action="/recipes/r1/blocks" data-busy-label="Adding…" hx-swap="innerHTML show:none">
+      <input type="hidden" name="section" value="ingredient">
+      <label>Name<input name="text" required placeholder="e.g. plain flour"></label>
+      <label class="inline">Quantity <input name="quantity" placeholder="200"></label>
+      <label class="inline">Unit <input name="unit" placeholder="g"></label>
+      <label><input type="checkbox" name="optional"> Optional</label>
+      <p class="actions"><button class="primary">Add ingredient</button></p>
+    </form>
+  </details>
+  
+</section>
+</div>
+
+<section class="recipe-section method-section">
+  <h2 class="section-label">Method</h2>
+  
+  <ol class="step-list">
+  
+  <li class="step-group">
+    <article class="block step-block">
+      
+      <a class="block-link" data-edit-block="s1" hx-boost="false" href="/recipes/r1?edit=s1&#38;serves=6#edit-s1">
+        <span class="block-index">1</span><span class="block-text">Whisk the eggs.</span>
+      </a>
+      <form id="edit-s1" class="edit-form" method="post" action="/recipes/r1/blocks/s1" hx-swap="innerHTML show:none" hidden>
+        <label>Step<textarea name="text" required>Whisk the eggs.</textarea></label>
+        <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="500 ml water">2 eggs</textarea></label>
+        <p class="actions"><button>Save</button><button class="move" formaction="/recipes/r1/blocks/s1/move/up" aria-label="Move step up">↑</button><button class="move" formaction="/recipes/r1/blocks/s1/move/down" aria-label="Move step down">↓</button><a class="button quiet" href="/recipes/r1?serves=6" data-edit-cancel="s1" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="/recipes/r1/blocks/s1/delete" data-confirm="Delete this step? This cannot be undone.">Delete step</button></p>
+      </form>
+      
+    </article>
+    
+
+<div class="step-ingredients" role="group" aria-label="Ingredients used in step 1">
+  <span class="step-ingredients-label">Add</span>
+  <span class="step-ingredient">2 eggs</span>
+</div>
+
+    <div class="step-moment">
+  <span class="step-moment-source" title="spoken">0:12 in the video</span>
+  <span class="step-moment-stills"><a href="/recipes/r1/still/12" data-still-viewer hx-boost="false"><img src="/recipes/r1/still/12" alt="Video frame near 0:12" loading="lazy"></a><a href="/recipes/r1/still/13" data-still-viewer hx-boost="false"><img src="/recipes/r1/still/13" alt="Video frame near 0:12" loading="lazy"></a></span>
+</div>
+  </li>
+  
+  <li class="step-group">
+    <article class="block step-block">
+      
+      <a class="block-link" data-edit-block="s2" hx-boost="false" href="/recipes/r1?edit=s2&#38;serves=6#edit-s2">
+        <span class="block-index">2</span><span class="block-text">Cook until golden.</span>
+      </a>
+      <form id="edit-s2" class="edit-form" method="post" action="/recipes/r1/blocks/s2" hx-swap="innerHTML show:none" hidden>
+        <label>Step<textarea name="text" required>Cook until golden.</textarea></label>
+        <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="500 ml water"></textarea></label>
+        <p class="actions"><button>Save</button><button class="move" formaction="/recipes/r1/blocks/s2/move/up" aria-label="Move step up">↑</button><button class="move" formaction="/recipes/r1/blocks/s2/move/down" aria-label="Move step down">↓</button><a class="button quiet" href="/recipes/r1?serves=6" data-edit-cancel="s2" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="/recipes/r1/blocks/s2/delete" data-confirm="Delete this step? This cannot be undone.">Delete step</button></p>
+      </form>
+      
+    </article>
+    
+
+    
+  </li>
+  
+  </ol>
+  
+  <form class="step-moments-note" method="post" action="/recipes/r1/moments/capture" data-busy-label="Starting…" hx-swap="innerHTML show:none">
+    <p class="muted">This recipe has no video step moments yet.</p>
+    <button class="compact">Find step moments in the video</button>
+  </form>
+  
+  
+  <details class="add-block">
+    <summary>Add step</summary>
+    <form class="add-form" method="post" action="/recipes/r1/blocks" data-busy-label="Adding…" hx-swap="innerHTML show:none">
+      <input type="hidden" name="section" value="step">
+      <label>Step<textarea name="text" required placeholder="e.g. Whisk the eggs until pale"></textarea></label>
+      <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="2 eggs"></textarea></label>
+      <p class="actions"><button class="primary">Add step</button></p>
+    </form>
+  </details>
+  
+</section>
+</div>
+
+
+<section class="recipe-notes" id="notes" aria-labelledby="notes-title">
+  <h2 class="section-label" id="notes-title">Notes</h2>
+  <p class="muted block-note">How it went, what to change next time, a photo of the result. A note is about the whole recipe, or about the version you cooked. The recipe chat can read your notes.</p>
+  
+  
+  <ul class="note-list">
+    
+    <li class="note" id="note-n1">
+      <p class="note-meta">1 Jan 2026, 00:00 · <a href="/recipes/r1/versions/1">About v1 · First try</a> · From the chat</p>
+      <p class="note-body">Too salty</p>
+      <a class="note-photo" href="/recipes/r1/notes/n1/photo" data-still-viewer hx-boost="false"><img src="/recipes/r1/notes/n1/photo" alt="Photo kept with this note, 1 Jan 2026, 00:00" loading="lazy"></a>
+      <details class="note-edit">
+        <summary>Edit</summary>
+        <form method="post" action="/recipes/r1/notes/n1" hx-swap="innerHTML show:none">
+          <input type="hidden" name="back" value="/recipes/r1">
+          <label>Note<textarea class="compact-textarea" name="body" maxlength="4000">Too salty</textarea></label>
+          <label>About<select name="about"><option value="">The whole recipe</option><option value="current" selected>This version</option></select></label>
+          <p class="actions"><button class="primary">Save note</button><button class="danger" formaction="/recipes/r1/notes/n1/delete" data-confirm="Delete this note and its photo? This cannot be undone.">Delete note</button></p>
+        </form>
+      </details>
+    </li>
+    
+  </ul>
+  
+  <details class="add-block">
+    <summary>Add note</summary>
+    <form class="add-form" method="post" action="/recipes/r1/notes" enctype="multipart/form-data" hx-boost="false" data-busy-label="Saving…">
+      <input type="hidden" name="back" value="/recipes/r1">
+      <label>Note<textarea class="compact-textarea" name="body" maxlength="4000" placeholder="e.g. Too salty with a whole stock cube. Use half next time."></textarea></label>
+      <div class="field-pair">
+        <label>Photo <span class="field-help">(optional)</span><input type="file" name="photo" accept="image/*"></label>
+        <label>About<select name="about"><option value="" selected>The whole recipe</option><option value="current">This version</option></select></label>
+        
+      </div>
+      <p class="actions"><button class="primary">Add note</button></p>
+    </form>
+  </details>
+</section>
+
+
+<section class="thumb-manage" id="dish-photo">
+  <h2 class="section-label">Dish photo</h2>
+  
+  <p class="muted">No dish photo yet. Upload one, or pick frames from the video.</p>
+  <div class="thumb-actions">
+    
+    <form class="inline thumb-upload" method="post" action="/recipes/r1/thumbnail/upload" enctype="multipart/form-data" hx-boost="false">
+      <input type="file" name="image" accept="image/jpeg,image/png,image/webp" required aria-label="Photo file">
+      <button class="compact">Upload photo</button>
+    </form>
+    
+    <form class="inline" method="post" action="/recipes/r1/thumbnail/recompute" hx-swap="innerHTML show:none"><button class="compact">Pick new frames from the video</button></form>
+    
+    
+  </div>
+  
+</section>
+
+
+<section class="print-standard" aria-label="Printable recipe">
+  <h2>Ingredients</h2>
+  <ul><li>200 g plain flour</li><li>200 g milk</li></ul>
+  <h2>Method</h2>
+  <ol><li>Whisk the eggs.</li><li>Cook until golden.</li></ol>
+</section>
+</article>
+
+
+<div class="photo-prompt" data-photo-prompt role="dialog" aria-modal="true" aria-labelledby="photo-prompt-title" hidden>
+  <div class="photo-prompt-card">
+    <h2 id="photo-prompt-title">Add dish photo</h2>
+    <p class="muted">Choose an image from your device, or take a new photo.</p>
+    <form method="post" action="/recipes/r1/thumbnail/upload" enctype="multipart/form-data" hx-boost="false">
+      <label class="button primary photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/jpeg,image/png,image/webp" data-photo-file>
+        <span>Upload image</span>
+      </label>
+    </form>
+    <form method="post" action="/recipes/r1/thumbnail/upload" enctype="multipart/form-data" hx-boost="false">
+      <label class="button photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/*" capture="environment" data-photo-file>
+        <span>Take photo</span>
+      </label>
+    </form>
+    <button class="quiet photo-prompt-cancel" type="button" data-photo-close>Cancel</button>
+  </div>
+</div>
+
+
+    </div>
+  </main>
+</body>
+</html>

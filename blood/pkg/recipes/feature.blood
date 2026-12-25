@@ -1,0 +1,281 @@
+/// The recipe and saved-version routes (features 20 and 21).
+namespace recipes
+
+priv const RECIPES: u32 = 20
+priv const VERSIONS: u32 = 21
+
+priv const R_NEW: u32 = 1
+priv const R_PAGE: u32 = 2
+priv const R_UPDATE: u32 = 3
+priv const R_ADD_BLOCK: u32 = 4
+priv const R_UPDATE_BLOCK: u32 = 5
+priv const R_MOVE_BLOCK: u32 = 6
+priv const R_DELETE_BLOCK: u32 = 7
+priv const R_DELETE_PAGE: u32 = 8
+priv const R_DELETE_RECIPE: u32 = 9
+priv const R_COPY: u32 = 10
+
+priv const V_VIEW: u32 = 1
+priv const V_RESTORE: u32 = 2
+priv const V_DELETE: u32 = 3
+
+/// Compatibility wrapper for the Rust `keep_recipe_view` middleware; the gate applies
+/// [[web.keep_recipe_view_response]] on every protected route.
+pub fn keep_recipe_view(call: web.Call, move reply: server.Reply) -> server.Reply {
+    match move reply {
+        .Response(res) => server.Reply.Response(web.keep_recipe_view_response(call, res)),
+        .Sse { head, config, topic, first } => server.Reply.Sse { head, config, topic, first },
+    }
+}
+
+/// The checked view parts of the page query, in Rust's fixed order.
+pub fn recipe_view_query(query: str) -> str { web.recipe_view_query(query) }
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+priv fn new_recipe(call: web.Call) -> server.Reply needs { pages.Pages, base.Settings, sql.Db, std.Log } fails { web.Error } {
+    let url: str = parse_url_query(call.ctx)?
+    let view: views.AddRecipeView = build_add_recipe_page(call.session.user_id.clone(), url)
+    pages.Pages.add_recipe(call, move view, 200u16)?
+}
+
+priv fn recipe_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, RecipeHooks, base.Settings, std.Log } fails { web.Error } {
+    let id: str = call.param("id")?
+    let query: RecipeQuery = parse_recipe_query(call.ctx)?
+    let flash: str = call.ctx.flash()
+    let view: views.RecipeView = build_recipe_page(call.session.user_id.clone(), id, query, flash)?
+    pages.Pages.recipe(call, move view, 200u16)?
+}
+
+priv fn update_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let form: RecipeForm = parse_recipe_form(call)?
+    let rec: recipe.Recipe = try { library.find_recipe(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
+    let title: str = base.required(form.title.clone(), "Recipe title")?
+    let plate_name: str = recipe.clean_plate_name(form.plate_name.clone())
+    if plate_name.is_empty() && scale.trim_unicode(form.plate_name) != "" {
+        fail web.Error.BadRequest("Plate name must be one or two words, at most 16 characters.")
+    }
+    let description: str = scale.trim_unicode(form.description)
+    let servings: Option<i64> = base.number(form.servings)?
+    let prep_minutes: Option<i64> = base.number(form.prep_minutes)?
+    let cook_minutes: Option<i64> = base.number(form.cook_minutes)?
+    if rec.title == title
+        && rec.plate_name == plate_name
+        && rec.description == description
+        && rec.servings == servings
+        && rec.prep_minutes == prep_minutes
+        && rec.cook_minutes == cook_minutes
+    {
+        return redirect_recipe(id)
+    }
+    let details: library.RecipeDetails = library.RecipeDetails {
+        title,
+        plate_name,
+        description,
+        servings,
+        prep_minutes,
+        cook_minutes,
+    }
+    let _ = try { library.update_recipe(user_id, id.clone(), details)? } catch { e => fail db_error(e) }
+    redirect_recipe(id)
+}
+
+priv fn add_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let form: BlockForm = parse_block_form(call)?
+    let _ = try { library.find_recipe(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
+    let .Some(section) = form.section else { fail web.Error.BadRequest("Block section is required.") }
+    if section != "ingredient" && section != "step" {
+        fail web.Error.BadRequest("Invalid block section.")
+    }
+    let text: str = base.required(form.text.clone(), "Block text")?
+    let _ = try {
+        library.add_block(
+            user_id.clone(),
+            id.clone(),
+            section,
+            text,
+            form.quantity.clone(),
+            form.unit.clone(),
+            form.optional,
+            form.step_ingredients.clone(),
+        )?
+    } catch { e => fail db_error(e) }
+    RecipeHooks.refresh_moments(user_id, id.clone())?
+    redirect_recipe(id)
+}
+
+priv fn update_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let block_id: str = call.param("block_id")?
+    let user_id: str = call.session.user_id.clone()
+    let form: BlockForm = parse_block_form(call)?
+    let text: str = base.required(form.text.clone(), "Block text")?
+    let changed: bool = try {
+        library.update_block(
+            user_id.clone(),
+            id.clone(),
+            block_id,
+            text,
+            form.quantity.clone(),
+            form.unit.clone(),
+            form.optional,
+            form.step_ingredients.clone(),
+        )?
+    } catch { e => fail db_error(e) }
+    if changed { RecipeHooks.refresh_moments(user_id, id.clone())? }
+    redirect_recipe(id)
+}
+
+priv fn move_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let block_id: str = call.param("block_id")?
+    let direction: str = call.param("direction")?
+    let user_id: str = call.session.user_id.clone()
+    if direction != "up" && direction != "down" {
+        fail web.Error.BadRequest("Invalid movement.")
+    }
+    let parsed: Option<BlockForm> = parse_block_form_opt(call)
+    let edit: Option<library.BlockEdit> = match parsed {
+        .Some(form) => {
+            if scale.trim_unicode(form.text.clone()).is_empty() {
+                .None
+            } else {
+                .Some(library.BlockEdit {
+                    text: form.text.clone(),
+                    quantity: form.quantity.clone(),
+                    unit: form.unit.clone(),
+                    optional: form.optional,
+                    step_ingredients: form.step_ingredients.clone(),
+                })
+            }
+        }
+        .None => .None,
+    }
+    let changed: bool = try { library.move_block(user_id.clone(), id.clone(), block_id, direction, edit)? } catch { e => fail db_error(e) }
+    if changed { RecipeHooks.refresh_moments(user_id, id.clone())? }
+    redirect_recipe(id)
+}
+
+priv fn delete_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let block_id: str = call.param("block_id")?
+    let user_id: str = call.session.user_id.clone()
+    let _ = try { library.delete_block(user_id.clone(), id.clone(), block_id)? } catch { e => fail db_error(e) }
+    RecipeHooks.refresh_moments(user_id, id.clone())?
+    redirect_recipe(id)
+}
+
+priv fn delete_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
+    let id: str = call.param("id")?
+    let view: views.DeleteView = build_delete_page(call.session.user_id.clone(), id)?
+    pages.Pages.delete_page(call, move view, 200u16)?
+}
+
+priv fn delete_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let _ = try { library.delete_recipe(user_id, id)? } catch { e => fail db_error(e) }
+    server.Reply.redirect("/")
+}
+
+priv fn copy_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let new_id: str = try { library.copy_recipe(user_id, id)? } catch { e => fail db_error(e) }
+    server.Reply.redirect("/recipes/$new_id")
+}
+
+priv fn view_version(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, RecipeHooks } fails { web.Error } {
+    let id: str = call.param("id")?
+    let version: i64 = path_version(call)?
+    let flash: str = call.ctx.flash()
+    let view: views.VersionView = build_version_page(call.session.user_id.clone(), id, version, flash)?
+    pages.Pages.version(call, move view, 200u16)?
+}
+
+priv fn restore_version(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let version: i64 = path_version(call)?
+    let user_id: str = call.session.user_id.clone()
+    let changed: bool = try { library.restore_version_checked(user_id.clone(), id.clone(), version)? } catch { e => fail version_error(e) }
+    if changed { RecipeHooks.refresh_moments(user_id, id.clone())? }
+    redirect_recipe(id)
+}
+
+priv fn delete_version(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let id: str = call.param("id")?
+    let version: i64 = path_version(call)?
+    let user_id: str = call.session.user_id.clone()
+    let outcome: library.VersionDeleteOutcome = try { library.delete_version(user_id, id.clone(), version)? } catch { e => fail db_error(e) }
+    match outcome {
+        .Newest => fail web.Error.BadRequest("The newest version is the recipe as it is now, so it stays in the history."),
+        .NotFound => fail web.Error.NotFound,
+        .Deleted => redirect_recipe(id),
+    }
+}
+
+pub layer Recipes: web.Feature needs {
+    web.Feature,
+    pages.Pages,
+    sqlite.Db,
+    RecipeHooks,
+    base.Settings,
+    std.Log,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/recipes/new", web.id(RECIPES, R_NEW))?
+        web.route(mut b, .Get, "/recipes/{id}", web.id(RECIPES, R_PAGE))?
+        web.route(mut b, .Post, "/recipes/{id}", web.id(RECIPES, R_UPDATE))?
+        web.route(mut b, .Post, "/recipes/{id}/blocks", web.id(RECIPES, R_ADD_BLOCK))?
+        web.route(mut b, .Post, "/recipes/{id}/blocks/{block_id}", web.id(RECIPES, R_UPDATE_BLOCK))?
+        web.route_lenient_form(mut b, .Post, "/recipes/{id}/blocks/{block_id}/move/{direction}", web.id(RECIPES, R_MOVE_BLOCK))?
+        web.route(mut b, .Post, "/recipes/{id}/blocks/{block_id}/delete", web.id(RECIPES, R_DELETE_BLOCK))?
+        web.route(mut b, .Get, "/recipes/{id}/delete", web.id(RECIPES, R_DELETE_PAGE))?
+        web.route(mut b, .Post, "/recipes/{id}/delete", web.id(RECIPES, R_DELETE_RECIPE))?
+        web.route(mut b, .Post, "/recipes/{id}/copy", web.id(RECIPES, R_COPY))?
+        web.route(mut b, .Get, "/recipes/{id}/versions/{version}", web.id(VERSIONS, V_VIEW))?
+        web.route(mut b, .Post, "/recipes/{id}/versions/{version}/restore", web.id(VERSIONS, V_RESTORE))?
+        web.route(mut b, .Post, "/recipes/{id}/versions/{version}/delete", web.id(VERSIONS, V_DELETE))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(RECIPES) && !call.is_for(VERSIONS) {
+            return web.Feature.handle(mut call)?
+        }
+        let reply: server.Reply = if call.is_for(RECIPES) {
+            match call.route() {
+                R_NEW => new_recipe(call)?,
+                R_PAGE => recipe_page(call)?,
+                R_UPDATE => update_recipe(call)?,
+                R_ADD_BLOCK => add_block(call)?,
+                R_UPDATE_BLOCK => update_block(call)?,
+                R_MOVE_BLOCK => move_block(call)?,
+                R_DELETE_BLOCK => delete_block(call)?,
+                R_DELETE_PAGE => delete_page(call)?,
+                R_DELETE_RECIPE => delete_recipe(call)?,
+                R_COPY => copy_recipe(call)?,
+                _ => fail web.Error.NotFound,
+            }
+        } else {
+            match call.route() {
+                V_VIEW => view_version(call)?,
+                V_RESTORE => restore_version(call)?,
+                V_DELETE => delete_version(call)?,
+                _ => fail web.Error.NotFound,
+            }
+        }
+        reply
+
+        }}
+}

@@ -1,0 +1,478 @@
+/// The self-hosted `/v1` sync hub: document changes/push, blobs, device tokens,
+/// pairing/sign-in with their limits, and the Settings Devices routes.
+namespace syncapi
+
+priv const API: u32 = 33
+priv const R_PAIR: u32 = 1
+priv const R_LOGIN: u32 = 2
+priv const R_ACCOUNT: u32 = 3
+priv const R_DEVICES: u32 = 4
+priv const R_DELETE_DEVICE: u32 = 5
+priv const R_REVOKE_SELF: u32 = 6
+priv const R_CHANGES: u32 = 7
+priv const R_PUSH: u32 = 8
+priv const R_BLOB_GET: u32 = 9
+priv const R_BLOB_HEAD: u32 = 10
+priv const R_BLOB_PUT: u32 = 11
+priv const R_LIVE: u32 = 12
+priv const R_SETTINGS_PAIR: u32 = 13
+priv const R_SETTINGS_REMOVE: u32 = 14
+
+priv const PUSH_BODY_LIMIT: u64 = 5u64 * 1024u64 * 1024u64
+priv const BLOB_BODY_LIMIT: u64 = syncstore.MAX_BLOB_BYTES + 1u64
+priv const LIVE_HEARTBEAT_MS: u64 = 15_000u64
+
+@derive(sql.Row)
+priv struct DeviceHashRow {
+    priv token_hash: str,
+}
+
+priv fn json_str(value: str) -> str { std.json.encode<str>(value) }
+priv fn bool_json(value: bool) -> str { if value { "true" } else { "false" } }
+
+priv fn json_ok(move body: str) -> server.Reply {
+    server.Reply.Response(web.json_text(200u16, move body))
+}
+
+priv fn invalid_json() -> web.Error {
+    web.Error.SyncInvalidRequest("The request body is not valid JSON.")
+}
+
+priv fn invalid_shape() -> web.Error {
+    web.Error.SyncInvalidRequest("The request body has the wrong shape.")
+}
+
+priv fn parse_value(text: str) -> syncmerge.Value fails { web.Error } {
+    let parsed: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(text)? }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail invalid_json(),
+    }
+}
+
+priv fn body_object(call: web.Call) -> syncmerge.Value fails { web.Error } {
+    let text: str = match call.ctx.body_text() {
+        .Some(t) => t,
+        .None => fail invalid_json(),
+    }
+    let value: syncmerge.Value = parse_value(text)?
+    if !(value is .Object { .. }) { fail invalid_shape() }
+    value
+}
+
+priv fn need_str(obj: syncmerge.Value, key: str) -> str fails { web.Error } {
+    let .Some(value) = syncmerge.Value.get_view(obj, key) else { fail invalid_shape() }
+    match syncmerge.Value.as_str(value) {
+        .Some(s) => s,
+        .None => fail invalid_shape(),
+    }
+}
+
+priv fn optional_str(obj: syncmerge.Value, key: str) -> str fails { web.Error } {
+    match syncmerge.Value.get_view(obj, key) {
+        .None => "",
+        .Some(value) => match syncmerge.Value.as_str(value) {
+            .Some(s) => s,
+            .None => fail invalid_shape(),
+        },
+    }
+}
+
+priv fn device_token_hash(user_id: str, id: str) -> Option<str> needs { sql.Db } fails { web.Error } {
+    let r: Result<Option<str>, sql.Error> = try {
+        sql.scalar_opt<str>(
+            "SELECT token_hash FROM sync_devices WHERE id=? AND user_id=?",
+            [sql.text(id), sql.text(user_id)],
+        )?
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail web.Error.Internal("sync database: $e"),
+    }
+}
+
+priv fn remove_device_and_live_token(user_id: str, id: str) -> bool needs { sql.Db, web.LiveTokens } fails { web.Error } {
+    let hash: Option<str> = device_token_hash(user_id.clone(), id.clone())?
+    let removed: bool = syncstore.remove_device(user_id, id)?
+    if removed {
+        match hash {
+            .Some(h) => web.LiveTokens.remove(.Device, h),
+            .None => (),
+        }
+    }
+    removed
+}
+
+priv fn bearer_token(call: web.Call) -> str fails { web.Error } {
+    let header: str = call.ctx.header("Authorization") ?? ""
+    web.bearer_token(header) ?? fail web.Error.SyncUnauthorized
+}
+
+priv fn bearer_device(call: web.Call) -> syncstore.SyncDevice needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let token: str = bearer_token(call)?
+    match syncstore.authenticate_device(token)? {
+        .Some(device) => device,
+        .None => fail web.Error.SyncUnauthorized,
+    }
+}
+
+priv fn address_key_of(call: web.Call, limit: accounts.Limit) -> Option<accounts.LimitKey> {
+    let address: str = call.ctx.client_address()
+    if address == server.UNKNOWN_ADDRESS { .None } else { .Some(accounts.key(limit, address)) }
+}
+
+// ---------------------------------------------------------------------------
+// /v1 pairing and sign-in
+// ---------------------------------------------------------------------------
+
+priv fn pair_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, accounts.RateLimits, web.LiveTokens } fails { web.Error } {
+    require_json_content_type(call)?
+    let (code, raw_name): (str, str) = parse_pair_request(call.ctx.body())?
+    let name: str = syncstore.device_name(raw_name)?
+    let address_key: Option<accounts.LimitKey> = address_key_of(call, .PairAddress)
+    match address_key.clone() {
+        .Some(key) => match accounts.RateLimits.blocked(key) {
+            .Some(wait) => fail web.Error.SyncRateLimited("${syncstore.PAIR_WRONG_ADDRESS_MESSAGE} ${accounts.try_again(wait)}"),
+            .None => (),
+        },
+        .None => (),
+    }
+    let paired: Option<syncstore.DeviceToken> = syncstore.pair_with_code(code, name)?
+    match paired {
+        .Some(device) => {
+            syncstore.register_device_live(device.clone())?
+            return json_ok("{\"token\":${json_str(device.token)}}")
+        },
+        .None => (),
+    }
+    match address_key {
+        .Some(key) => accounts.RateLimits.record(key),
+        .None => (),
+    }
+    let now: str = base.stamp()
+    let live_exists: bool = syncstore.has_live_pair_codes(now.clone())?
+    let global_key: accounts.LimitKey = accounts.key(.PairGlobal, "")
+    if live_exists {
+        let wrong_count: u64 = accounts.RateLimits.record_and_count(global_key.clone())
+        if wrong_count >= accounts.allowance(.PairGlobal) {
+            let _ = syncstore.invalidate_live_pair_codes(now)?
+            accounts.RateLimits.clear(global_key)
+        }
+    } else {
+        accounts.RateLimits.clear(global_key)
+    }
+    fail web.Error.SyncBadCode(syncstore.INVALID_PAIR_CODE_MESSAGE.clone())
+}
+
+priv fn login_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, accounts.RateLimits, accounts.Passwords, web.LiveTokens, std.Log } fails { web.Error } {
+    require_json_content_type(call)?
+    let (username_raw, password, raw_name): (str, str, str) = parse_login_request(call.ctx.body())?
+    let username: str = scale.trim_unicode(username_raw)
+    let name: str = syncstore.device_name(raw_name)?
+    let username_key: accounts.LimitKey = accounts.username_key(username.clone())
+    let address_key: Option<accounts.LimitKey> = address_key_of(call, .LoginAddress)
+    let keys: Vec<accounts.LimitKey> = []
+    match address_key.clone() {
+        .Some(key) => keys.push(key.clone()),
+        .None => (),
+    }
+    keys.push(username_key.clone())
+    match accounts.RateLimits.attempt(keys) {
+        .Err(wait) => fail web.Error.SyncRateLimited("Too many sign-in attempts. ${accounts.try_again(wait)}"),
+        .Ok(_) => (),
+    }
+    let auth: Option<accounts.AuthRow> = match (try { accounts.find_auth(username)? }) {
+        .Ok(v) => v,
+        .Err(e) => fail base.db_error("loading account", e),
+    }
+    let user_id: Option<str> = match auth.clone() { .Some(row) => .Some(row.id), .None => .None }
+    let stored_hash: Option<str> = match auth.clone() { .Some(row) => .Some(row.password_hash), .None => .None }
+    let verified: bool = match (try { accounts.Passwords.verify_or_dummy(stored_hash, password)? }) {
+        .Ok(v) => v,
+        .Err(secure.CryptoError.Busy) => {
+            accounts.RateLimits.forgive(username_key.clone())
+            match address_key.clone() {
+                .Some(key) => accounts.RateLimits.forgive(key),
+                .None => (),
+            }
+            std.Log.warn("Sync sign-in password check busy", [])
+            return server.Reply.text(503u16, "The sign-in service is busy. Try again in a minute.")
+        },
+        .Err(_) => false,
+    }
+    let .Some(uid) = user_id.filter(|_| verified) else { fail web.Error.SyncBadCredentials }
+    accounts.RateLimits.clear(username_key)
+    match address_key {
+        .Some(key) => accounts.RateLimits.forgive(key),
+        .None => (),
+    }
+    let expected_hash: str = match stored_hash { .Some(h) => h, .None => "" }
+    let .Some(device) = syncstore.insert_device_checked(uid, name, expected_hash)? else {
+        fail web.Error.SyncBadCredentials
+    }
+    syncstore.register_device_live(device.clone())?
+    json_ok("{\"token\":${json_str(device.token)}}")
+}
+
+// ---------------------------------------------------------------------------
+// /v1 account and devices
+// ---------------------------------------------------------------------------
+
+priv fn account_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let token: str = bearer_token(call)?
+    let count: i64 = match syncstore.account_device_count(token)? {
+        .Some(n) => n,
+        .None => fail web.Error.SyncUnauthorized,
+    }
+    json_ok("{\"devices\":$count,\"hasPassphrase\":true,\"notice\":null}")
+}
+
+priv fn devices_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let token: str = bearer_token(call)?
+    let (device, rows): (syncstore.SyncDevice, Vec<syncstore.DeviceRow>) = match syncstore.authenticate_device_list(token)? {
+        .Some(pair) => pair,
+        .None => fail web.Error.SyncUnauthorized,
+    }
+    let list: str = "["
+    for i in 0..rows.len() {
+        if i > 0u64 { list.push(",") }
+        let row: syncstore.DeviceRow = rows[i]
+        list.push("{\"createdAt\":${json_str(row.created_at)}")
+        list.push(",\"current\":${bool_json(row.id == device.id)}")
+        list.push(",\"id\":${json_str(row.id)}")
+        list.push(",\"lastSeenAt\":${json_str(row.last_seen_at)}")
+        list.push(",\"name\":${json_str(row.name)}}")
+    }
+    list.push("]")
+    json_ok("{\"devices\":${list}}")
+}
+
+priv fn delete_device_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, web.LiveTokens } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let id: str = call.param("id")?
+    let _ = remove_device_and_live_token(device.user_id, id)?
+    json_ok("{}")
+}
+
+priv fn revoke_self_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, web.LiveTokens } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let _ = remove_device_and_live_token(device.user_id, device.id)?
+    json_ok("{}")
+}
+
+// ---------------------------------------------------------------------------
+// /v1 changes, push, blobs and live
+// ---------------------------------------------------------------------------
+
+priv fn changes_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let since: Option<str> = call.ctx.query("since")
+    let limit: Option<str> = call.ctx.query("limit")
+    let page: syncstore.ChangesPage = syncstore.changes_in_tx(device.user_id, since, limit)?
+    let docs: str = "["
+    for i in 0..page.docs.len() {
+        if i > 0u64 { docs.push(",") }
+        docs.push(syncmerge.Envelope.to_json_sorted(page.docs[i].clone()))
+    }
+    docs.push("]")
+    json_ok("{\"docs\":${docs},\"more\":${bool_json(page.more)},\"next\":${page.next},\"reset\":${bool_json(page.reset)}}")
+}
+
+priv fn push_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, syncstore.Library, recipes.RecipeHooks, std.Log } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    require_json_content_type(call)?
+    let docs: Vec<syncmerge.PushDoc> = parse_push_request(call.ctx.body())?
+    let outcome: syncstore.PushOutcome = syncstore.push_for_device(device.id.clone(), device.user_id.clone(), docs)?
+    let keys: Vec<str> = outcome.revs.keys_view().to_vec()
+    keys.sort()
+    let revs: str = "{"
+    for i in 0..keys.len() {
+        if i > 0u64 { revs.push(",") }
+        let id: str = keys[i].clone()
+        let rev: i64 = outcome.revs.lookup(id.clone()) ?? 0i64
+        revs.push(json_str(id))
+        revs.push(":")
+        revs.push_i64(rev)
+    }
+    revs.push("}")
+    for recipe_id in outcome.refresh_recipes {
+        recipes.RecipeHooks.refresh_moments(device.user_id, recipe_id)?
+    }
+    if outcome.ignored.len() > 0u64 {
+        std.Log.warn("Sync push ignored documents from another account", [std.log.Field.Uint("ignored", outcome.ignored.len())])
+        let ignored_json: str = std.json.encode<Vec<str>>(outcome.ignored.clone())
+        return json_ok("{\"ignored\":${ignored_json},\"next\":${outcome.next},\"revs\":${revs}}")
+    }
+    json_ok("{\"next\":${outcome.next},\"revs\":${revs}}")
+}
+
+priv fn blob_id_param(call: web.Call) -> str fails { web.Error } {
+    call.param("id")?
+}
+
+priv fn blob_get(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let id: str = blob_id_param(call)?
+    let bytes: Vec<u8> = syncstore.get_blob(device.user_id, id)?
+    let res: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/jpeg")
+    server.Reply.Response(move res)
+}
+
+priv fn blob_head(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let id: str = blob_id_param(call)?
+    if !syncstore.is_blob_id(id.clone()) { fail web.Error.SyncNotFound("That blob was not found.") }
+    match syncstore.find_blob(device.user_id, id)? {
+        .Some(bytes) => {
+            let size: u64 = bytes.len()
+            let res: http.Response = http.Response.empty(200u16).with_content_type("image/jpeg")
+            res.body = http.Body.SizedEmpty(size)
+            server.Reply.Response(move res)
+        },
+        .None => fail web.Error.SyncNotFound("That blob was not found."),
+    }
+}
+
+priv fn blob_put(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let id: str = blob_id_param(call)?
+    syncstore.put_blob_slice(device.user_id, id, call.ctx.body())?
+    json_ok("{}")
+}
+
+priv fn live_route(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, web.LiveTokens } fails { web.Error } {
+    let device: syncstore.SyncDevice = bearer_device(call)?
+    let token: str = web.bearer_token(call.ctx.header("Authorization") ?? "") ?? fail web.Error.SyncUnauthorized
+    let hash: str = web.token_hash(token)
+    web.LiveTokens.watch(.Device, hash.clone(), call.ctx.meta().conn_id)
+    if !web.LiveTokens.has(.Device, hash.clone()) {
+        web.LiveTokens.unwatch(call.ctx.meta().conn_id)
+        fail web.Error.SyncUnauthorized
+    }
+    let rev: i64 = syncstore.current_rev(device.user_id.clone())?
+    let first: str = "{\"next\":${rev}}"
+    server.Reply.sse("sync/live/${device.user_id}", .Some(first), http.SseConfig { heartbeat_ms: LIVE_HEARTBEAT_MS })
+}
+
+/// Reads every account's current sync revision and publishes changes to its live topic.
+/// One background loop calls this on a tick; it is the only publisher for `sync/live/*`
+/// (the web stream README's single-publisher rule), and `SseHub.open` replays the last
+/// event after a stream's `since`, so nothing is lost between reading and subscribing.
+@derive(sql.Row)
+priv struct LiveUserRow {
+    priv id: str,
+}
+
+/// The global sync counter for cheaply skipping unchanged live-revision checks.
+pub fn watch_counter() -> i64 needs { sql.Db } fails { web.Error } {
+    syncstore.live_counter()?
+}
+
+pub fn watch_revisions(last: Map<str, i64>) -> Map<str, i64> needs { sql.Db, web.Live } fails { web.Error } {
+    let users: Vec<LiveUserRow> = match (try { sql"SELECT id FROM users ORDER BY id".query_as<LiveUserRow>()? }) {
+        .Ok(v) => v,
+        .Err(e) => fail web.Error.Internal("sync revisions: $e"),
+    }
+    let next: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..users.len() {
+        let uid: str = users[i].id.clone()
+        let rev: Option<i64> = match syncstore.current_rev_opt(uid.clone())? {
+            .Some(r) => .Some(r),
+            .None => .None,
+        }
+        match rev {
+            .Some(seq) => {
+                let previous: i64 = last.lookup(uid.clone()) ?? -1i64
+                if previous != seq {
+                    let _ = web.Live.publish("sync/live/${uid}", "{\"next\":${seq}}")
+                }
+                next.insert(uid, seq)
+            },
+            .None => (),
+        }
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Settings devices (session routes)
+// ---------------------------------------------------------------------------
+
+priv fn settings_pair(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, syncstore.Qr, accounts.RateLimits, base.Settings, setup.ModelStore, setup.DevicesPanel, setup.SetupPages, std.Log } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    let created: syncstore.CreatedPairCode = syncstore.create_pair_code(user_id.clone())?
+    if created.taken_empty {
+        accounts.RateLimits.clear(accounts.key(.PairGlobal, ""))
+    }
+    let cfg: base.Config = base.Settings.config()
+    let base_url: str = groups.link_base(cfg.public_base_url, call.ctx.header("Host"))
+    let view: syncstore.PairingView = syncstore.pairing_view(base_url, created.code)?
+    let pairing: views.PairingView = views.PairingView {
+        code: view.code,
+        url: view.url,
+        base_url: view.base_url,
+        svg_path: view.svg_path,
+        svg_size: view.svg_size,
+    }
+    let flash: str = call.ctx.flash()
+    let settings: views.SettingsView = setup.settings_view(user_id.clone(), flash.clone(), views.GroupExtras { invite_link: "", invite_to: "", error: "" })?
+    settings.devices = setup.DevicesPanel.panel(user_id, flash, setup.DeviceExtras { pairing: .Some(pairing), error: "" })?
+    setup.SetupPages.settings(call, move settings, 200u16)?
+}
+
+priv fn settings_remove(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let removed: bool = remove_device_and_live_token(user_id, id)?
+    if !removed { fail web.Error.NotFound }
+    server.flash_redirect("/settings#devices", "device_removed")
+}
+
+// ---------------------------------------------------------------------------
+// Feature routes and dispatch
+// ---------------------------------------------------------------------------
+
+pub layer SyncRoutes: web.Feature needs { web.Feature, sqlite.Db, syncstore.Library, syncstore.Qr, accounts.RateLimits, accounts.Passwords, base.Settings, setup.ModelStore, setup.DevicesPanel, setup.SetupPages, recipes.RecipeHooks, web.LiveTokens, web.Live, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Post, "/v1/pair", web.id(API, R_PAIR, .RawOpen))?
+        web.route(mut b, .Post, "/v1/login", web.id(API, R_LOGIN, .RawOpen))?
+        web.route(mut b, .Get, "/v1/account", web.id(API, R_ACCOUNT, .Raw))?
+        web.route(mut b, .Get, "/v1/devices", web.id(API, R_DEVICES, .Raw))?
+        web.route(mut b, .Delete, "/v1/devices/{id}", web.id(API, R_DELETE_DEVICE, .Raw))?
+        web.route(mut b, .Delete, "/v1/device", web.id(API, R_REVOKE_SELF, .Raw))?
+        web.route(mut b, .Get, "/v1/changes", web.id(API, R_CHANGES, .Raw))?
+        web.route(mut b, .Post, "/v1/push", web.id(API, R_PUSH, .Raw), .Some(PUSH_BODY_LIMIT))?
+        web.route(mut b, .Get, "/v1/blobs/{id}", web.id(API, R_BLOB_GET, .Raw), .Some(BLOB_BODY_LIMIT))?
+        web.route(mut b, .Head, "/v1/blobs/{id}", web.id(API, R_BLOB_HEAD, .Raw), .Some(BLOB_BODY_LIMIT))?
+        web.route(mut b, .Put, "/v1/blobs/{id}", web.id(API, R_BLOB_PUT, .Raw), .Some(BLOB_BODY_LIMIT))?
+        web.route(mut b, .Get, "/v1/live", web.id(API, R_LIVE, .Raw))?
+        web.route(mut b, .Post, "/settings/devices/pair", web.id(API, R_SETTINGS_PAIR))?
+        web.route(mut b, .Post, "/settings/devices/{id}/remove", web.id(API, R_SETTINGS_REMOVE))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(API) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_PAIR => pair_route(call)?,
+            R_LOGIN => login_route(call)?,
+            R_ACCOUNT => account_route(call)?,
+            R_DEVICES => devices_route(call)?,
+            R_DELETE_DEVICE => delete_device_route(call)?,
+            R_REVOKE_SELF => revoke_self_route(call)?,
+            R_CHANGES => changes_route(call)?,
+            R_PUSH => push_route(call)?,
+            R_BLOB_GET => blob_get(call)?,
+            R_BLOB_HEAD => blob_head(call)?,
+            R_BLOB_PUT => blob_put(call)?,
+            R_LIVE => live_route(call)?,
+            R_SETTINGS_PAIR => settings_pair(call)?,
+            R_SETTINGS_REMOVE => settings_remove(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

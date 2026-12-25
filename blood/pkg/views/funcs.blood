@@ -1,0 +1,77 @@
+/// Custom template helpers registered on every sealed set.
+namespace views
+
+priv fn arg_i64(v: html_template.Value) -> i64 {
+    match v {
+        .Int { value } => value,
+        .Uint { value } => value.to_i64(),
+        .Float { value } => value.to_i64(),
+        _ => 0,
+    }
+}
+
+priv fn fn_add(args: [html_template.Value]) -> html_template.Value {
+    if args.len() != 2u64 { return html_template.Value.null() }
+    html_template.Value.int(arg_i64(args[0u64]).wrapping_add(arg_i64(args[1u64])))
+}
+priv fn fn_sub(args: [html_template.Value]) -> html_template.Value {
+    if args.len() != 2u64 { return html_template.Value.null() }
+    html_template.Value.int(arg_i64(args[0u64]).wrapping_sub(arg_i64(args[1u64])))
+}
+priv fn fn_mul(args: [html_template.Value]) -> html_template.Value {
+    if args.len() != 2u64 { return html_template.Value.null() }
+    html_template.Value.int(arg_i64(args[0u64]).wrapping_mul(arg_i64(args[1u64])))
+}
+priv fn fn_div(args: [html_template.Value]) -> html_template.Value {
+    if args.len() != 2u64 { return html_template.Value.null() }
+    let a: i64 = arg_i64(args[0u64])
+    let b: i64 = arg_i64(args[1u64])
+    if b == 0 { return html_template.Value.null() }
+    // Rust release wraps i64::MIN / -1; never trap on template arithmetic.
+    if a == std.i64.MIN && b == -1 { return html_template.Value.int(std.i64.MIN) }
+    html_template.Value.int(a / b)
+}
+priv fn fn_mod(args: [html_template.Value]) -> html_template.Value {
+    if args.len() != 2u64 { return html_template.Value.null() }
+    let a: i64 = arg_i64(args[0u64])
+    let b: i64 = arg_i64(args[1u64])
+    if b == 0 { return html_template.Value.null() }
+    if a == std.i64.MIN && b == -1 { return html_template.Value.int(0) }
+    html_template.Value.int(a % b)
+}
+/// Join raw app-built URL parts into one trusted whole URL. The result is a
+/// `Value.Url` placed at the start of a URL attribute, so the engine applies
+/// HTML attribute escaping but neither re-normalizes nor query-encodes it.
+priv fn fn_link(args: [html_template.Value]) -> html_template.Value {
+    let out: str = ""
+    for a in args {
+        match a {
+            .Str { value } => out.push(value),
+            .Url { value } => out.push(value.as_str()),
+            .Int { value } => std.text.push_i64(mut out, value),
+            .Uint { value } => std.text.push_u64(mut out, value),
+            .Bool { value } => out.push(if value { "true" } else { "false" }),
+            .Float { value } => out.push(std.text.show(value)),
+            _ => (),
+        }
+    }
+    html_template.Value.url(html_template.SafeUrl.raw_trusted(move out))
+}
+
+priv fn fn_lower(args: [html_template.Value]) -> html_template.Value {
+    if args.len() != 1u64 { return html_template.Value.null() }
+    match args[0u64] {
+        .Str { value } => html_template.Value.str(lower_full(value)),
+        _ => html_template.Value.null(),
+    }
+}
+
+priv fn add_funcs(mut t: html_template.Templates) {
+    t.add_fn("add", fn_add)
+    t.add_fn("sub", fn_sub)
+    t.add_fn("mul", fn_mul)
+    t.add_fn("div", fn_div)
+    t.add_fn("mod", fn_mod)
+    t.add_fn("lower", fn_lower)
+    t.add_fn("link", fn_link)
+}

@@ -1,0 +1,116 @@
+/// Strict JSON text handling for stored credentials: parse like serde_json::from_str::<Value>
+/// and write canonical compact JSON with sorted object keys (serde_json's BTreeMap order).
+namespace settings;
+
+priv const JSON_OPTIONS: std.json.ParseOptions = std.json.ParseOptions {
+    max_depth: 127u64,
+    surrogates: .Reject,
+}
+
+/// Parses one JSON value from text, or None when the text is not valid JSON.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        let doc: std.json.Doc = std.json.Doc.parse_bytes_with(text, JSON_OPTIONS)?
+        .Some(doc.root().to_value())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Canonical compact JSON as serde_json::to_string(&Value) writes it.
+pub fn canonical_json(v: std.json.Value) -> str {
+    let canon: std.json.Value = canonical_value(v.clone())
+    std.json.encode(canon)
+}
+
+/// Canonical value: object keys sorted by UTF-8 bytes, duplicates last-key-wins, and numbers
+/// matching serde_json::Value's Number (i64/u64/f64).
+pub fn canonical_value(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value }
+        .Number { value } => canonical_number(value)
+        .Str { value } => .Str { value }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(canonical_value(items.get(i).clone()))
+            }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let unique: Vec<str> = Vec.with_capacity(n)
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if !unique.contains(k) { unique.push(k) }
+            }
+            unique.sort()
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for k in unique {
+                // Last matching key wins, as in serde_json's Value map.
+                let idx: u64 = 0
+                let j: u64 = 0
+                while j < n {
+                    if keys.get(j) == k { idx = j }
+                    j += 1
+                }
+                ob.push(k, canonical_value(values.get(idx).clone()))
+            }
+            ob.finish()
+        }
+    }
+}
+
+priv fn canonical_number(num: std.json.Number) -> std.json.Value {
+    let text: str = num.text
+    let is_int: bool = text.len() > 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == '.' || c == 'e' || c == 'E' { is_int = false }
+    }
+    if is_int {
+        if text == "-0" { return std.json.Value.from_f64(-0.0) }
+        if text.starts_with("-") {
+            match base.parse_i64(text) {
+                .Some(n) => {
+                    if n == 0 { return std.json.Value.from_i64(0) }
+                    return std.json.Value.from_i64(n)
+                }
+                .None => (),
+            }
+        } else {
+            match base.parse_i64(text) {
+                .Some(n) => return std.json.Value.from_i64(n),
+                .None => (),
+            }
+            match parse_json_u64(text) {
+                .Some(n) => return std.json.Value.from_u64(n),
+                .None => (),
+            }
+        }
+    }
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match parsed {
+        .Some(x) => std.json.Value.from_f64(x),
+        .None => .Number { value: num.clone() },
+    }
+}
+
+priv fn parse_json_u64(text: str) -> Option<u64> {
+    if text.len() == 0 || text.byte(0) == '0' && text.len() > 1 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        let next = try { n.checked_mul(10u64)?.checked_add(d)? }
+        let .Ok(v) = next else { return .None }
+        n = v
+    }
+    .Some(n)
+}

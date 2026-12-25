@@ -1,0 +1,314 @@
+namespace proc;
+
+test "private temp file is 0600, unpredictable, written and removed" {
+    provide {  std.sys.Host , proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-private-")?
+        defer TempDir.close_quiet(move dir)
+        let dpath: str = TempDir.path(dir)
+        let first: TempFile = TempFile.create_in(dpath, "kindle-recipes-auth-", ".json", std.bytes.of_str("{\"a\":1}"))?
+        let p1: str = TempFile.path(first)
+        let stat_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Fs.stat(p1)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        let read_res: std.Result<str, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Fs.read_text(p1)? }
+        } catch {
+            std.sys.IoError { .. } => std.Result.Err { error: std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "") },
+            std.Malformed { .. } => std.Result.Err { error: std.sys.io(std.sys.IoKind.Invalid, "") },
+        }
+        let second_res: std.Result<TempFile, std.sys.IoError> = try {
+            std.Result.Ok { value: TempFile.create_in(dpath, "kindle-recipes-auth-", ".json", std.bytes.of_str("{}"))? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        let second: TempFile = match second_res {
+            std.Result.Ok { value } => value,
+            std.Result.Err { .. } => {
+                TempFile.close_quiet(move first)
+                fail std.sys.io(std.sys.IoKind.Other { code: 0i32 }, "")
+            },
+        }
+        let p2: str = TempFile.path(second)
+        TempFile.close_quiet(move first)
+        TempFile.close_quiet(move second)
+        assert match stat_res { std.Result.Ok { value: st } => (st.mode & 0o777u16) == 0o600u16, std.Result.Err { .. } => false }
+        assert match read_res { std.Result.Ok { value: text } => text == "{\"a\":1}", std.Result.Err { .. } => false }
+        assert p1 != p2
+        assert !(std.sys.Fs.exists(p1)?)
+        assert !(std.sys.Fs.exists(p2)?)
+    }
+}
+
+test "private temp dir is 0700 and removes a nested tree" {
+    provide {  std.sys.Host , proc.Observer.Silent } {
+        let outer: TempDir = TempDir.create_in("/tmp", "kr-private-dir-")?
+        defer TempDir.close_quiet(move outer)
+        let inner: TempDir = TempDir.create_in(TempDir.path(outer), "work-")?
+        let ipath: str = TempDir.path(inner)
+        let stat_res: std.Result<std.sys.Stat, std.sys.IoError> = try {
+            std.Result.Ok { value: std.sys.Fs.stat(ipath)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        let nested: str = std.path.join(ipath, "frames")
+        let nested_res: std.Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(nested, 0o700u32)?
+            std.sys.Fs.write(std.path.join(nested, "frame-0001.jpg"), std.bytes.of_str("jpeg"))?
+            std.Result.Ok { value: () }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        TempDir.close_quiet(move inner)
+        assert match stat_res {
+            std.Result.Ok { value: st } => st.kind is std.sys.FileKind.Dir && (st.mode & 0o777u16) == 0o700u16,
+            std.Result.Err { .. } => false,
+        }
+        assert nested_res is std.Result.Ok { .. }
+        assert !(std.sys.Fs.exists(ipath)?)
+    }
+}
+
+test "startup sweep clears only the app's leftover temp files" {
+    provide {  std.sys.Host , proc.Observer.Silent } {
+        let base: TempDir = TempDir.create_in("/tmp", "kr-leftovers-")?
+        defer TempDir.close_quiet(move base)
+        let root: str = TempDir.path(base)
+        let upload: str = std.path.join(root, "kindle-recipes-upload-1")
+        let import_dir: str = std.path.join(root, "kindle-recipes-media-import-2")
+        let auth: str = std.path.join(root, "kindle-recipes-auth-3.json")
+        let unrelated: str = std.path.join(root, "unrelated.txt")
+        let outside: str = std.path.join(root, "outside")
+        let link: str = std.path.join(root, "kindle-recipes-media-link")
+        std.sys.Fs.create_dir_mode(upload, 0o700u32)?
+        std.sys.Fs.write(std.path.join(upload, "photo"), std.bytes.of_str("jpeg"))?
+        std.sys.Fs.create_dir_mode(import_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(std.path.join(import_dir, "frames"), 0o700u32)?
+        std.sys.Fs.write(auth, std.bytes.of_str("{}"))?
+        std.sys.Fs.write(unrelated, std.bytes.of_str("keep"))?
+        std.sys.Fs.create_dir_mode(outside, 0o700u32)?
+        std.sys.Fs.write(std.path.join(outside, "keep"), std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink(outside, link)?
+        let removed: u64 = proc.remove_leftover_temp_files(root)
+        assert removed == 3u64
+        assert !(std.sys.Fs.exists(upload)?)
+        assert !(std.sys.Fs.exists(import_dir)?)
+        assert !(std.sys.Fs.exists(auth)?)
+        assert std.sys.Fs.exists(unrelated)?
+        assert std.sys.Fs.exists(std.path.join(outside, "keep"))?
+        assert std.sys.Fs.exists(link)?
+        // A missing directory is not an error for the sweep.
+        assert proc.remove_leftover_temp_files(std.path.join(root, "gone")) == 0u64
+    }
+}
+
+test "TempStore service has live and test layers" {
+    provide {  std.sys.Host, proc.TempStore.Live , proc.Observer.Silent } {
+        let dir: TempDir = proc.TempStore.create_dir("/tmp", "kr-store-")?
+        defer TempDir.close_quiet(move dir)
+        let dpath: str = TempDir.path(dir)
+        let f: TempFile = proc.TempStore.create_file(dpath, "kindle-recipes-auth-", ".json", std.bytes.of_str("{}"))?
+        defer TempFile.close_quiet(move f)
+        assert std.sys.Fs.read_text(TempFile.path(f))? == "{}"
+        assert proc.TempStore.sweep(dpath, "nothing-", []) == 0u64
+    }
+    provide {  std.sys.Host, proc.TempStore.Test , proc.Observer.Silent } {
+        let dir: TempDir = proc.TempStore.create_dir("/tmp", "kr-store-test-")?
+        defer TempDir.close_quiet(move dir)
+        let dpath: str = TempDir.path(dir)
+        let f1: TempFile = proc.TempStore.create_file(dpath, "auth-", ".json", std.bytes.of_str("1"))?
+        defer TempFile.close_quiet(move f1)
+        let f2: TempFile = proc.TempStore.create_file(dpath, "auth-", ".json", std.bytes.of_str("2"))?
+        defer TempFile.close_quiet(move f2)
+        let p1: str = TempFile.path(f1)
+        let p2: str = TempFile.path(f2)
+        assert p1 != p2
+        assert p1.ends_with("auth-test-0.json")
+        assert p2.ends_with("auth-test-1.json")
+        assert std.sys.Fs.read_text(p1)? == "1"
+        assert std.sys.Fs.read_text(p2)? == "2"
+    }
+}
+
+test "system temp directory consults TMPDIR only on Unix" {
+    provide { std.sys.Env.Test } {
+        assert std.os.target() is .Linux | .MacOs
+        std.sys.Env.Test.set("TMPDIR", "/chosen-tmp")
+        std.sys.Env.Test.set("TMP", "/unix-tmp")
+        std.sys.Env.Test.set("TEMP", "/unix-temp")
+        assert proc.system_temp_dir() == "/chosen-tmp"
+        std.sys.Env.Test.unset("TMPDIR")
+        assert proc.system_temp_dir() == "/tmp"
+        std.sys.Env.Test.set("TMPDIR", "")
+        assert proc.system_temp_dir() == "/tmp"
+    }
+}
+
+test "TempDir.create_media_in sweeps only stale media directories" {
+    provide { std.sys.Host, proc.Observer.Silent } {
+        let root: TempDir = TempDir.create_in("/tmp", "kr-stale-")?
+        defer TempDir.close_quiet(move root)
+        let root_path: str = TempDir.path(root)
+        let old_media: str = std.path.join(root_path, "kindle-recipes-media-old")
+        let new_media: str = std.path.join(root_path, "kindle-recipes-media-new")
+        let old_other: str = std.path.join(root_path, "other-old")
+        let old_upload: str = std.path.join(root_path, "kindle-recipes-upload-old")
+        let old_file: str = std.path.join(root_path, "kindle-recipes-media-file")
+        std.sys.Fs.create_dir_mode(old_media, 0o700u32)?
+        std.sys.Fs.create_dir_mode(std.path.join(old_media, "frames"), 0o700u32)?
+        std.sys.Fs.write(std.path.join(std.path.join(old_media, "frames"), "frame.jpg"), std.bytes.of_str("old"))?
+        std.sys.Fs.create_dir_mode(new_media, 0o700u32)?
+        std.sys.Fs.create_dir_mode(old_other, 0o700u32)?
+        std.sys.Fs.create_dir_mode(old_upload, 0o700u32)?
+        std.sys.Fs.write(old_file, std.bytes.of_str("keep"))?
+        let old_time: std.time.Timestamp = std.time.parse_rfc3339("2000-01-01T00:00:00Z")?
+        let old_ft: std.sys.FileTime = std.sys.FileTime.At { value: old_time }
+        std.sys.Fs.set_times(old_media, old_ft, old_ft)?
+        std.sys.Fs.set_times(old_other, old_ft, old_ft)?
+        std.sys.Fs.set_times(old_upload, old_ft, old_ft)?
+        std.sys.Fs.set_times(old_file, old_ft, old_ft)?
+        let created: TempDir = TempDir.create_media_in(root_path)?
+        defer TempDir.close_quiet(move created)
+        assert TempDir.path(created).contains(proc.MEDIA_DIR_PREFIX)
+        assert !(std.sys.Fs.exists(old_media)?)
+        assert std.sys.Fs.exists(new_media)?
+        assert std.sys.Fs.exists(old_other)?
+        assert std.sys.Fs.exists(old_upload)?
+        assert std.sys.Fs.exists(old_file)?
+        assert std.sys.Fs.exists(TempDir.path(created))?
+    }
+}
+
+test "TempFile.close tolerates a file that is already gone" {
+    provide { std.sys.Host, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-close-gone-")?
+        defer TempDir.close_quiet(move dir)
+        let f: TempFile = TempFile.create_in(TempDir.path(dir), "auth-", ".json", std.bytes.of_str("{}"))?
+        let path: str = TempFile.path(f)
+        let removed: bool = proc_test_remove_path(path)
+        let closed: std.Result<(), std.sys.IoError> = try {
+            TempFile.close(move f)?;
+            std.Result.Ok { value: () }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        assert removed && (closed is std.Result.Ok { .. })
+        assert !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "TempStore.Test stops after 64 colliding names for files and directories" {
+    provide { std.sys.Host, proc.TempStore.Test, proc.Observer.Silent } {
+        let root: TempDir = TempDir.create_in("/tmp", "kr-cap-")?
+        defer TempDir.close_quiet(move root)
+        let root_path: str = TempDir.path(root)
+        for i in 0..64u64 {
+            let fname: str = "auth-test-"
+            fname.push_u64(i)
+            fname.push(".json")
+            std.sys.Fs.write(std.path.join(root_path, fname), std.bytes.of_str("x"))?
+            let dname: str = "dir-test-"
+            dname.push_u64(i)
+            std.sys.Fs.create_dir_mode(std.path.join(root_path, dname), 0o700u32)?
+        }
+        let file_made: std.Result<TempFile, std.sys.IoError> = try {
+            std.Result.Ok { value: proc.TempStore.create_file(root_path, "auth-", ".json", std.bytes.of_str("y"))? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        let file_cap: bool = match file_made {
+            std.Result.Ok { value: extra } => {
+                let _ = TempFile.close_quiet(move extra)
+                false
+            },
+            std.Result.Err { error } => error.kind is std.sys.IoKind.Exists,
+        }
+        assert file_cap
+        let dir_made: std.Result<TempDir, std.sys.IoError> = try {
+            std.Result.Ok { value: proc.TempStore.create_dir(root_path, "dir-")? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        let dir_cap: bool = match dir_made {
+            std.Result.Ok { value: extra } => {
+                let _ = TempDir.close_quiet(move extra)
+                false
+            },
+            std.Result.Err { error } => error.kind is std.sys.IoKind.Exists,
+        }
+        assert dir_cap
+        std.sys.Fs.remove(std.path.join(root_path, "auth-test-7.json"))?
+        let reused: TempFile = proc.TempStore.create_file(root_path, "auth-", ".json", std.bytes.of_str("y"))?
+        assert TempFile.path(reused).ends_with("auth-test-7.json")
+        let _ = TempFile.close_quiet(move reused)
+    }
+}
+
+priv fn proc_test_chmod_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let opened: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok { value: std.sys.Fs.open(path, std.sys.OpenHow.Read)? }
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match opened {
+        std.Result.Ok { value: fd } => {
+            let set: std.Result<(), std.sys.IoError> = try {
+                std.sys.set_file_mode(fd, mode)?;
+                std.Result.Ok { value: () }
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            std.sys.close_quiet(move fd)
+            set is std.Result.Ok { .. }
+        },
+        std.Result.Err { .. } => false,
+    }
+}
+
+priv fn proc_test_remove_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "temp cleanup failures reach Observer and already-gone quiet closes do not" {
+    provide { std.sys.Host, proc.Observer.Record } {
+        let base: TempDir = TempDir.create_in("/tmp", "kr-hooks-")?
+        defer TempDir.close_quiet(move base)
+        let root: str = TempDir.path(base)
+        let locked: str = std.path.join(root, "locked")
+        std.sys.Fs.create_dir_mode(locked, 0o700u32)?
+        let auth: str = std.path.join(locked, "kindle-recipes-auth-1.json")
+        std.sys.Fs.write(auth, std.bytes.of_str("{}"))?
+        assert proc_test_chmod_dir(locked, 0o500u32)
+        let removed: u64 = proc.remove_leftover_temp_files(locked)
+        assert removed == 0u64
+        let failures: Vec<proc.ObserverCleanup> = proc.ObserverControl.cleanup_failures()
+        assert failures.len() == 1u64
+        assert failures[0].label == "remove_leftover_temp_files_as"
+        assert failures[0].path == auth && failures[0].kind is std.sys.IoKind.Denied
+        assert proc_test_chmod_dir(locked, 0o700u32)
+        proc.ObserverControl.clear()
+        let f: TempFile = TempFile.create_in(root, "auth-", ".json", std.bytes.of_str("{}"))?
+        let fpath: str = TempFile.path(f)
+        assert proc_test_chmod_dir(root, 0o500u32)
+        let closed: bool = TempFile.close_quiet(move f)
+        assert !closed
+        let close_failures: Vec<proc.ObserverCleanup> = proc.ObserverControl.cleanup_failures()
+        assert close_failures.len() == 1u64
+        assert close_failures[0].label == "TempFile.close"
+        assert close_failures[0].path == fpath && close_failures[0].kind is std.sys.IoKind.Denied
+        assert proc_test_chmod_dir(root, 0o700u32)
+        proc.ObserverControl.clear()
+        let gone: TempFile = TempFile.create_in(root, "auth-", ".json", std.bytes.of_str("{}"))?
+        let gone_path: str = TempFile.path(gone)
+        assert proc_test_remove_path(gone_path)
+        let quiet_ok: bool = TempFile.close_quiet(move gone)
+        assert !quiet_ok
+        assert proc.ObserverControl.cleanup_failures().len() == 0u64
+    }
+}

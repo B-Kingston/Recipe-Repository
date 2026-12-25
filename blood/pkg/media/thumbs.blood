@@ -1,0 +1,640 @@
+/// Dish-photo candidates: one tiny RGB scan pass, pixel statistics, diversity picking,
+/// square saliency crops and optional embedding-margin ranking. Mirrors `src/thumbs.rs`.
+namespace media;
+
+pub const MAX_THUMBNAILS: u64 = 4u64;
+priv const RANKING_POOL: u64 = 12u64;
+priv const DISH_PROMPT: str = "a finished, plated dish of food ready to eat";
+priv const NON_DISH_PROMPTS: [str; 4] = [
+    "a person talking to the camera",
+    "raw ingredients and packaging on a kitchen counter",
+    "text and captions on a plain screen",
+    "an empty kitchen or cooking utensils",
+];
+priv const ANALYSIS_WIDTH: u64 = 128u64;
+priv const SCAN_HZ: f64 = 2.0f64;
+priv const OUTPUT_SIZE: u64 = 600u64;
+priv const HEAD_SKIP_SECONDS: f64 = 0.75f64;
+priv const TAIL_SKIP_FRACTION: f64 = 0.04f64;
+priv const TEXT_PENALTY_SECONDS: f64 = 2.0f64;
+priv const TEXT_PENALTY_MULTIPLIER: f32 = 0.7f32;
+priv const SIGNATURE_SIDE: u64 = 16u64;
+priv const DUPLICATE_MEAN_DISTANCE: f32 = 9.0f32;
+priv const RAW_OUTPUT_MAX_BYTES: u64 = 96u64 * 1024u64 * 1024u64;
+priv const WEIGHT_COLORFULNESS: f32 = 0.30f32;
+priv const WEIGHT_SATURATION: f32 = 0.15f32;
+priv const WEIGHT_WARMTH: f32 = 0.10f32;
+priv const WEIGHT_TEXTURE: f32 = 0.25f32;
+priv const WEIGHT_SHARPNESS: f32 = 0.20f32;
+
+pub fn embedding_query(text: str) -> str {
+    let trimmed: str = mediatext.uni_trim(text)
+    let out: str = "task: search result | query: "
+    out.push(trimmed)
+    out
+}
+
+fn f32max(a: f32, b: f32) -> f32 {
+    if a.is_nan() { b } else if b.is_nan() { a } else if a > b { a } else { b }
+}
+fn f32min(a: f32, b: f32) -> f32 {
+    if a.is_nan() { b } else if b.is_nan() { a } else if a < b { a } else { b }
+}
+fn f32abs(a: f32) -> f32 { std.f32.abs(a) }
+fn f64max(a: f64, b: f64) -> f64 {
+    if a.is_nan() { b } else if b.is_nan() { a } else if a > b { a } else { b }
+}
+fn f64min(a: f64, b: f64) -> f64 {
+    if a.is_nan() { b } else if b.is_nan() { a } else if a < b { a } else { b }
+}
+fn f32partial_cmp(a: f32, b: f32) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+fn f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ba: i32 = std.f32.to_bits(a).to_i32()
+    let bb: i32 = std.f32.to_bits(b).to_i32()
+    let ka: i32 = if ba < 0i32 { ba ^ 0x7fff_ffffi32 } else { ba }
+    let kb: i32 = if bb < 0i32 { bb ^ 0x7fff_ffffi32 } else { bb }
+    if ka < kb { std.Ordering.Less } else if ka > kb { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+fn f64partial_cmp(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+fn f32clamp(x: f32, lo: f32, hi: f32) -> f32 { f32min(f32max(x, lo), hi) }
+fn f64clamp(x: f64, lo: f64, hi: f64) -> f64 { f64min(f64max(x, lo), hi) }
+
+@derive(Copy)
+pub struct FrameMetrics {
+    pub t: f64,
+    pub luma_mean: f32,
+    pub colorfulness: f32,
+    pub saturation: f32,
+    pub warmth: f32,
+    pub texture: f32,
+    pub sharpness: f32,
+}
+
+pub struct ScoredSample {
+    pub index: u64,
+    pub t: f64,
+    pub score: f32,
+    pub signature: Vec<u8>,
+}
+
+fn dot(a: [f32], b: [f32]) -> f32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let sum: f32 = 0.0f32
+    for i in 0..n { sum = sum + a[i] * b[i] }
+    sum
+}
+
+fn best_prompt_dot(image: [f32], prompts: Vec<Vec<f32>>) -> f32 {
+    let top: f32 = -3.4028235e38f32
+    for i in 0..prompts.len() {
+        let d: f32 = dot(image, prompts[i].view_of())
+        if d > top { top = d }
+    }
+    top
+}
+
+pub fn order_by_dish_margin(images: Vec<Vec<f32>>, dish: Vec<Vec<f32>>, other: Vec<Vec<f32>>) -> Vec<u64> {
+    let margins: Vec<f32> = Vec.with_capacity(images.len())
+    for i in 0..images.len() {
+        let d: f32 = best_prompt_dot(images[i].view_of(), dish)
+        let o: f32 = best_prompt_dot(images[i].view_of(), other)
+        margins.push(d - o)
+    }
+    let order: Vec<u64> = Vec.with_capacity(images.len())
+    for i in 0..images.len() { order.push(i) }
+    // Stable descending sort, preserving original order on ties.
+    for i in 1u64..order.len() {
+        let cur: u64 = order[i]
+        let cur_m: f32 = margins[cur]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u64 = order[j - 1u64]
+            if f32_total_cmp(margins[prev], cur_m) == std.Ordering.Less {
+                order[j] = prev
+                j -= 1u64
+            } else { break }
+        }
+        order[j] = cur
+    }
+    order
+}
+
+pub fn analyze_frame(rgb: Vec<u8>, width: u64, height: u64, t: f64) -> Option<(FrameMetrics, Vec<u8>)> {
+    if width < 3u64 || height < 3u64 || rgb.len() < width * height * 3u64 { return Option.None }
+    let pixels: u64 = width * height
+    let gray: Vec<u8> = Vec.with_capacity(pixels)
+    let luma_sum: f32 = 0.0f32
+    let sigma2_inv: f32 = 1.0f32 / (2.0f32 * 0.28f32 * 0.28f32)
+    let row_weight: Vec<f32> = Vec.with_capacity(height)
+    for v in 0..height {
+        let dv: f32 = (v.to_f32() + 0.5f32) / height.to_f32() - 0.5f32
+        row_weight.push((-dv * dv * sigma2_inv).exp())
+    }
+    let col_weight: Vec<f32> = Vec.with_capacity(width)
+    for u in 0..width {
+        let du: f32 = (u.to_f32() + 0.5f32) / width.to_f32() - 0.5f32
+        col_weight.push((-du * du * sigma2_inv).exp())
+    }
+    let weighted_sat: f32 = 0.0f32
+    let weight_total: f32 = 0.0f32
+    let warm_count: u64 = 0u64
+    let rg_mean: f32 = 0.0f32
+    let yb_mean: f32 = 0.0f32
+    let rg_sq: f32 = 0.0f32
+    let yb_sq: f32 = 0.0f32
+    for v in 0..height {
+        let row_base: u64 = v * width * 3u64
+        for u in 0..width {
+            let at: u64 = row_base + u * 3u64
+            let r: f32 = rgb[at].to_f32()
+            let g: f32 = rgb[at + 1u64].to_f32()
+            let b: f32 = rgb[at + 2u64].to_f32()
+            let luma: f32 = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b
+            gray.push(std.f32.round(luma).to_u8())
+            luma_sum = luma_sum + luma
+            let hi: f32 = f32max(f32max(r, g), b)
+            let lo: f32 = f32min(f32min(r, g), b)
+            let weight: f32 = row_weight[v] * col_weight[u]
+            weighted_sat = weighted_sat + weight * (hi - lo) / 255.0f32
+            weight_total = weight_total + weight
+            if r >= b + 14.0f32 && r >= g && luma > 40.0f32 { warm_count = warm_count.wrapping_add(1u64) }
+            let rg: f32 = r - g
+            let yb: f32 = 0.5f32 * (r + g) - b
+            rg_mean = rg_mean + rg
+            yb_mean = yb_mean + yb
+            rg_sq = rg_sq + rg * rg
+            yb_sq = yb_sq + yb * yb
+        }
+    }
+    let pixels_f: f32 = pixels.to_f32()
+    let luma_mean: f32 = luma_sum / pixels_f
+    let saturation: f32 = weighted_sat / f32max(weight_total, 1.1920929e-7f32)
+    let warmth: f32 = warm_count.to_f32() / pixels_f
+    let rg_m: f32 = rg_mean / pixels_f
+    let yb_m: f32 = yb_mean / pixels_f
+    let colorfulness: f32 = (std.f32.sqrt(f32max(rg_sq / pixels_f - rg_m * rg_m, 0.0f32))
+        + std.f32.sqrt(f32max(yb_sq / pixels_f - yb_m * yb_m, 0.0f32)))
+        + 0.3f32 * std.f32.sqrt(f32max(rg_m * rg_m + yb_m * yb_m, 0.0f32))
+    let weighted_edges: f32 = 0.0f32
+    let lap_sum: f32 = 0.0f32
+    let lap_sq_sum: f32 = 0.0f32
+    let lap_count: u64 = 0u64
+    for v in 1u64..height - 1u64 {
+        for u in 1u64..width - 1u64 {
+            let r0: u64 = (v - 1u64) * width + (u - 1u64)
+            let r1: u64 = v * width + (u - 1u64)
+            let r2: u64 = (v + 1u64) * width + (u - 1u64)
+            let g00: f32 = gray[r0].to_f32()
+            let g01: f32 = gray[r0 + 1u64].to_f32()
+            let g02: f32 = gray[r0 + 2u64].to_f32()
+            let g10: f32 = gray[r1].to_f32()
+            let g11: f32 = gray[r1 + 1u64].to_f32()
+            let g12: f32 = gray[r1 + 2u64].to_f32()
+            let g20: f32 = gray[r2].to_f32()
+            let g21: f32 = gray[r2 + 1u64].to_f32()
+            let g22: f32 = gray[r2 + 2u64].to_f32()
+            let gx: f32 = g20 + 2.0f32 * g21 + g22 - (g00 + 2.0f32 * g01 + g02)
+            let gy: f32 = g00 + 2.0f32 * g10 + g20 - (g02 + 2.0f32 * g12 + g22)
+            let magnitude: f32 = f32abs(gx) + f32abs(gy)
+            let lap: f32 = 4.0f32 * g11 - g01 - g21 - g10 - g12
+            lap_sum = lap_sum + lap
+            lap_sq_sum = lap_sq_sum + lap * lap
+            lap_count = lap_count.wrapping_add(1u64)
+            if magnitude > 48.0f32 { weighted_edges = weighted_edges + row_weight[v] * col_weight[u] }
+        }
+    }
+    let interior: f32 = if lap_count == 0u64 { 1.0f32 } else { lap_count.to_f32() }
+    let lap_mean: f32 = lap_sum / interior
+    let sharpness: f32 = f32max(lap_sq_sum / interior - lap_mean * lap_mean, 0.0f32)
+    let texture: f32 = weighted_edges / f32max(weight_total, 1.1920929e-7f32)
+    let signature: Vec<u8> = block_signature(gray, width, height)
+    Option.Some { value: (FrameMetrics {
+        t,
+        luma_mean,
+        colorfulness,
+        saturation,
+        warmth,
+        texture,
+        sharpness,
+    }, signature) }
+}
+
+fn block_signature(gray: Vec<u8>, width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SIGNATURE_SIDE * SIGNATURE_SIDE)
+    for cell in 0..SIGNATURE_SIDE * SIGNATURE_SIDE {
+        let u: u64 = (cell % SIGNATURE_SIDE) * width / SIGNATURE_SIDE
+        let v: u64 = (cell / SIGNATURE_SIDE) * height / SIGNATURE_SIDE
+        out.push(gray[v * width + u])
+    }
+    out
+}
+
+fn signature_distance(a: [u8], b: [u8]) -> f32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let total: u32 = 0u32
+    for i in 0..n {
+        let d: i32 = a[i].to_i32() - b[i].to_i32()
+        let abs: u32 = if d < 0 { (0i32 - d).to_u32() } else { d.to_u32() }
+        total = total.wrapping_add(abs)
+    }
+    total.to_f32() / (SIGNATURE_SIDE * SIGNATURE_SIDE).to_f32()
+}
+
+fn exposure_factor(luma_mean: f32) -> f32 {
+    if luma_mean < 70.0f32 {
+        f32clamp((luma_mean - 24.0f32) / (70.0f32 - 24.0f32), 0.15f32, 1.0f32)
+    } else if luma_mean > 190.0f32 {
+        f32clamp((232.0f32 - luma_mean) / (232.0f32 - 190.0f32), 0.15f32, 1.0f32)
+    } else { 1.0f32 }
+}
+
+pub fn rank_samples(samples: Vec<(FrameMetrics, Vec<u8>)>, ocr_seconds: Vec<u64>, span_seconds: f64) -> Vec<ScoredSample> {
+    let tail_skip: f64 = span_seconds * TAIL_SKIP_FRACTION
+    let eligible: Vec<u64> = Vec.new()
+    for i in 0..samples.len() {
+        let m: FrameMetrics = samples[i].0
+        let ok: bool = m.luma_mean >= 24.0f32 && m.luma_mean <= 232.0f32
+            && m.t >= HEAD_SKIP_SECONDS
+            && (span_seconds <= 0.0f64 || m.t <= span_seconds - tail_skip)
+        if ok { eligible.push(i) }
+    }
+    if eligible.is_empty() { return Vec.new() }
+    // Explicit per-metric ranges.
+    let cf_lo: f32 = 3.4028235e38f32
+    let cf_hi: f32 = -3.4028235e38f32
+    let sat_lo: f32 = 3.4028235e38f32
+    let sat_hi: f32 = -3.4028235e38f32
+    let warm_lo: f32 = 3.4028235e38f32
+    let warm_hi: f32 = -3.4028235e38f32
+    let tex_lo: f32 = 3.4028235e38f32
+    let tex_hi: f32 = -3.4028235e38f32
+    let sha_lo: f32 = 3.4028235e38f32
+    let sha_hi: f32 = -3.4028235e38f32
+    for i in 0..eligible.len() {
+        let m: FrameMetrics = samples[eligible[i]].0
+        cf_lo = f32min(cf_lo, m.colorfulness); cf_hi = f32max(cf_hi, m.colorfulness)
+        sat_lo = f32min(sat_lo, m.saturation); sat_hi = f32max(sat_hi, m.saturation)
+        warm_lo = f32min(warm_lo, m.warmth); warm_hi = f32max(warm_hi, m.warmth)
+        tex_lo = f32min(tex_lo, m.texture); tex_hi = f32max(tex_hi, m.texture)
+        sha_lo = f32min(sha_lo, m.sharpness); sha_hi = f32max(sha_hi, m.sharpness)
+    }
+    let scored: Vec<ScoredSample> = Vec.with_capacity(eligible.len())
+    for i in 0..eligible.len() {
+        let idx: u64 = eligible[i]
+        let m: FrameMetrics = samples[idx].0
+        let composite: f32 = WEIGHT_COLORFULNESS * norm_range(cf_lo, cf_hi, m.colorfulness)
+            + WEIGHT_SATURATION * norm_range(sat_lo, sat_hi, m.saturation)
+            + WEIGHT_WARMTH * norm_range(warm_lo, warm_hi, m.warmth)
+            + WEIGHT_TEXTURE * norm_range(tex_lo, tex_hi, m.texture)
+            + WEIGHT_SHARPNESS * norm_range(sha_lo, sha_hi, m.sharpness)
+        let exposure: f32 = exposure_factor(m.luma_mean)
+        let near_text: bool = for s in ocr_seconds { if f64abs_f64((m.t - s.to_f64())) <= TEXT_PENALTY_SECONDS { break true } } else { false }
+        let penalty: f32 = if near_text { TEXT_PENALTY_MULTIPLIER } else { 1.0f32 }
+        scored.push(ScoredSample {
+            index: idx,
+            t: m.t,
+            score: composite * exposure * penalty,
+            signature: samples[idx].1.clone(),
+        })
+    }
+    // Stable descending score, ascending time.
+    let order: Vec<u64> = Vec.with_capacity(scored.len())
+    for i in 0..scored.len() { order.push(i) }
+    for i in 1u64..order.len() {
+        let cur_idx: u64 = order[i]
+        let cur_score: f32 = scored[cur_idx].score
+        let cur_t: f64 = scored[cur_idx].t
+        let j: u64 = i
+        while j > 0u64 {
+            let prev_idx: u64 = order[j - 1u64]
+            let prev_score: f32 = scored[prev_idx].score
+            let prev_t: f64 = scored[prev_idx].t
+            let c: std.Ordering = f32partial_cmp(prev_score, cur_score)
+            let move_back: bool = c == std.Ordering.Less || (c == std.Ordering.Equal && prev_t > cur_t)
+            if move_back {
+                order[j] = prev_idx
+                j -= 1u64
+            } else { break }
+        }
+        order[j] = cur_idx
+    }
+    let out: Vec<ScoredSample> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        let src: u64 = order[i]
+        out.push(ScoredSample {
+            index: scored[src].index,
+            t: scored[src].t,
+            score: scored[src].score,
+            signature: scored[src].signature.clone(),
+        })
+    }
+    out
+}
+
+fn f64abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { 0.0f64 - x } else { x }
+}
+
+fn norm_range(lo: f32, hi: f32, value: f32) -> f32 {
+    if f32abs(hi - lo) < 1.1920929e-7f32 { 0.5f32 } else { f32clamp((value - lo) / (hi - lo), 0.0f32, 1.0f32) }
+}
+
+pub fn select_diverse(scored: Vec<ScoredSample>, max: u64, min_gap: f64) -> Vec<ScoredSample> {
+    let picked: Vec<ScoredSample> = Vec.with_capacity(max)
+    for relax in 0..2u64 {
+        let gap: f64 = if relax == 1u64 { min_gap / 3.0f64 } else { min_gap }
+        for i in 0..scored.len() {
+            if picked.len() >= max { break }
+            let seen: bool = false
+            for j in 0..picked.len() { if picked[j].index == scored[i].index { seen = true; break } }
+            if seen { continue }
+            let spaced: bool = true
+            let fresh: bool = true
+            for j in 0..picked.len() {
+                if !(f64abs_f64(picked[j].t - scored[i].t) >= gap) { spaced = false }
+                if !(signature_distance(picked[j].signature.view_of(), scored[i].signature.view_of()) >= DUPLICATE_MEAN_DISTANCE) { fresh = false }
+            }
+            if spaced && fresh { picked.push(ScoredSample {
+                index: scored[i].index,
+                t: scored[i].t,
+                score: scored[i].score,
+                signature: scored[i].signature.clone(),
+            }) }
+        }
+        if picked.len() >= max { break }
+    }
+    picked
+}
+
+pub fn square_crop_window(width: u32, height: u32, cx: f32, cy: f32) -> (u32, u32, u32) {
+    let side: u32 = if width < height { width } else { height }
+    let clamp_x: f32 = if width > side { (width - side).to_f32() } else { 0.0f32 }
+    let clamp_y: f32 = if height > side { (height - side).to_f32() } else { 0.0f32 }
+    let raw_x: f32 = cx * width.to_f32() - side.to_f32() / 2.0f32
+    let raw_y: f32 = cy * height.to_f32() - side.to_f32() / 2.0f32
+    let x: u32 = f32clamp(std.f32.round(raw_x), 0.0f32, clamp_x).to_u32()
+    let y: u32 = f32clamp(std.f32.round(raw_y), 0.0f32, clamp_y).to_u32()
+    (x, y, side)
+}
+
+fn saliency_gray(rgb: [u8], width: u64, u: u64, v: u64) -> f32 {
+    let at: u64 = (v * width + u) * 3u64
+    0.299f32 * rgb[at].to_f32() + 0.587f32 * rgb[at + 1u64].to_f32() + 0.114f32 * rgb[at + 2u64].to_f32()
+}
+
+pub fn saliency_centroid(rgb: Vec<u8>, width: u64, height: u64) -> (f32, f32) {
+    if rgb.len() < width * height * 3u64 { return (0.5f32, 0.5f32) }
+    let sum_w: f32 = 0.0f32
+    let sum_x: f32 = 0.0f32
+    let sum_y: f32 = 0.0f32
+    for v in 1u64..height.saturating_sub(1u64) {
+        for u in 1u64..width.saturating_sub(1u64) {
+            let at: u64 = (v * width + u) * 3u64
+            let r: f32 = rgb[at].to_f32()
+            let g: f32 = rgb[at + 1u64].to_f32()
+            let b: f32 = rgb[at + 2u64].to_f32()
+            let hi: f32 = f32max(f32max(r, g), b)
+            let lo: f32 = f32min(f32min(r, g), b)
+            let sat: f32 = (hi - lo) / 255.0f32
+            let gx: f32 = saliency_gray(rgb, width, u + 1u64, v) - saliency_gray(rgb, width, u - 1u64, v)
+            let gy: f32 = saliency_gray(rgb, width, u, v + 1u64) - saliency_gray(rgb, width, u, v - 1u64)
+            let edge: f32 = (f32abs(gx) + f32abs(gy)) / 255.0f32
+            let weight: f32 = (0.15f32 + sat) * (0.25f32 + edge)
+            sum_w = sum_w + weight
+            sum_x = sum_x + weight * (u.to_f32() + 0.5f32)
+            sum_y = sum_y + weight * (v.to_f32() + 0.5f32)
+        }
+    }
+    if sum_w <= 1.1920929e-7f32 { return (0.5f32, 0.5f32) }
+    let cx: f32 = sum_x / sum_w / width.to_f32()
+    let cy: f32 = sum_y / sum_w / height.to_f32()
+    (0.75f32 * f32clamp(cx, 0.0f32, 1.0f32) + 0.25f32 * 0.5f32,
+     0.75f32 * f32clamp(cy, 0.0f32, 1.0f32) + 0.25f32 * 0.5f32)
+}
+
+fn readable_bytes_to_str(b: Vec<u8>, max: u64) -> str {
+    let text: str = std.text.from_utf8_lossy(b.view_of())
+    if text.len() <= max { text } else { text[0..max].clone() }
+}
+
+/// Extracts up to four dish-photo candidates, best first. Never fails; warnings carry
+/// the exact Rust note when a step gives up.
+pub fn extract_thumbnails_impl(
+    video_path: str,
+    probe: mediatext.VideoProbe,
+    workdir: str,
+    ocr_seconds: Vec<u64>,
+    duration_hint: Option<u64>,
+    dish_hint: str,
+    rank_enabled: bool,
+    mut warnings: Vec<str>,
+    deadline_ns: u64,
+    job: str,
+    cancel: std.tasks.CancelSource,
+) -> Vec<library.ThumbCandidate> needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, std.sys.Random,
+    web.Jobs, Ranker, proc.Observer,
+} {
+    let width: u32 = probe.width
+    let height: u32 = probe.height
+    let analysis_height0: f64 = std.f64.round(height.to_f64() * ANALYSIS_WIDTH.to_f64() / width.to_f64())
+    let analysis_height: u64 = if analysis_height0 < 16.0f64 { 16u64 } else if analysis_height0 >= 18_446_744_073_709_551_615.0f64 { std.u64.MAX } else { analysis_height0.to_u64() }
+    let frame_bytes: u64 = ANALYSIS_WIDTH * analysis_height * 3u64
+    let args: Vec<str> = Vec.with_capacity(16u64)
+    args.push("-i")
+    args.push(video_path.clone())
+    args.push("-t")
+    args.push("300")
+    args.push("-vf")
+    args.push("fps=2,scale=128:${analysis_height}")
+    args.push("-pix_fmt")
+    args.push("rgb24")
+    args.push("-f")
+    args.push("rawvideo")
+    args.push("pipe:1")
+    let timeout: u64 = match remaining_timeout(deadline_ns, 120_000_000_000u64) {
+        Option.Some { value: t } => t,
+        Option.None => { warnings.push("The media deadline passed before thumbnail sampling."); return Vec.new() }
+    }
+    let raw: Vec<u8> = match run_ffmpeg(args.view_of(), timeout, RAW_OUTPUT_MAX_BYTES) {
+        std.Result.Ok { value: out } => out.stdout,
+        std.Result.Err { error } => { warnings.push("Thumbnail frame sampling failed: $error"); return Vec.new() }
+    }
+    if raw.len() < frame_bytes {
+        warnings.push("Not enough video frames were readable for thumbnails.")
+        return Vec.new()
+    }
+    let frames: u64 = raw.len() / frame_bytes
+    let samples: Vec<(FrameMetrics, Vec<u8>)> = Vec.with_capacity(frames)
+    for index in 0..frames {
+        let start: u64 = index * frame_bytes
+        let slice: Vec<u8> = Vec.with_capacity(frame_bytes)
+        slice.push_bytes(raw.view_of()[start..start + frame_bytes])
+        let t: f64 = index.to_f64() / SCAN_HZ
+        match analyze_frame(slice, ANALYSIS_WIDTH, analysis_height, t) {
+            Option.Some { value: scored } => samples.push(scored),
+            Option.None => (),
+        }
+    }
+    if samples.is_empty() {
+        warnings.push("No decodable video frames were found for thumbnails.")
+        return Vec.new()
+    }
+    let span: f64 = if samples.is_empty() { 0.0f64 } else { samples[samples.len() - 1].0.t }
+    let scored: Vec<ScoredSample> = rank_samples(samples, ocr_seconds, span)
+    let basis: f64 = match duration_hint {
+        Option.Some { value: d } => if d.to_f64() >= 1.0f64 { d.to_f64() } else { f64max(span, 4.0f64) },
+        Option.None => f64max(span, 4.0f64),
+    }
+    let min_gap: f64 = f64clamp(basis * 0.08f64, 2.5f64, 20.0f64)
+    let nominees: u64 = if rank_enabled { RANKING_POOL } else { MAX_THUMBNAILS }
+    let picked: Vec<ScoredSample> = select_diverse(scored, nominees, min_gap)
+    if picked.is_empty() {
+        warnings.push("No suitable dish-photo frame was found.")
+        return Vec.new()
+    }
+    let out_dir: str = std.path.join(workdir, "thumbs")
+    match create_private_dir(out_dir.clone()) {
+        std.Result.Ok { value: _ } => (),
+        std.Result.Err { error } => {
+            warnings.push("Could not create the thumbnail directory: ${io_error_text(error.kind, error.path.clone())}")
+            return Vec.new()
+        },
+    }
+    let candidates: Vec<library.ThumbCandidate> = Vec.with_capacity(picked.len())
+    for choice_index in 0..picked.len() {
+        let sample: ScoredSample = picked[choice_index]
+        let timeout2: u64 = match remaining_timeout(deadline_ns, 60_000_000_000u64) {
+            Option.Some { value: t } => t,
+            Option.None => { warnings.push("The media deadline passed while cropping thumbnails."); break }
+        }
+        let start: u64 = sample.index * frame_bytes
+        let buffer: Vec<u8> = Vec.with_capacity(frame_bytes)
+        buffer.push_bytes(raw.view_of()[start..start + frame_bytes])
+        let centroid = saliency_centroid(buffer, ANALYSIS_WIDTH, analysis_height)
+        let (x, y, side) = square_crop_window(width, height, centroid.0, centroid.1)
+        let out_path: str = std.path.join(out_dir.clone(), "thumb-${choice_index}.jpg")
+        let args2: Vec<str> = thumbnail_crop_args(sample, video_path.clone(), out_path.clone(), side, x, y)
+        match run_ffmpeg(args2.view_of(), timeout2, 1_048_576u64) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => {
+                proc.Observer.log_warn("Thumbnail crop failed", [("error", error.clone()), ("second", "${sample.t}")])
+                warnings.push("A thumbnail candidate could not be cropped: $error")
+                continue
+            },
+        }
+        let jpeg: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(out_path.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        match jpeg {
+            Option.Some { value: bytes } => if bytes.len() > 2u64 {
+                candidates.push(library.ThumbCandidate { seconds: rounded_sample_seconds(sample.t), jpeg: bytes })
+            } else { warnings.push("A cropped thumbnail came back empty.") },
+            Option.None => warnings.push("A cropped thumbnail came back empty."),
+        }
+        try { std.sys.Fs.remove(out_path.clone())? } catch { std.sys.IoError { .. } => () }
+    }
+    if rank_enabled && candidates.len() > 1u64 {
+        match rank_by_dish_margin(candidates, dish_hint, deadline_ns) {
+            std.Result.Ok { value: order } => {
+                let ordered: Vec<library.ThumbCandidate> = Vec.with_capacity(candidates.len())
+                for i in 0..order.len() {
+                    let idx: u64 = order[i]
+                    ordered.push(library.ThumbCandidate { seconds: candidates[idx].seconds, jpeg: candidates[idx].jpeg.clone() })
+                }
+                candidates = ordered
+            },
+            std.Result.Err { error } => warnings.push("Dish photos were not ranked: $error"),
+        }
+    }
+    if candidates.len() > MAX_THUMBNAILS { candidates.truncate(MAX_THUMBNAILS) }
+    let best_score: f32 = 0.0f32
+    for i in 0..picked.len() {
+        if picked[i].score > best_score { best_score = picked[i].score }
+    }
+    proc.Observer.log_info("Dish thumbnail candidates selected", [
+        ("samples", "$frames"),
+        ("candidates", "${candidates.len()}"),
+        ("ranked", if rank_enabled { "true" } else { "false" }),
+        ("best_score", "${best_score}"),
+    ])
+    let _ = job
+    let _ = cancel
+    candidates
+}
+
+/// The ffmpeg arguments for one dish-photo crop: seek to the candidate's own timestamp,
+/// read the video, crop the square window and scale it to 600 px.
+pub fn thumbnail_crop_args(sample: ScoredSample, video_path: str, out_path: str, side: u32, x: u32, y: u32) -> Vec<str> {
+    let args2: Vec<str> = Vec.with_capacity(12u64)
+    args2.push("-ss")
+    args2.push(crop_seek_text(sample.t))
+    args2.push("-i")
+    args2.push(video_path.clone())
+    args2.push("-frames:v")
+    args2.push("1")
+    args2.push("-vf")
+    args2.push("crop=${side}:${side}:${x}:${y},scale=600:600")
+    args2.push("-q:v")
+    args2.push("3")
+    args2.push(out_path.clone())
+    args2
+}
+
+/// The `ffmpeg -ss` timestamp text for one crop candidate (3 decimals).
+pub fn crop_seek_text(t: f64) -> str {
+    std.text.fmt_f64_fixed(t, 3u64)
+}
+
+fn rounded_sample_seconds(t: f64) -> u64 {
+    let r: f64 = std.f64.round(t)
+    if std.f64.is_nan(r) || r <= 0.0f64 { 0u64 }
+    else if r >= 18_446_744_073_709_551_615.0f64 { std.u64.MAX }
+    else { r.to_u64() }
+}
+
+fn rank_by_dish_margin(candidates: Vec<library.ThumbCandidate>, dish_hint: str, deadline_ns: u64) -> std.Result<Vec<u64>, str> needs { Ranker, proc.Observer, std.sys.Clock } {
+    let dish: Vec<EmbedInput> = Vec.with_capacity(6u64)
+    dish.push(EmbedInput.Text(embedding_query(DISH_PROMPT)))
+    let hint: str = mediatext.uni_trim(dish_hint)
+    if hint.len() > 0u64 {
+        let taken: str = take_chars(hint, 120u64)
+        let q: str = "a finished plate of "
+        q.push(taken)
+        dish.push(EmbedInput.Text(embedding_query(q)))
+    }
+    let other: Vec<EmbedInput> = Vec.with_capacity(4u64)
+    for i in 0..NON_DISH_PROMPTS.len() {
+        other.push(EmbedInput.Text(embedding_query(NON_DISH_PROMPTS[i].clone())))
+    }
+    let inputs: Vec<EmbedInput> = Vec.with_capacity(dish.len() + other.len() + candidates.len())
+    for i in 0..dish.len() { inputs.push(EmbedInput.Text(match dish[i] { EmbedInput.Text(t) => t.clone(), _ => "" })) }
+    for i in 0..other.len() { inputs.push(EmbedInput.Text(match other[i] { EmbedInput.Text(t) => t.clone(), _ => "" })) }
+    for i in 0..candidates.len() { inputs.push(EmbedInput.Image(candidates[i].jpeg.clone())) }
+    let vectors: Vec<Vec<f32>> = match embed_cancellable(move inputs, deadline_ns) {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => return std.Result.Err { error },
+    }
+    let d_count: u64 = dish.len()
+    let o_count: u64 = other.len()
+    let images: Vec<Vec<f32>> = Vec.with_capacity(candidates.len())
+    for i in d_count + o_count..vectors.len() { images.push(vectors[i].clone()) }
+    let dish_vecs: Vec<Vec<f32>> = Vec.with_capacity(d_count)
+    for i in 0..d_count { if i < vectors.len() { dish_vecs.push(vectors[i].clone()) } }
+    let other_vecs: Vec<Vec<f32>> = Vec.with_capacity(o_count)
+    for i in 0..o_count { if d_count + i < vectors.len() { other_vecs.push(vectors[d_count + i].clone()) } }
+    std.Result.Ok { value: order_by_dish_margin(images, dish_vecs, other_vecs) }
+}
+
+fn take_chars(text: str, max: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    for ch: u32 in text.chars() {
+        if count >= max { break }
+        out.push_scalar(ch)
+        count = count.wrapping_add(1u64)
+    }
+    out
+}

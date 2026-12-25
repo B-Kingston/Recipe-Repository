@@ -1,0 +1,18 @@
+/// `settings`: per-account AI settings, subscription credentials, endpoints, web search keys,
+/// group AI grants, onboarding and choice settings, plus provider presets and key masking.
+Package {
+    name: "settings"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "scale", source: .Path { path: "../scale" } }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "settings", include: ["pkg/settings/*.blood"], exclude: ["pkg/settings/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/settings/*_tests.blood"] }
+    ]
+}

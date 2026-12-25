@@ -1,0 +1,301 @@
+/// Jobs: lanes, slots, cancelling, stopping and removal. Limits are those of the Rust
+/// `run_worker`, `run_subscription_worker`, `insert_run`, `prune_debug_runs` and `JobSlot`.
+namespace web
+
+/// Lets a test hold work in place, and records what ran at the same time.
+priv shareable service Stage {
+    fn enter(name: str);
+    fn leave(name: str);
+    /// Blocks until [[Stage.open]], or until `job` is cancelled.
+    fn hold(job: str);
+    fn open();
+    /// The names inside now, sorted.
+    fn inside() -> Vec<str>;
+    fn most() -> u64;
+    fn note(text: str);
+    fn notes() -> Vec<str>;
+}
+priv struct StageState { priv inside: Vec<str>, priv most: u64, priv notes: Vec<str> }
+priv layer Stage.Memory: Stage {
+    let st: std.sync.Mutex<StageState> = std.sync.Mutex.new<StageState>(StageState { inside: [], most: 0u64, notes: [] })
+    let gate: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn enter(name: str) {
+        std.sync.Mutex.with<StageState, ()>(st, |mut s: StageState| { s.inside.push(name.clone()); s.most = std.num.max<u64>(s.most, s.inside.len()) })
+    }
+    fn leave(name: str) {
+        std.sync.Mutex.with<StageState, ()>(st, |mut s: StageState| { s.inside.retain(|n: str| -> bool { n != name }) })
+    }
+    fn hold(_job: str) { while !gate.load(std.sync.Ordering.Acquire) { j_sleep(1u64) } }
+    fn open() { gate.store(true, std.sync.Ordering.Release) }
+    fn inside() -> Vec<str> {
+        std.sync.Mutex.with<StageState, Vec<str>>(st, |mut s: StageState| -> Vec<str> { let v: Vec<str> = s.inside.clone(); v.sort(); v })
+    }
+    fn most() -> u64 { std.sync.Mutex.with<StageState, u64>(st, |mut s: StageState| -> u64 { s.most }) }
+    fn note(text: str) { std.sync.Mutex.with<StageState, ()>(st, |mut s: StageState| { s.notes.push(text.clone()) }) }
+    fn notes() -> Vec<str> { std.sync.Mutex.with<StageState, Vec<str>>(st, |mut s: StageState| -> Vec<str> { s.notes.clone() }) }
+}
+
+priv layer StageHooks: JobHooks needs { Stage } {
+    fn cancelled(id: str) { Stage.note("cancelled $id") }
+    fn forgotten(id: str, kind: str) { Stage.note("forgotten $kind $id") }
+}
+
+/// `ai`: holds an AI slot for the credential in the payload until the stage opens.
+/// `loop`: runs until it is cancelled. Anything else is done at once.
+priv layer StageWork: JobWork needs { JobWork, Jobs, Stage } {
+    fn run(job: Job) -> JobState {
+        match job.kind {
+            "ai" => {
+                let got: Option<str> = with_slot<str>(job.id, Slot.Ai(job.payload.clone()), || -> str {
+                    Stage.enter(job.id)
+                    Stage.hold(job.id)
+                    Stage.leave(job.id)
+                    "answer"
+                })
+                match got { .Some(text) => JobState.Done(text), .None => JobState.Failed("not started") }
+            },
+            "loop" => {
+                Stage.enter(job.id)
+                while !Jobs.cancelled(job.id) { j_sleep(1u64) }
+                Stage.leave(job.id)
+                JobState.Done("too late")
+            },
+            "quick" => JobState.Done(job.payload.clone()),
+            _ => JobWork.run(job),
+        }
+    }
+}
+
+priv fn j_sleep(ms: u64) {
+    let f: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+}
+
+priv fn j_new(id: str, kind: str, lane: Lane, payload: str = "", owner: str = "u1", key: str = "") -> NewJob {
+    NewJob { id: id.clone(), owner: owner.clone(), kind: kind.clone(), lane, payload: payload.clone(), key: key.clone() }
+}
+
+/// Waits up to 5 s for exactly these names to be on the stage, then makes sure nobody joins them.
+priv fn settled(want: Vec<str>) -> bool needs { Stage } {
+    for _ in 0u64..5_000u64 {
+        if Stage.inside() == want { j_sleep(30u64); return Stage.inside() == want }
+        j_sleep(1u64)
+    }
+    false
+}
+
+priv const FIVE_S: u64 = 5_000_000_000
+
+test "at most two AI runs, one per login, one for imports, and an import never holds up an answer" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Stage.Memory, JobHooks.None, Jobs.Memory, JobWork.End, StageWork } {
+        scope {
+            let runners = fork { run_jobs() }
+            // Four imports want the AI: one gets it, however long the others wait.
+            for n in ["i1", "i2", "i3", "i4"] { assert Jobs.start(j_new(n, "ai", .Imports, "import-$n/codex")) is .Started }
+            assert settled(["i1"])
+            // The other slot is still there for an answer.
+            assert Jobs.start(j_new("a1", "ai", .Answers, "u1/codex")) is .Started
+            assert settled(["a1", "i1"])
+            // Both slots are taken; two more answers wait, one of them on a login in use.
+            assert Jobs.start(j_new("a2", "ai", .Answers, "u1/codex")) is .Started
+            assert Jobs.start(j_new("a3", "ai", .Answers, "u2/codex")) is .Started
+            assert settled(["a1", "i1"])
+            Stage.open()
+            for n in ["i1", "i2", "i3", "i4", "a1", "a2", "a3"] { assert Jobs.wait(n, FIVE_S) == .Some(JobState.Done("answer")) }
+            assert Stage.most() == 2u64
+            Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "slots: the same login takes turns, an API key does not, media has one place, first come first served" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, JobHooks.None, Jobs.Memory, Stage.Memory } {
+        assert Jobs.enter("", Slot.Ai("u1/codex")) && Jobs.enter("", Slot.Media)
+        scope {
+            let same = fork { if Jobs.enter("", Slot.Ai("u1/codex")) { Stage.enter("same") } }
+            j_sleep(20u64)
+            let media = fork { if Jobs.enter("", Slot.Media) { Stage.enter("media") } }
+            // Another login passes the waiting one, for it could not start anyway.
+            assert Jobs.enter("", Slot.Ai("u1/claude"))
+            assert settled([])
+            let key = fork { if Jobs.enter("", Slot.Ai("")) { Stage.enter("key") } }
+            assert settled([])
+            // One slot free: the first in line takes it, not the later one.
+            Jobs.leave("", Slot.Ai("u1/codex"))
+            assert settled(["same"])
+            Jobs.leave("", Slot.Ai("u1/claude"))
+            assert settled(["key", "same"])
+            // Two runs on an API key may go together.
+            Jobs.leave("", Slot.Ai("u1/codex"))
+            assert Jobs.enter("", Slot.Ai(""))
+            Jobs.leave("", Slot.Media)
+            assert settled(["key", "media", "same"])
+            same.join_ok()
+            media.join_ok()
+            key.join_ok()
+        }
+    }
+}
+
+test "cancel ends a queued job at once, tells a running one, and frees one waiting for a slot" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Stage.Memory, StageHooks, Jobs.Memory, JobWork.End, StageWork } {
+        // No runner yet: it stays queued.
+        assert Jobs.start(j_new("q", "quick", .Answers)) is .Started
+        assert !Jobs.cancel("u2", "q") && !Jobs.cancel("u1", "nope") && Jobs.cancel("u1", "q")
+        assert Jobs.wait("q", FIVE_S) == .Some(JobState.Cancelled) && !Jobs.cancel("u1", "q")
+        scope {
+            let runners = fork { run_jobs() }
+            assert Jobs.start(j_new("r", "loop", .Answers)) is .Started
+            assert settled(["r"]) && !Jobs.cancelled("r")
+            assert Jobs.cancel("u1", "r")
+            // The work ended as done, but the reader cancelled it.
+            assert Jobs.wait("r", FIVE_S) == .Some(JobState.Cancelled)
+            assert Stage.notes() == ["cancelled q", "cancelled r"]
+
+            assert Jobs.enter("", Slot.Ai("u1/codex"))
+            assert Jobs.start(j_new("w", "ai", .Answers, "u1/codex")) is .Started
+            for _ in 0u64..5_000u64 { if Jobs.get("u1", "ai", "w") is .Some(j) && j.state is .Running { break }; j_sleep(1u64) }
+            assert Jobs.cancel("u1", "w")
+            assert Jobs.wait("w", FIVE_S) == .Some(JobState.Cancelled) && Stage.inside() == []
+            // It left the line: the login is free for the next.
+            Jobs.leave("", Slot.Ai("u1/codex"))
+            assert Jobs.enter("", Slot.Ai("u1/codex"))
+            Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "stop refuses new jobs, cancels all and lets every runner and waiter return" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Stage.Memory, StageHooks, Jobs.Memory, JobWork.End, StageWork } {
+        scope {
+            let runners = fork { run_jobs(Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            assert Jobs.start(j_new("r", "loop", .Answers)) is .Started && Jobs.start(j_new("q", "loop", .Answers)) is .Started
+            assert settled(["r"])
+            let waiter = fork { Jobs.wait("r", 60_000_000_000u64) }
+            Jobs.stop()
+            runners.join_ok()
+            assert waiter.join_ok() == .Some(JobState.Cancelled)
+            assert Jobs.get("u1", "loop", "q") is .Some(j) && j.state is .Cancelled
+            assert Jobs.start(j_new("late", "quick", .Answers)) is .Stopping && !Jobs.enter("", Slot.Media)
+            assert Stage.notes() == ["cancelled r", "cancelled q"]
+        }
+    }
+}
+
+test "a job is found by its owner and kind only, and a key runs once at a time" {
+    provide { std.sys.Clock.Test, JobHooks.None, Jobs.Memory } {
+        assert Jobs.start(j_new("a", "chat", .Answers, "p", "u1", "recipe/1")) is .Started
+        assert Jobs.get("u1", "chat", "a") is .Some(j) && j.payload == "p" && j.state is .Queued
+        assert Jobs.get("u2", "chat", "a") is .None && Jobs.get("u1", "import", "a") is .None && Jobs.events("u2", "chat", "a", 0u64) is .None
+        assert Jobs.busy("recipe/1") && !Jobs.busy("recipe/2")
+        assert Jobs.start(j_new("b", "chat", .Answers, "", "u1", "recipe/1")) is .Busy && Jobs.start(j_new("a", "chat", .Answers)) is .Busy
+        assert Jobs.take(.Answers) is .Some(j) && j.id == "a"
+        assert Jobs.start(j_new("b", "chat", .Answers, "", "u1", "recipe/1")) is .Busy
+        Jobs.finish("a", JobState.Done("x"))
+        Jobs.finish("a", JobState.Failed("twice"))
+        assert !Jobs.busy("recipe/1") && Jobs.wait("a", 0u64) == .Some(JobState.Done("x"))
+        assert Jobs.start(j_new("b", "chat", .Answers, "", "u1", "recipe/1")) is .Started
+        assert Jobs.list("u1", "chat").map(|j: Job| -> str { j.id.clone() }) == ["b", "a"] && Jobs.list("u2", "chat").len() == 0u64
+        assert Jobs.wait("b", 0u64) == .Some(JobState.Queued) && Jobs.wait("nope", FIVE_S) is .None
+    }
+}
+
+test "four imports are kept: the oldest finished one makes room, a running one never does" {
+    provide { std.sys.Clock.Test, Stage.Memory, StageHooks, Jobs.Memory } {
+        for n in ["1", "2", "3", "4"] { assert Jobs.start(j_new(n, "import", .Imports)) is .Started; let _ = Jobs.take(.Imports) }
+        assert Jobs.start(j_new("5", "import", .Imports)) is .Full
+        assert Jobs.start(j_new("a", "chat", .Answers)) is .Started
+        Jobs.finish("3", JobState.Done("d3"))
+        Jobs.finish("2", JobState.Failed("f2"))
+        assert Jobs.start(j_new("5", "import", .Imports)) is .Started
+        assert Stage.notes() == ["forgotten import 2"] && Jobs.get("u1", "import", "2") is .None
+        assert Jobs.get("u1", "import", "3") is .Some(_) && Jobs.get("u1", "import", "1") is .Some(_)
+    }
+}
+
+test "a finished job goes after two hours, a running one stays" {
+    provide { std.sys.Clock.Test, Stage.Memory, StageHooks, Jobs.Memory } {
+        for n in ["done", "runs"] { assert Jobs.start(j_new(n, "chat", .Answers)) is .Started; let _ = Jobs.take(.Answers) }
+        Jobs.finish("done", JobState.Done(""))
+        std.sys.Clock.TestControl.advance(std.time.millis(7_199_000i64))
+        assert Jobs.start(j_new("x", "chat", .Answers)) is .Started && Jobs.get("u1", "chat", "done") is .Some(_)
+        std.sys.Clock.TestControl.advance(std.time.millis(2_000i64))
+        assert Jobs.start(j_new("y", "chat", .Answers)) is .Started && Jobs.get("u1", "chat", "done") is .None
+        assert Jobs.get("u1", "chat", "runs") is .Some(_) && Stage.notes() == ["forgotten chat done"]
+    }
+}
+
+test "deleting an account cancels and hides its jobs, and a running one is dropped when it ends" {
+    provide { std.sys.Clock.Test, Stage.Memory, StageHooks, Jobs.Memory } {
+        for n in ["run", "wait"] { assert Jobs.start(j_new(n, "import", .Imports, "", "gone")) is .Started }
+        assert Jobs.start(j_new("other", "import", .Imports, "", "stays")) is .Started && Jobs.take(.Imports) is .Some(_)
+        Jobs.forget_owner("gone")
+        assert Jobs.cancelled("run") && !Jobs.cancelled("other")
+        assert Jobs.get("gone", "import", "run") is .None && Jobs.list("gone", "import").len() == 0u64 && Jobs.get("stays", "import", "other") is .Some(_)
+        assert Stage.notes() == ["cancelled run", "cancelled wait", "forgotten import wait"]
+        Jobs.finish("run", JobState.Done("draft"))
+        assert Stage.notes().len() == 4u64 && Stage.notes()[3] == "forgotten import run" && Jobs.cancelled("run")
+    }
+}
+
+/// From `run_events` in `src/ai.rs`.
+test "events are read from a cursor, and the oldest go past the limit" {
+    provide { std.sys.Clock.Test, JobHooks.None, Jobs.Memory } {
+        assert Jobs.start(j_new("i", "import", .Imports)) is .Started
+        for n in 0u64..3u64 { Jobs.emit("i", "$n") }
+        assert Jobs.events("u1", "import", "i", 0u64) == .Some(JobEvents { events: ["0", "1", "2"], next: 3u64, done: false })
+        assert Jobs.events("u1", "import", "i", 2u64) == .Some(JobEvents { events: ["2"], next: 3u64, done: false })
+        assert Jobs.events("u1", "import", "i", 99u64) == .Some(JobEvents { events: [], next: 3u64, done: false })
+        for n in 3u64..EVENT_LIMIT + 2u64 { Jobs.emit("i", "$n") }
+        assert Jobs.events("u1", "import", "i", 0u64) is .Some(all) && all.events.len() == EVENT_LIMIT && all.events[0] == "2" && all.next == EVENT_LIMIT + 2u64
+        assert Jobs.events("u1", "import", "i", EVENT_LIMIT + 1u64) is .Some(last) && last.events.len() == 1u64
+        let _ = Jobs.take(.Imports)
+        Jobs.finish("i", JobState.Done("draft"))
+        assert Jobs.events("u1", "import", "i", EVENT_LIMIT + 2u64) == .Some(JobEvents { events: [], next: EVENT_LIMIT + 2u64, done: true })
+    }
+}
+
+test "a waiter gets its result although hundreds of other jobs end meanwhile" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Stage.Memory, JobHooks.None, Jobs.Memory, JobWork.End, StageWork } {
+        scope {
+            let runners = fork { run_jobs() }
+            assert Jobs.start(j_new("slow", "ai", .Answers)) is .Started && settled(["slow"])
+            let waiter = fork { Jobs.wait("slow", FIVE_S) }
+            for n in 0u64..600u64 { assert Jobs.start(j_new("q$n", "quick", .Upkeep, "$n")) is .Started && Jobs.wait("q$n", FIVE_S) == .Some(JobState.Done("$n")) }
+            Stage.open()
+            assert waiter.join_ok() == .Some(JobState.Done("answer"))
+            Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "slow work has a separate permit pool for each kind" {
+    provide { std.sys.Clock.Live, JobHooks.None, Jobs.Memory } {
+        for _ in 0u64..GENERATION_WAIT_LIMIT { assert Jobs.enter_slow(.Generation) }
+        assert !Jobs.enter_slow(.Generation)
+        // A full generation pool never blocks photos, searches or general slow work.
+        for _ in 0u64..PHOTO_WAIT_LIMIT { assert Jobs.enter_slow(.Photo) }
+        assert !Jobs.enter_slow(.Photo)
+        for _ in 0u64..SEARCH_WAIT_LIMIT { assert Jobs.enter_slow(.Search) }
+        assert !Jobs.enter_slow(.Search)
+        for _ in 0u64..GENERAL_WAIT_LIMIT { assert Jobs.enter_slow(.General) }
+        assert !Jobs.enter_slow(.General)
+        Jobs.leave_slow(.Generation)
+        assert Jobs.enter_slow(.Generation) && !Jobs.enter_slow(.Generation)
+        Jobs.leave_slow(.Generation)
+        Jobs.leave_slow(.Search)
+        assert Jobs.enter_slow(.Search) && !Jobs.enter_slow(.Search)
+        Jobs.leave_slow(.Search)
+        Jobs.leave_slow(.Search)
+        for _ in 0u64..PHOTO_WAIT_LIMIT { Jobs.leave_slow(.Photo) }
+        for _ in 0u64..GENERAL_WAIT_LIMIT { Jobs.leave_slow(.General) }
+        assert Jobs.enter_slow(.Photo) && Jobs.enter_slow(.Generation) && Jobs.enter_slow(.Search) && Jobs.enter_slow(.General)
+        Jobs.leave_slow(.Photo)
+        Jobs.leave_slow(.Generation)
+        Jobs.leave_slow(.Search)
+        Jobs.leave_slow(.General)
+    }
+}

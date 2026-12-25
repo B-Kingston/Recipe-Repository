@@ -1,0 +1,30 @@
+/// Runs a `BEGIN IMMEDIATE` transaction whose body fails `web.Error`, mapping SQL
+/// transaction failures to `web.Error.Internal` and rolling back on any failure.
+namespace syncstore
+
+
+priv fn tx_write_web<T, E>(
+    body: |mut sql.Tx| -> T from { body } fails E
+) -> T needs { sql.Db } fails { web.Error, E } {
+    try { sql.tx_write(body)? } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout
+            | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint
+            | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode
+            | sql.Error.Transaction | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage | sql.Error.Internal => fail web.Error.Internal("sync database transaction failed"),
+        _ => ?,
+    }
+}
+
+priv fn tx_read_web<T, E>(
+    body: |mut sql.Tx| -> T from { body } fails E
+) -> T needs { sql.Db } fails { web.Error, E } {
+    try { sql.tx(body)? } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout
+            | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint
+            | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode
+            | sql.Error.Transaction | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage | sql.Error.Internal => fail web.Error.Internal("sync database transaction failed"),
+        _ => ?,
+    }
+}

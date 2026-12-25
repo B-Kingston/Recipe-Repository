@@ -1,0 +1,112 @@
+/// Document wire types from src/sync.rs (bodies and envelopes), typed codec checks.
+namespace syncmerge
+
+test "envelope and body codecs match serde_json shape and defaults" {
+    let env: Envelope = Envelope { id: "r1", kind: "recipe", rev: 7, deleted: false, blobs: ["b1"], body: parse_json("{\"z\":1,\"a\":2}")? }
+    assert env.id == "r1" && env.kind == "recipe" && env.rev == 7
+    assert !env.deleted && env.blobs.len() == 1
+    assert env.to_json() == "{\"id\":\"r1\",\"kind\":\"recipe\",\"rev\":7,\"deleted\":false,\"blobs\":[\"b1\"],\"body\":{\"a\":2,\"z\":1}}"
+    assert env.to_value().encode() == "{\"blobs\":[\"b1\"],\"body\":{\"a\":2,\"z\":1},\"deleted\":false,\"id\":\"r1\",\"kind\":\"recipe\",\"rev\":7}"
+
+    let rb: RecipeBody = RecipeBody.parse("{\"title\":\"Soup\",\"extra\":[1,2],\"servings\":null,\"ingredients\":[{\"id\":\"i1\",\"name\":\"salt\",\"unknown\":true}],\"photo\":null}")?
+    assert rb.title == "Soup" && rb.plate_name == "" && rb.serving_choices.len() == 0
+    assert rb.servings.is_none() && rb.prep_minutes.is_none() && rb.photo.is_none()
+    assert rb.ingredients.len() == 1 && rb.ingredients[0].name == "salt" && !rb.ingredients[0].optional
+    assert rb.to_json() == "{\"title\":\"Soup\",\"plateName\":\"\",\"description\":\"\",\"servings\":null,\"servingChoices\":[],\"prepMinutes\":null,\"cookMinutes\":null,\"folder\":\"\",\"cuisine\":\"\",\"ingredients\":[{\"id\":\"i1\",\"name\":\"salt\",\"quantity\":\"\",\"unit\":\"\",\"optional\":false}],\"steps\":[],\"sources\":[],\"chartJson\":\"\",\"photo\":null,\"createdAt\":\"\",\"updatedAt\":\"\"}"
+
+    let vb: VersionBody = VersionBody.parse("{\"recipeId\":\"r\",\"number\":3,\"snapshot\":{\"z\":[1,2],\"a\":\"x\"}}")?
+    assert vb.number == 3 && vb.label == ""
+    assert vb.to_json() == "{\"recipeId\":\"r\",\"number\":3,\"label\":\"\",\"snapshot\":{\"a\":\"x\",\"z\":[1,2]},\"createdAt\":\"\"}"
+
+    let nb: NoteBody = NoteBody.parse("{\"recipeId\":\"r\",\"version\":null,\"body\":\"b\",\"photo\":\"p\"}")?
+    assert nb.version.is_none() && nb.chat_message_id.is_none()
+    assert nb.to_json() == "{\"recipeId\":\"r\",\"version\":null,\"body\":\"b\",\"photo\":\"p\",\"chatMessageId\":null,\"createdAt\":\"\",\"updatedAt\":\"\"}"
+
+    let cb: ChatBody = ChatBody.parse("{\"recipeId\":\"r\",\"proposal\":{\"b\":2,\"a\":1},\"sources\":[{\"url\":\"u\"}]}")?
+    assert cb.proposal.is_some() && cb.sources.len() == 1 && cb.sources[0].title == ""
+    assert cb.to_json() == "{\"recipeId\":\"r\",\"role\":\"\",\"content\":\"\",\"status\":\"\",\"changeLabel\":\"\",\"changeState\":\"\",\"proposal\":{\"a\":1,\"b\":2},\"proposalBase\":\"\",\"sources\":[{\"title\":\"\",\"url\":\"u\"}],\"createdAt\":\"\"}"
+
+    let pd: PushDoc = PushDoc.parse("{\"id\":\"x\"}")?
+    assert pd.id == "x" && pd.kind == "" && pd.base_rev == 0 && !pd.deleted && pd.blobs.len() == 0 && pd.body.is_none()
+    let pd2: PushDoc = PushDoc.parse("{\"body\":null,\"baseRev\":-2}")?
+    assert pd2.body.is_none() && pd2.base_rev == -2
+}
+
+test "typed decoding rejects duplicate known fields and wrong types" {
+    assert (try { let _: RecipeBody = RecipeBody.parse("{\"title\":\"a\",\"title\":\"b\"}")?; false } catch { JsonError { .. } => true })
+    let ok_unknown_dup: bool = try {
+        let b: RecipeBody = RecipeBody.parse("{\"unknown\":1,\"unknown\":2}")?
+        b.title == ""
+    } catch { JsonError { .. } => false }
+    assert ok_unknown_dup
+    assert (try { let _: RecipeBody = RecipeBody.parse("{\"title\":null}")?; false } catch { JsonError { .. } => true })
+    assert (try { let _: RecipeBody = RecipeBody.parse("{\"servings\":1.0}")?; false } catch { JsonError { .. } => true })
+    assert (try { let _: VersionBody = VersionBody.parse("{\"number\":9223372036854775808}")?; false } catch { JsonError { .. } => true })
+}
+
+test "json value parsing matches serde_json details" {
+    let v: Value = parse_json("{\"b\":1,\"a\":1,\"a\":2}")?
+    assert v.encode() == "{\"a\":2,\"b\":1}"
+    let vp: Value = Value.parse("{\"b\":1,\"a\":1,\"a\":2}")?
+    assert vp == v && vp.encode() == "{\"a\":2,\"b\":1}"
+    let vb: Value = Value.parse_bytes("\"hi\"")?
+    assert vb.encode() == "\"hi\""
+    assert (try { let _ = parse_json("{\"a\":\"\\ud800\"}")?; false } catch { JsonError { .. } => true })
+    let nums: Value = parse_json("[-0, 0, -0.0, 0.0, 1e2, 18446744073709551615, -9223372036854775808]")?
+    assert nums.encode() == "[-0.0,0,-0.0,0.0,100.0,18446744073709551615,-9223372036854775808]"
+    assert (try { let _ = parse_json("1e400")?; false } catch { JsonError { .. } => true })
+    assert (try { let _ = parse_json("1e999999999999999999999")?; false } catch { JsonError { .. } => true })
+    let z: Value = parse_json("1e-999999999999999999999")?
+    assert z.encode() == "0.0"
+    let nz: Value = parse_json("-1e-999999999999999999999")?
+    assert nz.encode() == "-0.0"
+    assert (try { let _ = parse_json("{\"a\":1} trailing")?; false } catch { JsonError { .. } => true })
+}
+
+test "timestamp ordering follows chrono rfc3339 and falls back to byte order" {
+    assert timestamp_order("2026-12-01T10:00:00Z", "2026-12-01T10:00:00.000000Z") is .Equal
+    assert timestamp_order("2026-12-01T10:00:00Z", "2026-12-01T11:00:00+01:00") is .Equal
+    assert timestamp_order("2026-12-01 10:00:00Z", "2026-12-01T10:00:00Z") is .Equal
+    assert timestamp_order("2026-12-01T10:00:00.1234567891Z", "2026-12-01T10:00:00.123456789Z") is .Equal
+    assert timestamp_order("2026-12-01T10:00:00Z", "2026-12-01T10:00:00.000000001Z") is .Less
+    assert timestamp_order("2026-12-01T10:00:00Z", "not a date") is .Less
+    assert timestamp_order("z", "a") is .Greater
+    assert timestamp_order("2026-12-01T10:00:60Z", "2026-12-01T10:00:59.5Z") is .Greater
+    assert timestamp_order("2026-12-01T10:00:60Z", "2026-12-01T10:01:00Z") is .Less
+}
+
+
+test "from_value reads fields without re-encoding and ignores unknown fields" {
+    let deep: str = ""
+    for _i in 0..300 { deep.push("[") }
+    deep.push("0")
+    for _i in 0..300 { deep.push("]") }
+    let text2: str = "{\"id\":\"x\",\"body\":-14273737950958622415,\"later\":[1e999,2],\"deep\":${deep},\"sur\":\"\\ud800\"}"
+    let pd: PushDoc = PushDoc.parse(text2)?
+    let body_opt: Option<Value> = pd.body
+    let bv: Value = body_opt ?? .Null
+    assert bv.encode() == "-1.4273737950958623e+19"
+    let text3: str = "{\"id\":\"x\",\"body\":-14273737950958622415,\"later\":[1,2]}"
+    let v: Value = parse_json(text3)?
+    let pd2: PushDoc = PushDoc.from_value(v)?
+    let body_opt2: Option<Value> = pd2.body
+    let bv2: Value = body_opt2 ?? .Null
+    assert bv2.encode() == "-1.4273737950958623e+19"
+    assert bv2 == bv
+}
+
+test "push request parses whole-request nesting limits" {
+    let body124: str = ""
+    for _i in 0..124 { body124.push("[") }
+    body124.push("0")
+    for _i in 0..124 { body124.push("]") }
+    let req: PushRequest = PushRequest.parse("{\"docs\":[{\"id\":\"x\",\"body\":${body124}}]}")?
+    assert req.docs.len() == 1u64
+    let body125: str = "[${body124}]"
+    assert (try { let _ = PushRequest.parse("{\"docs\":[{\"id\":\"x\",\"body\":${body125}}]}")?; false } catch { JsonError { .. } => true })
+    assert PushRequest.parse("{}")?.docs.len() == 0u64
+    assert PushRequest.parse("[]")?.docs.len() == 0u64
+    let doc: str = "{\"id\":\"x\",\"later\":[1e999]}"
+    let req2: PushRequest = PushRequest.parse("{\"docs\":[${doc}],\"unknown\":\"\\ud800\"}")?
+    assert req2.docs.len() == 1u64
+}

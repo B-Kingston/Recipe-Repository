@@ -1,0 +1,121 @@
+/// Data the recipe page shows from packages that own other feature numbers. The default
+/// layer fails on every call and reports itself not ready, so `main` refuses to start when
+/// no real provider is installed. `RecipeHooks.None` answers empty for tests only.
+namespace recipes
+
+/// One step's stored moment keyed by its step block id.
+pub struct StepMomentEntry {
+    pub step_id: str
+    pub moment: library.StepMoment
+}
+
+pub shareable service RecipeHooks default RecipeHooks.Unavailable {
+    /// Whether a real provider is installed. `main` refuses to start when false.
+    fn ready() -> bool;
+    /// Every note on a recipe, newest first.
+    fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error };
+    /// The recipe page's folder/cuisine filing panel.
+    fn filing(user_id: str, recipe_id: str) -> Option<views.Filing> fails { web.Error };
+    /// Whether the account is a member of a group.
+    fn in_group(user_id: str) -> bool fails { web.Error };
+    /// Whether an embedding sidecar is configured.
+    fn embedder_configured() -> bool fails { web.Error };
+    /// Whether the recipe has a stored video moment pool.
+    fn moment_pool_present(recipe_id: str) -> bool fails { web.Error };
+    /// Stored moments of a recipe's steps.
+    fn step_moments(recipe_id: str) -> Vec<StepMomentEntry> fails { web.Error };
+    /// Seconds of the recipe's stored moment stills, ascending.
+    fn still_seconds(recipe_id: str) -> Vec<u64> fails { web.Error };
+    /// A step-moment capture is running for this recipe.
+    fn moments_pending(recipe_id: str) -> bool fails { web.Error };
+    /// A dish-photo frame recompute is running for this recipe.
+    fn thumbnail_pending(recipe_id: str) -> bool fails { web.Error };
+    /// Re-matches a recipe's step moments after a step edit (feature 40 owns the work;
+    /// default is a no-op).
+    fn refresh_moments(user_id: str, recipe_id: str) -> () fails { web.Error };
+}
+
+pub layer RecipeHooks.Unavailable: RecipeHooks {
+    fn ready() -> bool { false }
+    fn notes(_user_id: str, _recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } { fail not_provided() }
+    fn filing(_user_id: str, _recipe_id: str) -> Option<views.Filing> fails { web.Error } { fail not_provided() }
+    fn in_group(_user_id: str) -> bool fails { web.Error } { fail not_provided() }
+    fn embedder_configured() -> bool fails { web.Error } { fail not_provided() }
+    fn moment_pool_present(_recipe_id: str) -> bool fails { web.Error } { fail not_provided() }
+    fn step_moments(_recipe_id: str) -> Vec<StepMomentEntry> fails { web.Error } { fail not_provided() }
+    fn still_seconds(_recipe_id: str) -> Vec<u64> fails { web.Error } { fail not_provided() }
+    fn moments_pending(_recipe_id: str) -> bool fails { web.Error } { fail not_provided() }
+    fn thumbnail_pending(_recipe_id: str) -> bool fails { web.Error } { fail not_provided() }
+    fn refresh_moments(_user_id: str, _recipe_id: str) -> () fails { web.Error } { fail not_provided() }
+}
+
+priv fn not_provided() -> web.Error { web.Error.Internal("RecipeHooks is not provided") }
+
+/// Empty answers for tests only. `ready` is false so `main` refuses it.
+pub layer RecipeHooks.None: RecipeHooks {
+    fn ready() -> bool { false }
+    fn notes(_user_id: str, _recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } { [] }
+    fn filing(_user_id: str, _recipe_id: str) -> Option<views.Filing> fails { web.Error } { .None }
+    fn in_group(_user_id: str) -> bool fails { web.Error } { false }
+    fn embedder_configured() -> bool fails { web.Error } { false }
+    fn moment_pool_present(_recipe_id: str) -> bool fails { web.Error } { false }
+    fn step_moments(_recipe_id: str) -> Vec<StepMomentEntry> fails { web.Error } { [] }
+    fn still_seconds(_recipe_id: str) -> Vec<u64> fails { web.Error } { [] }
+    fn moments_pending(_recipe_id: str) -> bool fails { web.Error } { false }
+    fn thumbnail_pending(_recipe_id: str) -> bool fails { web.Error } { false }
+    fn refresh_moments(_user_id: str, _recipe_id: str) -> () fails { web.Error } { () }
+}
+
+/// Real recipe-page hooks backed by `pkg/library` and the other feature packages.
+pub layer RecipeHooks.Library: RecipeHooks needs { sqlite.Db, home.Search, base.Settings } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        try { library.recipe_notes(user_id, recipe_id)? } catch { e => fail db_error(e) }
+
+        }}
+    fn filing(user_id: str, recipe_id: str) -> Option<views.Filing> fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let filing: views.Filing = try { home.filing(user_id, recipe_id)? } catch { e => fail db_error(e) }
+        Option.Some(filing)
+
+        }}
+    fn in_group(user_id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        try { library.in_group(user_id)? } catch { e => fail db_error(e) }
+
+        }}
+    fn embedder_configured() -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        base.Settings.config().embedding_url is .Some(_)
+
+        }}
+    fn moment_pool_present(recipe_id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        try { library.recipe_has_moment_pool(recipe_id)? } catch { e => fail db_error(e) }
+
+        }}
+    fn step_moments(recipe_id: str) -> Vec<StepMomentEntry> fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let by_step: Map<str, library.StepMoment> = try { library.recipe_step_moments(recipe_id)? } catch { e => fail db_error(e) }
+        let out: Vec<StepMomentEntry> = []
+        for key in by_step.keys_view() {
+            let step_id: str = key.clone()
+            match by_step.lookup(step_id.clone()) {
+                .Some(moment) => out.push(StepMomentEntry { step_id: step_id, moment: moment }),
+                .None => (),
+            }
+        }
+        out.sort_by { a, b => std.Ord.cmp(a.moment.step_index, b.moment.step_index) }
+        out
+
+        }}
+    fn still_seconds(recipe_id: str) -> Vec<u64> fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        try { library.recipe_still_seconds(recipe_id)? } catch { e => fail db_error(e) }
+
+        }}
+    fn moments_pending(_recipe_id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+    fn thumbnail_pending(_recipe_id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+    fn refresh_moments(_user_id: str, _recipe_id: str) -> () fails { web.Error } { provide { sqlite.SqlDb } { ()  }}
+}

@@ -1,0 +1,69 @@
+/// Shared types and limits of the AI worker service.
+namespace aiworker;
+
+/// `PI_WORKER_TIMEOUT` (11 minutes).
+pub const PI_WORKER_TIMEOUT_NS: u64 = 660_000_000_000u64;
+/// `MODEL_LIST_TIMEOUT` (45 seconds).
+pub const MODEL_LIST_TIMEOUT_NS: u64 = 45_000_000_000u64;
+/// `MEDIA_CLEANER_WORKER_TIMEOUT` (4 minutes).
+pub const MEDIA_CLEANER_WORKER_TIMEOUT_NS: u64 = 240_000_000_000u64;
+/// `MODEL_CATALOGUE_TTL` (15 minutes).
+pub const MODEL_CATALOGUE_TTL_NS: u64 = 900_000_000_000u64;
+
+/// Timeouts and host retry backoff (Rust's constants by default).
+@derive(Eq)
+pub struct Timeouts {
+    pub pi_ns: u64 = PI_WORKER_TIMEOUT_NS
+    pub model_ns: u64 = MODEL_LIST_TIMEOUT_NS
+    pub cleaner_ns: u64 = MEDIA_CLEANER_WORKER_TIMEOUT_NS
+    pub backoff_ns: u64 = 500_000_000u64
+}
+
+/// What one recipe-generation call needs. `user_id` is the cook (whose units count).
+pub struct GenerateInput {
+    pub user_id: str
+    pub prompt: str
+    pub evidence: bool
+    pub job: str = ""
+}
+
+/// A recipe-generation reply: the validated, normalized recipe and its sources.
+@derive(Eq)
+pub struct GenerateReply {
+    pub recipe: recipe.GeneratedRecipe
+    pub sources: Vec<recipe.Source>
+}
+
+/// What one recipe-chat call needs.
+pub struct ChatInput {
+    pub user_id: str
+    pub prompt: str
+    pub library: std.json.Value
+    pub snapshot: recipe.Snapshot
+    pub job: str = ""
+}
+
+/// What one video-evidence cleaning call needs.
+pub struct CleanInput {
+    pub user_id: str
+    pub evidence: mediatext.MediaEvidence
+    pub job: str = ""
+}
+
+/// Where a model list comes from: a subscription's pi catalogue or a registered endpoint.
+@derive(Eq)
+pub enum ModelSource {
+    Subscription {
+        user_id: str
+        pi_provider: str
+    }
+    Endpoint(settings.Endpoint)
+}
+
+/// The catalogue cache key: the pi provider id, or the endpoint row id.
+pub fn ModelSource.key(source: ModelSource) -> str {
+    match source {
+        .Subscription { pi_provider, .. } => pi_provider.clone(),
+        .Endpoint(endpoint) => endpoint.id.clone(),
+    }
+}

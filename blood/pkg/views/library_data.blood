@@ -1,0 +1,28 @@
+/// Library data export/import page (templates/library_data.html).
+namespace views
+
+@derive(std.Json)
+pub struct LibraryDataView {
+    pub account_menu: Option<AccountMenu>
+    pub total: u64
+    pub notice: str
+    pub errors: Vec<str>
+    /// Empty in template fixtures that predate the Blood-only backup line.
+    pub backup_state: str = ""
+    pub backup_at: str = ""
+}
+
+pub fn LibraryDataView.to_value(move view: LibraryDataView) -> html_template.Value {
+    let backup_state: str = view.backup_state.clone()
+    let backup_at: str = view.backup_at.clone()
+    let errors: Vec<html_template.Value> = Vec.with_capacity(view.errors.len())
+    for e in move view.errors { errors.push(v_str(e)) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("total", v_uint(view.total)),
+        ("notice", v_str(view.notice)),
+        ("errors", v_list(move errors)),
+        ("backup_state", v_str(backup_state)),
+        ("backup_at", v_str(backup_at)),
+    ])
+}

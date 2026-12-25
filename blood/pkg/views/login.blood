@@ -1,0 +1,23 @@
+/// Standalone sign-in page (templates/login.html).
+namespace views
+
+@derive(std.Json)
+pub struct LoginView {
+    pub error: str
+    pub username: str
+    pub next: str
+    pub adding: bool
+    pub forgot: bool
+    pub notice: str
+}
+
+pub fn LoginView.to_value(move view: LoginView) -> html_template.Value {
+    html_template.Value.map([
+        ("error", v_str(view.error)),
+        ("username", v_str(view.username)),
+        ("next", v_str(view.next)),
+        ("adding", v_bool(view.adding)),
+        ("forgot", v_bool(view.forgot)),
+        ("notice", v_str(view.notice)),
+    ])
+}

@@ -1,0 +1,19 @@
+/// Stand-ins for what the accounts and template packages provide.
+namespace server_demo
+
+/// The one session of the demo, for user `ann`.
+pub const DEMO_TOKEN: str = "ann-token"
+
+pub layer DemoGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        if ctx.cookie("recipe_session") != Option.Some(DEMO_TOKEN) { return web.Admit.Answer(server.full_page_redirect(ctx, "/login")) }
+        web.Admit.Pass(web.Session { user_id: "ann", cookies: [("recipe_session", server.set_cookie("recipe_session", DEMO_TOKEN, 2_592_000i64))] })
+    }
+}
+
+pub layer DemoErrors: web.ErrorPage {
+    fn render(_call: web.Call, err: web.Error) -> http.Response {
+        let v: web.ErrorView = err.view()
+        http.Response.text(v.status, "<!doctype html><main class=\"app-shell\"><h1>${v.heading}</h1><p>${escape(v.message)}</p></main>").with_content_type("text/html; charset=utf-8")
+    }
+}

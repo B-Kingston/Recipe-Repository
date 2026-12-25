@@ -1,0 +1,15 @@
+/// Chat drawer fragment answered to htmx (templates/recipe_chat_fragment.html).
+namespace views
+
+@derive(std.Json)
+pub struct RecipeChatFragmentView {
+    pub recipe: Recipe
+    pub chat: ChatPanel
+}
+
+pub fn RecipeChatFragmentView.to_value(move view: RecipeChatFragmentView) -> html_template.Value {
+    html_template.Value.map([
+        ("recipe", view.recipe.to_value()),
+        ("chat", view.chat.to_value()),
+    ])
+}

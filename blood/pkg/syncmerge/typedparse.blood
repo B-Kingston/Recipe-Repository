@@ -1,0 +1,1623 @@
+/// Typed document JSON parsing and direct Value conversion matching serde_json.
+///
+/// Nesting limits: strict `Value` parsing allows 127 nested containers (serde_json's
+/// recursion limit). Typed decoding counts its typed objects/arrays toward the same 127
+/// container limit, so `PushDoc.parse` accepts a body up to 126 containers deep and
+/// `PushRequest.parse` (request object + docs array + PushDoc object) accepts a body up to
+/// 124 containers deep. Unknown fields are skipped like serde_json's `ignore_value`: without
+/// a nesting limit and without decoding string escapes or number values.
+namespace syncmerge
+
+@derive(Copy)
+priv struct Cursor {
+    bytes: [u8]
+    at: u64
+    depth: u64
+}
+
+priv fn is_digit_c(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn hex4_ok(bytes: [u8], at: u64) -> bool {
+    for i in 0..4u64 {
+        let c: u8 = bytes[at + i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn skip_ignored_string(bytes: [u8], at_in: u64) -> u64 fails { JsonError } {
+    let at: u64 = at_in
+    loop {
+        if at >= bytes.len { fail JsonError { at, message: "eof while parsing string" } }
+        let ch: u8 = bytes[at]
+        at += 1u64
+        if ch == '"' { return at }
+        if ch < ' ' { fail JsonError { at: at - 1u64, message: "control character while parsing string" } }
+        if ch == '\\' {
+            if at >= bytes.len { fail JsonError { at, message: "eof while parsing escape" } }
+            let esc: u8 = bytes[at]
+            at += 1u64
+            if esc == 'u' {
+                if at + 4u64 > bytes.len || !hex4_ok(bytes, at) {
+                    fail JsonError { at, message: "invalid unicode escape" }
+                }
+                at += 4u64
+            } else if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f'
+                || esc == 'n' || esc == 'r' || esc == 't' {
+                ()
+            } else {
+                fail JsonError { at: at - 1u64, message: "invalid escape" }
+            }
+        }
+    }
+}
+
+priv fn skip_ignored_number(bytes: [u8], at_in: u64, first: u8) -> u64 fails { JsonError } {
+    let at: u64 = at_in
+    let c: u8 = first
+    if c == '-' {
+        at += 1u64
+        if at >= bytes.len { fail JsonError { at, message: "invalid number" } }
+        c = bytes[at]
+    }
+    if c == '0' {
+        at += 1u64
+        if at < bytes.len && is_digit_c(bytes[at]) {
+            fail JsonError { at, message: "invalid number" }
+        }
+    } else if c >= '1' && c <= '9' {
+        at += 1u64
+        while at < bytes.len && is_digit_c(bytes[at]) { at += 1u64 }
+    } else {
+        fail JsonError { at, message: "invalid number" }
+    }
+    if at < bytes.len && bytes[at] == '.' {
+        at += 1u64
+        if at >= bytes.len || !is_digit_c(bytes[at]) {
+            fail JsonError { at, message: "invalid number" }
+        }
+        while at < bytes.len && is_digit_c(bytes[at]) { at += 1u64 }
+    }
+    if at < bytes.len && (bytes[at] == 'e' || bytes[at] == 'E') {
+        at += 1u64
+        if at < bytes.len && (bytes[at] == '+' || bytes[at] == '-') { at += 1u64 }
+        if at >= bytes.len || !is_digit_c(bytes[at]) {
+            fail JsonError { at, message: "invalid number" }
+        }
+        while at < bytes.len && is_digit_c(bytes[at]) { at += 1u64 }
+    }
+    at
+}
+
+priv fn skip_ignored_ident(bytes: [u8], at_in: u64, rest: [u8]) -> u64 fails { JsonError } {
+    let at: u64 = at_in
+    if at + rest.len > bytes.len {
+        fail JsonError { at, message: "invalid literal" }
+    }
+    for i in 0..rest.len {
+        if bytes[at + i] != rest[i] {
+            fail JsonError { at: at + i, message: "invalid literal" }
+        }
+    }
+    at += rest.len
+    at
+}
+
+priv fn skip_ws_at(bytes: [u8], at_in: u64) -> u64 {
+    let at: u64 = at_in
+    while at < bytes.len && std.json.is_ws(bytes[at]) { at += 1u64 }
+    at
+}
+
+/// Skips one JSON value with serde_json's ignore_value rules: no recursion limit, no
+/// surrogate pairing check, and numbers checked for grammar only.
+priv fn skip_ignored(bytes: [u8], at_in: u64) -> u64 fails { JsonError } {
+    let at: u64 = at_in
+    let stack: Vec<u8> = Vec.new<u8>()
+    let enclosing: Option<u8> = .None
+    loop {
+        at = skip_ws_at(bytes, at)
+        if at >= bytes.len { fail JsonError { at, message: "eof while parsing value" } }
+        let ch: u8 = bytes[at]
+        let frame: Option<u8> = .None
+        if ch == 'n' {
+            at = skip_ignored_ident(bytes, at + 1u64, "ull")?
+            frame = .None
+        } else if ch == 't' {
+            at = skip_ignored_ident(bytes, at + 1u64, "rue")?
+            frame = .None
+        } else if ch == 'f' {
+            at = skip_ignored_ident(bytes, at + 1u64, "alse")?
+            frame = .None
+        } else if ch == '"' {
+            at = skip_ignored_string(bytes, at + 1u64)?
+            frame = .None
+        } else if ch == '-' || is_digit_c(ch) {
+            at = skip_ignored_number(bytes, at, ch)?
+            frame = .None
+        } else if ch == '[' || ch == '{' {
+            match enclosing {
+                .Some(f) => {
+                    stack.push(f)
+                    enclosing = .None
+                },
+                .None => (),
+            }
+            at += 1u64
+            frame = .Some(ch)
+        } else {
+            fail JsonError { at, message: "expected a JSON value" }
+        }
+        let accept_comma: bool = false
+        let current: u8 = 0u8
+        match frame {
+            .Some(f) => {
+                accept_comma = false
+                current = f
+            },
+            .None => {
+                match enclosing {
+                    .Some(f) => {
+                        accept_comma = true
+                        current = f
+                        enclosing = .None
+                    },
+                    .None => {
+                        match stack.try_pop() {
+                            .Some(f) => {
+                                accept_comma = true
+                                current = f
+                            },
+                            .None => return at,
+                        }
+                    },
+                }
+            },
+        }
+        loop {
+            at = skip_ws_at(bytes, at)
+            if at >= bytes.len { fail JsonError { at, message: "eof in container" } }
+            let nc: u8 = bytes[at]
+            if nc == ',' && accept_comma {
+                at += 1u64
+                break
+            }
+            let closing: bool = (nc == ']' && current == '[') || (nc == '}' && current == '{')
+            if closing {
+                at += 1u64
+                match stack.try_pop() {
+                    .Some(f) => {
+                        current = f
+                        accept_comma = true
+                    },
+                    .None => return at,
+                }
+            } else {
+                if accept_comma {
+                    fail JsonError { at, message: "expected comma or closing delimiter" }
+                }
+                break
+            }
+        }
+        if current == '{' {
+            at = skip_ws_at(bytes, at)
+            if at >= bytes.len || bytes[at] != '"' {
+                fail JsonError { at, message: "expected object key" }
+            }
+            at = skip_ignored_string(bytes, at + 1u64)?
+            at = skip_ws_at(bytes, at)
+            if at >= bytes.len || bytes[at] != ':' {
+                fail JsonError { at, message: "expected colon" }
+            }
+            at += 1u64
+        }
+        enclosing = .Some(current)
+    }
+}
+
+priv fn cursor_ws(mut c: Cursor) {
+    c.at = skip_ws_at(c.bytes, c.at)
+}
+
+priv fn cursor_enter(mut c: Cursor) fails { JsonError } {
+    if c.depth >= 127u64 {
+        fail JsonError { at: c.at, message: "recursion limit exceeded" }
+    }
+    c.depth += 1u64
+}
+
+priv fn cursor_leave(mut c: Cursor) {
+    c.depth -= 1u64
+}
+
+priv fn value_depth(v: Value) -> u64 {
+    match v {
+        .List { items } => {
+            let best: u64 = 0u64
+            for i in 0..items.len() {
+                let d: u64 = value_depth(items[i].clone())
+                if d > best { best = d }
+            }
+            1u64 + best
+        },
+        .Object { values, .. } => {
+            let best: u64 = 0u64
+            for i in 0..values.len() {
+                let d: u64 = value_depth(values[i].clone())
+                if d > best { best = d }
+            }
+            1u64 + best
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn cursor_value(mut c: Cursor) -> Value fails { JsonError } {
+    cursor_ws(mut c)
+    let start: u64 = c.at
+    let end: u64 = skip_ignored(c.bytes, c.at)?
+    let v: Value = parse_json_bytes(c.bytes[start..end])?
+    let d: u64 = value_depth(v)
+    if c.depth + d > 127u64 {
+        fail JsonError { at: start, message: "recursion limit exceeded" }
+    }
+    c.at = end
+    v
+}
+
+priv fn cursor_open_struct(mut c: Cursor) -> bool fails { JsonError } {
+    cursor_ws(mut c)
+    if c.at >= c.bytes.len {
+        fail JsonError { at: c.at, message: "expected object or array" }
+    }
+    let ch: u8 = c.bytes[c.at]
+    if ch == '{' {
+        c.at += 1u64
+        cursor_enter(mut c)?
+        return false
+    }
+    if ch == '[' {
+        c.at += 1u64
+        cursor_enter(mut c)?
+        return true
+    }
+    fail JsonError { at: c.at, message: "expected object or array" }
+}
+
+priv fn cursor_key(mut c: Cursor) -> str fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    parse_str_value(v)?
+}
+
+priv fn cursor_expect(mut c: Cursor, ch: u8, what: str) fails { JsonError } {
+    cursor_ws(mut c)
+    if c.at >= c.bytes.len || c.bytes[c.at] != ch {
+        fail JsonError { at: c.at, message: "expected ${what}" }
+    }
+    c.at += 1u64
+}
+
+priv fn cursor_mark_seen(mut seen: Set<str>, key: str, at: u64) fails { JsonError } {
+    if seen.contains(key) {
+        fail JsonError { at, message: "duplicate field ${key}" }
+    }
+    let _ = seen.insert(key.clone())
+}
+
+priv fn cursor_str(mut c: Cursor) -> str fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    parse_str_value(v)?
+}
+
+priv fn cursor_bool(mut c: Cursor) -> bool fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    parse_bool_value(v)?
+}
+
+priv fn cursor_i64(mut c: Cursor) -> i64 fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    parse_i64_value(v)?
+}
+
+priv fn cursor_option_i64(mut c: Cursor) -> Option<i64> fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    parse_i64_option(v)?
+}
+
+priv fn cursor_option_str(mut c: Cursor) -> Option<str> fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    parse_str_option(v)?
+}
+
+priv fn cursor_option_value(mut c: Cursor) -> Option<Value> fails { JsonError } {
+    let v: Value = cursor_value(mut c)?
+    match v {
+        .Null => .None,
+        _ => .Some(v.clone()),
+    }
+}
+
+priv fn cursor_open_array(mut c: Cursor) fails { JsonError } {
+    cursor_ws(mut c)
+    if c.at >= c.bytes.len || c.bytes[c.at] != '[' {
+        fail JsonError { at: c.at, message: "expected array" }
+    }
+    c.at += 1u64
+    cursor_enter(mut c)?
+}
+
+priv fn cursor_str_list(mut c: Cursor) -> Vec<str> fails { JsonError } {
+    cursor_open_array(mut c)?
+    let out: Vec<str> = Vec.new<str>()
+    cursor_ws(mut c)
+    if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+        c.at += 1u64
+        cursor_leave(mut c)
+        return out
+    }
+    loop {
+        out.push(cursor_str(mut c)?)
+        cursor_ws(mut c)
+        if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in array" } }
+        let ch: u8 = c.bytes[c.at]
+        if ch == ',' {
+            c.at += 1u64
+            continue
+        }
+        if ch == ']' {
+            c.at += 1u64
+            cursor_leave(mut c)
+            return out
+        }
+        fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+    }
+}
+
+priv fn cursor_i64_list(mut c: Cursor) -> Vec<i64> fails { JsonError } {
+    cursor_open_array(mut c)?
+    let out: Vec<i64> = Vec.new<i64>()
+    cursor_ws(mut c)
+    if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+        c.at += 1u64
+        cursor_leave(mut c)
+        return out
+    }
+    loop {
+        out.push(cursor_i64(mut c)?)
+        cursor_ws(mut c)
+        if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in array" } }
+        let ch: u8 = c.bytes[c.at]
+        if ch == ',' {
+            c.at += 1u64
+            continue
+        }
+        if ch == ']' {
+            c.at += 1u64
+            cursor_leave(mut c)
+            return out
+        }
+        fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+    }
+}
+
+priv fn cursor_recipe_ingredient(mut c: Cursor) -> RecipeIngredient fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let id: str = ""
+    let name: str = ""
+    let quantity: str = ""
+    let unit: str = ""
+    let optional: bool = false
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { id = cursor_str(mut c)? }
+                else if index == 1u64 { name = cursor_str(mut c)? }
+                else if index == 2u64 { quantity = cursor_str(mut c)? }
+                else if index == 3u64 { unit = cursor_str(mut c)? }
+                else if index == 4u64 { optional = cursor_bool(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "id" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    id = cursor_str(mut c)?
+                } else if key == "name" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    name = cursor_str(mut c)?
+                } else if key == "quantity" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    quantity = cursor_str(mut c)?
+                } else if key == "unit" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    unit = cursor_str(mut c)?
+                } else if key == "optional" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    optional = cursor_bool(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    RecipeIngredient { id, name, quantity, unit, optional }
+}
+
+priv fn cursor_recipe_step(mut c: Cursor) -> RecipeStep fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let id: str = ""
+    let text: str = ""
+    let ingredients: Vec<str> = Vec.new<str>()
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { id = cursor_str(mut c)? }
+                else if index == 1u64 { text = cursor_str(mut c)? }
+                else if index == 2u64 { ingredients = cursor_str_list(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "id" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    id = cursor_str(mut c)?
+                } else if key == "text" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    text = cursor_str(mut c)?
+                } else if key == "ingredients" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    ingredients = cursor_str_list(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    RecipeStep { id, text, ingredients }
+}
+
+priv fn cursor_transfer_source(mut c: Cursor) -> TransferSource fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let title: str = ""
+    let url: str = ""
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { title = cursor_str(mut c)? }
+                else if index == 1u64 { url = cursor_str(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "title" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    title = cursor_str(mut c)?
+                } else if key == "url" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    url = cursor_str(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    TransferSource { title, url }
+}
+
+priv fn cursor_recipe_ingredients(mut c: Cursor) -> Vec<RecipeIngredient> fails { JsonError } {
+    cursor_open_array(mut c)?
+    let out: Vec<RecipeIngredient> = Vec.new<RecipeIngredient>()
+    cursor_ws(mut c)
+    if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+        c.at += 1u64
+        cursor_leave(mut c)
+        return out
+    }
+    loop {
+        out.push(cursor_recipe_ingredient(mut c)?)
+        cursor_ws(mut c)
+        if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in array" } }
+        let ch: u8 = c.bytes[c.at]
+        if ch == ',' { c.at += 1u64; continue }
+        if ch == ']' { c.at += 1u64; cursor_leave(mut c); return out }
+        fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+    }
+}
+
+priv fn cursor_recipe_steps(mut c: Cursor) -> Vec<RecipeStep> fails { JsonError } {
+    cursor_open_array(mut c)?
+    let out: Vec<RecipeStep> = Vec.new<RecipeStep>()
+    cursor_ws(mut c)
+    if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+        c.at += 1u64
+        cursor_leave(mut c)
+        return out
+    }
+    loop {
+        out.push(cursor_recipe_step(mut c)?)
+        cursor_ws(mut c)
+        if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in array" } }
+        let ch: u8 = c.bytes[c.at]
+        if ch == ',' { c.at += 1u64; continue }
+        if ch == ']' { c.at += 1u64; cursor_leave(mut c); return out }
+        fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+    }
+}
+
+priv fn cursor_transfer_sources(mut c: Cursor) -> Vec<TransferSource> fails { JsonError } {
+    cursor_open_array(mut c)?
+    let out: Vec<TransferSource> = Vec.new<TransferSource>()
+    cursor_ws(mut c)
+    if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+        c.at += 1u64
+        cursor_leave(mut c)
+        return out
+    }
+    loop {
+        out.push(cursor_transfer_source(mut c)?)
+        cursor_ws(mut c)
+        if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in array" } }
+        let ch: u8 = c.bytes[c.at]
+        if ch == ',' { c.at += 1u64; continue }
+        if ch == ']' { c.at += 1u64; cursor_leave(mut c); return out }
+        fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+    }
+}
+
+priv fn cursor_recipe_body(mut c: Cursor) -> RecipeBody fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let title: str = ""
+    let plate_name: str = ""
+    let description: str = ""
+    let servings: Option<i64> = .None
+    let serving_choices: Vec<i64> = Vec.new<i64>()
+    let prep_minutes: Option<i64> = .None
+    let cook_minutes: Option<i64> = .None
+    let folder: str = ""
+    let cuisine: str = ""
+    let ingredients: Vec<RecipeIngredient> = Vec.new<RecipeIngredient>()
+    let steps: Vec<RecipeStep> = Vec.new<RecipeStep>()
+    let sources: Vec<TransferSource> = Vec.new<TransferSource>()
+    let chart_json: str = ""
+    let photo: Option<str> = .None
+    let created_at: str = ""
+    let updated_at: str = ""
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { title = cursor_str(mut c)? }
+                else if index == 1u64 { plate_name = cursor_str(mut c)? }
+                else if index == 2u64 { description = cursor_str(mut c)? }
+                else if index == 3u64 { servings = cursor_option_i64(mut c)? }
+                else if index == 4u64 { serving_choices = cursor_i64_list(mut c)? }
+                else if index == 5u64 { prep_minutes = cursor_option_i64(mut c)? }
+                else if index == 6u64 { cook_minutes = cursor_option_i64(mut c)? }
+                else if index == 7u64 { folder = cursor_str(mut c)? }
+                else if index == 8u64 { cuisine = cursor_str(mut c)? }
+                else if index == 9u64 { ingredients = cursor_recipe_ingredients(mut c)? }
+                else if index == 10u64 { steps = cursor_recipe_steps(mut c)? }
+                else if index == 11u64 { sources = cursor_transfer_sources(mut c)? }
+                else if index == 12u64 { chart_json = cursor_str(mut c)? }
+                else if index == 13u64 { photo = cursor_option_str(mut c)? }
+                else if index == 14u64 { created_at = cursor_str(mut c)? }
+                else if index == 15u64 { updated_at = cursor_str(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "title" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    title = cursor_str(mut c)?
+                } else if key == "plateName" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    plate_name = cursor_str(mut c)?
+                } else if key == "description" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    description = cursor_str(mut c)?
+                } else if key == "servings" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    servings = cursor_option_i64(mut c)?
+                } else if key == "servingChoices" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    serving_choices = cursor_i64_list(mut c)?
+                } else if key == "prepMinutes" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    prep_minutes = cursor_option_i64(mut c)?
+                } else if key == "cookMinutes" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    cook_minutes = cursor_option_i64(mut c)?
+                } else if key == "folder" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    folder = cursor_str(mut c)?
+                } else if key == "cuisine" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    cuisine = cursor_str(mut c)?
+                } else if key == "ingredients" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    ingredients = cursor_recipe_ingredients(mut c)?
+                } else if key == "steps" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    steps = cursor_recipe_steps(mut c)?
+                } else if key == "sources" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    sources = cursor_transfer_sources(mut c)?
+                } else if key == "chartJson" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    chart_json = cursor_str(mut c)?
+                } else if key == "photo" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    photo = cursor_option_str(mut c)?
+                } else if key == "createdAt" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    created_at = cursor_str(mut c)?
+                } else if key == "updatedAt" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    updated_at = cursor_str(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    RecipeBody {
+        title, plate_name, description, servings, serving_choices, prep_minutes,
+        cook_minutes, folder, cuisine, ingredients, steps, sources, chart_json,
+        photo, created_at, updated_at,
+    }
+}
+
+priv fn cursor_version_body(mut c: Cursor) -> VersionBody fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let recipe_id: str = ""
+    let number: i64 = 0
+    let label: str = ""
+    let snapshot: Value = .Null
+    let created_at: str = ""
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { recipe_id = cursor_str(mut c)? }
+                else if index == 1u64 { number = cursor_i64(mut c)? }
+                else if index == 2u64 { label = cursor_str(mut c)? }
+                else if index == 3u64 { snapshot = cursor_value(mut c)? }
+                else if index == 4u64 { created_at = cursor_str(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "recipeId" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    recipe_id = cursor_str(mut c)?
+                } else if key == "number" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    number = cursor_i64(mut c)?
+                } else if key == "label" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    label = cursor_str(mut c)?
+                } else if key == "snapshot" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    snapshot = cursor_value(mut c)?
+                } else if key == "createdAt" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    created_at = cursor_str(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    VersionBody { recipe_id, number, label, snapshot, created_at }
+}
+
+priv fn cursor_note_body(mut c: Cursor) -> NoteBody fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let recipe_id: str = ""
+    let version: Option<i64> = .None
+    let body: str = ""
+    let photo: Option<str> = .None
+    let chat_message_id: Option<str> = .None
+    let created_at: str = ""
+    let updated_at: str = ""
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { recipe_id = cursor_str(mut c)? }
+                else if index == 1u64 { version = cursor_option_i64(mut c)? }
+                else if index == 2u64 { body = cursor_str(mut c)? }
+                else if index == 3u64 { photo = cursor_option_str(mut c)? }
+                else if index == 4u64 { chat_message_id = cursor_option_str(mut c)? }
+                else if index == 5u64 { created_at = cursor_str(mut c)? }
+                else if index == 6u64 { updated_at = cursor_str(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "recipeId" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    recipe_id = cursor_str(mut c)?
+                } else if key == "version" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    version = cursor_option_i64(mut c)?
+                } else if key == "body" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    body = cursor_str(mut c)?
+                } else if key == "photo" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    photo = cursor_option_str(mut c)?
+                } else if key == "chatMessageId" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    chat_message_id = cursor_option_str(mut c)?
+                } else if key == "createdAt" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    created_at = cursor_str(mut c)?
+                } else if key == "updatedAt" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    updated_at = cursor_str(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    NoteBody { recipe_id, version, body, photo, chat_message_id, created_at, updated_at }
+}
+
+priv fn cursor_chat_body(mut c: Cursor) -> ChatBody fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let recipe_id: str = ""
+    let role: str = ""
+    let content: str = ""
+    let status: str = ""
+    let change_label: str = ""
+    let change_state: str = ""
+    let proposal: Option<Value> = .None
+    let proposal_base: str = ""
+    let sources: Vec<TransferSource> = Vec.new<TransferSource>()
+    let created_at: str = ""
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { recipe_id = cursor_str(mut c)? }
+                else if index == 1u64 { role = cursor_str(mut c)? }
+                else if index == 2u64 { content = cursor_str(mut c)? }
+                else if index == 3u64 { status = cursor_str(mut c)? }
+                else if index == 4u64 { change_label = cursor_str(mut c)? }
+                else if index == 5u64 { change_state = cursor_str(mut c)? }
+                else if index == 6u64 { proposal = cursor_option_value(mut c)? }
+                else if index == 7u64 { proposal_base = cursor_str(mut c)? }
+                else if index == 8u64 { sources = cursor_transfer_sources(mut c)? }
+                else if index == 9u64 { created_at = cursor_str(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "recipeId" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    recipe_id = cursor_str(mut c)?
+                } else if key == "role" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    role = cursor_str(mut c)?
+                } else if key == "content" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    content = cursor_str(mut c)?
+                } else if key == "status" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    status = cursor_str(mut c)?
+                } else if key == "changeLabel" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    change_label = cursor_str(mut c)?
+                } else if key == "changeState" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    change_state = cursor_str(mut c)?
+                } else if key == "proposal" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    proposal = cursor_option_value(mut c)?
+                } else if key == "proposalBase" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    proposal_base = cursor_str(mut c)?
+                } else if key == "sources" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    sources = cursor_transfer_sources(mut c)?
+                } else if key == "createdAt" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    created_at = cursor_str(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    ChatBody {
+        recipe_id, role, content, status, change_label, change_state,
+        proposal, proposal_base, sources, created_at,
+    }
+}
+
+priv fn cursor_push_doc(mut c: Cursor) -> PushDoc fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let id: str = ""
+    let kind: str = ""
+    let base_rev: i64 = 0
+    let deleted: bool = false
+    let blobs: Vec<str> = Vec.new<str>()
+    let body: Option<Value> = .None
+    if is_seq {
+        let index: u64 = 0u64
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            loop {
+                if index == 0u64 { id = cursor_str(mut c)? }
+                else if index == 1u64 { kind = cursor_str(mut c)? }
+                else if index == 2u64 { base_rev = cursor_i64(mut c)? }
+                else if index == 3u64 { deleted = cursor_bool(mut c)? }
+                else if index == 4u64 { blobs = cursor_str_list(mut c)? }
+                else if index == 5u64 { body = cursor_option_value(mut c)? }
+                else { fail JsonError { at: c.at, message: "too many struct fields in sequence" } }
+                index += 1u64
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == ']' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+            }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "id" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    id = cursor_str(mut c)?
+                } else if key == "kind" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    kind = cursor_str(mut c)?
+                } else if key == "baseRev" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    base_rev = cursor_i64(mut c)?
+                } else if key == "deleted" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    deleted = cursor_bool(mut c)?
+                } else if key == "blobs" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    blobs = cursor_str_list(mut c)?
+                } else if key == "body" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    body = cursor_option_value(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    PushDoc { id, kind, base_rev, deleted, blobs, body }
+}
+
+priv fn cursor_push_docs(mut c: Cursor) -> Vec<PushDoc> fails { JsonError } {
+    cursor_open_array(mut c)?
+    let out: Vec<PushDoc> = Vec.new<PushDoc>()
+    cursor_ws(mut c)
+    if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+        c.at += 1u64
+        cursor_leave(mut c)
+        return out
+    }
+    loop {
+        out.push(cursor_push_doc(mut c)?)
+        cursor_ws(mut c)
+        if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in array" } }
+        let ch: u8 = c.bytes[c.at]
+        if ch == ',' { c.at += 1u64; continue }
+        if ch == ']' { c.at += 1u64; cursor_leave(mut c); return out }
+        fail JsonError { at: c.at, message: "expected comma or closing bracket" }
+    }
+}
+
+priv fn cursor_push_request(mut c: Cursor) -> PushRequest fails { JsonError } {
+    let is_seq: bool = cursor_open_struct(mut c)?
+    let docs: Vec<PushDoc> = Vec.new<PushDoc>()
+    if is_seq {
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == ']' {
+            c.at += 1u64
+        } else {
+            docs = cursor_push_docs(mut c)?
+            cursor_ws(mut c)
+            if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in sequence" } }
+            let ch: u8 = c.bytes[c.at]
+            if ch == ',' {
+                c.at += 1u64
+                fail JsonError { at: c.at, message: "too many struct fields in sequence" }
+            }
+            if ch == ']' { c.at += 1u64 } else { fail JsonError { at: c.at, message: "expected comma or closing bracket" } }
+        }
+        cursor_leave(mut c)
+    } else {
+        let seen: Set<str> = Set.new<str>()
+        cursor_ws(mut c)
+        if c.at < c.bytes.len && c.bytes[c.at] == '}' {
+            c.at += 1u64
+        } else {
+            loop {
+                cursor_ws(mut c)
+                let key: str = cursor_key(mut c)?
+                cursor_expect(mut c, ':', "colon")?
+                if key == "docs" {
+                    cursor_mark_seen(mut seen, key, c.at)?
+                    docs = cursor_push_docs(mut c)?
+                } else {
+                    c.at = skip_ignored(c.bytes, c.at)?
+                }
+                cursor_ws(mut c)
+                if c.at >= c.bytes.len { fail JsonError { at: c.at, message: "eof in object" } }
+                let ch: u8 = c.bytes[c.at]
+                if ch == ',' { c.at += 1u64; continue }
+                if ch == '}' { c.at += 1u64; break }
+                fail JsonError { at: c.at, message: "expected comma or closing brace" }
+            }
+        }
+        cursor_leave(mut c)
+    }
+    PushRequest { docs }
+}
+
+// ---------------------------------------------------------------------------
+// Public text parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_recipe_body_bytes(bytes: [u8]) -> RecipeBody fails { JsonError } {
+    let c: Cursor = Cursor { bytes, at: 0u64, depth: 0u64 }
+    let value: RecipeBody = cursor_recipe_body(mut c)?
+    cursor_ws(mut c)
+    if c.at != bytes.len { fail JsonError { at: c.at, message: "trailing characters" } }
+    value
+}
+
+priv fn parse_version_body_bytes(bytes: [u8]) -> VersionBody fails { JsonError } {
+    let c: Cursor = Cursor { bytes, at: 0u64, depth: 0u64 }
+    let value: VersionBody = cursor_version_body(mut c)?
+    cursor_ws(mut c)
+    if c.at != bytes.len { fail JsonError { at: c.at, message: "trailing characters" } }
+    value
+}
+
+priv fn parse_note_body_bytes(bytes: [u8]) -> NoteBody fails { JsonError } {
+    let c: Cursor = Cursor { bytes, at: 0u64, depth: 0u64 }
+    let value: NoteBody = cursor_note_body(mut c)?
+    cursor_ws(mut c)
+    if c.at != bytes.len { fail JsonError { at: c.at, message: "trailing characters" } }
+    value
+}
+
+priv fn parse_chat_body_bytes(bytes: [u8]) -> ChatBody fails { JsonError } {
+    let c: Cursor = Cursor { bytes, at: 0u64, depth: 0u64 }
+    let value: ChatBody = cursor_chat_body(mut c)?
+    cursor_ws(mut c)
+    if c.at != bytes.len { fail JsonError { at: c.at, message: "trailing characters" } }
+    value
+}
+
+priv fn parse_push_doc_bytes(bytes: [u8]) -> PushDoc fails { JsonError } {
+    let c: Cursor = Cursor { bytes, at: 0u64, depth: 0u64 }
+    let value: PushDoc = cursor_push_doc(mut c)?
+    cursor_ws(mut c)
+    if c.at != bytes.len { fail JsonError { at: c.at, message: "trailing characters" } }
+    value
+}
+
+priv fn parse_push_request_bytes(bytes: [u8]) -> PushRequest fails { JsonError } {
+    let c: Cursor = Cursor { bytes, at: 0u64, depth: 0u64 }
+    let value: PushRequest = cursor_push_request(mut c)?
+    cursor_ws(mut c)
+    if c.at != bytes.len { fail JsonError { at: c.at, message: "trailing characters" } }
+    value
+}
+
+pub fn RecipeBody.parse(text: str) -> RecipeBody fails { JsonError } {
+    let bytes: [u8] = text
+    parse_recipe_body_bytes(bytes)?
+}
+
+pub fn VersionBody.parse(text: str) -> VersionBody fails { JsonError } {
+    let bytes: [u8] = text
+    parse_version_body_bytes(bytes)?
+}
+
+pub fn NoteBody.parse(text: str) -> NoteBody fails { JsonError } {
+    let bytes: [u8] = text
+    parse_note_body_bytes(bytes)?
+}
+
+pub fn ChatBody.parse(text: str) -> ChatBody fails { JsonError } {
+    let bytes: [u8] = text
+    parse_chat_body_bytes(bytes)?
+}
+
+/// Parses one push document. Its object counts toward the 127-container serde_json
+/// recursion limit, so a `body` value may nest at most 126 containers deep.
+pub fn PushDoc.parse(text: str) -> PushDoc fails { JsonError } {
+    let bytes: [u8] = text
+    parse_push_doc_bytes(bytes)?
+}
+
+/// Parses a whole `/v1/push` request. The request object, its `docs` array and each
+/// document object count toward the 127-container limit, so a document body may nest
+/// at most 124 containers deep.
+pub fn PushRequest.parse(text: str) -> PushRequest fails { JsonError } {
+    let bytes: [u8] = text
+    parse_push_request_bytes(bytes)?
+}
+
+// ---------------------------------------------------------------------------
+// Direct Value conversion (serde_json::from_value)
+// ---------------------------------------------------------------------------
+
+priv fn from_value_vec_str(v: Value) -> Vec<str> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() { out.push(parse_str_value(items[i].clone())?) }
+            out
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+priv fn from_value_vec_i64(v: Value) -> Vec<i64> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<i64> = Vec.new<i64>()
+            for i in 0..items.len() { out.push(parse_i64_value(items[i].clone())?) }
+            out
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+priv fn from_value_option_value(v: Value) -> Option<Value> {
+    match v {
+        .Null => .None,
+        _ => .Some(v.clone()),
+    }
+}
+
+priv fn from_value_ingredients(v: Value) -> Vec<RecipeIngredient> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<RecipeIngredient> = Vec.new<RecipeIngredient>()
+            for i in 0..items.len() { out.push(RecipeIngredient.from_value(items[i].clone())?) }
+            out
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+priv fn from_value_steps(v: Value) -> Vec<RecipeStep> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<RecipeStep> = Vec.new<RecipeStep>()
+            for i in 0..items.len() { out.push(RecipeStep.from_value(items[i].clone())?) }
+            out
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+priv fn from_value_sources(v: Value) -> Vec<TransferSource> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<TransferSource> = Vec.new<TransferSource>()
+            for i in 0..items.len() { out.push(TransferSource.from_value(items[i].clone())?) }
+            out
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+priv fn from_value_push_docs(v: Value) -> Vec<PushDoc> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let out: Vec<PushDoc> = Vec.new<PushDoc>()
+            for i in 0..items.len() { out.push(PushDoc.from_value(items[i].clone())?) }
+            out
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+
+pub fn RecipeIngredient.from_value(v: Value) -> RecipeIngredient fails { JsonError } {
+    let id: str = ""
+    let name: str = ""
+    let quantity: str = ""
+    let unit: str = ""
+    let optional: bool = false
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "id") { .Some(f) => id = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "name") { .Some(f) => name = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "quantity") { .Some(f) => quantity = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "unit") { .Some(f) => unit = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "optional") { .Some(f) => optional = parse_bool_value(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 5u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { id = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { name = parse_str_value(items[1u64].clone())? }
+            if 2u64 < items.len() { quantity = parse_str_value(items[2u64].clone())? }
+            if 3u64 < items.len() { unit = parse_str_value(items[3u64].clone())? }
+            if 4u64 < items.len() { optional = parse_bool_value(items[4u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    RecipeIngredient { id, name, quantity, unit, optional }
+}
+
+pub fn RecipeStep.from_value(v: Value) -> RecipeStep fails { JsonError } {
+    let id: str = ""
+    let text: str = ""
+    let ingredients: Vec<str> = Vec.new<str>()
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "id") { .Some(f) => id = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "text") { .Some(f) => text = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "ingredients") { .Some(f) => ingredients = from_value_vec_str(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 3u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { id = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { text = parse_str_value(items[1u64].clone())? }
+            if 2u64 < items.len() { ingredients = from_value_vec_str(items[2u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    RecipeStep { id, text, ingredients }
+}
+
+pub fn TransferSource.from_value(v: Value) -> TransferSource fails { JsonError } {
+    let title: str = ""
+    let url: str = ""
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "title") { .Some(f) => title = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "url") { .Some(f) => url = parse_str_value(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 2u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { title = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { url = parse_str_value(items[1u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    TransferSource { title, url }
+}
+
+pub fn RecipeBody.from_value(v: Value) -> RecipeBody fails { JsonError } {
+    let title: str = ""
+    let plate_name: str = ""
+    let description: str = ""
+    let servings: Option<i64> = .None
+    let serving_choices: Vec<i64> = Vec.new<i64>()
+    let prep_minutes: Option<i64> = .None
+    let cook_minutes: Option<i64> = .None
+    let folder: str = ""
+    let cuisine: str = ""
+    let ingredients: Vec<RecipeIngredient> = Vec.new<RecipeIngredient>()
+    let steps: Vec<RecipeStep> = Vec.new<RecipeStep>()
+    let sources: Vec<TransferSource> = Vec.new<TransferSource>()
+    let chart_json: str = ""
+    let photo: Option<str> = .None
+    let created_at: str = ""
+    let updated_at: str = ""
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "title") { .Some(f) => title = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "plateName") { .Some(f) => plate_name = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "description") { .Some(f) => description = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "servings") { .Some(f) => servings = parse_i64_option(f)?, .None => () }
+            match Value.get_view(v, "servingChoices") { .Some(f) => serving_choices = from_value_vec_i64(f)?, .None => () }
+            match Value.get_view(v, "prepMinutes") { .Some(f) => prep_minutes = parse_i64_option(f)?, .None => () }
+            match Value.get_view(v, "cookMinutes") { .Some(f) => cook_minutes = parse_i64_option(f)?, .None => () }
+            match Value.get_view(v, "folder") { .Some(f) => folder = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "cuisine") { .Some(f) => cuisine = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "ingredients") { .Some(f) => ingredients = from_value_ingredients(f)?, .None => () }
+            match Value.get_view(v, "steps") { .Some(f) => steps = from_value_steps(f)?, .None => () }
+            match Value.get_view(v, "sources") { .Some(f) => sources = from_value_sources(f)?, .None => () }
+            match Value.get_view(v, "chartJson") { .Some(f) => chart_json = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "photo") { .Some(f) => photo = parse_str_option(f)?, .None => () }
+            match Value.get_view(v, "createdAt") { .Some(f) => created_at = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "updatedAt") { .Some(f) => updated_at = parse_str_value(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 16u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { title = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { plate_name = parse_str_value(items[1u64].clone())? }
+            if 2u64 < items.len() { description = parse_str_value(items[2u64].clone())? }
+            if 3u64 < items.len() { servings = parse_i64_option(items[3u64].clone())? }
+            if 4u64 < items.len() { serving_choices = from_value_vec_i64(items[4u64].clone())? }
+            if 5u64 < items.len() { prep_minutes = parse_i64_option(items[5u64].clone())? }
+            if 6u64 < items.len() { cook_minutes = parse_i64_option(items[6u64].clone())? }
+            if 7u64 < items.len() { folder = parse_str_value(items[7u64].clone())? }
+            if 8u64 < items.len() { cuisine = parse_str_value(items[8u64].clone())? }
+            if 9u64 < items.len() { ingredients = from_value_ingredients(items[9u64].clone())? }
+            if 10u64 < items.len() { steps = from_value_steps(items[10u64].clone())? }
+            if 11u64 < items.len() { sources = from_value_sources(items[11u64].clone())? }
+            if 12u64 < items.len() { chart_json = parse_str_value(items[12u64].clone())? }
+            if 13u64 < items.len() { photo = parse_str_option(items[13u64].clone())? }
+            if 14u64 < items.len() { created_at = parse_str_value(items[14u64].clone())? }
+            if 15u64 < items.len() { updated_at = parse_str_value(items[15u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    RecipeBody {
+        title, plate_name, description, servings, serving_choices, prep_minutes,
+        cook_minutes, folder, cuisine, ingredients, steps, sources, chart_json,
+        photo, created_at, updated_at,
+    }
+}
+
+pub fn VersionBody.from_value(v: Value) -> VersionBody fails { JsonError } {
+    let recipe_id: str = ""
+    let number: i64 = 0
+    let label: str = ""
+    let snapshot: Value = .Null
+    let created_at: str = ""
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "recipeId") { .Some(f) => recipe_id = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "number") { .Some(f) => number = parse_i64_value(f)?, .None => () }
+            match Value.get_view(v, "label") { .Some(f) => label = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "snapshot") { .Some(f) => snapshot = f.clone(), .None => () }
+            match Value.get_view(v, "createdAt") { .Some(f) => created_at = parse_str_value(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 5u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { recipe_id = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { number = parse_i64_value(items[1u64].clone())? }
+            if 2u64 < items.len() { label = parse_str_value(items[2u64].clone())? }
+            if 3u64 < items.len() { snapshot = items[3u64].clone() }
+            if 4u64 < items.len() { created_at = parse_str_value(items[4u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    VersionBody { recipe_id, number, label, snapshot, created_at }
+}
+
+pub fn NoteBody.from_value(v: Value) -> NoteBody fails { JsonError } {
+    let recipe_id: str = ""
+    let version: Option<i64> = .None
+    let body: str = ""
+    let photo: Option<str> = .None
+    let chat_message_id: Option<str> = .None
+    let created_at: str = ""
+    let updated_at: str = ""
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "recipeId") { .Some(f) => recipe_id = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "version") { .Some(f) => version = parse_i64_option(f)?, .None => () }
+            match Value.get_view(v, "body") { .Some(f) => body = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "photo") { .Some(f) => photo = parse_str_option(f)?, .None => () }
+            match Value.get_view(v, "chatMessageId") { .Some(f) => chat_message_id = parse_str_option(f)?, .None => () }
+            match Value.get_view(v, "createdAt") { .Some(f) => created_at = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "updatedAt") { .Some(f) => updated_at = parse_str_value(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 7u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { recipe_id = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { version = parse_i64_option(items[1u64].clone())? }
+            if 2u64 < items.len() { body = parse_str_value(items[2u64].clone())? }
+            if 3u64 < items.len() { photo = parse_str_option(items[3u64].clone())? }
+            if 4u64 < items.len() { chat_message_id = parse_str_option(items[4u64].clone())? }
+            if 5u64 < items.len() { created_at = parse_str_value(items[5u64].clone())? }
+            if 6u64 < items.len() { updated_at = parse_str_value(items[6u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    NoteBody { recipe_id, version, body, photo, chat_message_id, created_at, updated_at }
+}
+
+pub fn ChatBody.from_value(v: Value) -> ChatBody fails { JsonError } {
+    let recipe_id: str = ""
+    let role: str = ""
+    let content: str = ""
+    let status: str = ""
+    let change_label: str = ""
+    let change_state: str = ""
+    let proposal: Option<Value> = .None
+    let proposal_base: str = ""
+    let sources: Vec<TransferSource> = Vec.new<TransferSource>()
+    let created_at: str = ""
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "recipeId") { .Some(f) => recipe_id = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "role") { .Some(f) => role = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "content") { .Some(f) => content = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "status") { .Some(f) => status = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "changeLabel") { .Some(f) => change_label = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "changeState") { .Some(f) => change_state = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "proposal") { .Some(f) => proposal = from_value_option_value(f), .None => () }
+            match Value.get_view(v, "proposalBase") { .Some(f) => proposal_base = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "sources") { .Some(f) => sources = from_value_sources(f)?, .None => () }
+            match Value.get_view(v, "createdAt") { .Some(f) => created_at = parse_str_value(f)?, .None => () }
+        },
+        .List { items } => {
+            if items.len() > 10u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { recipe_id = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { role = parse_str_value(items[1u64].clone())? }
+            if 2u64 < items.len() { content = parse_str_value(items[2u64].clone())? }
+            if 3u64 < items.len() { status = parse_str_value(items[3u64].clone())? }
+            if 4u64 < items.len() { change_label = parse_str_value(items[4u64].clone())? }
+            if 5u64 < items.len() { change_state = parse_str_value(items[5u64].clone())? }
+            if 6u64 < items.len() { proposal = from_value_option_value(items[6u64].clone()) }
+            if 7u64 < items.len() { proposal_base = parse_str_value(items[7u64].clone())? }
+            if 8u64 < items.len() { sources = from_value_sources(items[8u64].clone())? }
+            if 9u64 < items.len() { created_at = parse_str_value(items[9u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    ChatBody {
+        recipe_id, role, content, status, change_label, change_state,
+        proposal, proposal_base, sources, created_at,
+    }
+}
+
+pub fn PushDoc.from_value(v: Value) -> PushDoc fails { JsonError } {
+    let id: str = ""
+    let kind: str = ""
+    let base_rev: i64 = 0
+    let deleted: bool = false
+    let blobs: Vec<str> = Vec.new<str>()
+    let body: Option<Value> = .None
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "id") { .Some(f) => id = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "kind") { .Some(f) => kind = parse_str_value(f)?, .None => () }
+            match Value.get_view(v, "baseRev") { .Some(f) => base_rev = parse_i64_value(f)?, .None => () }
+            match Value.get_view(v, "deleted") { .Some(f) => deleted = parse_bool_value(f)?, .None => () }
+            match Value.get_view(v, "blobs") { .Some(f) => blobs = from_value_vec_str(f)?, .None => () }
+            match Value.get_view(v, "body") { .Some(f) => body = from_value_option_value(f), .None => () }
+        },
+        .List { items } => {
+            if items.len() > 6u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { id = parse_str_value(items[0u64].clone())? }
+            if 1u64 < items.len() { kind = parse_str_value(items[1u64].clone())? }
+            if 2u64 < items.len() { base_rev = parse_i64_value(items[2u64].clone())? }
+            if 3u64 < items.len() { deleted = parse_bool_value(items[3u64].clone())? }
+            if 4u64 < items.len() { blobs = from_value_vec_str(items[4u64].clone())? }
+            if 5u64 < items.len() { body = from_value_option_value(items[5u64].clone()) }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    PushDoc { id, kind, base_rev, deleted, blobs, body }
+}
+
+pub fn PushRequest.from_value(v: Value) -> PushRequest fails { JsonError } {
+    let docs: Vec<PushDoc> = Vec.new<PushDoc>()
+    match v {
+        .Object { .. } => {
+            match Value.get_view(v, "docs") {
+                .Some(f) => docs = from_value_push_docs(f)?,
+                .None => (),
+            }
+        },
+        .List { items } => {
+            if items.len() > 1u64 { fail JsonError { at: 0u64, message: "too many struct fields in sequence" } }
+            if 0u64 < items.len() { docs = from_value_push_docs(items[0u64].clone())? }
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an object or array" },
+    }
+    PushRequest { docs }
+}

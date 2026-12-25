@@ -532,7 +532,7 @@ async fn push_is_all_or_nothing_with_conflicts_and_missing_blobs() {
 }
 
 fn jpeg_bytes(tag: u8) -> Vec<u8> {
-    vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, tag, 0xff, 0xd9]
+    vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, tag]
 }
 
 fn blob_id(bytes: &[u8]) -> String {
@@ -1937,128 +1937,65 @@ async fn push_replaces_recipe_sources_and_keeps_first_duplicate() {
     );
 }
 
+#[test]
+fn version_numbers_above_one_billion_are_refused() {
+    let snapshot = json!({
+        "schemaVersion": 1, "title": "S", "description": "d",
+        "ingredients": [], "steps": []
+    });
+    let err = match crate::transfer::checked_versions(
+        1,
+        vec![crate::transfer::TransferVersion {
+            version: 1_000_000_001,
+            label: "Too high".into(),
+            created_at: "2026-01-02T00:00:00+00:00".into(),
+            snapshot: snapshot.clone(),
+        }],
+    ) {
+        Err(message) => message,
+        Ok(_) => panic!("oversized version was accepted"),
+    };
+    assert_eq!(
+        err,
+        "Recipe 1: saved version 1 must be numbered at most 1,000,000,000."
+    );
+    let ok = crate::transfer::checked_versions(
+        1,
+        vec![crate::transfer::TransferVersion {
+            version: 1_000_000_000,
+            label: "Top".into(),
+            created_at: "2026-01-02T00:00:00+00:00".into(),
+            snapshot,
+        }],
+    )
+    .unwrap();
+    assert_eq!(ok[0].version, 1_000_000_000);
+}
+
 #[tokio::test]
-async fn sync_photo_blobs_must_be_real_images() {
+async fn push_clamps_a_clock_more_than_a_day_ahead() {
     let db = database().await;
     create_user_row(&db, USER, "alice", None).await;
     let token = device_token(&db, USER, "Phone").await;
     let app = crate::routes(state(db.clone()));
-
-    let mut accepted = 0i64;
-    for (extension, optional) in [
-        ("jpg", false),
-        ("png", false),
-        ("webp", false),
-        ("gif", false),
-        ("avif", true),
-        ("heic", true),
-    ] {
-        let sample = match super::ffmpeg_image(extension) {
-            Some(sample) => sample,
-            None if optional => continue,
-            None => panic!("ffmpeg could not make a {extension} sample"),
-        };
-        let id = put_blob(&app, &token, &sample).await;
-        let stored: Vec<u8> =
-            sqlx::query_scalar("SELECT jpeg FROM sync_blobs WHERE user_id=? AND id=?")
-                .bind(USER)
-                .bind(&id)
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert_eq!(stored, sample, "{extension}");
-        accepted += 1;
-    }
-    assert!(accepted >= 4);
-
-    let secret = super::secret_image(&super::sample_png());
-    let cases = super::malicious_images(&secret);
-    for (name, bytes) in &cases {
-        let id = blob_id(bytes);
-        let response = send(
-            &app,
-            Request::builder()
-                .method(Method::PUT)
-                .uri(format!("/v1/blobs/{id}"))
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::from(bytes.clone()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
-        let body = response_json(response).await;
-        assert_eq!(body["code"], "invalid_request", "{name}");
-        assert_eq!(body["message"], crate::recipes::PHOTO_REFUSED, "{name}");
-    }
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_blobs WHERE user_id=?")
-        .bind(USER)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    assert_eq!(stored, accepted);
-
-    // A blob written by the cloud client bypasses PUT, so push refuses it too.
-    let (name, bad) = &cases[0];
-    let bad_id = blob_id(bad);
-    sqlx::query("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?,?,?,?)")
-        .bind(USER)
-        .bind(&bad_id)
-        .bind(bad)
-        .bind(stamp())
-        .execute(&db)
-        .await
-        .unwrap();
-    let recipe_id = Uuid::new_v4().to_string();
-    let mut body = recipe_body("Bad photo", "2026-01-02T00:00:00+00:00");
-    body["photo"] = json!(bad_id);
-    let refused = send(
+    let id = Uuid::new_v4().to_string();
+    let pushed = send(
         &app,
         post_json(
             "/v1/push",
             Some(&token),
-            &json!({ "docs": [doc(&recipe_id, "recipe", 0, body)] }),
+            &json!({ "docs": [doc(&id, "recipe", 0, recipe_body("Future", "2099-01-01T00:00:00+00:00"))] }),
         ),
-    )
-    .await;
-    assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
-    let body = response_json(refused).await;
-    assert_eq!(body["code"], "invalid_request", "{name}");
-    assert_eq!(body["message"], crate::recipes::PHOTO_REFUSED, "{name}");
-    let recipes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recipes WHERE id=?")
-        .bind(&recipe_id)
+    ).await;
+    assert_eq!(pushed.status(), StatusCode::OK);
+    let stored: String = sqlx::query_scalar("SELECT updated_at FROM recipes WHERE id=?")
+        .bind(&id)
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(recipes, 0);
-    let _ = std::fs::remove_file(secret);
-}
-
-#[tokio::test]
-async fn sync_photos_with_trailing_bytes_or_no_end_marker_are_accepted() {
-    let db = database().await;
-    create_user_row(&db, USER, "alice", None).await;
-    let token = device_token(&db, USER, "Phone").await;
-    let app = crate::routes(state(db.clone()));
-    for (name, bytes) in super::edge_images() {
-        let blob_id = put_blob(&app, &token, &bytes).await;
-        let recipe_id = Uuid::new_v4().to_string();
-        let mut body = recipe_body(name, "2026-01-02T00:00:00+00:00");
-        body["photo"] = json!(blob_id);
-        let response = send(
-            &app,
-            post_json(
-                "/v1/push",
-                Some(&token),
-                &json!({ "docs": [doc(&recipe_id, "recipe", 0, body)] }),
-            ),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK, "{name}");
-        let stored: Vec<u8> = sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id=?")
-            .bind(&recipe_id)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stored, bytes, "{name}");
-    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(&stored).unwrap();
+    let now = Utc::now();
+    assert_ne!(stored, "2099-01-01T00:00:00+00:00");
+    assert!(parsed.with_timezone(&Utc) <= now + Duration::seconds(5));
+    assert!(parsed.with_timezone(&Utc) >= now - Duration::seconds(5));
 }

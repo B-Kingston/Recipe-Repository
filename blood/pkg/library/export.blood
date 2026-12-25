@@ -1,0 +1,469 @@
+namespace library
+
+@derive(sql.Row)
+priv struct IdOnlyRow { priv id: str }
+
+/// Ids of the user's recipes, A to Z by title.
+pub fn library_ids(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<IdOnlyRow>("SELECT id FROM recipes WHERE user_id=? ORDER BY title,id", [sql.text(user_id)])?
+    let out: Vec<str> = []
+    for row in move rows { out.push(row.id) }
+    out
+}
+
+@derive(sql.Row)
+priv struct ExportRecipeRow {
+    priv folder: str,
+    priv cuisine: str,
+    priv thumbnail_jpeg: Option<Vec<u8>>,
+    priv serving_choices_json: str,
+}
+
+@derive(sql.Row)
+priv struct NoteExportRow {
+    priv version: Option<i64>,
+    priv body: str,
+    priv photo_jpeg: Option<Vec<u8>>,
+    priv chat_message_id: Option<str>,
+    priv created_at: str,
+    priv updated_at: str,
+}
+
+/// One of the user's recipes as RecipeData; NotFound for anyone else's.
+pub fn recipe_data(user_id: str, id: str) -> RecipeData needs { sql.Db } fails { sql.Error } {
+    let srcs = sources(user_id, id)?
+    let snapshot = recipe_snapshot(user_id, id)?
+    let extra = sql.query_one<ExportRecipeRow>(
+        "SELECT folder,cuisine,thumbnail_jpeg,serving_choices_json FROM recipes WHERE user_id=? AND id=?",
+        [sql.text(user_id), sql.text(id)],
+    )?
+    let proposed = scale.parse_choices(extra.serving_choices_json)
+    let serving_choices = scale.serving_choices(snapshot.servings, proposed)
+    let versions = export_versions(user_id, id)?
+    let (chat, chat_ids) = export_chat(user_id, id)?
+    let notes = export_notes(user_id, id, chat_ids)?
+    let photo: Option<Vec<u8>> = match extra.thumbnail_jpeg.clone() { .Some(p) if !p.is_empty() => .Some(p), _ => .None }
+    RecipeData {
+        title: snapshot.title,
+        plate_name: match snapshot.plate_name { .Some(v) => v, .None => "" },
+        description: snapshot.description,
+        servings: snapshot.servings,
+        serving_choices: serving_choices,
+        prep_minutes: snapshot.prep_minutes,
+        cook_minutes: snapshot.cook_minutes,
+        folder: extra.folder,
+        cuisine: extra.cuisine,
+        ingredients: snapshot.ingredients,
+        steps: snapshot.steps,
+        sources: srcs,
+        photo: photo,
+        versions: versions,
+        chat: chat,
+        notes: notes,
+    }
+}
+
+/// Every saved version of the user's recipe, ascending.
+pub fn export_versions(user_id: str, recipe_id: str) -> Vec<VersionData> needs { sql.Db } fails { sql.Error } {
+    if !owner_has_recipe(user_id, recipe_id)? { return [] }
+    let rows = sql.query_as<StoredVersionRow>(
+        "SELECT version,label,created_at,snapshot FROM recipe_versions WHERE recipe_id=? ORDER BY version",
+        [sql.text(recipe_id)],
+    )?
+    let out: Vec<VersionData> = []
+    for row in move rows {
+        let snap: recipe.Snapshot = try { std.json.decode<recipe.Snapshot>(row.snapshot)? } catch { _ => fail sql.Error.Decode }
+        out.push(VersionData { version: row.version, label: row.label, created_at: row.created_at, snapshot: snap })
+    }
+    out
+}
+
+/// The user's chat in conversation order without pending answers, and returned row ids.
+pub fn export_chat(user_id: str, recipe_id: str) -> (Vec<ChatData>, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let chat: Vec<ChatData> = []
+    let ids: Vec<str> = []
+    let thread = chat_thread(user_id, recipe_id)?
+    for row in move thread {
+        if row.status == "pending" { continue }
+        let change_state: str = if row.change_state == "drafting" || row.change_state == "ready" { "discarded" } else { row.change_state.clone() }
+        ids.push(row.id.clone())
+        let parsed_sources: Option<Vec<recipe.Source>> = try {
+            Option.Some(std.json.decode<Vec<recipe.Source>>(row.sources_json.clone())?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        let srcs: Vec<recipe.Source> = match parsed_sources { .Some(v) => v, .None => [] }
+        chat.push(ChatData {
+            role: row.role,
+            content: row.content,
+            status: row.status,
+            change_label: row.change_label,
+            change_state: change_state,
+            sources: srcs,
+            created_at: row.created_at,
+        })
+    }
+    (chat, ids)
+}
+
+/// The user's notes on a recipe, oldest first.
+pub fn export_notes(user_id: str, recipe_id: str, chat_ids: Vec<str>) -> Vec<NoteData> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<NoteExportRow>(
+        "SELECT version,body,photo_jpeg,chat_message_id,created_at,updated_at FROM recipe_notes WHERE user_id=? AND recipe_id=? ORDER BY created_at, rowid",
+        [sql.text(user_id), sql.text(recipe_id)],
+    )?
+    let out: Vec<NoteData> = []
+    for row in move rows {
+        let photo: Option<Vec<u8>> = match row.photo_jpeg { .Some(p) if !p.is_empty() => .Some(p), _ => .None }
+        let chat_message: Option<u64> = match row.chat_message_id {
+            .Some(cid) => {
+                let found: Option<u64> = find_index(chat_ids.view_of(), cid)
+                found
+            },
+            .None => .None,
+        }
+        out.push(NoteData {
+            version: row.version,
+            body: row.body,
+            photo: photo,
+            chat_message: chat_message,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+    out
+}
+
+priv fn find_index(ids: [str], want: str) -> Option<u64> {
+    for i in 0u64..ids.len() {
+        if ids[i] == want { return Option.Some(i) }
+    }
+    Option.None
+}
+
+@derive(sql.Row)
+priv struct ExportMetaRow {
+    priv id: str,
+    priv title: str,
+    priv plate_name: str,
+    priv description: str,
+    priv servings: Option<i64>,
+    priv serving_choices_json: str,
+    priv prep_minutes: Option<i64>,
+    priv cook_minutes: Option<i64>,
+    priv folder: str,
+    priv cuisine: str,
+    priv thumbnail_jpeg: Option<Vec<u8>>,
+}
+
+@derive(sql.Row)
+priv struct ExportBlockRow {
+    priv recipe_id: str,
+    priv id: str,
+    priv section: str,
+    priv position: i64,
+    priv text: str,
+    priv quantity: str,
+    priv unit: str,
+    priv optional: i64,
+}
+
+@derive(sql.Row)
+priv struct ExportStepTextRow {
+    priv step_id: str,
+    priv text: str,
+}
+
+@derive(sql.Row)
+priv struct ExportSourceRow {
+    priv recipe_id: str,
+    priv title: str,
+    priv url: str,
+}
+
+@derive(sql.Row)
+priv struct ExportVersionRow {
+    priv recipe_id: str,
+    priv version: i64,
+    priv label: str,
+    priv created_at: str,
+    priv snapshot: str,
+}
+
+@derive(sql.Row)
+priv struct ExportChatRow {
+    priv recipe_id: str,
+    priv id: str,
+    priv role: str,
+    priv content: str,
+    priv status: str,
+    priv change_label: str,
+    priv change_state: str,
+    priv sources_json: str,
+    priv created_at: str,
+}
+
+@derive(sql.Row)
+priv struct ExportNoteRow {
+    priv recipe_id: str,
+    priv version: Option<i64>,
+    priv body: str,
+    priv photo_jpeg: Option<Vec<u8>>,
+    priv chat_message_id: Option<str>,
+    priv created_at: str,
+    priv updated_at: str,
+}
+
+fn push_vec<T: std.Clone>(mut m: Map<str, Vec<T>>, move key: str, move value: T) {
+    if m.contains(key.clone()) {
+        let list: Vec<T> = m.get(key.clone()) ?? []
+        list.push(move value)
+        m.insert(key, move list)
+    } else {
+        let list: Vec<T> = []
+        list.push(move value)
+        m.insert(key, move list)
+    }
+}
+
+/// Every recipe of the user as RecipeData, in one batch of queries, in `library_ids` order.
+pub fn export_library_data(user_id: str) -> Vec<RecipeData> needs { sql.Db } fails { sql.Error } {
+    let metas = sql.query_as<ExportMetaRow>(
+        "SELECT id,title,plate_name,description,servings,serving_choices_json,prep_minutes,cook_minutes,folder,cuisine,thumbnail_jpeg FROM recipes WHERE user_id=? ORDER BY title,id",
+        [sql.text(user_id)],
+    )?
+    let blocks = sql.query_as<ExportBlockRow>(
+        "SELECT b.recipe_id AS recipe_id,b.id AS id,b.section AS section,b.position AS position,b.text AS text,b.quantity AS quantity,b.unit AS unit,b.optional AS optional FROM recipe_blocks b JOIN recipes r ON r.id=b.recipe_id WHERE r.user_id=? ORDER BY b.recipe_id,b.section,b.position",
+        [sql.text(user_id)],
+    )?
+    let steps = sql.query_as<ExportStepTextRow>(
+        "SELECT s.step_id AS step_id,s.text AS text FROM recipe_step_ingredients s JOIN recipe_blocks b ON b.id=s.step_id JOIN recipes r ON r.id=b.recipe_id WHERE r.user_id=? ORDER BY b.recipe_id,s.step_id,s.position",
+        [sql.text(user_id)],
+    )?
+    let sources_rows = sql.query_as<ExportSourceRow>(
+        "SELECT s.recipe_id AS recipe_id,s.title AS title,s.url AS url FROM recipe_sources s JOIN recipes r ON r.id=s.recipe_id WHERE r.user_id=? ORDER BY s.recipe_id,s.position",
+        [sql.text(user_id)],
+    )?
+    let version_rows = sql.query_as<ExportVersionRow>(
+        "SELECT v.recipe_id AS recipe_id,v.version AS version,v.label AS label,v.created_at AS created_at,v.snapshot AS snapshot FROM recipe_versions v JOIN recipes r ON r.id=v.recipe_id WHERE r.user_id=? ORDER BY v.recipe_id,v.version",
+        [sql.text(user_id)],
+    )?
+    let chat_rows = sql.query_as<ExportChatRow>(
+        "SELECT m.recipe_id AS recipe_id,m.id AS id,m.role AS role,m.content AS content,m.status AS status,m.change_label AS change_label,m.change_state AS change_state,m.sources_json AS sources_json,m.created_at AS created_at FROM recipe_chat_messages m JOIN recipes r ON r.id=m.recipe_id WHERE m.user_id=? AND r.user_id=? ORDER BY m.recipe_id,m.rowid",
+        [sql.text(user_id), sql.text(user_id)],
+    )?
+    let note_rows = sql.query_as<ExportNoteRow>(
+        "SELECT n.recipe_id AS recipe_id,n.version AS version,n.body AS body,n.photo_jpeg AS photo_jpeg,n.chat_message_id AS chat_message_id,n.created_at AS created_at,n.updated_at AS updated_at FROM recipe_notes n JOIN recipes r ON r.id=n.recipe_id WHERE n.user_id=? AND r.user_id=? ORDER BY n.recipe_id,n.created_at,n.rowid",
+        [sql.text(user_id), sql.text(user_id)],
+    )?
+
+    let blocks_by_recipe: Map<str, Vec<ExportBlockRow>> = Map.new<str, Vec<ExportBlockRow>>()
+    for row in move blocks { push_vec<ExportBlockRow>(mut blocks_by_recipe, row.recipe_id.clone(), move row) }
+    let uses: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for row in move steps { push_vec<str>(mut uses, row.step_id.clone(), row.text.clone()) }
+    let sources_by_recipe: Map<str, Vec<recipe.Source>> = Map.new<str, Vec<recipe.Source>>()
+    for row in move sources_rows {
+        push_vec<recipe.Source>(mut sources_by_recipe, row.recipe_id.clone(), recipe.Source { title: row.title, url: row.url })
+    }
+    let versions_by_recipe: Map<str, Vec<VersionData>> = Map.new<str, Vec<VersionData>>()
+    for row in move version_rows {
+        let snap: recipe.Snapshot = try {
+            std.json.decode<recipe.Snapshot>(row.snapshot)?
+        } catch {
+            _ => fail sql.Error.Decode,
+        }
+        push_vec<VersionData>(mut versions_by_recipe, row.recipe_id.clone(), VersionData {
+            version: row.version,
+            label: row.label,
+            created_at: row.created_at,
+            snapshot: snap,
+        })
+    }
+    let chat_by_recipe: Map<str, Vec<ChatData>> = Map.new<str, Vec<ChatData>>()
+    let chat_ids_by_recipe: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for row in move chat_rows {
+        if row.status == "pending" { continue }
+        let change_state: str = if row.change_state == "drafting" || row.change_state == "ready" { "discarded" } else { row.change_state.clone() }
+        let parsed_sources: Option<Vec<recipe.Source>> = try {
+            Option.Some(std.json.decode<Vec<recipe.Source>>(row.sources_json.clone())?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        let srcs: Vec<recipe.Source> = match parsed_sources { .Some(v) => v, .None => [] }
+        let rid: str = row.recipe_id.clone()
+        push_vec<str>(mut chat_ids_by_recipe, rid.clone(), row.id.clone())
+        push_vec<ChatData>(mut chat_by_recipe, rid, ChatData {
+            role: row.role,
+            content: row.content,
+            status: row.status,
+            change_label: row.change_label,
+            change_state: change_state,
+            sources: srcs,
+            created_at: row.created_at,
+        })
+    }
+    let notes_by_recipe: Map<str, Vec<ExportNoteRow>> = Map.new<str, Vec<ExportNoteRow>>()
+    for row in move note_rows { push_vec<ExportNoteRow>(mut notes_by_recipe, row.recipe_id.clone(), move row) }
+
+    let out: Vec<RecipeData> = Vec.with_capacity(metas.len())
+    for meta in move metas {
+        let id: str = meta.id.clone()
+        let raw_blocks: Vec<ExportBlockRow> = blocks_by_recipe.remove(id.clone()) ?? []
+        let ingredients: Vec<recipe.SnapshotIngredient> = []
+        let snapshot_steps: Vec<recipe.SnapshotStep> = []
+        for block in move raw_blocks {
+            if block.section == "ingredient" {
+                let optional: bool = block.optional != 0i64
+                ingredients.push(recipe.SnapshotIngredient {
+                    name: block.text,
+                    quantity: block.quantity,
+                    unit: block.unit,
+                    optional,
+                })
+            } else {
+                let lines: Vec<str> = uses.remove(block.id.clone()) ?? []
+                snapshot_steps.push(recipe.SnapshotStep { text: block.text, ingredients: lines })
+            }
+        }
+        let proposed: Vec<i64> = scale.parse_choices(meta.serving_choices_json)
+        let serving_choices: Vec<i64> = scale.serving_choices(meta.servings, proposed)
+        let photo: Option<Vec<u8>> = match meta.thumbnail_jpeg {
+            .Some(p) if !p.is_empty() => .Some(p),
+            _ => .None,
+        }
+        let chat_ids: Vec<str> = chat_ids_by_recipe.remove(id.clone()) ?? []
+        let chat: Vec<ChatData> = chat_by_recipe.remove(id.clone()) ?? []
+        let raw_notes: Vec<ExportNoteRow> = notes_by_recipe.remove(id.clone()) ?? []
+        let notes: Vec<NoteData> = []
+        for row in move raw_notes {
+            let photo_note: Option<Vec<u8>> = match row.photo_jpeg {
+                .Some(p) if !p.is_empty() => .Some(p),
+                _ => .None,
+            }
+            let chat_message: Option<u64> = match row.chat_message_id {
+                .Some(cid) => find_index(chat_ids.view_of(), cid),
+                .None => .None,
+            }
+            notes.push(NoteData {
+                version: row.version,
+                body: row.body,
+                photo: photo_note,
+                chat_message,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+        }
+        out.push(RecipeData {
+            title: meta.title,
+            plate_name: meta.plate_name,
+            description: meta.description,
+            servings: meta.servings,
+            serving_choices,
+            prep_minutes: meta.prep_minutes,
+            cook_minutes: meta.cook_minutes,
+            folder: meta.folder,
+            cuisine: meta.cuisine,
+            ingredients,
+            steps: snapshot_steps,
+            sources: sources_by_recipe.remove(id.clone()) ?? [],
+            photo,
+            versions: versions_by_recipe.remove(id.clone()) ?? [],
+            chat,
+            notes,
+        })
+    }
+    out
+}
+
+/// Inserts a new recipe with blocks, sources, photo and imported versions.
+pub fn insert_recipe(user_id: str, recipe: RecipeData) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let id = sql.tx_write(|mut tx: sql.Tx| -> str {
+        provide { sql.InTx(tx.id()) } {
+            insert_recipe_body(user_id, recipe)?
+        }
+    })?
+    id
+}
+
+priv fn insert_recipe_body(user_id: str, recipe: RecipeData) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let id: str = fresh_id()?
+    let now: str = stamp_now()
+    let choices: str = scale.encode_choices(scale.serving_choices(recipe.servings, recipe.serving_choices.clone()))
+    let photo_val: sql.Val = match recipe.photo.clone() { .Some(v) => sql.bytes(v.view_of()), .None => sql.null() }
+    let _ = sql.exec(
+        "INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,folder,cuisine,user_id,created_at,updated_at,thumbnail_jpeg) VALUES(?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)",
+        [sql.text(id), sql.text(recipe.title), sql.text(recipe.plate_name), sql.text(recipe.description), opt_int(recipe.servings), sql.text(choices), opt_int(recipe.prep_minutes), opt_int(recipe.cook_minutes), sql.text(recipe.folder), sql.text(recipe.cuisine), sql.text(user_id), sql.text(now), sql.text(now), photo_val],
+    )?
+    let _ = insert_blocks(id, recipe.ingredients.clone(), recipe.steps.clone())?
+    let spos: i64 = 0i64
+    for source in recipe.sources {
+        let sid: str = fresh_id()?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)", [sql.text(sid), sql.text(id), sql.int(spos), sql.text(source.title), sql.text(source.url)])?
+        spos += 1i64
+    }
+    if recipe.versions.is_empty() == false {
+        let last: i64 = recipe.versions[recipe.versions.len() - 1u64].version
+        let versions_copy = recipe.versions.clone()
+        for version in move versions_copy {
+            let snap_json: str = std.json.encode(version.snapshot)
+            let vid: str = fresh_id()?
+            let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at)VALUES(?,?,?,?,?,?)", [sql.text(vid), sql.text(id), sql.int(version.version), sql.text(version.label), sql.text(snap_json), sql.text(version.created_at)])?
+        }
+        let _ = sql.exec("INSERT INTO recipe_version_counters(recipe_id,last_version)VALUES(?,?)", [sql.text(id), sql.int(last)])?
+    }
+    id
+}
+
+/// Inserts an imported recipe's chat rows and notes, remapping note chat links.
+pub fn insert_conversation(user_id: str, recipe_id: str, recipe: RecipeData) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            insert_conversation_body(user_id, recipe_id, recipe)?
+        }
+    })?
+    ()
+}
+
+priv fn insert_conversation_body(user_id: str, recipe_id: str, recipe: RecipeData) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let chat_ids: Vec<str> = []
+    let chats = recipe.chat.clone()
+    for message in move chats {
+        let id: str = fresh_id()?
+        let sources_text: str = sources_json(message.sources.view_of())
+        let _ = sql.exec(
+            "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at) VALUES(?,?,?,?,?,?,?,?,'','',?,?)",
+            [sql.text(id), sql.text(user_id), sql.text(recipe_id), sql.text(message.role), sql.text(message.content), sql.text(message.status), sql.text(message.change_label), sql.text(message.change_state), sql.text(sources_text), sql.text(message.created_at)],
+        )?
+        chat_ids.push(id)
+    }
+    let notes = recipe.notes.clone()
+    for note in move notes {
+        let photo_val: sql.Val = match note.photo.clone() { .Some(v) => sql.bytes(v.view_of()), .None => sql.null() }
+        let chat_ref: sql.Val = match note.chat_message {
+            .Some(idx) => if idx < chat_ids.len() { sql.text(chat_ids[idx].clone()) } else { sql.null() },
+            .None => sql.null(),
+        }
+        let nid: str = fresh_id()?
+        let _ = sql.exec(
+            "INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            [sql.text(nid), sql.text(user_id), sql.text(recipe_id), opt_int(note.version), sql.text(note.body), photo_val, chat_ref, sql.text(note.created_at), sql.text(note.updated_at)],
+        )?
+    }
+    ()
+}
+
+/// Saves every imported recipe as a new one in one transaction, recording the
+/// "Imported from JSON" version on top of the imported history.
+pub fn import_recipes(user_id: str, entries: [RecipeData]) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for entry in entries {
+                let id: str = insert_recipe_body(user_id, entry.clone())?
+                record_version(user_id, id, "Imported from JSON")?
+                insert_conversation_body(user_id, id, entry)?
+            }
+            ()
+        }
+    })?
+    ()
+}

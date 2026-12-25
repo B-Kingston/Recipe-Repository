@@ -1,0 +1,78 @@
+namespace mediatext;
+
+// Small Unicode scalar helpers over `std.text`, classifying through `scale`'s tables.
+
+@inline
+priv fn decode_at(s: str, at: u64) -> (u32, u64) {
+    let b: u8 = s.byte(at)
+    if b < 128 { (b.to_u32(), 1) }
+    else { (std.text.scalar_at(s, at), std.text.scalar_len(b)) }
+}
+
+/// The scalars of `s` as code points.
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let (cp, len) = decode_at(s, at)
+        out.push(cp)
+        at += len
+    }
+    out
+}
+
+/// The byte offset where the scalar ending just before `at` starts.
+@inline
+priv fn scalar_before(s: str, at: u64) -> u64 {
+    let i: u64 = at - 1
+    while i > 0 && (s.byte(i) & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+@inline
+priv fn push_cp(mut out: str, cp: u32) {
+    std.text.push_scalar(mut out, cp)
+}
+
+/// Appends Rust `char::to_lowercase(cp)` to a string.
+priv fn push_lower_cp(mut out: str, cp: u32) {
+    let l = scale.lower_unicode_cp(cp)
+    push_cp(mut out, l.0)
+    if l.2 >= 2u8 { push_cp(mut out, l.1) }
+}
+
+/// Appends Rust `char::to_lowercase(cp)` to a code-point vector.
+priv fn push_lower_vec(mut out: Vec<u32>, cp: u32) {
+    let l = scale.lower_unicode_cp(cp)
+    out.push(l.0)
+    if l.2 >= 2u8 { out.push(l.1) }
+}
+
+/// Bidi controls, zero-width characters, and soft hyphens that OCR engines sometimes emit.
+priv fn is_invisible_mark(cp: u32) -> bool {
+    (cp >= 0x200b && cp <= 0x200f) || cp == 0xfeff || cp == 0x00ad
+}
+
+/// Counts Rust `char::is_alphanumeric` scalars.
+priv fn alnum_count(value: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if scale.char_is_alphanumeric(cp) { n += 1 }
+        at += len
+    }
+    n
+}
+
+/// Counts Rust `char::is_alphabetic` scalars.
+priv fn alpha_count(value: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if scale.char_is_alphabetic(cp) { n += 1 }
+        at += len
+    }
+    n
+}

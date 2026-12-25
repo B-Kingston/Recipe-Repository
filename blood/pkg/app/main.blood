@@ -1,0 +1,699 @@
+/// `app`: the Kindle Recipes backend entry point.
+namespace app
+
+/// `--healthcheck`: GET `http://127.0.0.1:<APP_BIND port>/healthz` and exit 0 on 2xx.
+pub fn healthcheck() -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env } {
+    let bind: str = std.sys.Env.var("APP_BIND") ?? "0.0.0.0:3000"
+    let port: u16 = match bind_port(bind) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("recipe server health check failed")
+            return 1u8
+        },
+    }
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port), .Some(timeout)) catch {
+        e => {
+            std.sys.Stdio.eprintln("recipe server health check failed: $e")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch {
+        e => {
+            std.sys.Stdio.eprintln("recipe server health check failed: $e")
+            return 1u8
+        },
+    }
+    let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut got, 4096u64) catch {
+            e => {
+                std.sys.Stdio.eprintln("recipe server health check failed: $e")
+                return 1u8
+            },
+        }
+        if n == 0u64 || got.len() >= 12u64 { break }
+    }
+    let text: str = std.bytes.to_str(got.view_of()) ?? ""
+    let line: str = text.split("\r\n")[0]
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2u64 {
+        std.sys.Stdio.eprintln("recipe server health check failed")
+        return 1u8
+    }
+    let code: u64 = try { std.num.parse_u64(parts[1].clone())? } catch {
+        std.Malformed { .. } => return 1u8,
+        std.Overflow { .. } => return 1u8,
+    }
+    if code >= 200u64 && code < 300u64 { 0u8 } else {
+        std.sys.Stdio.eprintln("recipe server health check failed")
+        1u8
+    }
+}
+
+/// `--clean-ocr`: reads an OCR envelope on stdin and prints the cleaned snippets.
+pub fn clean_ocr() -> u8 needs { std.sys.Stdio } {
+    let input: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(64_000_000u64) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1u8
+        },
+    }
+    let text: str = std.bytes.to_str(input.view_of()) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("could not read OCR input: invalid UTF-8")
+            return 1u8
+        },
+    }
+    let out: str = try { mediatext.clean_ocr_envelope(text)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("could not read OCR input: invalid JSON")
+            return 1u8
+        },
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len)
+    bytes.push_str(out)
+    std.sys.Stdio.write_out(bytes.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+/// `--check-db PATH`: run the full SQLite integrity and foreign-key checks on PATH.
+pub fn check_db(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.ProcSys, proc.Runner, proc.Observer } {
+    let report: Result<str, sql.Error> = try { sqlite.check_database(path)? }
+    match move report {
+        .Ok(problems) => {
+            if problems.len() == 0u64 {
+                let out = std.bytes.Bytes.new()
+                out.push_str("database check: ok\n")
+                std.sys.Stdio.write_out(out.view_of()) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("database check failed: $e")
+                        return 1u8
+                    },
+                }
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("database check failed:\n$problems")
+                1u8
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("database check failed: $e")
+            1u8
+        },
+    }
+}
+
+priv layer PruneDrafts: PruneHooks needs { PruneHooks, sqlite.Db, std.Log, std.sys.Clock } {
+    fn run() {
+        provide { sqlite.SqlDb } {
+        let outcome: (u64, bool) = drafts.prune_expired_drafts()
+        if outcome.0 > 0u64 {
+            std.Log.info("Removed expired AI drafts", [std.log.Field.Uint("removed", outcome.0)])
+        }
+        let _ = outcome.1
+        PruneHooks.run()
+
+        }}
+}
+
+/// Starts one short model-update check job now and then every 24 hours. The waiting
+/// happens on this dedicated thread, never inside a job runner.
+priv fn model_updates_scheduler(enabled: bool) needs { Stop, web.Jobs, std.sys.Clock } {
+    if !enabled { return }
+    while !Stop.requested() {
+        let _ = model_updates.start()
+        let waited: u64 = 0u64
+        while waited < 86_400_000_000_000u64 && !Stop.requested() {
+            std.sys.Clock.sleep(std.time.millis(1000i64))
+            waited += 1_000_000_000u64
+        }
+    }
+}
+
+/// Waits for the embedding sidecar on this dedicated thread, then queues one short
+/// backfill job. An unreachable sidecar therefore never holds an Upkeep runner.
+priv fn search_backfill_scheduler() needs { Stop, base.Settings, embed.Embeddings, web.Jobs, std.sys.Clock, std.Log } {
+    let embedder: embed.Embedder = match search.configured_embedder() {
+        Option.Some { value: e } => e,
+        Option.None => return,
+    }
+    let probe_embedder: embed.Embedder = embed.Embedder.with_timeout(embedder, 1_000_000_000u64)
+    let attempt: u32 = 1u32
+    while attempt <= embed.STARTUP_ATTEMPTS && !Stop.requested() {
+        let probe: Vec<embed.Input> = [embed.Input.Text(embed.query("ready"))]
+        let failure: str = try {
+            let _ = probe_embedder.embed(probe)?;
+            ""
+        } catch { embed.Error { message } => message }
+        if failure == "" {
+            search.start_backfill()
+            return
+        }
+        std.Log.warn("Embedding service is not ready", [
+            std.log.Field.Uint("attempt", attempt.to_u64()),
+            std.log.Field.Str("error", failure),
+        ])
+        if attempt < embed.STARTUP_ATTEMPTS {
+            let waited: u64 = 0u64
+            while waited < embed.STARTUP_RETRY_NS && !Stop.requested() {
+                let left: u64 = embed.STARTUP_RETRY_NS - waited
+                let slice: u64 = std.num.min<u64>(left, 1_000_000_000u64)
+                std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+                waited += slice
+            }
+        }
+        attempt += 1u32
+    }
+    if !Stop.requested() {
+        std.Log.warn("The embedding service never answered; searches will index recipes on demand", [])
+    }
+}
+
+/// Binds a non-blocking IPv4 or IPv6 TCP listener (the same options as `http.BoundServer.bind`,
+/// including an ephemeral port when `port == 0`). `http.ServerConfig` only carries IPv4; binding
+/// the socket here lets `[::]` keep the kernel's dual-stack default like Rust's listener.
+priv fn bind_http(host: server.Ip, port: u16, move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = socket_addr_of(host, port)
+    let fd: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.None
+    } catch {
+        err => Option.Some(err)
+    }
+    if nb_err is .Some(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail err
+    }
+    let bound_port: u16 = if port == 0u16 {
+        match (try std.sys.Net.local_port(fd)) {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            },
+        }
+    } else {
+        port
+    }
+    let ipv4: u32 = match host {
+        .V4(bits) => bits,
+        .V6(_) => 0u32,
+    }
+    http.BoundServer.from_listener(move fd, http.BoundAddr.Tcp { addr: ipv4, port: bound_port }, move config)
+}
+
+/// glibc's allocator tuning: large request bodies and SQLite copies are mapped and
+/// unmapped instead of staying in per-worker-thread heap arenas.
+pub extern service MallocTuning {
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
+}
+
+priv fn tune_allocator() needs { MallocTuning } {
+    // Keep the runtime from raising glibc's dynamic mmap cap to 32 MiB, and lock the
+    // thresholds at 128 KiB so large request and SQLite buffers map and unmap per use.
+    let _ = MallocTuning.setenv(c"MALLOC_MMAP_THRESHOLD_", c"131072", 1i32)
+    let _ = MallocTuning.setenv(c"MALLOC_TRIM_THRESHOLD_", c"131072", 1i32)
+    let _ = MallocTuning.mallopt(-3i32, 131_072i32)
+    let _ = MallocTuning.mallopt(-1i32, 131_072i32)
+}
+
+/// What the wired app should do once its layers and preflight checks are up.
+pub enum WiredMode {
+    Serve,
+    Probe { reqs: Vec<http.TestReq> },
+}
+
+/// What [[run_wired]] produced: a served run's fault, probe replies, or a refused start.
+pub enum WiredOutcome {
+    Served { fault: str },
+    Probed { responses: Vec<http.TestRes> },
+    Refused { message: str },
+}
+
+/// The one `provide` chain where each feature adds a line, built from `cfg`. `main` serves;
+/// tests probe the same wiring in memory, so trust-proxy and token-load wiring are covered.
+pub fn run_wired(
+    cfg: base.Config,
+    pool: http.WorkerPool,
+    move srv: http.BoundServer,
+    handle: http.ServerHandle,
+    signals: std.sys.SignalWatcher,
+    hub_key: std.crypto.SipKey,
+    accept_missing_hooks: bool,
+    move mode: WiredMode,
+) -> WiredOutcome needs {
+    sql.Db, sqlite.Db, std.Log, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+    proc.Runner, proc.Observer, BackupState, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
+    std.sys.Process, std.sys.ProcSys,
+} {
+    let media_env: media.MediaEnvValues = media.MediaEnvValues.from_process()
+    provide {
+        server.PeerNet,
+        server.PeerPoll,
+        server.Peers.Memory(web.MAX_BUFFERED, if cfg.trust_proxy { 0u64 } else { server.MAX_CONNECTIONS_PER_PEER }),
+        http.SseHub.MemoryWithKey(hub_key, web.hub_config()),
+        web.Live.Hub(handle),
+        web.LiveTokens.Hub(handle),
+        mediapages.MediaJobHooks,
+        web.Jobs.Memory,
+        web.JobWork.End,
+        model_updates.UpdateWork,
+        drafts.DraftWork,
+        chat.ChatWork,
+        search.SearchWork,
+        mediapages.MediaWork,
+        pages.Pages.Pool(8u64),
+        pages.Pages.ErrorPage,
+        base.Settings.Fixed(cfg.clone()),
+        accounts.RateLimits.Memory,
+        // Passwords: pkg/secure's Argon2id service (Rust argon2 defaults).
+        secure.Crypto.Live,
+        accounts.Passwords.Secure,
+        groups.GroupLeaveHook,
+        groups.GroupInfoHook,
+        setup.SettingsPageHandler,
+        setup.ModelStore.Memory,
+        setup.SetupPages.Render,
+        aiworker.EndpointModels.Live,
+        syncapi.DevicesPanel,
+        syncapi.Qr.Svg,
+        syncstore.Library.Real,
+        setup.OnboardingCheck.ApiKey,
+        accounts.DeviceSessions.Database,
+        AccountCleanup.Live,
+        MediaAccountCleanup,
+        AiAccountCleanup,
+        LogObserver,
+        web.Feature.End,
+        // Features: each new feature package adds one line here.
+        site.Site("static"),
+        accounts.Accounts,
+        mediapages.MediaPages,
+        recipes.RecipeHooks.Library,
+        mediapages.MediaRecipeHooks,
+        recipes.Recipes,
+        notes.Notes,
+        photos.Photos,
+        home.Home,
+        transfer.Transfer,
+        model_updates.Updates,
+        groups.Groups,
+        groups.NoMailRecovery,
+        setup.Onboarding,
+        setup.Settings,
+        syncapi.SyncRoutes,
+        photos.Images.Live,
+        MediaPhotoJobs,
+        embed.Embeddings.Https,
+        search.IndexStore.Library,
+        search.IndexSlots.Memory,
+        search.SidecarHealth.Memory,
+        search.SearchBackground.Jobs,
+        search.PrototypeCache.Live,
+        search.Library.Live,
+        https.Https.StrictLive,
+        http.DnsLookup,
+        // Sign-in gate: the feature chain above runs only for admitted sessions.
+        accounts.CookieGate,
+        drafts.Drafts,
+        chat.Chat,
+        proc.KeyedLimiters.Live,
+        aiworker.Worker.Live(aiworker.Timeouts {}),
+        MediaVideoImport,
+        MediaMomentMatcher,
+        MediaRecipeRefresh,
+        media.MediaEnv.Fixed(media_env),
+        media.Workers.Live,
+        MediaCleaner,
+        MediaRanker,
+        mediapages.RunStore.Memory,
+        mediapages.MediaDebugEvents,
+        MediaDraftCreator,
+        Stop.Memory,
+        PruneHooks.None,
+        GroupsPrune,
+        AccountsPrune,
+        PruneDrafts,
+        web.Web.Exchange(cfg.trust_proxy),
+        web.Web.Worker(cfg.trust_proxy),
+        http.WorkerLane.FromPool(pool),
+        http.Ticker.None,
+        http.PipeLane.None,
+    } {
+        let missing: Vec<str> = missing_hooks()
+        if missing.len() > 0u64 && !accept_missing_hooks {
+            let names: str = ""
+            for name in missing.clone() {
+                if names.len() > 0u64 { names.push(", ") }
+                names.push(name.clone())
+            }
+            std.Log.error("required hooks are not ready", [std.log.Field.Str("hooks", names.clone())])
+            http.BoundServer.close(move srv)
+            return WiredOutcome.Refused { message: "required hooks are not ready: $names" }
+        }
+        if missing.len() > 0u64 {
+            let names: str = ""
+            for name in missing.clone() {
+                if names.len() > 0u64 { names.push(", ") }
+                names.push(name.clone())
+            }
+            std.sys.Stdio.eprintln("WARNING: app_preview accepts missing required hooks: $names")
+        }
+        let loaded_err: str = match (try { accounts.load_live_tokens()? }) {
+            .Ok(n) => {
+                std.Log.info("loaded live session tokens", [std.log.Field.Uint("sessions", n)])
+                match (try { syncapi.load_live_tokens()? }) {
+                    .Ok(devices) => {
+                        std.Log.info("loaded live device tokens", [std.log.Field.Uint("devices", devices)])
+                        ""
+                    },
+                    .Err(e) => "loading live device tokens failed: $e",
+                }
+            },
+            .Err(e) => "loading live session tokens failed: $e",
+        }
+        if loaded_err != "" {
+            http.BoundServer.close(move srv)
+            return WiredOutcome.Refused { message: loaded_err }
+        }
+        match move mode {
+            .Probe { reqs } => {
+                http.BoundServer.close(move srv)
+                let responses: Vec<http.TestRes> = Vec.with_capacity(reqs.len())
+                for req in reqs { responses.push(http.call_exchange(req)) }
+                WiredOutcome.Probed { responses: move responses }
+            },
+            .Serve => {
+                let swept: u64 = proc.remove_leftover_temp_files(proc.system_temp_dir())
+                if swept > 0u64 {
+                    std.Log.info("removed leftover temp files", [std.log.Field.Uint("count", swept)])
+                }
+                pages.Pages.begin_render_pool()
+                let fault: str = scope {
+                    let r1 = fork { pages.Pages.render_worker() }
+                    let r2 = fork { pages.Pages.render_worker() }
+                    let r3 = fork { pages.Pages.render_worker() }
+                    let r4 = fork { pages.Pages.render_worker() }
+                    let r5 = fork { pages.Pages.render_worker() }
+                    let r6 = fork { pages.Pages.render_worker() }
+                    let r7 = fork { pages.Pages.render_worker() }
+                    let r8 = fork { pages.Pages.render_worker() }
+                    let bg = fork { prune_loop() }
+                    let live_bg = fork { sync_live_loop() }
+                    let model_check_on: bool = base.env_bool("MODEL_UPDATE_CHECK", true)
+                    let model_bg = fork { model_updates_scheduler(model_check_on) }
+                    let backfill_bg = fork { search_backfill_scheduler() }
+                    let stop_err: str = web.serve(move srv, pool, signals)
+                    pages.Pages.stop_render_pool()
+                    Stop.request()
+                    backfill_bg.join_ok()
+                    model_bg.join_ok()
+                    live_bg.join_ok()
+                    bg.join_ok()
+                    r1.join_ok()
+                    r2.join_ok()
+                    r3.join_ok()
+                    r4.join_ok()
+                    r5.join_ok()
+                    r6.join_ok()
+                    r7.join_ok()
+                    r8.join_ok()
+                    stop_err
+                }
+                WiredOutcome.Served { fault }
+            },
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Stdio } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MallocTuning } {
+        run(false)
+    }
+}
+
+/// The shared entry used by `main` (strict) and `pkg/app_preview` (parity preview only).
+pub fn run(accept_missing_hooks: bool) -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, MallocTuning } {
+    provide { std.sys.ProcSys, proc.Runner.Live, proc.Observer.Silent, BackupState.Memory, BackupHealth } {
+        tune_allocator()
+        run_inner(accept_missing_hooks)
+    }
+}
+
+priv fn run_inner(accept_missing_hooks: bool) -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, proc.Runner, proc.Observer, BackupState, site.HealthDetail } {
+        let args: Vec<str> = std.os.args()
+        for i in 0u64..args.len() {
+            if args[i] == "--backup-accept" {
+                return backup_accept()
+            }
+            if args[i] == "--backup-now" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("usage: kindle-recipes --backup-now PATH")
+                    return 2u8
+                }
+                return backup_now(args[i + 1u64].clone())
+            }
+            if args[i] == "--check-db" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("usage: kindle-recipes --check-db PATH")
+                    return 2u8
+                }
+                return check_db(args[i + 1u64].clone())
+            }
+        }
+        for arg in args {
+            if arg == "--healthcheck" { return healthcheck() }
+            if arg == "--clean-ocr" { return clean_ocr() }
+        }
+        BackupState.configure(backup_directory())
+        let _ = refresh_backup_state(backup_directory())
+        let cfg: base.Config = load_config()
+        match mail_refusal(cfg.resend_api_key.clone()) {
+            .Some(message) => {
+                std.sys.Stdio.eprintln(message)
+                return 1u8
+            },
+            .None => (),
+        }
+        let (host, port): (server.Ip, u16) = match parse_bind(cfg.bind.clone()) {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("APP_BIND is not a host:port address: ${cfg.bind}")
+                return 1u8
+            },
+        }
+        let level: std.log.Level = log_level_from(std.sys.Env.var("RUST_LOG") ?? "kindle_recipes=info")
+        let db_path: str = database_path(cfg.database_url.clone())
+        // Rust does not create a missing database directory.
+        let slash: u64 = db_path.len()
+        for i in 0u64..db_path.len() { if db_path.byte(i) == '/' { slash = i } }
+        let db_dir: str = if slash < db_path.len() { if slash == 0u64 { "/" } else { db_path[0u64..slash].clone() } } else { "." }
+        let dir_ok: bool = match (try { std.sys.Fs.exists(db_dir.clone())? }) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if !dir_ok {
+            std.sys.Stdio.eprintln("database open failed: database directory does not exist: ${db_dir}")
+            return 1u8
+        }
+
+        // Back up before applying any pending migration; a failed backup refuses start and
+        // leaves the database untouched. A fresh, empty database needs no backup.
+        let backup_dir: str = backup_directory()
+        let db_exists: bool = match (try { std.sys.Fs.exists(db_path)? }) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if db_exists {
+            let damage: Result<str, sql.Error> = try { sqlite.probe_database(db_path)? }
+            match move damage {
+                .Ok(report) => {
+                    if report.len() > 0u64 {
+                        std.sys.Stdio.eprintln("database check failed:\n$report")
+                        return 1u8
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("database check failed: $e")
+                    return 1u8
+                }
+            }
+        }
+        match reconcile_backups(backup_dir) {
+            .Warning(message) => {
+                let _ = refresh_backup_state(backup_dir)
+                std.sys.Stdio.eprintln("backup warning: $message")
+            }
+            .Failed(message) => {
+                let _ = refresh_backup_state(backup_dir)
+                std.sys.Stdio.eprintln("backup comparison failed: $message")
+            }
+            _ => { let _ = refresh_backup_state(backup_dir); },
+        }
+        let pending: Result<bool, str> = backup_pending(db_path.clone(), migration_versions_csv())
+        match pending {
+            .Ok(false) => (),
+            .Ok(true) => match backup_database_wait(db_path.clone(), backup_dir.clone(), 0u64, 0u64) {
+                .Done => (),
+                .Warning(message) => std.sys.Stdio.eprintln("pre-migration backup warning: $message"),
+                .Failed(message) => {
+                    std.sys.Stdio.eprintln("pre-migration backup failed: $message")
+                    std.sys.Stdio.eprintln("refusing to start; the database was not changed")
+                    return 1u8
+                }
+                .Skipped => {
+                    std.sys.Stdio.eprintln("pre-migration backup was skipped; refusing to start; the database was not changed")
+                    return 1u8
+                }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("pre-migration backup check failed: $e")
+                std.sys.Stdio.eprintln("refusing to start; the database was not changed")
+                return 1u8
+            }
+        }
+        // Open and migrate the database, then serve inside its scope.
+        let outcome: Result<u8, sql.Error> = try {
+            provide {
+                std.Log.Null,
+                log.Stderr(log.Stderr.Config { min_level: level }),
+                sqlite.Open(db_path, .{}),
+                sqlite.SqlDb,
+            } {
+                // The first account starts with an empty schema; sqlx-compatible migrations.
+                let applied: Result<(u64, Vec<str>), sqlite.MigrateError> = try { sqlite.migrate_embedded_report()? }
+                match applied {
+                    .Ok(v) => {
+                        for warning in v.1 {
+                            std.Log.warn("database migration warning", [std.log.Field.Str("warning", warning)])
+                        }
+                        std.Log.info("database ready", [std.log.Field.Uint("migrations", v.0)])
+                    },
+                    .Err(e) => {
+                        std.Log.error("database migration failed", [std.log.Field.Str("error", sqlite.MigrateError.message(e))])
+                        return 1u8
+                    },
+                }
+                // Rust's startup takes a write lock (migrations), so a database held exclusively by
+                // another process fails to start rather than serving reads until later.
+                let writable: Result<(), sql.Error> = try { sql.tx_write(|mut _tx: sql.Tx| -> () {})? }
+                match writable {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        let message: str = "$e"
+                        std.Log.error("database is locked", [std.log.Field.Str("error", message.clone())])
+                        return 1u8
+                    },
+                }
+                // Pending chat answers left by an earlier process can never finish.
+                let chats: Result<(), sql.Error> = try { Result.Ok { value: library.fail_interrupted_chats()? } } catch {
+                    e => Result.Err { error: e },
+                }
+                match chats {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        std.Log.error("could not mark interrupted chat answers failed", [std.log.Field.Str("error", std.text.show(e))])
+                        return 1u8
+                    },
+                }
+
+                // Open signals before spawning worker threads (Linux signalfd masking contract).
+                let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                    e => {
+                        let message: str = std.text.show(e)
+                        std.Log.error("could not open signal watcher", [std.log.Field.Str("error", message.clone())])
+                        return 1u8
+                    },
+                }
+                defer {
+                    std.sys.SignalWatcher.close(move signals) catch {
+                        std.sys.IoError { kind, .. } => {
+                            let message: str = std.text.show(kind)
+                            std.Log.warn("could not close signal watcher", [std.log.Field.Str("error", message.clone())])
+                        },
+                    }
+                }
+                // Eight workers keep the per-worker render arenas well below the memory budget.
+                let pool: http.WorkerPool = try {
+                    http.WorkerPool.new(web.worker_config(8u64))?
+                } catch {
+                    http.WorkerLimitExceeded { requested, limit } => {
+                        std.Log.error("requested too many workers", [std.log.Field.Uint("requested", requested), std.log.Field.Uint("limit", limit)])
+                        return 1u8
+                    },
+                }
+                defer pool.release()
+                let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+                    bind_http(host, port, http.ServerConfig {
+                        port,
+                        config: web.http_config(),
+                        // Request heads (32 KiB) and bodies up to 64 KiB are not counted in the shared
+                        // body memory, so this bounds them: 4,096 of both are 384 MiB. Per-peer
+                        // connections are capped separately in `server.Peers`.
+                        max_conns: server.MAX_CONNECTIONS,
+                        drain_ms: 5_000u64,
+                    })?
+                } catch {
+                    e => {
+                        let message: str = std.text.show(e)
+                        std.Log.error("could not bind", [std.log.Field.Str("bind", cfg.bind.clone()), std.log.Field.Str("error", message.clone())])
+                        return 1u8
+                    },
+                }
+                defer handle.release()
+                let addr_text: str = cfg.bind.clone()
+                std.Log.info("Recipe Repository listening", [std.log.Field.Str("addr", addr_text.clone())])
+
+                let hub_key: std.crypto.SipKey = match (try { std.crypto.SipKey.random()? }) {
+                    .Ok(k) => k,
+                    .Err(_) => {
+                        std.Log.error("could not generate the SSE hub key", [])
+                        http.BoundServer.close(move srv)
+                        return 1u8
+                    },
+                }
+                // The backup loop lives outside the wiring, with its own stop flag.
+                let fault: str = provide { Stop.Memory } {
+                    scope {
+                        let backup_bg = fork { backup_loop(db_path.clone(), backup_dir.clone()) }
+                        let outcome: WiredOutcome = run_wired(
+                            cfg.clone(), pool, srv, handle, signals, hub_key, accept_missing_hooks, WiredMode.Serve,
+                        )
+                        Stop.request()
+                        backup_bg.join_ok()
+                        match outcome {
+                            .Served { fault } => fault,
+                            .Refused { message } => {
+                                std.Log.error("server start refused", [std.log.Field.Str("error", message.clone())])
+                                message
+                            },
+                            .Probed { responses: _ } => "unexpected probe outcome",
+                        }
+                    }
+                }
+                if fault.len() > 0u64 {
+                    std.Log.error("server stopped with an error", [std.log.Field.Str("error", fault)])
+                    return 1u8
+                }
+                std.Log.info("Recipe Repository stopped")
+                0u8
+            }
+        }
+        match outcome {
+            .Ok(code) => code,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("database open failed: $e")
+                1u8
+            },
+        }
+}

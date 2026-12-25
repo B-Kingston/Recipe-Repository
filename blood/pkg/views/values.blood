@@ -1,0 +1,624 @@
+/// Shared view-model conversions and helpers. Strings are moved out of owned
+/// view structs into `html_template.Value`; page files live beside this one.
+namespace views
+
+pub fn v_null() -> html_template.Value { html_template.Value.null() }
+pub fn v_bool(b: bool) -> html_template.Value { html_template.Value.bool(b) }
+pub fn v_int(n: i64) -> html_template.Value { html_template.Value.int(n) }
+pub fn v_uint(n: u64) -> html_template.Value { html_template.Value.uint(n) }
+pub fn v_str(move s: str) -> html_template.Value { html_template.Value.str(s) }
+pub fn v_list(move items: Vec<html_template.Value>) -> html_template.Value { html_template.Value.list(move items) }
+
+/// Trusted app URL/fragment (validated IDs or server-built query fragments): no
+/// URL filter or normalization; HTML attribute escaping still applies.
+pub fn v_url_trusted(move s: str) -> html_template.Value {
+    html_template.Value.url(html_template.SafeUrl.raw_trusted(s))
+}
+
+/// Whole URL from data: block unsafe schemes (#ZbloodZ); safe URLs pass raw so
+/// browsers see the same URL as Askama. Takes ownership of the string.
+pub fn v_url_filtered(move s: str) -> html_template.Value {
+    let extra: [str; 0] = []
+    if html_template.is_safe_url(s, extra) {
+        html_template.Value.url(html_template.SafeUrl.raw_trusted(s))
+    } else {
+        html_template.Value.url(html_template.SafeUrl.raw_trusted("#ZbloodZ"))
+    }
+}
+
+/// Filtered URL href when the raw string must also be shown as text; this is
+/// the only case where a safe URL's string is cloned.
+pub fn v_href_keep(s: str) -> html_template.Value {
+    let extra: [str; 0] = []
+    if html_template.is_safe_url(s, extra) {
+        html_template.Value.url(html_template.SafeUrl.raw_trusted(s.clone()))
+    } else {
+        html_template.Value.url(html_template.SafeUrl.raw_trusted("#ZbloodZ"))
+    }
+}
+
+pub fn opt_i64(o: Option<i64>) -> html_template.Value {
+    match o {
+        .Some(v) => html_template.Value.int(v),
+        .None => html_template.Value.null(),
+    }
+}
+pub fn opt_u64(o: Option<u64>) -> html_template.Value {
+    match o {
+        .Some(v) => html_template.Value.uint(v),
+        .None => html_template.Value.null(),
+    }
+}
+pub fn opt_bool(o: Option<bool>) -> html_template.Value {
+    match o {
+        .Some(v) => html_template.Value.bool(v),
+        .None => html_template.Value.null(),
+    }
+}
+pub fn opt_str(move o: Option<str>) -> html_template.Value {
+    match move o {
+        .Some(v) => html_template.Value.str(v),
+        .None => html_template.Value.null(),
+    }
+}
+pub fn opt_filtered_url(move o: Option<str>) -> html_template.Value {
+    match move o {
+        .Some(v) => v_url_filtered(v),
+        .None => html_template.Value.null(),
+    }
+}
+
+/// Rust `s.split('-').next().unwrap_or("")`: text before the first `-`, else
+/// the whole string (including empty).
+pub fn first_dash_part(s: str) -> str {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    let i: u64 = 0u64
+    while i < n && sb[i] != '-' { i += 1u64 }
+    if i == n { return s.clone() }
+    let part: view str = s[0..i]
+    part.to_owned()
+}
+
+/// Rust `prep.max(0) + cook.max(0)` total-time wording used by the recipe page
+/// and library cards.
+pub fn total_time(prep: Option<i64>, cook: Option<i64>) -> str {
+    let p: i64 = match prep { .Some(v) => if v > 0 { v } else { 0 }, .None => 0 }
+    let c: i64 = match cook { .Some(v) => if v > 0 { v } else { 0 }, .None => 0 }
+    let minutes: i64 = p.wrapping_add(c)
+    if minutes == 0 { return "" }
+    let hours: i64 = minutes / 60
+    let rest: i64 = minutes % 60
+    if hours == 0 { return "$rest min" }
+    if rest == 0 { return "$hours h" }
+    "$hours h $rest min"
+}
+
+/// Rust full Unicode lowercase: Blood's `std.text.lower` is simple mapping;
+/// the only multi-scalar expansion is U+0130 -> i + combining dot above.
+pub fn lower_full(s: str) -> str {
+    let out: str = ""
+    for cp in s.chars() {
+        if cp == 0x130u32 {
+            out.push("i")
+            std.text.push_scalar(mut out, std.text.Char(0x307u32))
+        } else {
+            let lo: std.text.Char = std.text.lower_char(std.text.Char(cp))
+            std.text.push_scalar(mut out, lo)
+        }
+    }
+    out
+}
+
+pub fn AccountMenu.to_value(move m: AccountMenu) -> html_template.Value {
+    let others: Vec<html_template.Value> = Vec.with_capacity(m.others.len())
+    for a in move m.others { others.push(a.to_value()) }
+    html_template.Value.map([
+        ("username", v_str(m.username)),
+        ("initial", v_str(m.initial)),
+        ("others", v_list(move others)),
+        ("several_signed_in", v_bool(m.several_signed_in)),
+    ])
+}
+pub fn MenuAccount.to_value(move m: MenuAccount) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_str(m.id)),
+        ("username", v_str(m.username)),
+        ("initial", v_str(m.initial)),
+    ])
+}
+pub fn opt_account_menu(move o: Option<AccountMenu>) -> html_template.Value {
+    match move o {
+        .Some(m) => m.to_value(),
+        .None => html_template.Value.null(),
+    }
+}
+
+pub fn Recipe.to_value(move r: Recipe) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_url_trusted(r.id)),
+        ("title", v_str(r.title)),
+        ("description", v_str(r.description)),
+        ("servings", opt_i64(r.servings)),
+        ("serving_choices_json", v_str(r.serving_choices_json)),
+        ("prep_minutes", opt_i64(r.prep_minutes)),
+        ("cook_minutes", opt_i64(r.cook_minutes)),
+        ("chart_json", v_str(r.chart_json)),
+        ("updated_at", v_str(r.updated_at)),
+        ("plate_name", v_str(r.plate_name)),
+        ("has_photo", v_bool(r.has_photo)),
+        ("shared", v_bool(r.shared)),
+    ])
+}
+
+pub fn Source.to_value(move s: Source) -> html_template.Value {
+    let href: html_template.Value = v_href_keep(s.url)
+    html_template.Value.map([
+        ("title", v_str(s.title)),
+        ("url", v_str(s.url)),
+        ("url_href", href),
+    ])
+}
+
+pub fn MomentView.to_value(move m: MomentView) -> html_template.Value {
+    let stills: Vec<html_template.Value> = Vec.with_capacity(m.stills.len())
+    for st in move m.stills { stills.push(v_url_filtered(st)) }
+    html_template.Value.map([
+        ("label", v_str(m.label)),
+        ("source", v_str(m.source)),
+        ("stills", v_list(move stills)),
+    ])
+}
+pub fn opt_moment(move o: Option<MomentView>) -> html_template.Value {
+    match move o {
+        .Some(m) => m.to_value(),
+        .None => html_template.Value.null(),
+    }
+}
+
+pub fn DraftThumbView.to_value(t: DraftThumbView) -> html_template.Value {
+    html_template.Value.map([
+        ("index", v_uint(t.index)),
+        ("seconds", v_uint(t.seconds)),
+    ])
+}
+
+pub fn VersionListRow.to_value(move r: VersionListRow) -> html_template.Value {
+    html_template.Value.map([
+        ("version", v_int(r.version)),
+        ("label", v_str(r.label)),
+        ("created_at", v_str(r.created_at)),
+        ("created_display", v_str(r.created_display)),
+    ])
+}
+
+fn filing_shown(options: Vec<FilingOption>, pinned: str, automatic: str) -> str {
+    for o in options {
+        if o.slug == pinned { return o.name.clone() }
+    }
+    automatic.clone()
+}
+fn scale_choices(options: Vec<i64>, original: Option<i64>, serves: Option<i64>) -> Vec<i64> {
+    let choices: Vec<i64> = Vec.with_capacity(options.len() + 2u64)
+    for v in options { choices.push(v) }
+    match original {
+        .Some(v) => if !choices.contains(v) { choices.push(v) },
+        .None => (),
+    }
+    match serves {
+        .Some(v) => if !choices.contains(v) { choices.push(v) },
+        .None => (),
+    }
+    choices.sort()
+    choices
+}
+fn scale_is_scaled(original: Option<i64>, serves: Option<i64>) -> bool {
+    match (original, serves) {
+        (.Some(a), .Some(b)) => a != b,
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+fn scale_page_query(query: str) -> str {
+    if query.starts_with("&") {
+        let out: str = "?"
+        out.push(query[1..])
+        return out
+    }
+    ""
+}
+pub fn Scale.to_value(move s: Scale) -> html_template.Value {
+    let choices: Vec<i64> = scale_choices(s.options, s.original, s.serves)
+    let links: Vec<html_template.Value> = Vec.with_capacity(choices.len())
+    for serves in move choices {
+        let active: bool = match s.serves { .Some(v) => v == serves, .None => false }
+        let as_written: bool = match s.original { .Some(v) => v == serves, .None => false }
+        links.push(html_template.Value.map([
+            ("serves", v_int(serves)),
+            ("active", v_bool(active)),
+            ("as_written", v_bool(as_written)),
+        ]))
+    }
+    let page_query: str = scale_page_query(s.query)
+    let is_scaled: bool = scale_is_scaled(s.original, s.serves)
+    let opts: Vec<html_template.Value> = Vec.with_capacity(s.options.len())
+    for v in move s.options { opts.push(v_int(v)) }
+    html_template.Value.map([
+        ("original", opt_i64(s.original)),
+        ("serves", opt_i64(s.serves)),
+        ("factor", html_template.Value.float(s.factor)),
+        ("query", v_url_trusted(s.query)),
+        ("options", v_list(move opts)),
+        ("links", v_list(move links)),
+        ("is_scaled", v_bool(is_scaled)),
+        ("page_query", v_url_trusted(page_query)),
+    ])
+}
+
+pub fn FilingOption.to_value(move o: FilingOption) -> html_template.Value {
+    html_template.Value.map([
+        ("slug", v_str(o.slug)),
+        ("name", v_str(o.name)),
+    ])
+}
+pub fn FilingChoice.to_value(move c: FilingChoice) -> html_template.Value {
+    let options: Vec<html_template.Value> = Vec.with_capacity(c.options.len())
+    for o in move c.options { options.push(o.to_value()) }
+    html_template.Value.map([
+        ("pinned", v_str(c.pinned)),
+        ("automatic", v_str(c.automatic)),
+        ("options", v_list(move options)),
+    ])
+}
+pub fn Filing.to_value(move f: Filing) -> html_template.Value {
+    let folder_name: str = filing_shown(f.folder.options, f.folder.pinned, f.folder.automatic)
+    let cuisine_name: str = filing_shown(f.cuisine.options, f.cuisine.pinned, f.cuisine.automatic)
+    let fnames: Vec<str> = []
+    if folder_name != "" && folder_name != "Other" { fnames.push(folder_name) }
+    if cuisine_name != "" && cuisine_name != "Other" { fnames.push(cuisine_name) }
+    let summary: str = std.text.join(fnames, " · ")
+    html_template.Value.map([
+        ("folder", f.folder.to_value()),
+        ("cuisine", f.cuisine.to_value()),
+        ("summary", v_str(summary)),
+    ])
+}
+
+pub fn DetailChange.to_value(move d: DetailChange) -> html_template.Value {
+    html_template.Value.map([
+        ("name", v_str(d.name)),
+        ("before", v_str(d.before)),
+        ("after", v_str(d.after)),
+    ])
+}
+pub fn Segment.to_value(move s: Segment) -> html_template.Value {
+    html_template.Value.map([
+        ("kind", v_str(s.kind)),
+        ("text", v_str(s.text)),
+    ])
+}
+pub fn ItemChange.to_value(move c: ItemChange) -> html_template.Value {
+    let words: Vec<html_template.Value> = Vec.with_capacity(c.words.len())
+    for w in move c.words { words.push(w.to_value()) }
+    let uses: Vec<html_template.Value> = Vec.with_capacity(c.uses.len())
+    for u in move c.uses { uses.push(u.to_value()) }
+    html_template.Value.map([
+        ("kind", v_str(c.kind)),
+        ("place", v_str(c.place)),
+        ("words", v_list(move words)),
+        ("uses", v_list(move uses)),
+        ("moved_from", v_str(c.moved_from)),
+    ])
+}
+pub fn ProposalView.to_value(move p: ProposalView) -> html_template.Value {
+    let details: Vec<html_template.Value> = Vec.with_capacity(p.details.len())
+    for d in move p.details { details.push(d.to_value()) }
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(p.ingredients.len())
+    for i in move p.ingredients { ingredients.push(i.to_value()) }
+    let steps: Vec<html_template.Value> = Vec.with_capacity(p.steps.len())
+    for s in move p.steps { steps.push(s.to_value()) }
+    html_template.Value.map([
+        ("details", v_list(move details)),
+        ("ingredients", v_list(move ingredients)),
+        ("steps", v_list(move steps)),
+        ("summary", v_str(p.summary)),
+        ("stale", v_bool(p.stale)),
+    ])
+}
+pub fn ChatView.to_value(move c: ChatView) -> html_template.Value {
+    let sources: Vec<html_template.Value> = Vec.with_capacity(c.sources.len())
+    for s in move c.sources { sources.push(s.to_value()) }
+    let proposal: html_template.Value = match move c.proposal {
+        .Some(p) => p.to_value(),
+        .None => html_template.Value.null(),
+    }
+    html_template.Value.map([
+        ("id", v_url_trusted(c.id)),
+        ("role", v_str(c.role)),
+        ("content", v_str(c.content)),
+        ("status", v_str(c.status)),
+        ("change_state", v_str(c.change_state)),
+        ("change_label", v_str(c.change_label)),
+        ("proposal", proposal),
+        ("sources", v_list(move sources)),
+        ("offer", v_str(c.offer)),
+        ("offer_state", v_str(c.offer_state)),
+        ("time", v_str(c.time)),
+        ("kept", v_bool(c.kept)),
+    ])
+}
+pub fn ChatPanel.to_value(move c: ChatPanel) -> html_template.Value {
+    let messages: Vec<html_template.Value> = Vec.with_capacity(c.messages.len())
+    for m in move c.messages { messages.push(m.to_value()) }
+    let back_href: html_template.Value = v_href_keep(c.back)
+    html_template.Value.map([
+        ("open", v_bool(c.open)),
+        ("messages", v_list(move messages)),
+        ("poll_state", v_str(c.poll_state)),
+        ("notice", v_str(c.notice)),
+        ("back", v_str(c.back)),
+        ("back_href", back_href),
+        ("poll_url", v_str(c.poll_url)),
+        ("max_question", v_uint(c.max_question)),
+        ("needs_api_key", v_bool(c.needs_api_key)),
+    ])
+}
+
+pub fn VersionChoice.to_value(move c: VersionChoice) -> html_template.Value {
+    html_template.Value.map([
+        ("value", v_str(c.value)),
+        ("label", v_str(c.label)),
+        ("selected", v_bool(c.selected)),
+    ])
+}
+pub fn NoteView.to_value(move n: NoteView) -> html_template.Value {
+    let choices: Vec<html_template.Value> = Vec.with_capacity(n.choices.len())
+    for c in move n.choices { choices.push(c.to_value()) }
+    html_template.Value.map([
+        ("id", v_url_trusted(n.id)),
+        ("body", v_str(n.body)),
+        ("has_photo", v_bool(n.has_photo)),
+        ("time", v_str(n.time)),
+        ("about", v_str(n.about)),
+        ("version_link", opt_i64(n.version_link)),
+        ("from_chat", v_bool(n.from_chat)),
+        ("choices", v_list(move choices)),
+    ])
+}
+pub fn NotesPanel.to_value(move n: NotesPanel) -> html_template.Value {
+    let notes: Vec<html_template.Value> = Vec.with_capacity(n.notes.len())
+    for item in move n.notes { notes.push(item.to_value()) }
+    let choices: Vec<html_template.Value> = Vec.with_capacity(n.choices.len())
+    for c in move n.choices { choices.push(c.to_value()) }
+    html_template.Value.map([
+        ("recipe_id", v_url_trusted(n.recipe_id)),
+        ("notes", v_list(move notes)),
+        ("choices", v_list(move choices)),
+        ("fixed_version", opt_i64(n.fixed_version)),
+        ("back", v_str(n.back)),
+        ("notice", v_str(n.notice)),
+    ])
+}
+
+pub fn Member.to_value(move m: Member) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_str(m.id)),
+        ("username", v_str(m.username)),
+    ])
+}
+pub fn PendingInvite.to_value(move i: PendingInvite) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_url_trusted(i.id)),
+        ("email", v_str(i.email)),
+        ("expires", v_str(i.expires)),
+    ])
+}
+pub fn GroupExtras.to_value(move e: GroupExtras) -> html_template.Value {
+    html_template.Value.map([
+        ("invite_link", v_str(e.invite_link)),
+        ("invite_to", v_str(e.invite_to)),
+        ("error", v_str(e.error)),
+    ])
+}
+pub fn GrantChoice.to_value(move g: GrantChoice) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_str(g.id)),
+        ("username", v_str(g.username)),
+        ("checked", v_bool(g.checked)),
+    ])
+}
+pub fn GroupPanel.to_value(move g: GroupPanel) -> html_template.Value {
+    let members: Vec<html_template.Value> = Vec.with_capacity(g.members.len())
+    for m in move g.members { members.push(m.to_value()) }
+    let invites: Vec<html_template.Value> = Vec.with_capacity(g.invites.len())
+    for i in move g.invites { invites.push(i.to_value()) }
+    let grants: Vec<html_template.Value> = Vec.with_capacity(g.grants.len())
+    let grant_count: u64 = g.grants.len()
+    let any_checked: bool = false
+    for x in move g.grants {
+        if x.checked { any_checked = true }
+        grants.push(x.to_value())
+    }
+    let received: Vec<html_template.Value> = Vec.with_capacity(g.received.len())
+    for x in move g.received { received.push(x.to_value()) }
+    let has_members: bool = members.len() > 0u64
+    let shows: bool = grant_count > 0u64 && (g.can_grant || any_checked)
+    html_template.Value.map([
+        ("members", v_list(move members)),
+        ("user_id", v_str(g.user_id)),
+        ("invites", v_list(move invites)),
+        ("mail_enabled", v_bool(g.mail_enabled)),
+        ("notice", v_str(g.notice)),
+        ("extras", g.extras.to_value()),
+        ("can_grant", v_bool(g.can_grant)),
+        ("grants", v_list(move grants)),
+        ("received", v_list(move received)),
+        ("uses_own_ai", v_bool(g.uses_own_ai)),
+        ("in_group", v_bool(has_members)),
+        ("shows_grant_form", v_bool(shows)),
+    ])
+}
+
+pub fn PairingView.to_value(move p: PairingView) -> html_template.Value {
+    html_template.Value.map([
+        ("code", v_str(p.code)),
+        ("url", v_str(p.url)),
+        ("base_url", v_str(p.base_url)),
+        ("svg_path", v_str(p.svg_path)),
+        ("svg_size", v_uint(p.svg_size)),
+    ])
+}
+pub fn DeviceView.to_value(move d: DeviceView) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_url_trusted(d.id)),
+        ("name", v_str(d.name)),
+        ("created", v_str(d.created)),
+        ("last_sync", v_str(d.last_sync)),
+        ("ignored_notice", v_str(d.ignored_notice)),
+    ])
+}
+pub fn DevicesPanel.to_value(move d: DevicesPanel) -> html_template.Value {
+    let devices: Vec<html_template.Value> = Vec.with_capacity(d.devices.len())
+    for x in move d.devices { devices.push(x.to_value()) }
+    let pairing: html_template.Value = match move d.pairing {
+        .Some(p) => p.to_value(),
+        .None => html_template.Value.null(),
+    }
+    html_template.Value.map([
+        ("devices", v_list(move devices)),
+        ("pairing", pairing),
+        ("notice", v_str(d.notice)),
+        ("error", v_str(d.error)),
+    ])
+}
+pub fn CloudKeyView.to_value(move k: CloudKeyView) -> html_template.Value {
+    html_template.Value.map([
+        ("url", v_str(k.url)),
+        ("svg_path", v_str(k.svg_path)),
+        ("svg_size", v_uint(k.svg_size)),
+    ])
+}
+pub fn CloudDeviceView.to_value(move d: CloudDeviceView) -> html_template.Value {
+    html_template.Value.map([
+        ("name", v_str(d.name)),
+        ("last_seen", v_str(d.last_seen)),
+        ("current", v_bool(d.current)),
+    ])
+}
+pub fn CloudPanel.to_value(move c: CloudPanel) -> html_template.Value {
+    let devices: Vec<html_template.Value> = Vec.with_capacity(c.devices.len())
+    for d in move c.devices { devices.push(d.to_value()) }
+    let key: html_template.Value = match move c.key {
+        .Some(k) => k.to_value(),
+        .None => html_template.Value.null(),
+    }
+    html_template.Value.map([
+        ("stage", v_str(c.stage)),
+        ("notice", v_str(c.notice)),
+        ("error", v_str(c.error)),
+        ("email", v_str(c.email)),
+        ("status", v_str(c.status)),
+        ("status_error", v_bool(c.status_error)),
+        ("hub_notice", v_str(c.hub_notice)),
+        ("devices", v_list(move devices)),
+        ("devices_available", v_bool(c.devices_available)),
+        ("guard_applies", v_bool(c.guard_applies)),
+        ("guard_message", v_str(c.guard_message)),
+        ("key", key),
+        ("has_passphrase", v_bool(c.has_passphrase)),
+        ("key_warning", v_str(c.key_warning)),
+    ])
+}
+
+pub fn EmailStatus.to_value(move e: EmailStatus) -> html_template.Value {
+    html_template.Value.map([
+        ("verified", v_str(e.verified)),
+        ("pending", v_str(e.pending)),
+    ])
+}
+pub fn opt_email_status(move o: Option<EmailStatus>) -> html_template.Value {
+    match move o {
+        .Some(e) => e.to_value(),
+        .None => html_template.Value.null(),
+    }
+}
+pub fn SelectOption.to_value(move o: SelectOption) -> html_template.Value {
+    html_template.Value.map([
+        ("value", v_str(o.value)),
+        ("selected", v_bool(o.selected)),
+    ])
+}
+pub fn EndpointRow.to_value(move e: EndpointRow) -> html_template.Value {
+    let models: Vec<html_template.Value> = Vec.with_capacity(e.model_options.len())
+    for m in move e.model_options { models.push(v_str(m)) }
+    let id_url: html_template.Value = v_url_trusted(e.id.clone())
+    html_template.Value.map([
+        ("id", v_str(e.id)),
+        ("id_url", id_url),
+        ("name", v_str(e.name)),
+        ("key_masked", v_str(e.key_masked)),
+        ("web_search", v_bool(e.web_search)),
+        ("model", v_str(e.model)),
+        ("default_model", v_str(e.default_model)),
+        ("model_options", v_list(move models)),
+        ("selected", v_bool(e.selected)),
+        ("auth_failed", v_bool(e.auth_failed)),
+    ])
+}
+pub fn ProviderPreset.to_value(move p: ProviderPreset) -> html_template.Value {
+    html_template.Value.map([
+        ("key", v_str(p.key)),
+        ("label", v_str(p.label)),
+        ("spec", v_str(p.spec)),
+        ("base_url", v_str(p.base_url)),
+        ("default_model", v_str(p.default_model)),
+        ("custom", v_bool(p.custom)),
+    ])
+}
+pub fn ProviderPair.to_value(move p: ProviderPair) -> html_template.Value {
+    html_template.Value.map([
+        ("key", v_str(p.key)),
+        ("label", v_str(p.label)),
+    ])
+}
+
+pub fn MediaDebugCaptureView.to_value(move c: MediaDebugCaptureView) -> html_template.Value {
+    html_template.Value.map([
+        ("seconds", v_uint(c.seconds)),
+        ("image_url", opt_filtered_url(c.image_url)),
+        ("raw", v_str(c.raw)),
+        ("cleaned", opt_str(c.cleaned)),
+        ("card", opt_u64(c.card)),
+    ])
+}
+pub fn MediaDebugCardView.to_value(move c: MediaDebugCardView) -> html_template.Value {
+    html_template.Value.map([
+        ("seconds", v_uint(c.seconds)),
+        ("text", v_str(c.text)),
+        ("kept", v_bool(c.kept)),
+    ])
+}
+pub fn DebugUrlView.to_value(move u: DebugUrlView) -> html_template.Value {
+    let href: html_template.Value = v_href_keep(u.source_url)
+    let warnings: Vec<html_template.Value> = Vec.with_capacity(u.warnings.len())
+    for w in move u.warnings { warnings.push(v_str(w)) }
+    let captures: Vec<html_template.Value> = Vec.with_capacity(u.captures.len())
+    for c in move u.captures { captures.push(c.to_value()) }
+    let cards: Vec<html_template.Value> = Vec.with_capacity(u.cards.len())
+    for c in move u.cards { cards.push(c.to_value()) }
+    html_template.Value.map([
+        ("source_url", v_str(u.source_url)),
+        ("source_url_href", href),
+        ("status", v_str(u.status)),
+        ("title", v_str(u.title)),
+        ("description", v_str(u.description)),
+        ("duration_seconds", opt_u64(u.duration_seconds)),
+        ("transcript", v_str(u.transcript)),
+        ("cleaned_recipe_text", v_str(u.cleaned_recipe_text)),
+        ("warnings", v_list(move warnings)),
+        ("error_message", v_str(u.error_message)),
+        ("error_settings", v_bool(u.error_settings)),
+        ("captures", v_list(move captures)),
+        ("cards", v_list(move cards)),
+    ])
+}

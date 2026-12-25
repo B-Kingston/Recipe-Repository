@@ -1,0 +1,123 @@
+/// Shared pieces of the Rust `main.rs`.
+namespace base
+
+/// The time now as Rust's `stamp()` writes it, for example `2026-12-24T09:41:07.123456789+00:00`.
+/// Every stored timestamp has this form, and they are compared as text.
+pub fn stamp() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall()) }
+
+/// `t` as chrono's `to_rfc3339` writes a UTC time: 0, 3, 6 or 9 fraction digits, then `+00:00`.
+pub fn stamp_of(t: std.time.Timestamp) -> str {
+    let dt = std.time.utc(t)
+    let out: str = std.time.format_date(dt.date)
+    out.push("T")
+    push_two(mut out, dt.time.hour.to_u64())
+    out.push(":")
+    push_two(mut out, dt.time.minute.to_u64())
+    out.push(":")
+    push_two(mut out, dt.time.second.to_u64())
+    let nano = dt.time.nano.to_u64()
+    if nano > 0 {
+        out.push(".")
+        if nano % 1_000_000 == 0 {
+            push_padded(mut out, nano / 1_000_000, 3)
+        } else if nano % 1000 == 0 {
+            push_padded(mut out, nano / 1000, 6)
+        } else {
+            push_padded(mut out, nano, 9)
+        }
+    }
+    out.push("+00:00")
+    out
+}
+
+priv fn push_two(mut out: str, n: u64) { push_padded(mut out, n, 2) }
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits: str = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// A new random id, as Rust's `Uuid::new_v4().to_string()`.
+pub fn new_id() -> str needs { std.sys.Random } fails { web.Error } {
+    match (try { std.Uuid.v4()? }) {
+        .Ok(id) => id.text(),
+        .Err(e) => fail web.Error.Internal("no randomness for an id: $e"),
+    }
+}
+
+/// A database failure as the page error Rust's `From<sqlx::Error>` gives: the reader sees the
+/// generic text, the log sees `what`.
+pub fn db_error(what: str, e: sql.Error) -> web.Error { .Internal("$what: $e") }
+
+/// Rust's `required`: the trimmed text, refused when empty.
+pub fn required(text: str, name: str) -> str fails { web.Error } {
+    let v: str = scale.trim_unicode(text)
+    if v == "" { fail web.Error.BadRequest("$name is required.") }
+    v
+}
+
+/// Rust's `number`: an optional whole number from a form field.
+pub fn number(text: str) -> Option<i64> fails { web.Error } {
+    let v: str = scale.trim_unicode(text)
+    if v == "" { return .None }
+    let .Some(n) = parse_i64(v) else { fail web.Error.BadRequest("Times and servings must be whole numbers.") }
+    if n < 0 { fail web.Error.BadRequest("Times and servings cannot be negative.") }
+    .Some(n)
+}
+
+/// Rust's `str::parse::<i64>`: an optional `+` or `-`, then digits only, in range.
+pub fn parse_i64(text: str) -> Option<i64> {
+    let digits: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if text.len() == digits { return .None }
+    let negative: bool = text.starts_with("-")
+    let n: i64 = 0
+    for i in digits..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return .None }
+        let d: i64 = (c - 48).to_i64()
+        let next = try { let tens = n.checked_mul(10)?; if negative { tens.checked_sub(d)? } else { tens.checked_add(d)? } }
+        let .Ok(value) = next else { return .None }
+        n = value
+    }
+    .Some(n)
+}
+
+/// Rust's `env_bool`: anything but a known word keeps the default.
+pub fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var(name) ?? ""
+    match std.text.ascii_lower_str(scale.trim_unicode(raw)) {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+/// What the environment sets, read once at start.
+@derive(std.Eq)
+pub struct Config {
+    pub database_url: str = "sqlite:recipes.sqlite3",
+    pub bind: str = "0.0.0.0:3000",
+    pub model: str = "",
+    pub search_grounding: bool = true,
+    pub trust_proxy: bool = false,
+    pub thumbnails: bool = true,
+    pub embedding_url: Option<str> = .None,
+    pub resend_api_key: Option<str> = .None,
+    pub resend_from: Option<str> = .None,
+    pub public_base_url: Option<str> = .None,
+    pub cloud_sync_url: Option<str> = .None,
+    pub temp_dir: str = "/tmp",
+    /// Internal parity harness switch: allow provider hostnames to resolve to
+    /// the topology's private stub addresses. False in production.
+    pub parity_allow_private_ai_hosts: bool = false,
+}
+
+/// The app's settings, for features. Tests provide `Fixed`.
+pub shareable service Settings {
+    fn config() -> Config
+}
+
+pub layer Settings.Fixed(config: Config): Settings {
+    fn config() -> Config { config.clone() }
+}

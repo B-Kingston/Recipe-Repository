@@ -1,0 +1,385 @@
+/// Optional diagnostics hooks. `Silent` is the default; callers that keep a log provide their
+/// own layer (or `Observer.Record` in tests). Hooks receive only a safe label, worker stderr
+/// text, or a failed cleanup's path and error kind — never stdin, argv or environment values.
+namespace proc;
+
+/// One forwarded worker stderr line. `warn` is true for the lines Rust logs at warn level
+/// (`request failed:` or a JSON error object).
+@derive(std.Eq, std.Show)
+pub struct ObserverLine {
+    pub label: str
+    pub line: str
+    pub warn: bool
+}
+
+/// One failed cleanup (sweep, quiet close, or worker reaping).
+@derive(std.Eq, std.Show)
+pub struct ObserverCleanup {
+    pub label: str
+    pub path: str
+    pub kind: std.sys.IoKind
+}
+
+/// Shutdown flags for a worker whose drain did not reach a clean end of file. `group_alive` is
+/// true when a process of the worker's process group is still present after the group kill.
+@derive(std.Eq, std.Show, Copy)
+pub struct ShutdownReport {
+    pub incomplete: bool = false
+    pub cancelled: bool = false
+    pub group_alive: bool = false
+}
+
+/// One unclean worker shutdown event; emitted only when not clean.
+@derive(std.Eq, std.Show)
+pub struct ObserverShutdown {
+    pub label: str
+    pub incomplete: bool
+    pub cancelled: bool
+    pub group_alive: bool
+}
+
+/// Active work cancellation state kept beside the diagnostics sink so every
+/// process runner and worker shares one cancellation view without another
+/// service dependency.
+pub struct WorkState {
+    priv active: Vec<str>,
+    priv cancelled: Vec<str>,
+    priv stop_extras: bool,
+}
+
+/// Diagnostics sink. The default layer drops every event. The work-lifecycle
+/// operations track the one media job holding the media permit: `work_begin`
+/// marks it active, `work_cancel` marks a job to stop, and `work_stopped`
+/// answers whether the active work must stop now.
+pub shareable service Observer default Observer.Silent {
+    fn stderr_line(label: str, line: str, warn: bool);
+    fn cleanup_failed(label: str, path: str, kind: std.sys.IoKind);
+    fn shutdown_unclean(event: ObserverShutdown);
+    fn work_begin(job: str);
+    fn work_finish(job: str);
+    fn work_cancel(job: str);
+    fn work_stop_extras();
+    fn work_cancelled(job: str) -> bool;
+    fn work_stopped() -> bool;
+    fn work_job() -> str;
+    /// An owning handle to the cancellation source of the active work (or `job` when given).
+    /// It is cancelled by [[work_cancel]] / [[work_stop_extras]], and safe to close afterwards.
+    fn work_cancel_source(job: str) -> std.tasks.CancelSource;
+    fn log_info(message: str, fields: Vec<(str, str)>);
+    fn log_warn(message: str, fields: Vec<(str, str)>);
+}
+
+priv fn work_begin_state(mut st: WorkState, job: str) {
+    if job == "" { return }
+    st.stop_extras = false
+    if !st.active.contains(job.clone()) { st.active.push(job.clone()) }
+}
+
+priv fn work_finish_state(mut st: WorkState, job: str) {
+    if job == "" { return }
+    let i: u64 = 0u64
+    while i < st.active.len() {
+        if st.active[i] == job {
+            let _ = std.Vec.try_remove(mut st.active, i)
+            continue
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < st.cancelled.len() {
+        if st.cancelled[j] == job {
+            let _ = std.Vec.try_remove(mut st.cancelled, j)
+            continue
+        }
+        j += 1u64
+    }
+}
+
+priv fn work_cancel_state(mut st: WorkState, job: str) {
+    if job == "" { return }
+    if !st.cancelled.contains(job.clone()) { st.cancelled.push(job.clone()) }
+}
+
+priv fn work_cancelled_state(st: WorkState, job: str) -> bool {
+    if job == "" { return false }
+    st.cancelled.contains(job)
+}
+
+priv fn work_stopped_state(st: WorkState) -> bool {
+    if st.stop_extras { return true }
+    for a in st.active {
+        if st.cancelled.contains(a.clone()) { return true }
+    }
+    false
+}
+
+pub fn WorkState.duplicate(st: WorkState) -> WorkState {
+    let active: Vec<str> = []
+    for a in st.active { active.push(a.clone()) }
+    let cancelled: Vec<str> = []
+    for c in st.cancelled { cancelled.push(c.clone()) }
+    WorkState { active, cancelled, stop_extras: st.stop_extras }
+}
+
+priv fn work_job_state(st: WorkState) -> str {
+    if st.active.len() == 0u64 { "" } else { st.active[st.active.len() - 1u64].clone() }
+}
+
+priv fn work_job_stopped(st: WorkState, job: str) -> bool {
+    if st.stop_extras { return true }
+    if job != "" && st.cancelled.contains(job.clone()) { return true }
+    work_stopped_state(st)
+}
+
+priv struct CancelEntry {
+    priv job: str,
+    priv source: std.tasks.CancelSource,
+}
+
+priv fn cancel_entries_for(mut list: Vec<CancelEntry>, job: str, all: bool) {
+    let old: Vec<CancelEntry> = std.mem.replace(mut list, Vec.new_linear<CancelEntry>())
+    std.Vec.drain_with<CancelEntry>(move old, |move e: CancelEntry| {
+        let CancelEntry { job: j, source } = e
+        if all || j == job { std.tasks.CancelSource.cancel(source) }
+        list.push_linear(CancelEntry { job: j, source })
+    })
+}
+
+priv fn close_entries_for(mut list: Vec<CancelEntry>, job: str, all: bool) {
+    let old: Vec<CancelEntry> = std.mem.replace(mut list, Vec.new_linear<CancelEntry>())
+    std.Vec.drain_with<CancelEntry>(move old, |move e: CancelEntry| {
+        let CancelEntry { job: j, source } = e
+        if all || j == job {
+            std.tasks.CancelSource.close(move source)
+        } else {
+            list.push_linear(CancelEntry { job: j, source })
+        }
+    })
+}
+
+priv fn end_cancels(move cancels: std.sync.Mutex<Vec<CancelEntry>>) {
+    std.sync.Mutex.into_inner(move cancels).drain_with(|move e: CancelEntry| {
+        let CancelEntry { job: _, source } = e
+        std.tasks.CancelSource.close(move source)
+    })
+}
+
+priv fn work_cancel_source_impl(
+    work: std.sync.Shared<std.sync.Mutex<WorkState>>,
+    cancels: std.sync.Mutex<Vec<CancelEntry>>,
+    job: str,
+) -> std.tasks.CancelSource {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let effective: str = if job != "" {
+        job
+    } else {
+        std.sync.Shared.with_mutex<WorkState, str>(work, |mut st: WorkState| -> str { work_job_state(st) })
+    }
+    if effective == "" { return src }
+    let stopped: bool = std.sync.Shared.with_mutex<WorkState, bool>(work, |mut st: WorkState| -> bool {
+        work_job_stopped(st, effective.clone())
+    })
+    if stopped {
+        std.tasks.CancelSource.cancel(src)
+        return src
+    }
+    let peer: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
+    std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+        list.push_linear(CancelEntry { job: effective.clone(), source: peer })
+    })
+    let stopped_after: bool = std.sync.Shared.with_mutex<WorkState, bool>(work, |mut st: WorkState| -> bool {
+        work_job_stopped(st, effective.clone())
+    })
+    if stopped_after {
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            cancel_entries_for(mut list, effective.clone(), false)
+        })
+    }
+    src
+}
+
+/// The default diagnostics sink: nothing is logged.
+pub layer Observer.Silent: Observer {
+    let work: std.sync.Shared<std.sync.Mutex<WorkState>> =
+        std.sync.Shared.new_mutex<WorkState>(WorkState { active: [], cancelled: [], stop_extras: false })
+    let cancels: std.sync.Mutex<Vec<CancelEntry>> = std.sync.Mutex.new<Vec<CancelEntry>>(Vec.new_linear<CancelEntry>())
+    defer end_cancels(move cancels)
+
+    fn stderr_line(label: str, line: str, warn: bool) {
+        let _ = label
+        let _ = line
+        let _ = warn
+    }
+    fn cleanup_failed(label: str, path: str, kind: std.sys.IoKind) {
+        let _ = label
+        let _ = path
+        let _ = kind
+    }
+    fn shutdown_unclean(event: ObserverShutdown) {
+        let _ = event
+    }
+    fn log_info(_message: str, _fields: Vec<(str, str)>) {}
+    fn log_warn(_message: str, _fields: Vec<(str, str)>) {}
+    fn work_begin(job: str) {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { work_begin_state(mut st, job.clone()) })
+    }
+    fn work_finish(job: str) {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { work_finish_state(mut st, job.clone()) })
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            close_entries_for(mut list, job.clone(), false)
+        })
+    }
+    fn work_cancel(job: str) {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { work_cancel_state(mut st, job.clone()) })
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            cancel_entries_for(mut list, job.clone(), false)
+        })
+    }
+    fn work_stop_extras() {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { st.stop_extras = true })
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            cancel_entries_for(mut list, "", true)
+        })
+    }
+    fn work_cancelled(job: str) -> bool {
+        std.sync.Shared.with_mutex<WorkState, bool>(work, |mut st: WorkState| -> bool { work_cancelled_state(st, job.clone()) })
+    }
+    fn work_stopped() -> bool {
+        std.sync.Shared.with_mutex<WorkState, bool>(work, |mut st: WorkState| -> bool { work_stopped_state(st) })
+    }
+    fn work_job() -> str {
+        std.sync.Shared.with_mutex<WorkState, str>(work, |mut st: WorkState| -> str { work_job_state(st) })
+    }
+    fn work_cancel_source(job: str) -> std.tasks.CancelSource {
+        work_cancel_source_impl(work, cancels, job)
+    }
+}
+
+priv struct ObserverRecord {
+    lines: Vec<ObserverLine>,
+    cleanup: Vec<ObserverCleanup>,
+    shutdowns: Vec<ObserverShutdown>,
+}
+
+/// Reads the events kept by [[Observer.Record]].
+pub service ObserverControl {
+    fn lines() -> Vec<ObserverLine>;
+    fn cleanup_failures() -> Vec<ObserverCleanup>;
+    fn shutdowns() -> Vec<ObserverShutdown>;
+    fn clear();
+}
+
+/// A test layer that keeps every event in memory.
+pub layer Observer.Record: Observer, ObserverControl {
+    let state: std.sync.Shared<std.sync.Mutex<ObserverRecord>> = std.sync.Shared.new_mutex<ObserverRecord>(
+        ObserverRecord { lines: Vec.new(), cleanup: Vec.new(), shutdowns: Vec.new() },
+    )
+    let work: std.sync.Shared<std.sync.Mutex<WorkState>> =
+        std.sync.Shared.new_mutex<WorkState>(WorkState { active: [], cancelled: [], stop_extras: false })
+    let cancels: std.sync.Mutex<Vec<CancelEntry>> = std.sync.Mutex.new<Vec<CancelEntry>>(Vec.new_linear<CancelEntry>())
+    defer end_cancels(move cancels)
+    fn stderr_line(label: str, line: str, warn: bool) {
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            rec.lines.push(ObserverLine { label: label.clone(), line: line.clone(), warn })
+        })
+    }
+    fn cleanup_failed(label: str, path: str, kind: std.sys.IoKind) {
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            rec.cleanup.push(ObserverCleanup { label: label.clone(), path: path.clone(), kind })
+        })
+    }
+    fn shutdown_unclean(event: ObserverShutdown) {
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            rec.shutdowns.push(ObserverShutdown {
+                label: event.label.clone(),
+                incomplete: event.incomplete,
+                cancelled: event.cancelled,
+                group_alive: event.group_alive,
+            })
+        })
+    }
+    fn lines() -> Vec<ObserverLine> {
+        let out: Vec<ObserverLine> = Vec.new()
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            for i in 0..rec.lines.len() {
+                let item = rec.lines.get_view(i) ?? ObserverLine { label: "", line: "", warn: false }
+                out.push(ObserverLine { label: item.label.clone(), line: item.line.clone(), warn: item.warn })
+            }
+        })
+        out
+    }
+    fn cleanup_failures() -> Vec<ObserverCleanup> {
+        let out: Vec<ObserverCleanup> = Vec.new()
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            for i in 0..rec.cleanup.len() {
+                let item = rec.cleanup.get_view(i) ?? ObserverCleanup { label: "", path: "", kind: std.sys.IoKind.Invalid }
+                out.push(ObserverCleanup { label: item.label.clone(), path: item.path.clone(), kind: item.kind })
+            }
+        })
+        out
+    }
+    fn shutdowns() -> Vec<ObserverShutdown> {
+        let out: Vec<ObserverShutdown> = Vec.new()
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            for i in 0..rec.shutdowns.len() {
+                let item = rec.shutdowns.get_view(i) ?? ObserverShutdown { label: "", incomplete: false, cancelled: false, group_alive: false }
+                out.push(ObserverShutdown { label: item.label.clone(), incomplete: item.incomplete, cancelled: item.cancelled, group_alive: item.group_alive })
+            }
+        })
+        out
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex<ObserverRecord, ()>(state, |mut rec: ObserverRecord| {
+            rec.lines.clear()
+            rec.cleanup.clear()
+            rec.shutdowns.clear()
+        })
+    }
+    fn log_info(_message: str, _fields: Vec<(str, str)>) {}
+    fn log_warn(_message: str, _fields: Vec<(str, str)>) {}
+    fn work_begin(job: str) {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { work_begin_state(mut st, job.clone()) })
+    }
+    fn work_finish(job: str) {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { work_finish_state(mut st, job.clone()) })
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            close_entries_for(mut list, job.clone(), false)
+        })
+    }
+    fn work_cancel(job: str) {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { work_cancel_state(mut st, job.clone()) })
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            cancel_entries_for(mut list, job.clone(), false)
+        })
+    }
+    fn work_stop_extras() {
+        std.sync.Shared.with_mutex<WorkState, ()>(work, |mut st: WorkState| { st.stop_extras = true })
+        std.sync.Mutex.with<Vec<CancelEntry>, ()>(cancels, |mut list: Vec<CancelEntry>| {
+            cancel_entries_for(mut list, "", true)
+        })
+    }
+    fn work_cancelled(job: str) -> bool {
+        std.sync.Shared.with_mutex<WorkState, bool>(work, |mut st: WorkState| -> bool { work_cancelled_state(st, job.clone()) })
+    }
+    fn work_stopped() -> bool {
+        std.sync.Shared.with_mutex<WorkState, bool>(work, |mut st: WorkState| -> bool { work_stopped_state(st) })
+    }
+    fn work_job() -> str {
+        std.sync.Shared.with_mutex<WorkState, str>(work, |mut st: WorkState| -> str { work_job_state(st) })
+    }
+    fn work_cancel_source(job: str) -> std.tasks.CancelSource {
+        work_cancel_source_impl(work, cancels, job)
+    }
+}
+
+/// Logs every non-empty stderr line the way Rust's `log_stderr` does, through the active
+/// `Observer` layer.
+pub fn log_stderr(label: str, stderr: [u8], warn: bool) needs { Observer } {
+    let text: str = std.text.from_utf8_lossy(stderr)
+    for line in text.lines() {
+        let trimmed: str = std.text.trim(line)
+        if trimmed.len() > 0u64 {
+            Observer.stderr_line(label, trimmed, warn)
+        }
+    }
+}

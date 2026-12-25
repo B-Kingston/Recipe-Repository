@@ -1,0 +1,163 @@
+namespace https
+
+/// Test-only raw network service so TestNet can forward to the real machine layer while
+/// rewriting one public test address to loopback.
+pub shareable service RawNet {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError };
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError };
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError };
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError };
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError };
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError };
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError };
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError };
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError };
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError };
+}
+
+pub layer RawNet.Live: RawNet needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(addr, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sys.Net.local_port(fd)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.readable(fd)?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.shutdown_write(fd)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+    }
+}
+
+/// Rewrites dials to the public documentation/test address 93.184.216.34 onto loopback.
+/// This lets strict `allow_private_ips: false` paths (both the resolver check and the pkg/http
+/// Reactor check) run against a local server without touching the network.
+priv fn rewrite_public_test_addr(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let bits: u32 = 93u32 * 16_777_216u32 + 184u32 * 65_536u32 + 216u32 * 256u32 + 34u32
+    match addr.ip() {
+        std.sys.IpAddr.V4(ip) => if ip.bits() == bits {
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, addr.port())
+        } else {
+            addr
+        },
+        std.sys.IpAddr.V6(_) => addr,
+    }
+}
+
+pub layer TestNet: std.sys.Net needs { RawNet } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        RawNet.connect(rewrite_public_test_addr(addr), timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        RawNet.connect_start(rewrite_public_test_addr(addr))?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        RawNet.connect_finish(fd)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        RawNet.set_nonblocking(fd, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        RawNet.local_port(fd)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        RawNet.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        RawNet.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        RawNet.send_vectored2(fd, a, b)?
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        Option.None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        Option.None
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        RawNet.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        RawNet.readable(fd)?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        RawNet.shutdown_write(fd)?
+    }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "unused")
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        RawNet.close(move fd)?
+    }
+}
+
+/// Test resolver for names used by the loopback test server.
+pub layer TestLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "public.test" { return ["93.184.216.34"] }
+        if host == "private.test" { return ["127.0.0.1"] }
+        let bare: str = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+        if http.parse_ip(bare) is .Some { return [bare] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+/// Test resolver that delays one name, to prove resolution happens once under the total deadline.
+pub layer SlowTestLookup: http.HostLookup needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "public.test" {
+            std.sys.Clock.sleep(std.time.millis(1_200))
+            return ["93.184.216.34"]
+        }
+        if host == "private.test" { return ["127.0.0.1"] }
+        let bare: str = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+        if http.parse_ip(bare) is .Some { return [bare] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}

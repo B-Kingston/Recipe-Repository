@@ -1,0 +1,639 @@
+/// Translated page templates for pkg/setup (API-key-only onboarding and settings).
+namespace setup
+
+/// Translated settings.html without subscription sign-in blocks.
+pub const SETTINGS_HTML: str = r##"{{template "base" .}}{{define "title"}}Settings · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro settings-intro">
+  <h1>Settings</h1>
+</div>
+
+<div class="compact-panel" id="settings">
+  <div class="block" id="settings-ai">
+    <div class="ai-main">
+    <h2>AI provider{{if $.uses_shared_ai}} <span class="codex-status{{if $.ai_ready}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if $.ai_ready}}&#10003; Shared by {{$.shared_ai_owner}}{{else}}Not connected{{end}}</span>{{end}}</h2>
+    <form method="post" action="/settings/onboarding/restart" data-busy-label="Opening…">
+      <p class="actions"><button class="primary" type="submit">{{if $.ai_ready}}Reopen AI setup guide{{else if $.onboarding_skipped}}Continue AI setup{{else}}Open AI setup guide{{end}}</button></p>
+    </form>
+    {{if (or (eq $.ai_provider "pi") (eq $.ai_provider "claude"))}}<p class="muted block-note">AI needs an API key. <a href="/onboarding/api-key">Add one from OpenRouter, OpenAI, Anthropic or another service.</a></p>{{end}}
+    {{if $.uses_shared_ai}}
+    
+    <p class="muted block-note">Using {{$.shared_ai_owner}}'s AI logins: <strong>{{$.shared_ai_summary}}</strong>. Connect your own below.</p>
+    <p class="muted block-note">{{if (ne $.shared_web_search "")}}Chat web search: {{$.shared_ai_owner}}'s {{$.shared_web_search}} key.{{else}}Chat web search: built-in only.{{end}}</p>
+    {{if $.active_login_refused}}<p class="error" role="alert">{{$.shared_ai_owner}}'s API key was rejected. They must replace it, or connect your own below.</p>{{end}}
+    {{else if $.owns_shared_ai}}<p class="muted block-note">Shared with chosen group members.</p>
+    {{end}}
+    {{if (ne $.ai_notice "")}}<p class="notice" role="status">{{$.ai_notice}}</p>{{end}}
+    {{if (ne $.ai_error "")}}<p class="error" role="alert">{{$.ai_error}}</p>{{end}}
+    
+    {{if (and (and $.active_login_refused (eq $.ai_error "")) (not $.uses_shared_ai))}}<p class="error" role="alert">API key rejected. Replace it below.</p>{{end}}
+    
+    <form method="post" action="/settings" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-provider-form>
+      <fieldset>
+        <legend class="muted">Generate recipes with</legend>
+        <div class="ai-tiles">
+          {{range $.endpoints}}
+          <label class="ai-tile{{if .selected}} sel{{end}}">
+            <input type="radio" name="provider" value="{{.id}}"{{if .selected}} checked{{end}}>
+            <span class="chk" aria-hidden="true">&#10003;</span>
+            <span class="nm">{{.name}}</span>
+            <span class="key">key {{.key_masked}}</span>
+            {{if .auth_failed}}<span class="codex-status codex-status--missing">Key rejected</span>
+            {{else}}<span class="st"><span class="dot" aria-hidden="true"></span>Connected</span>{{end}}
+            <span class="mdl">{{if (ne .model "")}}{{.model}}{{else}}{{.default_model}}{{end}}</span>
+          </label>
+          {{end}}
+          <button type="button" class="ai-tile add" data-open-add-provider>
+            <span class="plus" aria-hidden="true">+</span>
+            <span>Add API provider</span>
+          </button>
+        </div>
+      </fieldset>
+      <div class="ai-model-row">
+        <div>
+          {{range $.endpoints}}
+          <div data-model-panel="{{.id}}"{{if (not .selected)}} hidden{{end}}>
+            <input type="hidden" name="endpoint_model_for" value="{{.id}}"{{if (not .selected)}} disabled{{end}}>
+            <label for="endpoint-model-{{.id}}">Model</label>
+            <input type="text" id="endpoint-model-{{.id}}" name="endpoint_model" value="{{.model}}" placeholder="{{if (ne .default_model "")}}{{.default_model}}{{else}}Model name{{end}}" list="endpoint-models-{{.id}}" autocomplete="off" autocapitalize="off" spellcheck="false"{{if (not .selected)}} disabled{{end}}>
+            <datalist id="endpoint-models-{{.id}}">
+              {{range .model_options}}
+              <option value="{{.}}">
+              {{end}}
+            </datalist>
+            {{if (not .web_search)}}<p class="muted">No web research.</p>{{end}}
+          </div>
+          {{end}}
+        </div>
+        <fieldset>
+          <legend class="muted">Reasoning effort</legend>
+          <div class="effort-seg">
+            {{range $.effort_options}}<label class="effort-opt"><input type="radio" name="reasoning_effort" value="{{.value}}"{{if .selected}} checked{{end}}><span>{{.value}}</span></label>{{end}}
+          </div>
+        </fieldset>
+      </div>
+      <div class="ai-actions-row">
+        <span class="autosave-status" data-autosave-status="ai" hidden></span>
+        {{range $.endpoints}}
+        <div class="ai-actions" data-action-panel="{{.id}}"{{if (not .selected)}} hidden{{end}}>
+          <button class="compact" type="submit" form="check-endpoint-{{.id}}">Test key</button>
+          <button class="quiet danger compact" type="submit" form="remove-endpoint-{{.id}}" aria-label="Remove {{.name}}">Remove</button>
+        </div>
+        {{end}}
+        {{if (gt (len $.endpoints) 0)}}<button class="primary autosave-save" type="submit">Save</button>{{end}}
+      </div>
+    </form>
+    
+    {{range $.endpoints}}
+    <form id="check-endpoint-{{.id}}" method="post" action="/settings/endpoints/{{.id_url}}/check" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Testing…"></form>
+    <form id="remove-endpoint-{{.id}}" method="post" action="/settings/endpoints/{{.id_url}}/delete" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove {{.name}} and its API key?"></form>
+    {{end}}
+    </div>
+    <div class="ai-side">
+    {{if (not $.uses_shared_ai)}}
+    <div class="cleaner-sub" id="settings-cleaner">
+      <div class="cleaner-head">
+        <h3>Video cleaner</h3>
+        <span class="codex-status{{if $.cleaner_configured}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if $.cleaner_configured}}&#10003; Ready{{else}}Not connected{{end}}</span>
+      </div>
+      {{if (ne $.cleaner_notice "")}}<p class="notice" role="status">{{$.cleaner_notice}}</p>{{end}}
+      <form method="post" action="/settings/media-cleaner" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-cleaner-form>
+        <label for="cleaner_provider">Provider</label>
+        <select id="cleaner_provider" name="provider">
+          <option value=""{{if (eq $.cleaner_provider "")}} selected{{end}}>Same as AI provider</option>
+          {{range $.endpoints}}
+          <option value="{{.id}}"{{if (eq $.cleaner_provider .id)}} selected{{end}}>{{.name}}</option>
+          {{end}}
+        </select>
+        <div data-cleaner-modelwrap{{if (eq $.cleaner_model "")}} hidden{{end}}>
+          <label for="cleaner_model">Model</label>
+          <select id="cleaner_model" name="model"{{if $.cleaner_configured}} data-ai-provider="{{$.ai_provider}}"{{end}}>
+            {{if $.cleaner_configured}}
+            <option value=""{{if (eq $.cleaner_model "")}} selected{{end}}>Provider's model</option>
+            {{range $.cleaner_model_options}}
+            <option value="{{.value}}"{{if .selected}} selected{{end}}>{{.value}}</option>
+            {{end}}
+            {{else}}
+            <option value="">Add an API key first.</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="cleaner-model-line">
+          <span class="muted">Cleaner model: <b data-cleaner-model-name>{{if (eq $.cleaner_model "")}}Provider's model{{else}}{{$.cleaner_model}}{{end}}</b></span>
+          <button type="button" class="quiet compact" data-cleaner-model-toggle>{{if (eq $.cleaner_model "")}}Use a different model…{{else}}Use provider's model{{end}}</button>
+          <span class="autosave-status" data-autosave-status="cleaner" hidden></span>
+          <button class="primary autosave-save" type="submit">Save video cleaner</button>
+        </div>
+      </form>
+    </div>
+    {{end}}
+    {{if (not $.uses_shared_ai)}}
+    <div class="websearch-sub" id="settings-web-search">
+      <div class="websearch-head">
+        <h3>Web search</h3>
+        <span class="codex-status{{if (ne $.web_search_label "")}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if (ne $.web_search_label "")}}&#10003; {{$.web_search_label}}{{else}}Built-in only{{end}}</span>
+      </div>
+      <p class="muted block-note">For models without built-in search.{{if $.owns_shared_ai}} Shared.{{end}}</p>
+      {{if (ne $.web_search_notice "")}}<p class="notice" role="status">{{$.web_search_notice}}</p>{{end}}
+      {{if (ne $.web_search_label "")}}
+      <div class="actions">
+        <span>{{$.web_search_label}} <span class="muted">key {{$.web_search_key_masked}}</span></span>
+        <form class="inline" method="post" action="/settings/web-search/delete" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+          <button type="submit">Remove</button>
+        </form>
+      </div>
+      {{end}}
+      <details class="add-block">
+        <summary>{{if (ne $.web_search_label "")}}Replace the search key{{else}}Add a search API key{{end}}</summary>
+        <form method="post" action="/settings/web-search" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+          <label for="web_search_provider">Search provider</label>
+          <select id="web_search_provider" name="provider">
+            {{range $.web_search_providers}}
+            <option value="{{.key}}">{{.label}}</option>
+            {{end}}
+          </select>
+          <label for="web_search_api_key">API key</label>
+          <input type="password" id="web_search_api_key" name="api_key" autocomplete="off">
+          <button class="primary" type="submit">Save search key</button>
+        </form>
+      </details>
+    </div>
+    {{end}}
+    <details class="add-block" id="add-provider-block">
+      <summary>Add a provider with an API key</summary>
+      <form method="post" action="/settings/endpoints" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-add-provider>
+        <label for="add_provider">Provider</label>
+        <select id="add_provider" name="provider">
+          {{range $.presets}}
+          <option value="{{.key}}" data-custom="{{.custom}}">{{.label}}</option>
+          {{end}}
+        </select>
+        <div data-custom-fields>
+          <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+          <input type="url" id="add_base_url" name="base_url" placeholder="http://localhost:11434/v1">
+          <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+          <input type="text" id="add_model" name="model" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <label for="add_api_key">API key</label>
+        <input type="password" id="add_api_key" name="api_key" autocomplete="off">
+        <button class="primary" type="submit">Add and use</button>
+      </form>
+    </details>
+    </div>
+  </div>
+  <div class="settings-rest">
+  <div class="block" id="settings-group">
+    <h2>Group{{if $.group.in_group}} <span class="codex-status codex-status--connected">{{(len $.group.members)}} members</span>{{end}}</h2>
+    {{if $.group.in_group}}
+    <p class="muted block-note">Read-only in Group view.</p>
+    <ul class="group-members">
+      {{range $.group.members}}<li>{{.username}}{{if (eq .id $.group.user_id)}} <span class="muted">(you)</span>{{end}}</li>{{end}}
+    </ul>
+    {{else}}
+    <p class="muted block-note">Invite the people you cook with.</p>
+    {{end}}
+    {{if (ne $.group.notice "")}}<p class="notice" role="status">{{$.group.notice}}</p>{{end}}
+    {{if (ne $.group.extras.error "")}}<p class="error" role="alert">{{$.group.extras.error}}</p>{{end}}
+    {{if (ne $.group.extras.invite_link "")}}
+    <div class="notice invite-link" role="status">
+      <p>Invite for {{$.group.extras.invite_to}} — once, 7 days, shown only now:</p>
+      <input type="text" readonly value="{{$.group.extras.invite_link}}" aria-label="Invite link">
+    </div>
+    {{else if (ne $.group.extras.invite_to "")}}
+    <p class="notice" role="status">Invite sent to {{$.group.extras.invite_to}}.</p>
+    {{end}}
+    {{if (not (not $.group.invites))}}
+    <h3>Pending invites</h3>
+    <ul class="group-invites">
+      {{range $.group.invites}}
+      <li><span>{{.email}} <span class="muted">until {{.expires}}</span></span>
+        <form class="inline" method="post" action="/settings/group/invites/{{.id}}/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none"><button class="compact" type="submit" aria-label="Cancel the invite for {{.email}}">Cancel</button></form>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    <details class="add-block"{{if (ne $.group.extras.error "")}} open{{end}}>
+      <summary>Invite someone</summary>
+      <form method="post" action="/settings/group/invite" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Inviting…">
+        <label for="invite_email">Email address</label>
+        <input type="email" id="invite_email" name="email" autocomplete="off" maxlength="254" required>
+        <p class="muted">{{if $.group.mail_enabled}}They'll be emailed a link{{if (not $.group.in_group)}} to join you{{end}}.{{else}}Copy this link and send it yourself.{{end}}</p>
+        <button class="primary" type="submit">Invite</button>
+      </form>
+    </details>
+    {{if $.group.in_group}}
+    <h3>AI sharing</h3>
+    {{if $.group.shows_grant_form}}
+    <form method="post" action="/settings/group/ai-grants" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">Members who may use your AI logins</legend>
+        {{range $.group.grants}}
+        <label><input type="checkbox" name="grantee" value="{{.id}}"{{if .checked}} checked{{end}}> {{.username}}</label>
+        {{end}}
+      </fieldset>
+      {{if (not $.group.can_grant)}}<p class="muted">No provider connected.</p>{{end}}
+      <button class="primary" type="submit">Save AI sharing</button>
+    </form>
+    {{else if (not $.group.can_grant)}}
+    <p class="muted">Connect a provider above.</p>
+    {{end}}
+    {{if (gt (len $.group.received) 1)}}
+    <form method="post" action="/settings/group/ai-source" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">{{if $.group.uses_own_ai}}Members sharing with you. Without yours, use{{else}}Generate recipes with the AI logins of{{end}}</legend>
+        {{range $.group.received}}
+        <label><input type="radio" name="granter" value="{{.id}}"{{if .checked}} checked{{end}}> {{.username}}</label>
+        {{end}}
+      </fieldset>
+      <button type="submit">Save</button>
+    </form>
+    {{else}}{{range $.group.received}}
+    <p class="muted">{{.username}} shares logins{{if $.group.uses_own_ai}} — yours active{{end}}.</p>
+    {{end}}{{end}}
+    <form method="post" action="/settings/group/leave" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Leave group? Shared recipes and AI sharing end.">
+      <p class="actions"><button class="danger" type="submit">Leave group</button></p>
+    </form>
+    {{end}}
+  </div>
+  <div class="block" id="settings-units">
+    <h2>Units <span class="codex-status codex-status--connected">{{if (eq $.measurement "metric")}}Metric{{else if (eq $.measurement "imperial")}}Imperial{{else}}As written{{end}}</span></h2>
+    {{if (ne $.units_notice "")}}<p class="notice" role="status">{{$.units_notice}}</p>{{end}}
+    <form method="post" action="/settings/measurements" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="radio" name="system" value="metric"{{if (eq $.measurement "metric")}} checked{{end}}> Metric (g, ml, °C)</label>
+      <label><input type="radio" name="system" value="imperial"{{if (eq $.measurement "imperial")}} checked{{end}}> Imperial (cups, oz, °F)</label>
+      <label><input type="radio" name="system" value="source"{{if (eq $.measurement "source")}} checked{{end}}> As written</label>
+      <button class="primary" type="submit">Save units</button>
+    </form>
+  </div>
+  <div class="block" id="settings-moments">
+    <h2>Video step moments <span class="codex-status{{if (and $.step_moments $.embeddings_configured)}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if (not $.embeddings_configured)}}Needs embedding service{{else if $.step_moments}}&#10003; On{{else}}Off{{end}}</span></h2>
+    {{if (ne $.moments_notice "")}}<p class="notice" role="status">{{$.moments_notice}}</p>{{end}}
+    <form method="post" action="/settings/step-moments" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="checkbox" name="enabled" value="on"{{if $.step_moments}} checked{{end}}> Capture and show video step moments</label>
+      <button class="primary" type="submit">Save step moments</button>
+    </form>
+  </div>
+  <div class="block" id="settings-chat">
+    <h2>Recipe chat <span class="codex-status{{if $.recipe_chat}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if $.recipe_chat}}&#10003; On{{else}}Off{{end}}</span></h2>
+    {{if (ne $.chat_notice "")}}<p class="notice" role="status">{{$.chat_notice}}</p>{{end}}
+    <form method="post" action="/settings/recipe-chat" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="checkbox" name="enabled" value="on"{{if $.recipe_chat}} checked{{end}}> Show the recipe chat</label>
+      <button class="primary" type="submit">Save recipe chat</button>
+    </form>
+  </div>
+  <div class="block" id="settings-display">
+    <h2>Display</h2>
+    <p class="actions"><a class="button" href="/settings/display">Display settings</a></p>
+  </div>
+  <div class="block" id="settings-library-data">
+    <h2>Library data</h2>
+    <p class="actions"><a class="button" href="/settings/library-data">Import or export</a></p>
+  </div>
+  <div class="block" id="devices">
+    <h2>Devices</h2>
+    {{if (ne $.devices.notice "")}}<p class="notice" role="status">{{$.devices.notice}}</p>{{end}}
+    {{if (ne $.devices.error "")}}<p class="error" role="alert">{{$.devices.error}}</p>{{end}}
+    {{if (ne $.devices.pairing nil)}}
+    <div class="pairing-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 {{$.devices.pairing.svg_size}} {{$.devices.pairing.svg_size}}" role="img" aria-label="Pairing QR code">
+        <title>{{$.devices.pairing.url}}</title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="{{$.devices.pairing.svg_path}}" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">Enter on phone, or scan:</p>
+        <p class="pairing-address"><span class="muted">Server address</span><br><code>{{$.devices.pairing.base_url}}</code></p>
+        <p class="pairing-code"><code>{{$.devices.pairing.code}}</code></p>
+        <p class="muted">Works once, 10 minutes.</p>
+      </div>
+    </div>
+    {{end}}
+    <form method="post" action="/settings/devices/pair" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="primary" type="submit">Link a device</button>
+    </form>
+    {{if (not (not $.devices.devices))}}
+    <ul class="device-list">
+      {{range $.devices.devices}}
+      <li class="device-row">
+        <span class="device-name">{{.name}}</span>
+        <span class="muted">Last synced {{.last_sync}}{{if (ne .created "")}} · linked {{.created}}{{end}}</span>{{if (ne .ignored_notice "")}}
+        <span class="error" role="status">{{.ignored_notice}}</span>{{end}}
+        <form class="inline" method="post" action="/settings/devices/{{.id}}/remove" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove {{.name}}? It stops syncing on that device.">
+          <button class="compact" type="submit" aria-label="Remove {{.name}}">Remove</button>
+        </form>
+      </li>
+      {{end}}
+    </ul>
+    {{else}}
+    <p class="muted">No devices linked yet.</p>
+    {{end}}
+  </div>
+  {{if (ne $.cloud nil)}}
+  <div class="block" id="cloud">
+    <h2>Cloud sync{{if (eq $.cloud.stage "linked")}} <span class="codex-status codex-status--connected">&#10003; Linked</span>{{end}}</h2>
+    {{if (ne $.cloud.notice "")}}<p class="notice" role="status">{{$.cloud.notice}}</p>{{end}}
+    {{if (ne $.cloud.error "")}}<p class="error" role="alert">{{$.cloud.error}}</p>{{end}}
+    {{if (eq $.cloud.stage "email")}}
+    <p class="muted block-note">Emailed code sign-in. End-to-end encrypted.</p>
+    <form method="post" action="/settings/cloud/start" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Sending…">
+      <label for="cloud_email">Email address</label>
+      <input type="email" id="cloud_email" name="email" value="{{$.cloud.email}}" autocomplete="email" maxlength="320" required>
+      <button class="primary" type="submit">Send code</button>
+    </form>
+    {{else if (eq $.cloud.stage "code")}}
+    <p class="muted block-note">Code sent to <strong>{{$.cloud.email}}</strong> — 10 minutes, once.</p>
+    <form method="post" action="/settings/cloud/verify" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…">
+      <label for="cloud_code">Code from the email</label>
+      <input type="text" id="cloud_code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required>
+      <button class="primary" type="submit">Continue</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Use a different email</button>
+    </form>
+    {{else if (eq $.cloud.stage "unlock")}}
+    <p class="muted block-note">Enter your sync passphrase.</p>
+    <form method="post" action="/settings/cloud/unlock" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Unlocking…">
+      <label for="cloud_unlock_passphrase">Sync passphrase</label>
+      <input type="password" id="cloud_unlock_passphrase" name="passphrase" autocomplete="off" required>
+      <button class="primary" type="submit">Unlock and link</button>
+    </form>
+    <details class="add-block">
+      <summary>Paste a key from another linked device</summary>
+      <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+        <label for="cloud_paste_key_unlock">Sync key (rrkey:1:…)</label>
+        <input type="text" id="cloud_paste_key_unlock" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="primary" type="submit">Link with key</button>
+      </form>
+    </details>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {{else if (eq $.cloud.stage "paste")}}
+    <p class="muted block-note">Paste the key from another device (Settings → Sync → Show key).</p>
+    <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+      <label for="cloud_paste_key">Sync key (rrkey:1:…)</label>
+      <input type="text" id="cloud_paste_key" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <button class="primary" type="submit">Link with key</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {{else if (eq $.cloud.stage "new")}}
+    <p class="muted block-note">New cloud account. Add a passphrase so other devices can unlock it.</p>
+    <form method="post" action="/settings/cloud/new-key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Creating…">
+      <label for="cloud_new_passphrase">Sync passphrase <span class="muted">(optional)</span></label>
+      <input type="password" id="cloud_new_passphrase" name="passphrase" autocomplete="new-password">
+      <p class="muted">{{$.cloud.key_warning}}</p>
+      <button class="primary" type="submit">Create cloud sync</button>
+    </form>
+    <details class="add-block">
+      <summary>Paste a key from another device instead</summary>
+      <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+        <label for="cloud_paste_key_new">Sync key (rrkey:1:…)</label>
+        <input type="text" id="cloud_paste_key_new" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="primary" type="submit">Link with key</button>
+      </form>
+    </details>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {{else if (eq $.cloud.stage "linked")}}
+    <p class="cloud-status{{if $.cloud.status_error}} cloud-status--error{{end}}" role="status">{{$.cloud.status}}</p>
+    {{if (ne $.cloud.hub_notice "")}}<p class="notice" role="status">{{$.cloud.hub_notice}}</p>{{end}}
+    {{if (ne $.cloud.email "")}}<p class="muted">Signed in as {{$.cloud.email}}</p>{{end}}
+    <div class="actions">
+      <form class="inline" method="post" action="/settings/cloud/sync" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Syncing…">
+        <button class="primary" type="submit">Sync now</button>
+      </form>
+      <form class="inline" method="post" action="/settings/cloud/unlink" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Unlink cloud sync? Recipes on this device are kept.">
+        <button type="submit">Unlink</button>
+      </form>
+    </div>
+    <h3>Linked devices</h3>
+    {{if $.cloud.devices_available}}
+      {{if (not (not $.cloud.devices))}}
+      <ul class="device-list">
+        {{range $.cloud.devices}}
+        <li class="device-row">
+          <span class="device-name">{{.name}}</span>
+          {{if .current}}<span class="muted">(this server)</span>{{end}}
+          <span class="muted">Last active {{.last_seen}}</span>
+        </li>
+        {{end}}
+      </ul>
+      {{else}}
+      <p class="muted">No devices linked.</p>
+      {{end}}
+    {{else}}
+      <p class="muted">Device list unavailable offline.</p>
+    {{end}}
+    <div class="actions cloud-key-actions">
+      <a class="button" href="/settings/cloud/show-key" hx-boost="false">Show key</a>
+    </div>
+    {{if (ne $.cloud.key nil)}}
+    <div class="pairing-panel cloud-key-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 {{$.cloud.key.svg_size}} {{$.cloud.key.svg_size}}" role="img" aria-label="Sync key QR code">
+        <title>{{$.cloud.key.url}}</title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="{{$.cloud.key.svg_path}}" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">Scan, or paste there:</p>
+        <p class="cloud-key-text"><code>{{$.cloud.key.url}}</code></p>
+        <p class="muted">Keep private — holders can read your cloud recipes.</p>
+      </div>
+    </div>
+    {{end}}
+    <h3 id="cloud-passphrase">Sync passphrase</h3>
+    <p class="muted">{{if $.cloud.has_passphrase}}Passphrase set.{{else}}No passphrase set.{{end}} {{$.cloud.key_warning}}</p>
+    <form method="post" action="/settings/cloud/passphrase" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Saving…">
+      <label for="cloud_set_passphrase">{{if $.cloud.has_passphrase}}New sync passphrase{{else}}Sync passphrase{{end}}</label>
+      <input type="password" id="cloud_set_passphrase" name="passphrase" autocomplete="new-password" required>
+      <button type="submit">{{if $.cloud.has_passphrase}}Change passphrase{{else}}Set passphrase{{end}}</button>
+    </form>
+    <p class="actions cloud-delete-entry"><a class="button danger" href="/settings/cloud/delete" hx-boost="false">Delete…</a></p>
+    {{else if (eq $.cloud.stage "delete")}}
+    <p class="muted block-note">Other devices keep their recipes.</p>
+    {{if $.cloud.guard_applies}}<p class="error cloud-guard" role="alert">{{$.cloud.guard_message}} <a href="/settings#cloud-passphrase">Set a sync passphrase</a>.</p>{{end}}
+    <form class="cloud-delete-form" method="post" action="/settings/cloud/delete" hx-boost="false" data-cloud-delete data-confirm-cloud="Delete cloud" data-confirm-local="Wipe this device" data-confirm-all="Wipe everything">
+      <input type="radio" name="scope" value="cloud" id="cloud-scope-cloud" checked>
+      <label for="cloud-scope-cloud">Delete cloud<span class="visually-hidden">: unlink, delete cloud copy</span></label>
+      <input type="radio" name="scope" value="local" id="cloud-scope-local"{{if $.cloud.guard_applies}} disabled{{end}}>
+      <label for="cloud-scope-local"{{if $.cloud.guard_applies}} class="is-disabled"{{end}}>Wipe server<span class="visually-hidden">: delete server recipes, keep cloud</span></label>
+      <input type="radio" name="scope" value="all" id="cloud-scope-all">
+      <label for="cloud-scope-all">Wipe both<span class="visually-hidden">: delete server and cloud recipes</span></label>
+      <div class="cloud-track" aria-hidden="true"></div>
+      <p class="cloud-explain cloud-explain--cloud">Server kept. Cloud deleted everywhere.</p>
+      <p class="cloud-explain cloud-explain--local">{{if $.cloud.guard_applies}}{{$.cloud.guard_message}} <a href="/settings#cloud-passphrase">Set a sync passphrase</a>.{{else}}Server recipes deleted. Cloud kept.{{end}}</p>
+      <p class="cloud-explain cloud-explain--all">Recipes deleted here and in the cloud.</p>
+      <div class="cloud-confirm-row">
+        <button class="button danger cloud-confirm-button" type="submit">Confirm</button>
+        <a class="button quiet" href="/settings#cloud">Cancel</a>
+      </div>
+    </form>
+    {{end}}
+  </div>
+  {{end}}
+  <div class="block" id="settings-account">
+    <h2>Account</h2>
+    {{if (ne $.account_notice "")}}<p class="notice" role="status">{{$.account_notice}}</p>{{end}}
+    <p class="muted">Requires current password; signs out other devices.</p>
+    {{if (ne $.recovery_email nil)}}
+    <p>Recovery email: {{if (not $.recovery_email.verified)}}none{{else}}{{$.recovery_email.verified}} <span class="muted">(verified)</span>{{end}}</p>
+    {{if (not (not $.recovery_email.pending))}}<p class="muted">{{$.recovery_email.pending}} awaiting verification.</p>{{end}}
+    {{end}}
+    <div class="actions">
+      <a class="button" href="/settings/password">Reset password</a>
+      {{if (ne $.recovery_email nil)}}<a class="button" href="/settings/email">Recovery email</a>{{end}}
+      <form class="inline" method="post" action="/logout" hx-boost="false">
+        <button type="submit">Sign out</button>
+      </form>
+      <a class="button danger" href="/settings/delete-account">Delete account</a>
+    </div>
+  </div>
+  <details class="block developer-tools"{{if (ne $.search_notice "")}} open{{end}}>
+    <summary>Developer tools</summary>
+    <h3>Media extraction debugger</h3>
+    <p class="actions"><a class="button" href="/settings/media-debug">Open debugger</a></p>
+    <h3 id="settings-search">Library search</h3>
+    {{if (ne $.search_notice "")}}<p class="notice" role="status">{{$.search_notice}}</p>{{end}}
+    <form method="post" action="/settings/search-engine" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">Search the library with</legend>
+        {{if $.uses_shared_ai}}<label class="toggle-row"><input type="radio" name="engine" value="shared"{{if (eq $.search_choice "shared")}} checked{{end}}><span>Same as {{$.shared_ai_owner}}</span><span class="muted">{{if $.shared_search_bm25}}Word search{{else}}Search by meaning{{end}}</span></label>{{end}}
+        <label class="toggle-row"><input type="radio" name="engine" value="embeddings"{{if (eq $.search_choice "embeddings")}} checked{{end}}><span>Search by meaning (EmbeddingGemma)</span>{{if (not $.embeddings_configured)}}<span class="muted">Not configured</span>{{end}}</label>
+        <label class="toggle-row"><input type="radio" name="engine" value="bm25"{{if (eq $.search_choice "bm25")}} checked{{end}}><span>Word search (BM25)</span></label>
+      </fieldset>
+      <button class="primary" type="submit">Save search</button>
+    </form>
+  </details>
+  </div>
+</div>
+
+{{end}}"##
+
+/// Translated onboarding.html without subscription sign-in blocks.
+pub const ONBOARDING_HTML: str = r##"{{template "base" .}}{{define "title"}}Connect your AI · Recipe Repository{{end}}{{define "content"}}
+<section class="onboarding" aria-labelledby="onboarding-title">
+  <header class="onboarding-hero">
+    <div class="onboarding-hero-copy">
+      <p class="eyebrow">{{if (eq $.view "success")}}Step 3 of 3 · Start cooking{{else if (eq $.view "api-key")}}Step 2 of 3 · Connect{{else}}Step 1 of 3 · Choose your AI{{end}}</p>
+      <h1 id="onboarding-title">{{if (eq $.view "success")}}Your provider is ready to cook{{else if (eq $.view "api-key")}}Add an API key{{else}}Let’s connect your AI{{end}}</h1>
+      <p class="deck">{{if (eq $.view "success")}}Everything is set up. Recipe Repository will use it to research recipes, clean up video imports, and answer questions in the recipe chat.{{else if (eq $.view "api-key")}}Pick any supported provider or point to a server of your own. Once the key is saved it becomes your active provider.{{else}}Recipe Repository uses an AI provider to research recipes, read videos, and power the recipe chat. Choose the one that suits you — you can switch or disconnect it anytime in Settings.{{end}}</p>
+    </div>
+    <ol class="onboarding-steps" aria-label="Setup progress">
+      <li class="onboarding-step{{if (eq $.view "choose")}} is-current{{else}} is-done{{end}}"{{if (eq $.view "choose")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">{{if (eq $.view "choose")}}1{{else}}&#10003;{{end}}</span>
+        <span class="onboarding-step-copy"><strong>Choose provider</strong><em>A service and its key</em></span>
+      </li>
+      <li class="onboarding-step{{if (eq $.view "api-key")}} is-current{{else if (eq $.view "success")}} is-done{{end}}"{{if (eq $.view "api-key")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">{{if (eq $.view "api-key")}}2{{else if (eq $.view "success")}}&#10003;{{else}}2{{end}}</span>
+        <span class="onboarding-step-copy"><strong>Connect</strong><em>Paste an API key</em></span>
+      </li>
+      <li class="onboarding-step{{if (eq $.view "success")}} is-current{{end}}"{{if (eq $.view "success")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">3</span>
+        <span class="onboarding-step-copy"><strong>Start cooking</strong><em>Open your library</em></span>
+      </li>
+    </ol>
+  </header>
+
+  {{if (ne $.notice "")}}<p class="notice onboarding-message" role="status">{{$.notice}}</p>{{end}}
+  {{if (ne $.error "")}}<p class="error onboarding-message" role="alert">{{$.error}}</p>{{end}}
+
+  {{if (eq $.view "success")}}
+  <div class="onboarding-success">
+    <div class="onboarding-success-seal" aria-hidden="true">&#10003;</div>
+    <div class="onboarding-success-copy">
+      <p class="eyebrow">Connected</p>
+      <h2>Your provider is connected</h2>
+      {{if (ne $.active_summary "")}}<p class="onboarding-success-summary"><span class="muted">Generating with</span> <strong>{{$.active_summary}}</strong></p>{{end}}
+      <p class="deck">Add a recipe whenever you are ready, or browse your library. You can change provider, model, or reasoning effort in Settings at any time.</p>
+      <ul class="onboarding-points onboarding-points--row">
+        <li>Research recipes with AI</li>
+        <li>Clean up video imports</li>
+        <li>Ask questions in recipe chat</li>
+      </ul>
+      <div class="onboarding-actions">
+        <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+          <button class="primary" type="submit">Start cooking</button>
+        </form>
+        <a class="button" href="/onboarding">Connect another provider</a>
+        <a class="button quiet" href="/settings#settings-ai">Review in Settings</a>
+      </div>
+    </div>
+  </div>
+  {{else if (eq $.view "api-key")}}
+  <div class="onboarding-panel">
+    <p class="breadcrumb onboarding-back"><a href="/onboarding"><span aria-hidden="true">←</span> Choose a different provider</a></p>
+    <h2>Connect with an API key</h2>
+    <p class="muted block-note">Pick a provider and paste its key. The key is stored in this server’s database and only ever shown masked in Settings.</p>
+    <form method="post" action="/onboarding/endpoint" data-add-provider data-busy-label="Connecting…">
+      <label for="add_provider">Provider</label>
+      <select id="add_provider" name="provider">
+        {{range $.presets}}
+        <option value="{{.key}}" data-custom="{{.custom}}"{{if (eq .key $.selected_preset)}} selected{{end}}>{{.label}}</option>
+        {{end}}
+      </select>
+      <div data-custom-fields>
+        <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+        <input type="url" id="add_base_url" name="base_url" value="{{$.custom_base_url}}" placeholder="http://localhost:11434/v1">
+        <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+        <input type="text" id="add_model" name="model" value="{{$.custom_model}}" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <label for="add_api_key">API key</label>
+      <input type="password" id="add_api_key" name="api_key" autocomplete="off" aria-describedby="onboarding-key-hint">
+      <p class="muted" id="onboarding-key-hint">Paste the key alone, without spaces. A custom server that needs no key can leave this empty.</p>
+      <div class="onboarding-actions">
+        <button class="primary" type="submit">Connect provider</button>
+        <a class="button" href="/onboarding">Back</a>
+      </div>
+    </form>
+  </div>
+  {{else}}
+  {{if $.ai_ready}}
+  <div class="onboarding-current">
+    <div>
+      <p class="eyebrow">{{if (ne $.shared_ai_owner "")}}Shared setup ready{{else}}Already connected{{end}}</p>
+      <h2>{{if (ne $.shared_ai_owner "")}}You’re using {{$.shared_ai_owner}}’s AI logins{{else}}You’re ready to cook{{end}}</h2>
+      <p class="muted">{{if (ne $.shared_ai_owner "")}}Your group shares {{$.active_summary}} with you. Connect your own provider below if you would rather use one of your own.{{else}}Recipes will generate with {{$.active_summary}}. You can change this anytime.{{end}}</p>
+    </div>
+    <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+      <button class="primary" type="submit">Start cooking</button>
+    </form>
+  </div>
+  {{end}}
+
+  <div class="onboarding-provider-grid">
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H20M16.5 12v3M19 12v2.5"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {{if $.api_key_active}}<span class="codex-status codex-status--connected">In use</span>
+          {{else if (gt $.endpoint_count 0)}}<span class="codex-status codex-status--connected">Connected</span>{{end}}
+        </span>
+      </div>
+      <h2>API key</h2>
+      <p class="deck">Connect OpenAI, Anthropic, Gemini, Mistral, DeepSeek, OpenRouter, Groq, or another provider — including a server on your own network.</p>
+      <ul class="onboarding-points">
+        <li>Any major provider or a custom server</li>
+        <li>{{if (eq $.endpoint_count 1)}}1 key saved{{else if (gt $.endpoint_count 1)}}{{$.endpoint_count}} keys saved{{else}}Keys stay on this server{{end}}</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/onboarding/api-key">{{if (gt $.endpoint_count 0)}}Add another key{{else}}Use an API key{{end}}</a>
+      </div>
+    </article>
+  </div>
+  {{end}}
+
+  {{if (ne $.view "success")}}
+  <div class="onboarding-footer">
+    <p class="muted">No rush — you can connect or change your provider anytime in Settings. API keys stay on this server.</p>
+    <form method="post" action="/onboarding/skip" data-busy-label="Skipping for now…">
+      <button class="quiet" type="submit">{{if (eq $.view "api-key")}}Skip for now{{else}}Skip for now — connect later in Settings{{end}}</button>
+    </form>
+  </div>
+  {{end}}
+</section>
+
+{{end}}"##

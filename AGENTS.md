@@ -1,5 +1,11 @@
 # Repository Guidelines
 
+> **The running app is the Blood port in `blood/`** (since 2026-12-25). `compose.yaml` builds `Dockerfile.blood`.
+> Read `blood/AGENTS.md`, `blood/ROUTES.md` and `blood/ENV.md` first; make app changes there. AI works with API keys only,
+> without Node. Not in the port yet: sending mail and mail recovery, and cloud sync.
+> The Rust app described below stays as the way back (`blood/cutover/README.md`) and as the reference for
+> behaviour. Templates and browser code are shared where `blood/AGENTS.md` says so.
+
 ## Project Overview
 
 Kindle Recipes (Recipe Repository) is a deliberately small recipe library for Kindle and desktop browsers. One Rust/Axum process: Askama renders every page on the server, SQLite holds all data, htmx 1.9 makes navigation feel like an app, and a Node worker on the Pi SDK (`pi/`) generates recipes through a ChatGPT (Codex) or Claude subscription or a provider's API key. A Python helper (`pi/local-media.py`) transcribes and OCRs social videos locally, and an EmbeddingGemma 2 sidecar (llama.cpp, compose service `embeddings`) powers search, step moments, folders, and dish-photo ranking.

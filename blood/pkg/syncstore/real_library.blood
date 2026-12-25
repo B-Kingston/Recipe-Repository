@@ -1,0 +1,154 @@
+/// Layer that connects the real `library` package's sync apply functions to this
+/// package's `Library` service (the adapter between their signatures).
+namespace syncstore
+
+priv fn real_sources(sources: Vec<syncmerge.TransferSource>) -> Vec<recipe.Source> {
+    let out: Vec<recipe.Source> = []
+    for i in 0..sources.len() {
+        out.push(recipe.Source {
+            title: sources[i].title.clone(),
+            url: sources[i].url.clone(),
+        })
+    }
+    out
+}
+
+priv fn real_outcome(move r: Result<library.SyncApplyOutcome, sql.Error>) -> () fails { web.Error } {
+    match move r {
+        .Ok(.Applied) => (),
+        .Ok(.Invalid(msg)) => fail web.Error.SyncInvalidRequest(msg),
+        .Err(e) => fail web.Error.Internal("sync database: $e"),
+    }
+}
+
+priv fn real_bool(move r: Result<bool, sql.Error>) -> bool fails { web.Error } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail web.Error.Internal("sync database: $e"),
+    }
+}
+
+pub layer Library.Real: Library needs { sqlite.Db, std.sys.Clock, std.sys.Random } {
+    fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: syncstore.SyncedRecipe) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let content: library.RecipeData = library.RecipeData {
+            title: synced.content.title.clone(),
+            plate_name: synced.content.plate_name.clone(),
+            description: synced.content.description.clone(),
+            servings: synced.content.servings,
+            serving_choices: synced.content.serving_choices.clone(),
+            prep_minutes: synced.content.prep_minutes,
+            cook_minutes: synced.content.cook_minutes,
+            folder: synced.content.folder.clone(),
+            cuisine: synced.content.cuisine.clone(),
+            ingredients: synced.content.ingredients.clone(),
+            steps: synced.content.steps.clone(),
+            sources: real_sources(synced.content.sources.clone()),
+            photo: synced.photo.clone(),
+            versions: Vec.new<library.VersionData>(),
+            chat: Vec.new<library.ChatData>(),
+            notes: Vec.new<library.NoteData>(),
+        }
+        let lib_synced: library.SyncedRecipe = library.SyncedRecipe {
+            id: synced.id.clone(),
+            content,
+            ingredient_ids: synced.ingredient_ids.clone(),
+            step_ids: synced.step_ids.clone(),
+            chart_json: synced.chart_json.clone(),
+            photo: synced.photo.clone(),
+            created_at: synced.created_at.clone(),
+            updated_at: synced.updated_at.clone(),
+        }
+        let r: Result<library.SyncApplyOutcome, sql.Error> = try {
+            library.apply_synced_recipe(tx, user_id, lib_synced)?
+        }
+        real_outcome(move r)?
+
+        }}
+
+    fn delete_synced_recipe(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let r: Result<bool, sql.Error> = try {
+            library.delete_synced_recipe(tx, user_id, id)?
+        }
+        real_bool(move r)?
+
+        }}
+
+    fn apply_synced_version(tx: sql.Tx, user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let r: Result<library.SyncApplyOutcome, sql.Error> = try {
+            library.apply_synced_version(tx, user_id, id, recipe_id, number, label, snapshot_json, created_at)?
+        }
+        real_outcome(move r)?
+
+        }}
+
+    fn delete_synced_version(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let r: Result<bool, sql.Error> = try {
+            library.delete_synced_version(tx, user_id, id)?
+        }
+        real_bool(move r)?
+
+        }}
+
+    fn apply_synced_note(tx: sql.Tx, user_id: str, synced: syncstore.SyncedNote) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let lib_note: library.SyncedNote = library.SyncedNote {
+            id: synced.id.clone(),
+            recipe_id: synced.recipe_id.clone(),
+            version: synced.version,
+            body: synced.body.clone(),
+            photo: synced.photo.clone(),
+            chat_message_id: synced.chat_message_id.clone(),
+            created_at: synced.created_at.clone(),
+            updated_at: synced.updated_at.clone(),
+        }
+        let r: Result<library.SyncApplyOutcome, sql.Error> = try {
+            library.apply_synced_note(tx, user_id, lib_note)?
+        }
+        real_outcome(move r)?
+
+        }}
+
+    fn delete_synced_note(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let r: Result<bool, sql.Error> = try {
+            library.delete_synced_note(tx, user_id, id)?
+        }
+        real_bool(move r)?
+
+        }}
+
+    fn apply_synced_chat(tx: sql.Tx, user_id: str, synced: syncstore.SyncedChat) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let lib_chat: library.SyncedChat = library.SyncedChat {
+            id: synced.id.clone(),
+            recipe_id: synced.recipe_id.clone(),
+            role: synced.role.clone(),
+            content: synced.content.clone(),
+            status: synced.status.clone(),
+            change_label: synced.change_label.clone(),
+            change_state: synced.change_state.clone(),
+            proposal_json: synced.proposal_json.clone(),
+            proposal_base: synced.proposal_base.clone(),
+            sources: real_sources(synced.sources.clone()),
+            created_at: synced.created_at.clone(),
+        }
+        let r: Result<library.SyncApplyOutcome, sql.Error> = try {
+            library.apply_synced_chat(tx, user_id, lib_chat)?
+        }
+        real_outcome(move r)?
+
+        }}
+
+    fn delete_synced_chat(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let r: Result<bool, sql.Error> = try {
+            library.delete_synced_chat(tx, user_id, id)?
+        }
+        real_bool(move r)?
+
+        }}
+}

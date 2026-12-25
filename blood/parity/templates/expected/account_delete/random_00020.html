@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Delete account · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings" aria-current="page">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="form-intro">
+  <p class="eyebrow">Account</p>
+  <h1>Delete account 𐅆?</h1>
+  <p class="deck">Everything this account owns is deleted for good: every recipe with its notes and photos, chats, drafts, and versions, and every AI login, API key, search key, and setting. This cannot be undone.</p>
+</div>
+<div class="compact-panel">
+  
+  <p>Other accounts and their libraries are not touched, though recipes this account shared with your group go with it. This browser signs out of 𐅆 and moves to another account it is signed in to, if any.</p>
+  
+  <form method="post" action="/settings/delete-account" hx-boost="false" data-confirm="Delete account 𐅆 and everything it owns? This cannot be undone." data-busy-label="Deleting…">
+    <p class="actions">
+      <a class="button" href="/settings">Cancel</a>
+      <button class="button danger" type="submit">Delete account 𐅆</button>
+    </p>
+  </form>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

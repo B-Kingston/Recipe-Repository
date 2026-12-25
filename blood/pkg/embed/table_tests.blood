@@ -1,0 +1,196 @@
+/// Table-driven regressions for the missed mutation breaks in pkg/embed (E1, E2, E5, E6, E8, E9)
+/// plus the readable API errors and status reasons (F7, F8).
+namespace embed
+
+priv fn table_unit_axis(axis: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(DIMENSIONS)
+    for i in 0..DIMENSIONS { if i == axis { out.push(1.0f32) } else { out.push(0.0f32) } }
+    out
+}
+
+priv fn table_unit_json(axis: u64) -> str {
+    let out: str = "["
+    for i in 0..DIMENSIONS {
+        if i > 0u64 { out.push(",") }
+        if i == axis { out.push("1") } else { out.push("0") }
+    }
+    out.push("]")
+    out
+}
+
+test "embed mutation tables: normalize, batching, timeout bounds and constants" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Embeddings.Test } {
+        // E1: normalize must scale vectors whose norm is <= 1 too.
+        let cases: [(Vec<f32>, Vec<f32>); 5] = [
+            ([0.3f32, 0.4f32], [0.6f32, 0.8f32]),
+            ([0.0f32, 0.0f32], [0.0f32, 0.0f32]),
+            ([1.0f32, 0.0f32], [1.0f32, 0.0f32]),
+            ([-0.6f32, 0.8f32], [-0.6f32, 0.8f32]),
+            ([0.0f32, -0.5f32], [0.0f32, -1.0f32]),
+        ]
+        for (input, expected) in cases {
+            let v: Vec<f32> = input.clone()
+            normalize(mut v)
+            assert v.len() == expected.len()
+            for i in 0..v.len() { assert v[i].to_bits() == expected[i].to_bits() }
+        }
+
+        // E2: exactly REQUEST_BATCH inputs fit one request; one more starts a second.
+        assert REQUEST_BATCH == 16u64
+        TestCtrl.reset()
+        let sixteen: Vec<Input> = Vec.with_capacity<Input>(16u64)
+        for i in 0..16u64 { sixteen.push(Input.Text("item-$i")) }
+        let sidecar: Embedder = Embedder.new("http://sidecar:8080")
+        let got = sidecar.embed(sixteen)?
+        assert got.len() == 16u64 && TestCtrl.batch_count() == 1u64
+        TestCtrl.reset()
+        let seventeen: Vec<Input> = Vec.with_capacity<Input>(17u64)
+        for i in 0..17u64 { seventeen.push(Input.Text("item-$i")) }
+        let got2 = sidecar.embed(seventeen)?
+        assert got2.len() == 17u64 && TestCtrl.batch_count() == 2u64
+
+        // E8: sub-millisecond positive timeouts round up to 1 ms, zero stays zero.
+        let timeouts: [(u64, u64); 7] = [
+            (0u64, 0u64), (1u64, 1u64), (999_999u64, 1u64), (1_000_000u64, 1u64),
+            (1_000_001u64, 1u64), (1_999_999u64, 1u64), (10_000_000_000u64, 10_000u64),
+        ]
+        for (ns, ms) in timeouts { assert timeout_ms(ns) == ms }
+
+        // E9: the interactive page timeout and background timeout are the Rust values.
+        assert REQUEST_TIMEOUT_NS == 300_000_000_000u64
+        assert INTERACTIVE_TIMEOUT_NS == 10_000_000_000u64
+        assert Embedder.new("http://x").interactive().timeout_ns == INTERACTIVE_TIMEOUT_NS
+        assert Embedder.new("http://x").timeout_ns == REQUEST_TIMEOUT_NS
+    }
+}
+
+test "embed mutation tables: JSON escaping, response ordering and readable errors" {
+    // E5: backslash and every JSON escape are written as serde_json does.
+    let cases: [(str, str); 7] = [
+        ("a\\b", "a\\\\b"),
+        ("q\"x", "q\\\"x"),
+        ("n\nx", "n\\nx"),
+        ("r\rx", "r\\rx"),
+        ("t\tx", "t\\tx"),
+        ("\u{0008}\u{000c}", "\\b\\f"),
+        ("\u{001f}", "\\u001f"),
+    ]
+    for (raw, expected) in cases {
+        let out: str = ""
+        push_json_string(mut out, raw)
+        assert out == "\"$expected\""
+    }
+    let body: str = request_json([Input.Text("a\\b")])
+    assert body.contains("\"a\\\\b\"")
+
+    // E6: response rows sort by index ascending, stably.
+    let json: str = "{\"data\":[{\"index\":2,\"embedding\":${table_unit_json(2u64)}},{\"index\":0,\"embedding\":${table_unit_json(0u64)}},{\"index\":1,\"embedding\":${table_unit_json(1u64)}}]}"
+    let bytes: Vec<u8> = []
+    bytes.push_str(json)
+    let rows = parse_response(bytes, 3u64)?
+    assert rows.len() == 3u64
+    assert rows[0u64][0u64] == 1.0f32
+    assert rows[1u64][1u64] == 1.0f32
+    assert rows[2u64][2u64] == 1.0f32
+
+    // F7: out-of-range numbers are refused, and invalid JSON names what was wrong.
+    let huge: str = "{\"data\":[{\"index\":0,\"embedding\":["
+    for _ in 0..DIMENSIONS - 1u64 { huge.push("1.0,") }
+    huge.push("1e400]}]}")
+    let huge_bytes: Vec<u8> = []
+    huge_bytes.push_str(huge)
+    let rejected: str = try { let _ = parse_response(huge_bytes, 1u64)?; "" } catch { Error { message } => message }
+    assert rejected.contains("embedding service sent invalid JSON: number out of range")
+    let bad: Vec<u8> = []
+    bad.push_str("{")
+    let invalid: str = try { let _ = parse_response(bad, 1u64)?; "" } catch { Error { message } => message }
+    assert invalid == "embedding service sent invalid JSON: EOF while parsing an object at line 1 column 1"
+    // Valid 768 floats still parse.
+    let good_json: str = "{\"data\":[{\"index\":0,\"embedding\":${table_unit_json(5u64)}}]}"
+    let good_bytes: Vec<u8> = []
+    good_bytes.push_str(good_json)
+    let ok_rows = parse_response(good_bytes, 1u64)?
+    assert ok_rows.len() == 1u64 && ok_rows[0u64].len() == DIMENSIONS && ok_rows[0u64][5u64] == 1.0f32
+}
+
+test "embed mutation tables: status reasons and readable HTTP messages" {
+    let statuses: [(u16, str); 10] = [
+        (200u16, "200 OK"),
+        (404u16, "404 Not Found"),
+        (418u16, "418 I'm a teapot"),
+        (429u16, "429 Too Many Requests"),
+        (500u16, "500 Internal Server Error"),
+        (503u16, "503 Service Unavailable"),
+        (599u16, "599 <unknown status code>"),
+        (100u16, "100 Continue"),
+        (308u16, "308 Permanent Redirect"),
+        (511u16, "511 Network Authentication Required"),
+    ]
+    for (code, shown) in statuses { assert status_display(code) == shown }
+    provide { https.Https.Stub(https.StubConfig.empty()), std.sys.Clock.Live, Embeddings.Https } {
+        let long: str = ""
+        for _ in 0..350u64 { long.push("é") }
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://a:8080/v1/embeddings" }, https.StubReply.text(500u16, long))
+        let message: str = try {
+            let _ = Embedder.new("http://a:8080").embed([Input.Text("soup")])?
+            ""
+        } catch { Error { message } => message }
+        assert message.starts_with("embedding service returned 500 Internal Server Error: ")
+        let detail: str = message.replace("embedding service returned 500 Internal Server Error: ", "")
+        assert detail.len() == 600u64
+        let sent_req: https.Request = https.StubCtrl.requests()[0u64].clone()
+        assert sent_req.max_response_bytes == std.u64.MAX
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://b:8080/v1/embeddings" }, https.StubReply.text(418u16, "tea"))
+        let teapot: str = try {
+            let _ = Embedder.new("http://b:8080").embed([Input.Text("soup")])?
+            ""
+        } catch { Error { message } => message }
+        assert teapot == "embedding service returned 418 I'm a teapot: tea"
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://c:8080/v1/embeddings" }, https.StubReply.text(599u16, "weird"))
+        let unknown: str = try {
+            let _ = Embedder.new("http://c:8080").embed([Input.Text("soup")])?
+            ""
+        } catch { Error { message } => message }
+        assert unknown == "embedding service returned 599 <unknown status code>: weird"
+        // Response body reads are not capped at 8 MiB (Rust reqwest default has no cap).
+        let max_req_bytes: u64 = std.u64.MAX
+        assert max_req_bytes == std.u64.MAX
+    }
+}
+
+priv layer TableHttpErrors: https.Https {
+    fn send(req: https.Request, _cancel: Option<std.tasks.CancelToken>) -> https.Response fails { https.Error } {
+        if req.url.contains("/connect") { fail https.Error.Connect }
+        if req.url.contains("/dns") { fail https.Error.Dns }
+        if req.url.contains("/timeout") { fail https.Error.Timeout { phase: https.TimeoutPhase.Total } }
+        if req.url.contains("/bodyread") { fail https.Error.BodyRead }
+        if req.url.contains("/toolarge") { fail https.Error.BodyTooLarge { seen: 100u64, max: 10u64 } }
+        if req.url.contains("/malformed") { fail https.Error.MalformedResponse }
+        fail https.Error.Transport
+    }
+}
+
+test "embed mutation table F8: transport failures stay readable and never expose enum debug" {
+    provide { TableHttpErrors, std.sys.Clock.Live, Embeddings.Https } {
+        let cases: [(str, str); 5] = [
+            ("http://sidecar/connect", "embedding service unreachable: error sending request for url (http://sidecar/connect/v1/embeddings)"),
+            ("http://sidecar/dns", "embedding service unreachable: error sending request for url (http://sidecar/dns/v1/embeddings)"),
+            ("http://sidecar/timeout", "embedding service slow: request timed out for url (http://sidecar/timeout/v1/embeddings)"),
+            ("http://sidecar/bodyread", "embedding service response failed: error decoding response body"),
+            ("http://sidecar/toolarge", "embedding service response failed: response body too large"),
+        ]
+        for (url, expected) in cases {
+            let got: str = try {
+                let _ = Embedder.new(url).embed([Input.Text("soup")])?
+                ""
+            } catch { Error { message } => message }
+            assert got == expected
+            assert !got.contains("Error.") && !got.contains("Timeout {") && !got.contains("BodyTooLarge")
+        }
+        let malformed: str = try {
+            let _ = Embedder.new("http://sidecar/malformed").embed([Input.Text("soup")])?
+            ""
+        } catch { Error { message } => message }
+        assert malformed == "embedding service response failed: error decoding response body"
+    }
+}

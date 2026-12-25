@@ -1,0 +1,160 @@
+namespace recipe;
+
+test "snapshot json bytes match serde and skip absent plateName" {
+    let snapshot = Snapshot {
+        schema_version: 1u8,
+        title: "Toast",
+        plate_name: .None,
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+    let j = std.json.encode(snapshot)
+    assert j == "{\"schemaVersion\":1,\"title\":\"Toast\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+    let parsed = std.json.decode<Snapshot>(j)?
+    assert parsed.plate_name is .None
+    assert parsed.schema_version == 1u8
+
+    let with_empty = Snapshot {
+        schema_version: 1u8,
+        title: "Toast",
+        plate_name: .Some(""),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+    assert std.json.encode(with_empty).contains("\"plateName\":\"\"")
+}
+
+test "older stored snapshots parse with missing optional fields" {
+    let old = "{\"schemaVersion\":1,\"title\":\"Soup\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+    let snapshot = std.json.decode<Snapshot>(old)?
+    assert snapshot.title == "Soup" && snapshot.plate_name is .None
+    let with_plate = std.json.decode<Snapshot>("{\"schemaVersion\":1,\"title\":\"A\",\"plateName\":\"Roti\",\"description\":\"d\",\"servings\":4,\"prepMinutes\":1,\"cookMinutes\":2,\"ingredients\":[{\"name\":\"x\",\"quantity\":\"1\",\"unit\":\"g\",\"optional\":false}],\"steps\":[{\"text\":\"stir\",\"ingredients\":[\"1 g x\"]}]}")?
+    assert with_plate.plate_name == .Some("Roti")
+    assert with_plate.ingredients[0].name == "x"
+    assert with_plate.steps[0].ingredients == ["1 g x"]
+}
+
+test "generated draft json supports older missing fields and serde byte output" {
+    let old = "{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":3,\"ingredients\":[{\"name\":\"x\",\"quantity\":\"1\",\"unit\":\"g\"}],\"steps\":[{\"text\":\"a\"},{\"text\":\"b\"}]}"
+    let recipe = std.json.decode<GeneratedRecipe>(old)?
+    assert recipe.plate_name == ""
+    assert recipe.serving_choices.is_empty()
+    assert recipe.ingredients[0].optional == false
+    assert recipe.steps[0].chart_label == ""
+    assert recipe.steps[0].timer_seconds == 0i64
+    assert recipe.steps[0].ingredient_uses.is_empty()
+    assert recipe.steps[0].input_steps.is_empty()
+    assert recipe.steps[0].ingredients.is_empty()
+
+    let full = validate_test_recipe_for_json()
+    let j = std.json.encode(full.clone())
+    assert j == "{\"title\":\"Toast\",\"plateName\":\"Toast\",\"description\":\"\",\"prepMinutes\":1,\"cookMinutes\":3,\"servings\":1,\"servingChoices\":[1,2,4],\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\",\"optional\":false}],\"steps\":[{\"text\":\"Heat pan.\",\"chartLabel\":\"heat pan\",\"timerSeconds\":0,\"ingredientUses\":[],\"inputSteps\":[],\"ingredients\":[]},{\"text\":\"Toast until golden.\",\"chartLabel\":\"toast bread\",\"timerSeconds\":180,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1 slice\"}],\"inputSteps\":[0],\"ingredients\":[\"1 slice bread\"]}]}"
+    assert std.json.decode<GeneratedRecipe>(j)? == full
+}
+
+priv fn validate_test_recipe_for_json() -> GeneratedRecipe {
+    GeneratedRecipe {
+        title: "Toast",
+        plate_name: "Toast",
+        description: "",
+        prep_minutes: 1i64,
+        cook_minutes: 3i64,
+        servings: 1i64,
+        serving_choices: [1i64, 2i64, 4i64],
+        ingredients: [Ingredient { name: "bread", quantity: "1", unit: "slice", optional: false }],
+        steps: [
+            GeneratedStep {
+                text: "Heat pan.",
+                chart_label: "heat pan",
+                timer_seconds: 0i64,
+                ingredient_uses: [],
+                input_steps: [],
+                ingredients: [],
+            },
+            GeneratedStep {
+                text: "Toast until golden.",
+                chart_label: "toast bread",
+                timer_seconds: 180i64,
+                ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1 slice" }],
+                input_steps: [0u64],
+                ingredients: ["1 slice bread"],
+            },
+        ],
+    }
+}
+
+test "chart recipe and source json use serde field names" {
+    let chart = ChartRecipe { version: 1u8, steps: [ChartStep { chart_label: "heat", timer_seconds: 0i64, ingredient_uses: [], input_steps: [] }] }
+    let j = std.json.encode(chart)
+    assert j == "{\"version\":1,\"steps\":[{\"chart_label\":\"heat\",\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[]}]}"
+    assert std.json.decode<ChartRecipe>(j)?.steps[0].chart_label == "heat"
+    let source = std.json.decode<Source>(" {\"unknown\":[1,{\"x\":null}],\"url\":\"u\",\"title\":\"t\"} ")?
+    assert source.title == "t" && source.url == "u"
+    assert std.json.encode(source) == "{\"title\":\"t\",\"url\":\"u\"}"
+}
+
+test "chat proposal and proposal json defaults" {
+    let p = std.json.decode<Proposal>("{\"title\":\"T\",\"ingredients\":[{\"name\":\"x\"}],\"steps\":[{\"text\":\"s\"}]}")?
+    assert p.description == ""
+    assert p.servings is .None
+    assert p.ingredients[0].from is .None
+    assert p.ingredients[0].quantity == "" && p.ingredients[0].unit == "" && !p.ingredients[0].optional
+    assert p.steps[0].from is .None && p.steps[0].ingredients.is_empty()
+    assert std.json.encode(p) == "{\"title\":\"T\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[{\"from\":null,\"name\":\"x\",\"quantity\":\"\",\"unit\":\"\",\"optional\":false}],\"steps\":[{\"from\":null,\"text\":\"s\",\"ingredients\":[]}]}"
+}
+
+test "json refuses serde-invalid forms and keeps serde escapes" {
+    let bad_values: Vec<str> = [
+        "{\"title\":\"a\",\"url\":\"b\",\"title\":\"c\"}",
+        "{\"title\":\"a\"}",
+        "{\"title\":1,\"url\":\"b\"}",
+        "{\"title\":\"a\",\"url\":\"b\",\"x\":}",
+        "{\"title\":\"a\",\"url\":\"b\"} trailing",
+        "{\"title\":\"a\\ud800\",\"url\":\"b\"}",
+        "{\"title\":\"a\",\"url\":\"b\",\"n\":01}",
+    ]
+    for bad in bad_values {
+        let ok: bool = try { let _ = std.json.decode<Source>(bad)?; true } catch { std.json.Bad { .. } => false }
+        assert !ok
+    }
+    let escaped = Source { title: "\u{0}\u{1}\u{8}\u{c}\n\r\t\"\\/é😀\u{7f}", url: "u" }
+    let j = std.json.encode(escaped)
+    assert j == "{\"title\":\"\\u0000\\u0001\\b\\f\\n\\r\\t\\\"\\\\/é😀\u{7f}\",\"url\":\"u\"}"
+    assert std.json.decode<Source>(j)?.title == escaped.title
+
+    let neg_zero: Vec<str> = [
+        "{\"title\":\"T\",\"plateName\":\"P\",\"description\":\"\",\"servings\":-0,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}",
+        "{\"title\":\"T\",\"description\":\"\",\"prepMinutes\":1.0,\"cookMinutes\":0,\"servings\":0,\"ingredients\":[],\"steps\":[]}",
+        "{\"title\":\"T\",\"version\":-0}",
+    ]
+    for s in neg_zero { let _ = s }
+    let ok: bool = try { let _ = std.json.decode<Snapshot>(neg_zero[0])?; true } catch { std.json.Bad { .. } => false }
+    assert !ok
+    let ok2: bool = try { let _ = std.json.decode<GeneratedRecipe>(neg_zero[1])?; true } catch { std.json.Bad { .. } => false }
+    assert !ok2
+    assert decode_i64_array_strict("[1,2,3] ")? == [1i64, 2i64, 3i64]
+    let ok3: bool = try { let _ = decode_i64_array_strict("[1,-0]")?; true } catch { std.json.Bad { .. } => false }
+    assert !ok3
+}
+
+@derive(std.Json, Eq)
+priv struct SnapshotEnvelope {
+    pub snapshot: Snapshot
+    pub note: str
+}
+
+test "recipe json types compose inside a derived struct" {
+    let inner = "{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+    let text = " { \"snapshot\" : ${inner} , \"note\" : \"ok\" } "
+    let env = std.json.decode<SnapshotEnvelope>(text)?
+    assert env.snapshot.title == "T" && env.note == "ok"
+    assert std.json.encode(env) == "{\"snapshot\":${inner},\"note\":\"ok\"}"
+}

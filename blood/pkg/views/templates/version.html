@@ -1,0 +1,63 @@
+{{template "base" .}}{{define "title"}}{{$.snapshot.title}} · Version {{$.version}} · Recipe Repository{{end}}{{define "content"}}
+<a class="back-link" href="{{link "/recipes/" $.recipe.id}}"><span aria-hidden="true">←</span> {{$.recipe.title}}</a>
+{{template "version_tabs" .}}
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Version {{$.version}} · {{$.label}}</p>
+    <h1>{{$.snapshot.title}}</h1>
+    {{if (ne $.snapshot.description "")}}<p class="deck">{{$.snapshot.description}}</p>{{end}}
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Recorded</dt><dd class="fact-text"><time datetime="{{$.created_at}}">{{$.created_display}}</time></dd></div>
+    {{if (ne $.servings_value "")}}<div><dt>Serves</dt><dd>{{$.servings_value}}</dd></div>{{end}}
+    {{if (ne $.prep_value "")}}<div><dt>Prep</dt><dd>{{$.prep_value}} min</dd></div>{{end}}
+    {{if (ne $.cook_value "")}}<div><dt>Cook</dt><dd>{{$.cook_value}} min</dd></div>{{end}}
+  </dl>
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    <a class="button" href="{{link "/recipes/" $.recipe.id}}">Back to current recipe</a>
+    {{if (not $.is_newest)}}<form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/versions/" $.version "/delete"}}" data-confirm="Delete version {{$.version}}? This saved copy cannot be restored afterwards." data-busy-label="Deleting…"><button class="quiet danger">Delete version</button></form>{{end}}
+  </div>
+</div>
+<form class="notice version-restore" method="post" action="{{link "/recipes/" $.recipe.id "/versions/" $.version "/restore"}}" data-confirm="Replace the current recipe with version {{$.version}}? The current recipe stays in the history." data-busy-label="Replacing…">
+  <span>Saved copy from {{$.created_display}}.</span>
+  <button class="primary" type="submit">Make this the current recipe</button>
+</form>
+
+<div class="card-body">
+<section class="recipe-section ingredients-section">
+  <h2 class="section-label">Ingredients</h2>
+  {{if (gt (len $.snapshot.ingredients) 0)}}
+  <ul class="ingredient-list">
+    {{range $.snapshot.ingredients}}
+    {{template "ingredient_row" .}}
+    {{end}}
+  </ul>
+  {{else}}<p class="muted">No ingredients in this version.</p>{{end}}
+</section>
+
+<section class="recipe-section method-section">
+  <h2 class="section-label">Method</h2>
+  {{if (gt (len $.snapshot.steps) 0)}}
+  <ol class="step-list">
+  {{range $i, $step := $.snapshot.steps}}
+  <li class="step-group">
+    <div class="block step-block">
+      <span class="block-index">{{(add $i 1)}}</span><span class="block-text">{{.text}}</span>
+    </div>
+    {{template "step_ingredients" .}}
+  </li>
+  {{end}}
+  </ol>
+  {{else}}<p class="muted">No steps in this version.</p>{{end}}
+</section>
+</div>
+
+{{template "recipe_notes" $.notes}}
+</article>
+{{end}}

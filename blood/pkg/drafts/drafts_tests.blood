@@ -1,0 +1,760 @@
+namespace drafts;
+
+priv const U1: str = "u1";
+priv const U2: str = "u2";
+
+priv fn sample_generated() -> recipe.GeneratedRecipe {
+    recipe.GeneratedRecipe {
+        title: "Toast",
+        plate_name: "Toast",
+        description: "",
+        prep_minutes: 1i64,
+        cook_minutes: 3i64,
+        servings: 1i64,
+        serving_choices: [1i64, 2i64, 4i64],
+        ingredients: [recipe.Ingredient { name: "bread", quantity: "1", unit: "slice", optional: false }],
+        steps: [
+            recipe.GeneratedStep { text: "Heat pan.", chart_label: "heat pan", timer_seconds: 0i64, ingredient_uses: [], input_steps: [], ingredients: [] },
+            recipe.GeneratedStep {
+                text: "Toast until golden.",
+                chart_label: "toast bread",
+                timer_seconds: 180i64,
+                ingredient_uses: [recipe.IngredientUse { ingredient: 0u64, amount: "1 slice" }],
+                input_steps: [0u64],
+                ingredients: ["1 slice bread"],
+            },
+        ],
+    }
+}
+
+priv shareable service FakeAiMode {
+    fn set(mode: i64);
+    fn mode() -> i64;
+    fn set_last_prompt(prompt: str);
+    fn last_prompt() -> str;
+}
+priv layer FakeAiMode.Memory: FakeAiMode {
+    let current: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0i64)
+    let last_prompt_text: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn set(m: i64) { current.store(m, std.sync.Ordering.Release) }
+    fn mode() -> i64 { current.load(std.sync.Ordering.Acquire) }
+    fn set_last_prompt(prompt: str) {
+        std.sync.Mutex.with<str, ()>(last_prompt_text, |mut text: str| { text = prompt.clone() })
+    }
+    fn last_prompt() -> str {
+        std.sync.Mutex.with<str, str>(last_prompt_text, |mut text: str| -> str { text.clone() })
+    }
+}
+
+priv layer FakeAi: aiworker.Worker needs { FakeAiMode } {
+    fn generate(input: aiworker.GenerateInput) -> aiworker.GenerateReply fails { web.Error } {
+        FakeAiMode.set_last_prompt(input.prompt.clone())
+        if FakeAiMode.mode() == 0i64 { fail web.Error.AiNotConfigured }
+        aiworker.GenerateReply {
+            recipe: sample_generated(),
+            sources: [recipe.Source { title: "Example", url: "https://example.com/toast" }],
+        }
+    }
+    fn chat(_input: aiworker.ChatInput) -> aiwire.ChatReply fails { web.Error } { fail web.Error.AiNotConfigured }
+    fn clean(_input: aiworker.CleanInput) -> str fails { web.Error } { fail web.Error.MediaCleanerNotConfigured }
+    fn list_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> fails { web.Error } { [] }
+    fn check_subscription(_user_id: str, _pi_provider: str, _job: str) -> aiwire.LoginCheck fails { web.Error } { .Failed { code: "worker", message: "" } }
+    fn check_endpoint(_endpoint: settings.Endpoint, _job: str) -> aiwire.LoginCheck fails { web.Error } { .Failed { code: "worker", message: "" } }
+    fn cached_models(_key: str) -> Vec<str> { [] }
+    fn discover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
+    fn rediscover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
+    fn forget_models(_key: str) {}
+}
+
+priv shareable service MatchCounter { fn bump(); fn count() -> u64; }
+priv layer MatchCounter.Memory: MatchCounter {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn bump() { let _ = n.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn count() -> u64 { n.load(std.sync.Ordering.Acquire) }
+}
+priv layer CountingMatcher: MomentMatcher needs { MomentMatcher, MatchCounter } {
+    fn on_new_draft(user_id: str, draft_id: str) {
+        MatchCounter.bump()
+        MomentMatcher.on_new_draft(user_id, draft_id)
+    }
+}
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        let who: str = ctx.cookie("recipe_session") ?? "u1"
+        let name: str = if who == "u2" { "bob" } else { "alice" }
+        let initial: str = if who == "u2" { "B" } else { "A" }
+        web.Admit.Pass(web.Session {
+            user_id: who,
+            menu: .Some(web.AccountMenu { username: name, initial, others: [], several_signed_in: false }),
+            cookies: [],
+        })
+    }
+}
+
+priv fn seed_user(id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)",
+        [sql.text(id), sql.text(id), sql.text("x"), sql.text(base.stamp())],
+    )?
+    ()
+}
+
+priv fn seed_draft(id: str, user_id: str, expires: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let recipe_json: str = std.json.encode(sample_generated())
+    let _ = sql.exec(
+        "INSERT INTO ai_drafts(id,recipe_json,sources_json,user_id,created_at,expires_at) VALUES(?,?,'[]',?,?,?)",
+        [sql.text(id), sql.text(recipe_json), sql.text(user_id), sql.text(base.stamp()), sql.text(expires)],
+    )?
+    ()
+}
+
+priv fn seed_draft_with_candidates(id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    seed_draft(id, U1, "2099-01-01T00:00:00+00:00")?
+    library.store_draft_thumbnails(id, [
+        library.ThumbCandidate { seconds: 4u64, jpeg: std.bytes.of_str("first") },
+        library.ThumbCandidate { seconds: 9u64, jpeg: std.bytes.of_str("second") },
+    ])?
+    ()
+}
+
+priv fn body_of(r: http.TestRes) -> str { std.text.from_utf8_lossy(r.body) }
+
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+
+priv fn get_as(path: str, who: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", "recipe_session=$who")
+}
+
+priv fn post_form(path: str, who: str, body: str) -> http.TestReq {
+    http.TestReq.post(path)
+        .header("Cookie", "recipe_session=$who")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+}
+
+priv fn count_of(query: str, params: Vec<sql.Val>) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>(query, params)?
+}
+
+priv fn repeat_a(n: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..n { out.push("a") }
+    out
+}
+
+// src/tests/ai.rs: import_requires_a_ticked_evidence_source
+test "src/tests/ai.rs import requires a ticked evidence source" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        let prompt: str = "https://www.instagram.com/reel/AbCdEf123/"
+        let res: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=https%3A%2F%2Fwww.instagram.com%2Freel%2FAbCdEf123%2F&video_options=on"))
+        assert res.status == 200u16
+        let body: str = body_of(res)
+        assert body.contains("Tick at least one source")
+        assert body.contains(">$prompt</textarea>")
+        assert !body.contains("data-channel=\"caption\" checked")
+        assert body.contains("<details class=\"advanced-options\" open>")
+        for ticked in ["use_description=on", "use_audio=on", "use_ocr=on"] {
+            let res2: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=https%3A%2F%2Fwww.instagram.com%2Freel%2FAbCdEf123%2F&video_options=on&$ticked=on"))
+            let b2: str = body_of(res2)
+            assert !b2.contains("Tick at least one source")
+        }
+    }
+}
+
+// src/tests/ai.rs: the_card_sends_a_reel_link_to_the_video_import
+test "src/tests/ai.rs the card sends a reel link to the video import" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        let prompt: str = "serves four https://www.instagram.com/reel/AbC123/"
+        let res: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=serves+four+https%3A%2F%2Fwww.instagram.com%2Freel%2FAbC123%2F"))
+        assert res.status == 200u16
+        let body: str = body_of(res)
+        assert body.contains("AI provider is not connected. Choose one in Settings")
+        assert body.contains(">$prompt</textarea>")
+        assert body.contains("data-channel=\"caption\" checked")
+        let res2: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=https%3A%2F%2Fwww.instagram.com%2Freel%2FAbC123%2F+https%3A%2F%2Fwww.facebook.com%2Freel%2F42&video_options=on&use_description=on"))
+        assert body_of(res2).contains("This card links 2 videos")
+    }
+}
+
+// src/tests/ai.rs: an_overlong_request_is_refused_on_the_card
+test "src/tests/ai.rs an overlong request is refused on the card" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        let long: str = repeat_a(4_001u64)
+        let res: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=$long"))
+        assert body_of(res).contains("Keep the request under 4000 characters.")
+        // CR is not counted; the request reaches the AI setup check.
+        let mut_body: str = "ab%0D%0A"
+        let many: str = ""
+        for _ in 0u64..1_200u64 { many.push(mut_body) }
+        scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            let res2: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=$many"))
+            let b2: str = body_of(res2)
+            assert !b2.contains("Keep the request under")
+            assert b2.contains("The AI service is not configured")
+            web.Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+// src/tests/ai.rs: preview_offers_candidates_and_apply_persists_the_chosen_photo
+test "src/tests/ai.rs preview offers candidates and apply persists the chosen photo" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft_with_candidates("td1")?
+        let page: http.TestRes = http.call_exchange(get_as("/ai/drafts/td1", U1))
+        assert page.status == 200u16
+        let html: str = body_of(page)
+        assert html.contains("Dish photo")
+        assert html.contains("/ai/drafts/td1/thumb/0")
+        assert html.contains("checked")
+        let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/td1/apply", U1, "thumbnail=1"))
+        assert res.status == 303u16
+        let location: str = header_of(res, "Location")
+        let recipe_id: str = location[9u64..location.len].clone()
+        let stored: Option<Vec<u8>> = try { library.find_recipe_thumbnail(U1, recipe_id)? } catch { e => fail e }
+        let second: Vec<u8> = std.bytes.of_str("second")
+        assert stored == .Some { value: second }
+        assert count_of("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id='td1'", [])? == 0i64
+    }
+}
+
+// src/tests/ai.rs: applying_a_video_draft_moves_its_moments_onto_the_recipe_steps
+test "src/tests/ai.rs applying a video draft moves its moments onto the recipe steps" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft("tm1", U1, "2099-01-01T00:00:00+00:00")?
+        let _ = sql.exec(
+            "UPDATE ai_drafts SET sources_json=? WHERE id='tm1'",
+            [sql.text("[{\"title\":\"Reel\",\"url\":\"https://www.instagram.com/reel/AbCdEf123/\"}]")],
+        )?
+        let _ = sql.exec("INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('tm1','audio',0,x'00')", [])?
+        let _ = sql.exec("INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('tm1','audio',6,x'00')", [])?
+        let _ = sql.exec("INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('tm1','frame',4,x'00')", [])?
+        let sec: i64 = 0i64
+        while sec <= 16i64 {
+            let jpeg: str = "still-$sec"
+            let _ = sql.exec("INSERT INTO draft_moment_stills(draft_id,seconds,jpeg)VALUES('tm1',?,?)", [sql.int(sec), sql.bytes(std.bytes.of_str(jpeg).view_of())])?
+            sec += 2i64
+        }
+        let _ = sql.exec("INSERT INTO draft_step_moments(draft_id,step_index,seconds,source)VALUES('tm1',1,6,'audio')", [])?
+        let preview: str = body_of(http.call_exchange(get_as("/ai/drafts/tm1", U1)))
+        assert preview.split("class=\"step-moment\"").len() == 2u64
+        assert preview.contains("title=\"Matched to the narration\">0:06 in the video")
+        for seconds in [8i64, 12i64, 16i64] {
+            assert preview.contains("/ai/drafts/tm1/stills/$seconds\"")
+        }
+        // The still endpoint is owner-scoped and sends ETag/cache headers.
+        let still: http.TestRes = http.call_exchange(get_as("/ai/drafts/tm1/stills/12", U1))
+        assert still.status == 200u16 && body_of(still) == "still-12"
+        assert header_of(still, "Cache-Control") == "private, no-cache"
+        assert http.call_exchange(get_as("/ai/drafts/tm1/stills/12", U2)).status == 404u16
+        let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/tm1/apply", U1, ""))
+        assert res.status == 303u16
+        let location: str = header_of(res, "Location")
+        let recipe_id: str = location[9u64..location.len].clone()
+        let step_id: str = sql.scalar<str>("SELECT id FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=1", [sql.text(recipe_id.clone())])?
+        let moments: i64 = count_of("SELECT COUNT(*) FROM recipe_step_moments WHERE step_id=? AND seconds=6 AND source='audio'", [sql.text(step_id)])?
+        assert moments == 1i64
+        assert count_of("SELECT COUNT(*) FROM recipe_moment_vectors WHERE recipe_id=?", [sql.text(recipe_id.clone())])? == 3i64
+        assert count_of("SELECT COUNT(*) FROM recipe_moment_stills WHERE recipe_id=?", [sql.text(recipe_id.clone())])? == 9i64
+        assert count_of("SELECT COUNT(*) FROM draft_moment_vectors", [])? == 0i64
+        assert count_of("SELECT COUNT(*) FROM draft_moment_stills", [])? == 0i64
+        assert count_of("SELECT COUNT(*) FROM draft_step_moments", [])? == 0i64
+    }
+}
+
+// src/tests/ai.rs: candidate_bytes_and_choices_stay_scoped_to_the_owner
+test "src/tests/ai.rs candidate bytes and choices stay scoped to the owner" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_user(U2)?
+        seed_draft_with_candidates("td2")?
+        assert http.call_exchange(get_as("/ai/drafts/td2/thumb/0", U2)).status == 404u16
+        let own: http.TestRes = http.call_exchange(get_as("/ai/drafts/td2/thumb/0", U1))
+        assert own.status == 200u16 && header_of(own, "Content-Type") == "image/jpeg"
+        assert http.call_exchange(get_as("/ai/drafts/td2/thumb/5", U1)).status == 404u16
+        let _ = http.call_exchange(post_form("/ai/drafts/td2/cancel", U2, ""))
+        assert count_of("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id='td2'", [])? == 2i64
+        let cancelled: http.TestRes = http.call_exchange(post_form("/ai/drafts/td2/cancel", U1, ""))
+        assert cancelled.status == 303u16 && header_of(cancelled, "Location") == "/"
+        assert count_of("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id='td2'", [])? == 0i64
+    }
+}
+
+// src/tests/ai.rs: a_draft_is_saved_as_one_new_recipe
+test "src/tests/ai.rs a draft is saved as one new recipe" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft("ta1", U1, "2099-01-01T00:00:00+00:00")?
+        let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/ta1/apply", U1, ""))
+        assert res.status == 303u16
+        let location: str = header_of(res, "Location")
+        let recipe_id: str = location[9u64..location.len].clone()
+        let labels: Vec<str> = try {
+            let rows = library.recipe_versions(U1, recipe_id.clone())?
+            let out: Vec<str> = []
+            for row in rows { out.push(row.label.clone()) }
+            out
+        } catch { e => fail e }
+        assert labels == ["Recipe created with AI"]
+        let step0: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=0", [sql.text(recipe_id.clone())])?
+        assert step0 == "Heat pan."
+        let uses0: i64 = count_of("SELECT COUNT(*) FROM recipe_step_ingredients i JOIN recipe_blocks b ON b.id=i.step_id WHERE b.recipe_id=? AND b.position=0", [sql.text(recipe_id.clone())])?
+        let uses1: i64 = count_of("SELECT COUNT(*) FROM recipe_step_ingredients i JOIN recipe_blocks b ON b.id=i.step_id WHERE b.recipe_id=? AND b.position=1", [sql.text(recipe_id.clone())])?
+        assert uses0 == 0i64 && uses1 == 1i64
+        let again: http.TestRes = http.call_exchange(post_form("/ai/drafts/ta1/apply", U1, ""))
+        assert again.status == 404u16
+        assert count_of("SELECT COUNT(*) FROM recipes", [])? == 1i64
+        let choices: str = sql.scalar<str>("SELECT serving_choices_json FROM recipes WHERE id=?", [sql.text(recipe_id)])?
+        assert choices == "[1,2,4]"
+    }
+}
+
+// src/tests/ai.rs: a_second_save_of_a_consumed_draft_saves_nothing
+test "src/tests/ai.rs a second save of a consumed draft saves nothing" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft("tr1", U1, "2099-01-01T00:00:00+00:00")?
+        let _ = sql.exec("CREATE TRIGGER consume_draft AFTER INSERT ON recipes BEGIN DELETE FROM ai_drafts WHERE id='tr1'; END", [])?
+        let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/tr1/apply", U1, ""))
+        assert res.status == 404u16
+        assert body_of(res).contains("This draft is no longer available")
+        assert count_of("SELECT COUNT(*) FROM recipes", [])? == 0i64
+    }
+}
+
+// src/tests/ai.rs: expired_or_saved_drafts_show_the_expired_page
+test "src/tests/ai.rs expired or saved drafts show the expired page" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft("old", U1, "2000-01-01T00:00:00+00:00")?
+        let res: http.TestRes = http.call_exchange(get_as("/ai/drafts/gone", U1))
+        assert res.status == 404u16
+        assert body_of(res).contains("This draft is no longer available")
+        assert http.call_exchange(get_as("/ai/drafts/old", U1)).status == 404u16
+    }
+}
+
+// src/tests/ai.rs: the_card_generates_a_draft_and_alter_opens_a_new_chain_draft
+test "src/tests/ai.rs the card generates a draft and alter opens a new chain draft" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, MatchCounter.Memory, CountingMatcher, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        FakeAiMode.set(1i64)
+        // Candidate copy on alter.
+        seed_draft("td-alt", U1, "2099-01-01T00:00:00+00:00")?
+        library.store_draft_thumbnails("td-alt", [library.ThumbCandidate { seconds: 3u64, jpeg: std.bytes.of_str("pic") }])?
+        let new_id: str = scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            let res: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=Make+toast"))
+            assert res.status == 303u16
+            let loc: str = header_of(res, "Location")
+            let draft_id: str = loc[11u64..loc.len].clone()
+            assert loc.starts_with("/ai/drafts/")
+            let page: str = body_of(http.call_exchange(get_as(loc.clone(), U1)))
+            assert page.contains("Toast") && page.contains("Example")
+            let alt: http.TestRes = http.call_exchange(post_form("/ai/drafts/td-alt/alter", U1, "prompt=Make+it+vegan"))
+            assert alt.status == 303u16
+            let new_loc: str = header_of(alt, "Location")
+            let made_id: str = new_loc[11u64..new_loc.len].clone()
+            assert made_id != "td-alt"
+            let _ = draft_id
+            web.Jobs.stop()
+            runners.join_ok()
+            made_id
+        }
+        assert count_of("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id=?", [sql.text(new_id)])? == 1i64
+        // Generation stores a written draft without matching moments; only the alteration
+        // (after copying its pool) asks for step matching, once.
+        assert MatchCounter.count() == 1u64
+    }
+}
+
+// src/tests/ai.rs: draft_thumbnail_serves_bytes_with_an_etag
+test "src/tests/ai.rs draft thumbnail serves bytes with an etag" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft_with_candidates("td3")?
+        let pod: http.TestRes = http.call_exchange(get_as("/ai/drafts/td3/thumb/1", U1))
+        assert pod.status == 200u16
+        assert header_of(pod, "Content-Type") == "image/jpeg"
+        assert header_of(pod, "ETag").starts_with("\"")
+    }
+}
+
+test "draft pure helpers: stills, clock, sources, error envelope" {
+    let audio: library.StepMoment = library.StepMoment { step_index: 1u64, seconds: 6u64, source: library.MomentKind.Audio }
+    assert stills_around([0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64], audio) == [8u64, 12u64, 16u64]
+    assert clock(6u64) == "0:06" && clock(65u64) == "1:05"
+    let frame: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 6u64, source: library.MomentKind.Frame }
+    assert stills_around([4u64, 6u64, 8u64], frame) == [4u64, 6u64, 8u64]
+    let zero_frame: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 0u64, source: library.MomentKind.Frame }
+    assert stills_around([0u64, 9223372036854775808u64, std.u64.MAX], zero_frame) == [std.u64.MAX, 9223372036854775808u64, 0u64]
+    let encoded: str = encode_error(web.Error.AiLoginRefused("bad"))
+    let value: std.json.Value = aiwire.parse_json(encoded) ?? std.json.Value.Null
+    assert aiwire.json_string(aiwire.json_field_or_null(value.clone(), "kind")) == .Some { value: "login_refused" }
+    let decoded: web.Error = decode_error("login_refused", "bad")
+    assert decoded is .AiLoginRefused { .. }
+    assert generate_guidance(true).contains("Links are researched")
+    assert generate_guidance(false).contains("An idea, a recipe to recreate, or an Instagram or Facebook reel")
+}
+
+// src/tests/ai.rs: required prompt, length and path-parameter failures match Rust
+test "src/tests/ai.rs prompt and path failures match Rust" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft("td-required", U1, "2099-01-01T00:00:00+00:00")?
+        let empty: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=+++"))
+        assert empty.status == 400u16
+        let ebody: str = body_of(empty)
+        assert ebody.contains("Recipe idea or URL is required")
+        assert ebody.contains("Something needs attention")
+        let empty_alt: http.TestRes = http.call_exchange(post_form("/ai/drafts/td-required/alter", U1, "prompt="))
+        assert empty_alt.status == 400u16
+        assert body_of(empty_alt).contains("Comments is required")
+        let long: str = repeat_a(4_001u64)
+        let long_alt: http.TestRes = http.call_exchange(post_form("/ai/drafts/td-required/alter", U1, "prompt=$long"))
+        assert long_alt.status == 200u16
+        let lbody: str = body_of(long_alt)
+        assert lbody.contains("Keep the request under 4000 characters")
+        assert lbody.contains("Toast")
+        // Path integer parsing reports axum's exact 400 text for invalid and out-of-range digits.
+        for (path, text) in [
+            ("/ai/drafts/td-required/thumb/abc", "Invalid URL: invalid digit found in string"),
+            ("/ai/drafts/td-required/thumb/18446744073709551616", "Invalid URL: number too large to fit in target type"),
+            ("/ai/drafts/td-required/thumb/-1", "Invalid URL: invalid digit found in string"),
+            ("/ai/drafts/td-required/stills/abc", "Invalid URL: invalid digit found in string"),
+            ("/ai/drafts/td-required/stills/9223372036854775808", "Invalid URL: number too large to fit in target type"),
+            ("/ai/drafts/td-required/stills/-9223372036854775809", "Invalid URL: number too small to fit in target type"),
+        ] {
+            let bad: http.TestRes = http.call_exchange(get_as(path, U1))
+            assert bad.status == 400u16
+            assert body_of(bad) == text
+        }
+        // Valid negative seconds parses and finds no still for this draft.
+        assert http.call_exchange(get_as("/ai/drafts/td-required/stills/-1", U1)).status == 404u16
+    }
+}
+
+test "draft preview and apply show the normalized generated recipe" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        seed_draft("td-norm", U1, "2099-01-01T00:00:00+00:00")?
+        let raw: str = r#"{"title":"Toast","plateName":"  Toast  ","description":"A [crisp](https://example.com/x) slice.","prepMinutes":1,"cookMinutes":3,"servings":1,"servingChoices":[1,2,4],"ingredients":[{"name":"bread","quantity":"1","unit":"slice","optional":false}],"steps":[{"text":"Heat [the pan](https://example.com/p).","chartLabel":"heat pan","timerSeconds":0,"ingredientUses":[],"inputSteps":[],"ingredients":[]},{"text":"Toast until golden.","chartLabel":"toast bread","timerSeconds":180,"ingredientUses":[{"ingredient":0,"amount":"1 slice"}],"inputSteps":[0],"ingredients":[]}]}"#
+        let _ = sql.exec("UPDATE ai_drafts SET recipe_json=? WHERE id='td-norm'", [sql.text(raw)])?
+        let preview: str = body_of(http.call_exchange(get_as("/ai/drafts/td-norm", U1)))
+        assert preview.contains("A crisp slice.")
+        assert preview.contains("Heat the pan.")
+        assert !preview.contains("https://example.com/x")
+        let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/td-norm/apply", U1, ""))
+        assert res.status == 303u16
+        let loc: str = header_of(res, "Location")
+        let rid: str = loc[9u64..loc.len].clone()
+        let desc: str = sql.scalar<str>("SELECT description FROM recipes WHERE id=?", [sql.text(rid.clone())])?
+        assert desc == "A crisp slice."
+        let plate: str = sql.scalar<str>("SELECT plate_name FROM recipes WHERE id=?", [sql.text(rid.clone())])?
+        assert plate == "Toast"
+        let step: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=0", [sql.text(rid)])?
+        assert step == "Heat the pan."
+    }
+}
+
+
+// Missed breaks M02/M08 and F8: exact draft lifetime, same clock read, prompt boundaries.
+priv layer HourClock: std.sys.Clock {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn now() -> u64 { 1_792_102_267_000_000_000u64 }
+    fn wall() -> std.time.Timestamp {
+        let v: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut c: u64| -> u64 {
+            let v: u64 = c
+            c = c + 1u64
+            v
+        })
+        std.time.Timestamp { ns: 1_792_102_267_000_000_000i64 + (v * 3_600_000_000_000u64).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn timestamp_of(text: str) -> std.time.Timestamp {
+    try {
+        std.time.parse_rfc3339(text)?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            std.time.Timestamp { ns: 0 }
+        },
+    }
+}
+
+test "table: draft lifetime is exactly 24 hours from one clock reading" {
+    provide { std.Log.Null, HourClock, std.sys.Random.Live, sqlite.Memory, FakeAiMode.Memory, FakeAi } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,'u1','x','2026-01-01T00:00:00+00:00')", [sql.text(U1)])?
+        FakeAiMode.set(1i64)
+        let id: str = create_generated_draft(U1, "Toast", "", Option.None, "job-lifetime")?
+        let created: str = sql.scalar<str>("SELECT created_at FROM ai_drafts WHERE id=?", [sql.text(id.clone())])?
+        let expires: str = sql.scalar<str>("SELECT expires_at FROM ai_drafts WHERE id=?", [sql.text(id)])?
+        let span: i64 = timestamp_of(expires).ns - timestamp_of(created).ns
+        assert span == 24i64 * 60i64 * 60i64 * 1_000_000_000i64
+    }
+}
+
+test "table: prompt length counts characters except carriage returns and accepts exactly 4000" {
+    let exact: str = repeat_a(4000u64)
+    let over: str = repeat_a(4001u64)
+    for (text, accepted) in [
+        (exact.clone(), true),
+        (over, false),
+        ("$exact\r\r", true),
+        (std.text.repeat("é", 4000u64), true),
+        (std.text.repeat("é", 4001u64), false),
+    ] {
+        assert check_prompt_length(text.clone()).is_ok() == accepted
+    }
+}
+
+// Missed breaks M03/M09/M10: alter carries moment pool, evidence JSON and alteration prompt.
+test "table: alter carries moment pool, evidence and the full alteration prompt" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        FakeAiMode.set(1i64)
+        seed_draft("alt-carry", U1, "2099-01-01T00:00:00+00:00")?
+        let evidence: str = "{\"source_url\":\"https://www.instagram.com/p/ABC/\",\"title\":\"Pasta\",\"description\":\"Caption\",\"duration_seconds\":42,\"audio_transcript\":\"spoken\",\"ocr\":[],\"warnings\":[],\"cleaned_recipe_text\":\"cleaned\"}"
+        let _ = sql.exec("UPDATE ai_drafts SET evidence_json=? WHERE id='alt-carry'", [sql.text(evidence.clone())])?
+        let _ = sql.exec("INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('alt-carry','audio',0,x'00')", [])?
+        let _ = sql.exec("INSERT INTO draft_moment_stills(draft_id,seconds,jpeg)VALUES('alt-carry',0,x'00')", [])?
+        let new_id: str = scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            let alt: http.TestRes = http.call_exchange(post_form("/ai/drafts/alt-carry/alter", U1, "prompt=Make+it+vegan"))
+            assert alt.status == 303u16
+            let loc: str = header_of(alt, "Location")
+            assert loc.starts_with("/ai/drafts/")
+            web.Jobs.stop()
+            runners.join_ok()
+            loc[11u64..loc.len].clone()
+        }
+        let stored_evidence: str = sql.scalar<str>("SELECT evidence_json FROM ai_drafts WHERE id=?", [sql.text(new_id.clone())])?
+        assert stored_evidence == evidence
+        let vectors: i64 = count_of("SELECT COUNT(*) FROM draft_moment_vectors WHERE draft_id=?", [sql.text(new_id.clone())])?
+        let stills: i64 = count_of("SELECT COUNT(*) FROM draft_moment_stills WHERE draft_id=?", [sql.text(new_id)])?
+        assert vectors == 1i64 && stills == 1i64
+        let prompt: str = FakeAiMode.last_prompt()
+        assert prompt.contains("User requested changes:\nMake it vegan\n\nCurrent recipe JSON:\n")
+        assert prompt.contains("\"title\":\"Toast\"")
+    }
+}
+
+// Missed break M04: apply trims whitespace around the chosen thumbnail index.
+test "table: apply trims the thumbnail choice" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        let choices: Vec<(str, str)> = [("trim-0", "1"), ("trim-1", "+1+"), ("trim-2", "+%091%09")]
+        for (id, raw) in choices {
+            seed_draft_with_candidates(id.clone())?
+            let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/$id/apply", U1, "thumbnail=$raw"))
+            assert res.status == 303u16
+            let loc: str = header_of(res, "Location")
+            assert loc.starts_with("/recipes/")
+            let recipe_id: str = loc[9u64..loc.len].clone()
+            let stored: Option<Vec<u8>> = try { library.find_recipe_thumbnail(U1, recipe_id)? } catch { e => fail e }
+            let second: Vec<u8> = std.bytes.of_str("second")
+            assert stored == .Some { value: second }
+        }
+    }
+}
+
+test "pure path parsers agree with Rust ParseIntError boundaries" {
+    // u64/usize
+    assert parse_path_u64("0")? == 0u64
+    assert parse_path_u64("+1")? == 1u64
+    assert parse_path_u64("18446744073709551615")? == std.u64.MAX
+    match parse_path_u64("18446744073709551616") { Result.Err { error } => assert web.Error.detail(error) == "Invalid URL: number too large to fit in target type", _ => assert false }
+    for bad in ["", "-1", " 1", "1 ", "abc", "+", "-"] {
+        match parse_path_u64(bad) { Result.Err { error } => assert web.Error.detail(error) == (if bad == "" { "Invalid URL: cannot parse integer from empty string" } else { "Invalid URL: invalid digit found in string" }), _ => assert false }
+    }
+    // i64
+    assert parse_path_i64("-9223372036854775808")? == std.i64.MIN
+    assert parse_path_i64("9223372036854775807")? == std.i64.MAX
+    assert parse_path_i64("-1")? == -1i64
+    assert parse_path_i64("+0")? == 0i64
+    match parse_path_i64("9223372036854775808") { Result.Err { error } => assert web.Error.detail(error) == "Invalid URL: number too large to fit in target type", _ => assert false }
+    match parse_path_i64("-9223372036854775809") { Result.Err { error } => assert web.Error.detail(error) == "Invalid URL: number too small to fit in target type", _ => assert false }
+    for bad in ["", "+", "-", "1x", " 1"] {
+        match parse_path_i64(bad) { Result.Err { error } => assert web.Error.detail(error) == (if bad == "" { "Invalid URL: cannot parse integer from empty string" } else { "Invalid URL: invalid digit found in string" }), _ => assert false }
+    }
+}
+
+test "queued generations answer with a polling page, never 503" {
+    provide {
+        web.Live.None,
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: true }),
+        sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
+        TestGate, web.Feature.End, Drafts, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user(U1)?
+        FakeAiMode.set(1i64)
+        for _ in 0u64..web.GENERATION_WAIT_LIMIT { assert web.Jobs.enter_slow(web.SlowWork.Generation) }
+        let res: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=Make+toast"))
+        assert res.status == 303u16
+        let loc: str = header_of(res, "Location")
+        assert loc.starts_with("/ai/drafts/")
+        assert count_of("SELECT COUNT(*) FROM ai_drafts", [])? == 0i64
+        assert count_of("SELECT COUNT(*) FROM users", [])? == 1i64
+        assert web.Jobs.list(U1, "draft").len() == 1u64
+        let waiting: http.TestRes = http.call_exchange(get_as(loc, U1))
+        assert waiting.status == 200u16
+        assert body_of(waiting).contains("Researching your recipe") && body_of(waiting).contains("data-draft-pending")
+        let other: http.TestRes = http.call_exchange(get_as(header_of(res, "Location"), U2))
+        assert other.status == 404u16
+        for _ in 0u64..web.GENERATION_WAIT_LIMIT { web.Jobs.leave_slow(web.SlowWork.Generation) }
+    }
+}

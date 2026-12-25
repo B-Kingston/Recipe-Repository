@@ -1,0 +1,153 @@
+
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{$.recipe.id}}" hx-indicator="this">{{if $.chat.needs_api_key}}
+  <p class="error chat-needs-key" role="alert">An API key is needed. <a href="/onboarding/api-key">Add an API key</a>.</p>{{end}}
+  <details class="chat-disclosure"{{if $.chat.open}} open{{end}}>
+  <summary data-chat-toggle><h2 id="recipe-chat-title" class="section-label">Recipe chat</h2></summary>
+  <div class="chat-head">
+    <details class="chat-help">
+      <summary title="About recipe chat" aria-label="About recipe chat"><svg class="chat-help-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="8.25"/><path d="M7.6 7.7a2.5 2.5 0 1 1 4 2c-.9.6-1.6 1-1.6 2.1"/><circle class="chat-help-dot" cx="10" cy="14.3" r=".95"/></svg></summary>
+      <p class="chat-help-text">Ask about substitutions, timing, or scaling, or request a change to accept or deny.</p>
+    </details>
+    <div class="chat-head-actions">
+    {{if (not (not $.chat.messages))}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/clear"}}" data-confirm="Clear this conversation? It cannot be undone." hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+      <input type="hidden" name="back" value="{{$.chat.back}}">
+      <button class="quiet compact">Clear</button>
+    </form>
+    {{end}}
+    <button type="button" class="quiet compact" data-chat-expand hidden>Expand</button>
+    </div>
+  </div>
+  {{if (ne $.chat.notice "")}}<p class="notice" role="status">{{$.chat.notice}}</p>{{end}}
+  {{if (not (not $.chat.messages))}}
+  <ol class="chat-thread" data-chat-thread>
+    {{range $.chat.messages}}
+    {{if (eq .role "user")}}
+    <li class="chat-turn chat-question"><p class="chat-bubble">{{.content}}</p></li>
+    {{else if (eq .role "change")}}
+    <li class="chat-change">
+      <span class="chat-change-line" aria-hidden="true"></span>
+      <span class="chat-change-label" title="Saved {{.time}}"><span class="visually-hidden">Recipe changed here: </span>{{.content}}</span>
+      <span class="chat-change-line" aria-hidden="true"></span>
+    </li>
+    {{else}}
+    <li class="chat-turn chat-answer">
+      {{if (eq .status "pending")}}
+      <p class="chat-bubble is-pending">Thinking…</p>
+      {{else if (eq .status "done")}}
+      <p class="chat-bubble">{{.content}}</p>
+      {{if (ne .offer "")}}
+      
+      {{if (eq .offer_state "undo")}}
+      <form class="chat-offer" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/undo"}}" data-busy-label="Undoing…" data-chat-collapse hx-swap="innerHTML show:none">
+        <input type="hidden" name="back" value="{{$.chat.back}}">
+        <button class="compact" title="Undo: {{.offer}}">Undo</button>
+      </form>
+      {{else if (eq .offer_state "working")}}
+      <p class="chat-offer"><button type="button" class="compact is-offer" disabled>Working…</button></p>
+      {{else if (eq .offer_state "changed")}}
+      <p class="chat-kept">Applied. The recipe has changed since.</p>
+      {{else}}
+      <form class="chat-offer" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/offer"}}" data-busy-label="Working…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+        <input type="hidden" name="back" value="{{$.chat.back}}">
+        <button class="compact is-offer"{{if (ne $.chat.poll_state "")}} disabled{{end}}>{{.offer}}</button>
+      </form>
+      {{end}}
+      {{end}}
+      {{if (not (not .sources))}}
+      <details class="chat-sources">
+        <summary>{{(len .sources)}} source{{if (ne (len .sources) 1)}}s{{end}}</summary>
+        <ol class="chat-source-list">
+          {{range .sources}}
+          <li><a href="{{.url_href}}" target="_blank" rel="noopener noreferrer">{{.title}}</a></li>
+          {{end}}
+        </ol>
+      </details>
+      {{end}}
+      {{if .kept}}
+      <p class="chat-kept"><a href="{{link "/recipes/" $.recipe.id "#notes"}}">Kept in notes</a></p>
+      {{else}}
+      <form class="chat-keep" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/note"}}" data-busy-label="Keeping…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+        <input type="hidden" name="back" value="{{$.chat.back}}">
+        <button class="quiet compact">Keep as note</button>
+      </form>
+      {{end}}
+      {{if (ne .change_state "")}}
+      <div class="chat-proposal">
+        <p class="chat-proposal-label">{{if (ne .change_label "")}}{{.change_label}}{{else}}Suggested change{{end}}</p>
+        {{if (eq .change_state "ready")}}
+        {{if (ne .proposal nil)}}
+        <p class="muted chat-proposal-summary">{{.proposal.summary}}</p>
+        {{if (not (not .proposal.details))}}
+        <h3 class="chat-diff-heading">Details</h3>
+        <ul class="chat-diff">
+          {{range .proposal.details}}
+          <li class="chat-diff-item chat-diff-detail is-changed"><span class="chat-diff-place">{{.name}}</span> <del>{{.before}}</del> <span class="chat-diff-arrow" aria-hidden="true">→</span><span class="visually-hidden">becomes</span> <ins>{{.after}}</ins></li>
+          {{end}}
+        </ul>
+        {{end}}
+        {{if (not (not .proposal.ingredients))}}
+        <h3 class="chat-diff-heading">Ingredients</h3>
+        <ul class="chat-diff">
+          {{range .proposal.ingredients}}{{template "recipe_chat_change" .}}{{end}}
+        </ul>
+        {{end}}
+        {{if (not (not .proposal.steps))}}
+        <h3 class="chat-diff-heading">Method</h3>
+        <ul class="chat-diff">
+          {{range .proposal.steps}}{{template "recipe_chat_change" .}}{{end}}
+        </ul>
+        {{end}}
+        {{if .proposal.stale}}
+        <p class="muted" role="note">The recipe has changed since this was suggested, so it can no longer be saved. Ask again for a fresh change.</p>
+        {{end}}
+        <div class="chat-proposal-actions">
+          {{if (not .proposal.stale)}}
+          <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/accept"}}" data-busy-label="Saving…" data-chat-collapse hx-swap="innerHTML show:none">
+            <input type="hidden" name="back" value="{{$.chat.back}}">
+            <button class="primary compact">Accept</button>
+          </form>
+          {{end}}
+          <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/deny"}}" data-busy-label="Denying…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+            <input type="hidden" name="back" value="{{$.chat.back}}">
+            <button class="compact">{{if .proposal.stale}}Dismiss{{else}}Deny{{end}}</button>
+          </form>
+        </div>
+        {{else}}
+        <p class="muted">This change can no longer be shown. Ask again to redo it.</p>
+        <div class="chat-proposal-actions">
+          <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/deny"}}" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+            <input type="hidden" name="back" value="{{$.chat.back}}">
+            <button class="compact">Dismiss</button>
+          </form>
+        </div>
+        {{end}}
+        {{else if (eq .change_state "applied")}}
+        <p class="muted">Saved to the recipe.</p>
+        {{else if (eq .change_state "discarded")}}
+        <p class="muted">Denied. The recipe was left as it was.</p>
+        {{else}}
+        <p class="muted">This change was not made. Ask again to retry.</p>
+        {{end}}
+      </div>
+      {{end}}
+      {{else}}
+      <p class="chat-bubble is-failed" role="alert">{{.content}}{{if (eq .status "needs_settings")}} <a href="/settings#settings-ai">Open Settings</a>{{end}}</p>
+      {{end}}
+    </li>
+    {{end}}
+    {{end}}
+  </ol>
+  {{end}}
+  {{if (ne $.chat.poll_state "")}}
+  
+  <p class="muted chat-waiting">The assistant is working on it. <a href="{{link $.chat.back_href "#recipe-chat"}}">Check again</a><span hidden data-chat-state="{{$.chat.poll_state}}" hx-get="{{$.chat.poll_url}}" hx-trigger="every 1500ms" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="{{$.chat.poll_state}}"]' data-poll-unless-editing></span></p>
+  {{end}}
+  <form class="chat-ask" method="post" action="{{link "/recipes/" $.recipe.id "/chat"}}" data-busy-label="Asking…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+    <input type="hidden" name="back" value="{{$.chat.back}}">
+    <label class="visually-hidden" for="chat-question">Question about this recipe</label>
+    <textarea id="chat-question" name="question" rows="2" maxlength="{{$.chat.max_question}}" required placeholder="Ask a question, or ask for a change" data-chat-question{{if (ne $.chat.poll_state "")}} disabled{{end}}></textarea>
+    <button class="primary"{{if (ne $.chat.poll_state "")}} disabled{{end}}>Ask</button>
+  </form>
+  </details>
+</section>

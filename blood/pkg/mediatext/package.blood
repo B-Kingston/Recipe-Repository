@@ -1,0 +1,13 @@
+/// Pure media text functions: social URL canonicalisation and checks, caption handling,
+/// Unicode helpers matching Rust, transcript and OCR cleaning and merging, evidence types,
+/// and parsers for yt-dlp, ffprobe and worker JSON output.
+Package {
+    name: "mediatext"
+    src: "."
+    caps: []
+    deps: [Dep { name: "scale" }]
+    batches: [
+        Batch { name: "mediatext", include: ["pkg/mediatext/*.blood"], exclude: ["pkg/mediatext/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mediatext/*_tests.blood"] }
+    ]
+}

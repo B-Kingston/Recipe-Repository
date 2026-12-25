@@ -1,0 +1,70 @@
+/// `application/x-www-form-urlencoded` fields, decoded as Rust's `form_urlencoded` does: `+` is a
+/// space, a broken `%` escape stays as written, and bytes that are not UTF-8 become U+FFFD.
+namespace server
+
+@derive(std.Eq, std.Show)
+pub struct Fields { priv pairs: Vec<(str, str)> }
+
+pub fn Fields.parse(body: [u8]) -> Fields {
+    let pairs: Vec<(str, str)> = []
+    let start: u64 = 0u64
+    while start < body.len {
+        let end: u64 = find(body, start, body.len, '&')
+        if end > start {
+            let eq: u64 = find(body, start, end, '=')
+            pairs.push((decode(body[start..eq]), if eq < end { decode(body[eq + 1u64..end]) } else { "" }))
+        }
+        start = end + 1u64
+    }
+    Fields { pairs }
+}
+
+/// The last value of `name`, as Rust's `HashMap` query extraction keeps the last duplicate.
+pub fn Fields.get(f: Fields, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in f.pairs { if p.0 == name { found = .Some(p.1.clone()) } }
+    found
+}
+
+/// Every value of `name` in order.
+pub fn Fields.all(f: Fields, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in f.pairs { if p.0 == name { out.push(p.1.clone()) } }
+    out
+}
+
+/// Every field in order.
+pub fn Fields.pairs(f: Fields) -> Vec<(str, str)> { f.pairs.clone() }
+
+priv fn find(b: [u8], from: u64, to: u64, want: u8) -> u64 {
+    let i: u64 = from
+    while i < to && b[i] != want { i += 1u64 }
+    i
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn decode(raw: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == '%' && i + 2u64 < raw.len {
+            if hex(raw[i + 1u64]) is .Some(hi) {
+                if hex(raw[i + 2u64]) is .Some(lo) {
+                    out.push(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(if b == '+' { ' ' } else { b })
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}

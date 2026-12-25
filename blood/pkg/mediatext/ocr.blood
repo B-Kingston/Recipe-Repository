@@ -1,0 +1,1746 @@
+namespace mediatext;
+
+/// Upper bound on OCR frame jobs per extraction.
+pub const OCR_MAX_FRAME_JOBS: u64 = 160;
+/// Cadence at which OCR frames are extracted.
+pub const OCR_SAMPLE_HZ: f64 = 1.0;
+/// Width of each sampled screenshot before OCR.
+pub const OCR_FRAME_WIDTH: u64 = 384;
+/// Local analysis never looks past this many seconds of a video.
+pub const MAX_MEDIA_SECONDS: u64 = 300;
+/// Total OCR text kept in evidence snippets.
+pub const OCR_MAX_CHARS: u64 = 60_000;
+
+/// Shortest row (in letters) that is dropped when another row already contains it.
+priv const OCR_REPEAT_MIN_KEY: u64 = 5;
+/// Separator between the on-screen rows of one card in a snippet.
+pub const OCR_ROW_SEPARATOR: str = " / ";
+/// A cleaned row needs at least this many letters or digits to be kept.
+priv const OCR_ROW_MIN_ALNUM: u64 = 3;
+/// Rows scored below this are dropped from a card no other sample corroborates.
+priv const OCR_LOW_ROW_SCORE: f64 = 0.85;
+/// A row or token needs this many samples reading it to survive a chain.
+priv const OCR_MIN_SUPPORT: u64 = 2;
+/// Two rows are the same on-screen row when their key similarity clears this bar.
+priv const OCR_ROW_MATCH: f64 = 0.75;
+priv const OCR_ROW_MATCH_SHORT: f64 = 0.8;
+priv const OCR_SHORT_KEY: u64 = 6;
+/// A reading joins a chain when this share of its text, or of the previous
+/// sample's text, consists of rows the other side has too.
+priv const OCR_JOIN_CONTAINED_PERCENT: u64 = 60;
+priv const OCR_JOIN_MIN_CHARS: u64 = 4;
+/// A reading also joins when its whole key is this similar to the previous sample's.
+priv const OCR_JOIN_WHOLE: f64 = 0.7;
+/// Distinct readings remembered per row cluster for matching.
+priv const OCR_CLUSTER_KEYS: u64 = 8;
+/// Distinct readings compared when picking a medoid.
+priv const OCR_MEDOID_GROUPS: u64 = 24;
+
+/// One visual row of on-screen text and the engine's mean confidence for it.
+pub struct OcrRow {
+    pub text: str
+    pub score: Option<f64>
+}
+
+/// The rows of one frame that survived cleaning, top to bottom.
+pub struct OcrReading {
+    pub rows: Vec<OcrRow>
+}
+
+pub fn OcrReading.plain(r: OcrReading) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < r.rows.len() {
+        if i > 0 { out.push(" ") }
+        out.push(r.rows[i].text.clone())
+        i += 1
+    }
+    out
+}
+
+pub fn OcrReading.display(r: OcrReading) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < r.rows.len() {
+        if i > 0 { out.push(OCR_ROW_SEPARATOR) }
+        out.push(r.rows[i].text.clone())
+        i += 1
+    }
+    out
+}
+
+/// One engine reading of a sampled frame: exactly what the OCR engine returned (`raw`, rows
+/// separated by ` / `) next to what the cleaner let through (`cleaned`).
+pub struct SlotCapture {
+    pub raw: str
+    pub cleaned: Option<OcrReading>
+}
+
+/// One engine frame result read into rows.
+pub fn frame_rows(frame: std.json.Value) -> Vec<OcrRow> {
+    frame_rows_view(frame)
+}
+
+priv fn frame_rows_view(frame: view std.json.Value) -> Vec<OcrRow> {
+    let rows: Vec<OcrRow> = Vec.new()
+    let lines_opt: Option<view std.json.Value> = obj_field(frame, "lines")
+    if lines_opt is .Some(lines_val) {
+        let n: u64 = std.json.Value.len(lines_val)
+        let i: u64 = 0
+        while i < n {
+            if arr_elem(lines_val, i) is .Some(line) {
+                let text_opt: Option<str> = match obj_field(line, "text") {
+                    .Some(tv) => match std.json.Value.as_str_view(tv) {
+                        .Some(ts) => { let owned: str = ""; owned.push(ts); .Some(owned) },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                if text_opt is .Some(ts) {
+                    let score: Option<f64> = match obj_field(line, "score") {
+                        .Some(sv) => json_f64_view(sv),
+                        .None => .None,
+                    }
+                    rows.push(OcrRow { text: ts, score: score })
+                }
+            }
+            i += 1
+        }
+    }
+    if !rows.is_empty() { return rows }
+    let text: str = match obj_field(frame, "text") {
+        .Some(tv) => match std.json.Value.as_str_view(tv) {
+            .Some(ts) => { let owned: str = ""; owned.push(ts); owned },
+            .None => "",
+        },
+        .None => "",
+    }
+    let tb: [u8] = text
+    let n: u64 = tb.len()
+    let start: u64 = 0
+    let at: u64 = 0
+    loop {
+        if at >= n {
+            rows.push(OcrRow { text: text[start..n].clone(), score: Option.None })
+            break
+        }
+        if tb[at] == 10 {
+            rows.push(OcrRow { text: text[start..at].clone(), score: Option.None })
+            start = at + 1
+        }
+        at += 1
+    }
+    rows
+}
+
+/// Reads one engine frame result. `None` when the frame carries no text at all.
+pub fn frame_capture(frame: std.json.Value) -> Option<SlotCapture> {
+    frame_capture_view(frame)
+}
+
+priv fn frame_capture_view(frame: view std.json.Value) -> Option<SlotCapture> {
+    let rows: Vec<OcrRow> = frame_rows_view(frame)
+    let raw: str = ""
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < rows.len() {
+        let t: view str = scale.trim_unicode_view(rows[i].text)
+        if !t.is_empty() {
+            if kept > 0 { raw.push(OCR_ROW_SEPARATOR) }
+            raw.push(t)
+            kept += 1
+        }
+        i += 1
+    }
+    if raw.is_empty() { return Option.None }
+    let cleaned: Option<OcrReading> = clean_ocr_rows(rows)
+    Option.Some { value: SlotCapture { raw: raw, cleaned: cleaned } }
+}
+
+/// Samples OCR frames directly at the stride matching the frame budget.
+pub fn ocr_extract_stride(duration_seconds: Option<f64>) -> u64 {
+    match duration_seconds {
+        .Some(seconds) => {
+            if !std.f64.is_finite(seconds) || seconds <= 0.0 { return 1 }
+            let capped: f64 = if seconds < MAX_MEDIA_SECONDS.to_f64() { seconds } else { MAX_MEDIA_SECONDS.to_f64() }
+            let floored: f64 = std.f64.floor(capped * OCR_SAMPLE_HZ)
+            let expected: u64 = if floored > 1.0 { floored.to_u64() } else { 1 }
+            let rounded: u64 = std.u64.wrapping_add(expected, OCR_MAX_FRAME_JOBS - 1)
+            let stride: u64 = rounded / OCR_MAX_FRAME_JOBS
+            if stride < 1 { 1 } else { stride }
+        },
+        .None => 1,
+    }
+}
+
+/// The candidate indices kept by the OCR planner for `count` extracted frames.
+pub fn plan_ocr_indices(count: u64) -> Vec<u64> {
+    let picks: Vec<u64> = Vec.new()
+    let rounded: u64 = std.u64.wrapping_add(count, OCR_MAX_FRAME_JOBS - 1)
+    let stride: u64 = rounded / OCR_MAX_FRAME_JOBS
+    let stride: u64 = if stride < 1 { 1 } else { stride }
+    let i: u64 = 0
+    while i < count {
+        if i % stride == 0 { picks.push(i) }
+        i += 1
+    }
+    picks
+}
+
+/// The on-screen second of OCR frame `index` in the extraction grid.
+pub fn ocr_job_seconds(index: u64, interval: u64, frame_rate: f64) -> f64 {
+    let rate: f64 = if frame_rate > 1.0 { frame_rate } else { 1.0 }
+    std.u64.wrapping_mul(index, interval).to_f64() / rate
+}
+
+// ---------------------------------------------------------------------------
+// Key and edit-distance helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ba: i64 = std.f64.to_bits(a).to_i64()
+    let bb: i64 = std.f64.to_bits(b).to_i64()
+    let ka: i64 = if ba < 0 { ba ^ 0x7fff_ffff_ffff_ffffi64 } else { ba }
+    let kb: i64 = if bb < 0 { bb ^ 0x7fff_ffff_ffff_ffffi64 } else { bb }
+    if ka < kb { Ordering.Less } else if ka > kb { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Lower-case letters and digits of a text with every space, mark, and punctuation removed.
+priv fn text_key(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let (cp, len) = decode_at(text, at)
+        if scale.char_is_alphanumeric(cp) { push_lower_vec(mut out, cp) }
+        at += len
+    }
+    out
+}
+
+priv fn reading_key(r: OcrReading) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < r.rows.len() {
+        let k: Vec<u32> = text_key(r.rows[i].text.clone())
+        let j: u64 = 0
+        while j < k.len() {
+            out.push(k[j])
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Levenshtein distance between two key sequences.
+priv fn edit_distance(left: [u32], right: [u32]) -> u64 {
+    let rn: u64 = right.len()
+    if rn < 32 {
+        let previous: [u64; 32] = [0u64; 32]
+        let current: [u64; 32] = [0u64; 32]
+        let i: u64 = 0
+        while i <= rn {
+            previous[i] = i
+            current[i] = 0
+            i += 1
+        }
+        let lr: u64 = left.len()
+        let row: u64 = 0
+        while row < lr {
+            let a: u32 = left[row]
+            current[0] = row + 1
+            let column: u64 = 0
+            while column < rn {
+                let b: u32 = right[column]
+                let prev_col: u64 = previous[column]
+                let prev_next: u64 = previous[column + 1]
+                let cur_col: u64 = current[column]
+                let sub: u64 = prev_col + (if a != b { 1 } else { 0 })
+                let a1: u64 = prev_next + 1
+                let a2: u64 = cur_col + 1
+                let m: u64 = sub
+                if a1 < m { m = a1 }
+                if a2 < m { m = a2 }
+                current[column + 1] = m
+                column += 1
+            }
+            let j: u64 = 0
+            while j <= rn {
+                previous[j] = current[j]
+                j += 1
+            }
+            row += 1
+        }
+        return previous[rn]
+    }
+    let previous: Vec<u64> = Vec.with_capacity(rn + 1)
+    let current: Vec<u64> = Vec.with_capacity(rn + 1)
+    let i: u64 = 0
+    while i <= rn {
+        previous.push(i)
+        current.push(0)
+        i += 1
+    }
+    let lr: u64 = left.len()
+    let row: u64 = 0
+    while row < lr {
+        let a: u32 = left[row]
+        std.mem.replace(mut current[0], row + 1)
+        let column: u64 = 0
+        while column < rn {
+            let b: u32 = right[column]
+            let prev_col: u64 = previous[column]
+            let prev_next: u64 = previous[column + 1]
+            let cur_col: u64 = current[column]
+            let sub: u64 = prev_col + (if a != b { 1 } else { 0 })
+            let a1: u64 = prev_next + 1
+            let a2: u64 = cur_col + 1
+            let m: u64 = sub
+            if a1 < m { m = a1 }
+            if a2 < m { m = a2 }
+            std.mem.replace(mut current[column + 1], m)
+            column += 1
+        }
+        let tmp: Vec<u64> = previous
+        previous = current
+        current = tmp
+        row += 1
+    }
+    previous[rn]
+}
+
+/// `1 - edits / longer length`: 1.0 for identical keys, 0.0 for nothing shared.
+priv fn key_similarity(left: [u32], right: [u32]) -> f64 {
+    let ll: u64 = left.len()
+    let rl: u64 = right.len()
+    if ll == rl {
+        let same: bool = true
+        let i: u64 = 0
+        while i < ll {
+            if left[i] != right[i] { same = false; break }
+            i += 1
+        }
+        if same { return 1.0 }
+    }
+    let longest: u64 = if ll > rl { ll } else { rl }
+    if longest == 0 { return 1.0 }
+    1.0 - edit_distance(left, right).to_f64() / longest.to_f64()
+}
+
+/// Smallest edit distance between `needle` and any substring of `haystack`.
+priv fn best_substring_distance(needle: [u32], haystack: [u32]) -> u64 {
+    let n: u64 = needle.len()
+    let column: Vec<u64> = Vec.with_capacity(n + 1)
+    let i: u64 = 0
+    while i <= n {
+        column.push(i)
+        i += 1
+    }
+    let best: u64 = column[n]
+    let h: u64 = 0
+    while h < haystack.len() {
+        let character: u32 = haystack[h]
+        let diagonal: u64 = column[0]
+        std.mem.replace(mut column[0], 0)
+        let index: u64 = 1
+        while index <= n {
+            let above: u64 = column[index]
+            let needle_ch: u32 = needle[index - 1]
+            let left_val: u64 = column[index - 1]
+            let a: u64 = diagonal + (if needle_ch != character { 1 } else { 0 })
+            let b: u64 = above + 1
+            let c: u64 = left_val + 1
+            let m: u64 = a
+            if b < m { m = b }
+            if c < m { m = c }
+            std.mem.replace(mut column[index], m)
+            diagonal = above
+            index += 1
+        }
+        let tail: u64 = column[n]
+        if tail < best { best = tail }
+        h += 1
+    }
+    best
+}
+
+/// Edits tolerated when matching a word of `length` letters: none up to four letters, then
+/// one per four letters.
+priv fn word_edit_budget(length: u64) -> u64 {
+    let x: u64 = if length > 0 { length - 1 } else { 0 }
+    x / 4
+}
+
+priv fn trim_non_alnum(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let (cp, len) = decode_at(s, at)
+        if scale.char_is_alphanumeric(cp) { break }
+        at += len
+    }
+    start = at
+    let end: u64 = n
+    while end > start {
+        let prev: u64 = scalar_before(s, end)
+        let (cp, _) = decode_at(s, prev)
+        if scale.char_is_alphanumeric(cp) { break }
+        end = prev
+    }
+    s[start..end].clone()
+}
+
+/// One word compared as exact text, keeping the punctuation that carries meaning inside
+/// quantities (`1/2`, `2-3`, `10:30`, `50%`).
+priv fn word_key(word: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < word.len() {
+        let (cp, len) = decode_at(word, at)
+        if scale.char_is_alphanumeric(cp) || cp == 47 || cp == 45 || cp == 46 || cp == 58 || cp == 37 || cp == 0xb0 {
+            push_lower_cp(mut out, cp)
+        }
+        at += len
+    }
+    trim_non_alnum(out)
+}
+
+priv fn words_close(left: str, right: str) -> bool {
+    if left == right { return true }
+    let l: Vec<u32> = scalars(left)
+    let r: Vec<u32> = scalars(right)
+    let ll: u64 = l.len()
+    let rl: u64 = r.len()
+    let longest: u64 = if ll > rl { ll } else { rl }
+    longest >= 4 && edit_distance(l, r) <= word_edit_budget(longest)
+}
+
+priv fn vec_str_contains(words: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] == wanted { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether `other_text` backs up the token at `index` of a template row.
+priv fn token_supported(tokens: Vec<str>, index: u64, other_text: str) -> bool {
+    let raw_words: Vec<str> = scale.split_whitespace(other_text)
+    let words: Vec<str> = Vec.with_capacity(raw_words.len())
+    let wi: u64 = 0
+    while wi < raw_words.len() {
+        words.push(word_key(raw_words[wi].clone()))
+        wi += 1
+    }
+    let token: str = tokens[index].clone()
+    let wanted: str = word_key(token)
+    if alpha_count(wanted) == 0 {
+        let offset: i64 = 0
+        let neighbour: str = ""
+        if index + 1 < tokens.len() {
+            neighbour = word_key(tokens[index + 1].clone())
+            offset = 1
+        } else if index > 0 {
+            neighbour = word_key(tokens[index - 1].clone())
+            offset = -1
+        } else {
+            return vec_str_contains(words, wanted)
+        }
+        let pos: u64 = 0
+        while pos < words.len() {
+            if words[pos] == wanted {
+                if offset == 1 {
+                    if pos + 1 < words.len() && words_close(neighbour, words[pos + 1].clone()) {
+                        return true
+                    }
+                } else {
+                    if pos > 0 && words_close(neighbour, words[pos - 1].clone()) {
+                        return true
+                    }
+                }
+            }
+            pos += 1
+        }
+        return false
+    }
+    let key: Vec<u32> = text_key(token)
+    let token_bytes: [u8] = token
+    let has_ascii_digit: bool = for b in token_bytes {
+        if b >= 48 && b <= 57 { break true }
+    } else { false }
+    if key.len() < 4 || has_ascii_digit {
+        return vec_str_contains(words, wanted)
+    }
+    let haystack: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < words.len() {
+        let w: str = words[i].clone()
+        let at: u64 = 0
+        while at < w.len() {
+            let (cp, len) = decode_at(w, at)
+            if scale.char_is_alphanumeric(cp) { haystack.push(cp) }
+            at += len
+        }
+        i += 1
+    }
+    best_substring_distance(key, haystack) <= word_edit_budget(key.len())
+}
+
+// ---------------------------------------------------------------------------
+// OCR token filters and repair
+// ---------------------------------------------------------------------------
+
+priv fn is_ocr_separator(cp: u32) -> bool {
+    cp == 44 || cp == 59 || cp == 58 || cp == 46 || cp == 124 || cp == 43 || cp == 61
+        || cp == 38 || cp == 0x2026 || cp == 0xb7
+}
+
+priv fn is_ocr_edge_punctuation(cp: u32) -> bool {
+    cp == 44 || cp == 59 || cp == 58 || cp == 46 || cp == 33 || cp == 63
+        || cp == 0xff0c || cp == 0x3002 || cp == 0x3001 || cp == 0xff01 || cp == 0xff1f
+        || cp == 40 || cp == 41 || cp == 91 || cp == 93 || cp == 123 || cp == 125
+        || cp == 34 || cp == 39 || cp == 0x201c || cp == 0x201d
+        || cp == 0x2018 || cp == 0x2019 || cp == 0xab || cp == 0xbb || cp == 0x2026
+}
+
+priv const OCR_UNITS: [str; 47] = [
+    "c", "f", "g", "l", "kg", "lb", "lbs", "mg", "ml", "oz", "cm",
+    "°c", "°f", "cup", "cups", "gram", "grams", "liter", "liters", "litre", "litres",
+    "ounce", "ounces", "pound", "pounds", "tbsp", "tsp", "tablespoon", "tablespoons",
+    "teaspoon", "teaspoons", "inch", "inches", "degree", "degrees", "sec", "secs",
+    "second", "seconds", "min", "mins", "minute", "minutes", "hr", "hrs", "hour", "hours",
+];
+
+priv fn is_ocr_unit(value: str) -> bool {
+    let i: u64 = 0
+    while i < OCR_UNITS.len {
+        if value == OCR_UNITS[i] { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn is_short_ocr_word(value: str) -> bool {
+    value == "a" || value == "am" || value == "an" || value == "as" || value == "at"
+        || value == "be" || value == "by" || value == "do" || value == "i" || value == "if"
+        || value == "in" || value == "is" || value == "it" || value == "me" || value == "my"
+        || value == "no" || value == "of" || value == "on" || value == "or" || value == "so"
+        || value == "to" || value == "up" || value == "us" || value == "we"
+}
+
+/// An ASCII digit or a vulgar fraction (`½`, `¾`, `⅓`).
+priv fn is_ocr_digit(cp: u32) -> bool {
+    (cp >= 48 && cp <= 57) || (cp >= 0xbc && cp <= 0xbe) || (cp >= 0x2150 && cp <= 0x215e)
+}
+
+priv fn ocr_digit_count(value: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if is_ocr_digit(cp) { n += 1 }
+        at += len
+    }
+    n
+}
+
+priv fn numeric_shape(value: str) -> bool {
+    let digits: u64 = ocr_digit_count(value)
+    if digits == 0 { return false }
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        let ok: bool = is_ocr_digit(cp) || cp == 47 || cp == 45 || cp == 46 || cp == 58 || cp == 37
+        if !ok { return false }
+        at += len
+    }
+    true
+}
+
+priv fn valid_numeric_token(value: str) -> bool {
+    if !numeric_shape(value) { return false }
+    let digits: u64 = ocr_digit_count(value)
+    let colons: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if cp == 58 { colons += 1 }
+        at += len
+    }
+    if colons > 0 {
+        colons == 1 && digits <= 4
+    } else {
+        digits <= 3
+    }
+}
+
+/// A number with its unit attached (`200g`, `1½cups`, `180°C`): up to three digits, then
+/// exactly one unit.
+priv fn valid_attached_quantity(value: str) -> bool {
+    let n: u64 = value.len()
+    let at: u64 = 0
+    let suffix_start: u64 = 0
+    while at < n {
+        let (cp, len) = decode_at(value, at)
+        if !is_ocr_digit(cp) { break }
+        at += len
+    }
+    suffix_start = at
+    let prefix: str = value[0..suffix_start].clone()
+    let pc: u64 = std.text.char_count(prefix)
+    if pc < 1 || pc > 3 { return false }
+    let suffix: str = value[suffix_start..n].clone()
+    is_ocr_unit(std.text.ascii_lower_str(suffix))
+}
+
+/// Split punctuation that OCR inserted between words while retaining valid numeric forms
+/// such as `1/2`, `2-3`, and `180°C`.
+priv fn split_raw_ocr_token(raw: str) -> Vec<str> {
+    let cleaned: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let (cp, len) = decode_at(raw, at)
+        if !is_invisible_mark(cp) {
+            if cp == 0x2019 || cp == 0x2018 { push_cp(mut cleaned, 39) }
+            else if cp == 0x2013 || cp == 0x2014 { push_cp(mut cleaned, 45) }
+            else { push_cp(mut cleaned, cp) }
+        }
+        at += len
+    }
+    if numeric_shape(cleaned) {
+        let v: Vec<str> = Vec.with_capacity(1)
+        v.push(cleaned)
+        return v
+    }
+    let parts: Vec<str> = Vec.new()
+    let current: str = ""
+    let at2: u64 = 0
+    while at2 < cleaned.len() {
+        let (cp, len) = decode_at(cleaned, at2)
+        if is_ocr_separator(cp) {
+            if !current.is_empty() {
+                parts.push(current.clone())
+                current = ""
+            }
+        } else {
+            push_cp(mut current, cp)
+        }
+        at2 += len
+    }
+    if !current.is_empty() { parts.push(current) }
+    if parts.is_empty() {
+        let v: Vec<str> = Vec.with_capacity(1)
+        v.push(cleaned)
+        v
+    } else {
+        parts
+    }
+}
+
+/// Normalize and validate one OCR token.
+priv fn normalize_ocr_token(value: str) -> Option<str> {
+    let mapped: str = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if !is_invisible_mark(cp) {
+            if cp == 0x2019 || cp == 0x2018 { push_cp(mut mapped, 39) }
+            else if cp == 0x2013 || cp == 0x2014 { push_cp(mut mapped, 45) }
+            else { push_cp(mut mapped, cp) }
+        }
+        at += len
+    }
+    let token: str = trim_edges_custom(mapped, 0)
+    let token: str = if alpha_count(token) > 0 { trim_edges_custom(token, 1) } else { token }
+    if token.is_empty() || token == "&" { return Option.None }
+    let alphanumeric: u64 = alnum_count(token)
+    if alphanumeric == 0 || alphanumeric * 2 < std.text.char_count(token) {
+        return Option.None
+    }
+    let alphabetic: u64 = alpha_count(token)
+    let lower: str = std.text.ascii_lower_str(token)
+    if alphabetic == 0 {
+        if !valid_numeric_token(token) { return Option.None }
+    } else {
+        let attached: bool = valid_attached_quantity(token)
+        let has_digit: bool = false
+        let at2: u64 = 0
+        while at2 < token.len() {
+            let (cp, len) = decode_at(token, at2)
+            if is_ocr_digit(cp) { has_digit = true; break }
+            at2 += len
+        }
+        if has_digit && !attached { return Option.None }
+        if alphabetic < 3
+            && !is_ocr_unit(lower)
+            && !is_short_ocr_word(lower)
+            && !attached
+        {
+            return Option.None
+        }
+    }
+    let latin: bool = false
+    let arabic: bool = false
+    let at3: u64 = 0
+    while at3 < token.len() {
+        let (cp, len) = decode_at(token, at3)
+        if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { latin = true }
+        if cp >= 0x600 && cp <= 0x6ff { arabic = true }
+        at3 += len
+    }
+    if latin && arabic { Option.None } else { Option.Some(token) }
+}
+
+/// Trims OCR edge punctuation (kind 0) or hyphens (kind 1) from both ends by scalar.
+priv fn trim_edges_custom(s: str, kind: u64) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let (cp, len) = decode_at(s, at)
+        let cut: bool = if kind == 0 { is_ocr_edge_punctuation(cp) } else { cp == 45 }
+        if !cut { break }
+        at += len
+    }
+    start = at
+    let end: u64 = n
+    while end > start {
+        let prev: u64 = scalar_before(s, end)
+        let (cp, _) = decode_at(s, prev)
+        let cut: bool = if kind == 0 { is_ocr_edge_punctuation(cp) } else { cp == 45 }
+        if !cut { break }
+        end = prev
+    }
+    s[start..end].clone()
+}
+
+priv fn is_numeric_ocr_token(value: str) -> bool {
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if is_ocr_digit(cp) { return true }
+        at += len
+    }
+    false
+}
+
+/// A word that makes the bare number before it a quantity.
+priv fn is_quantity_context_word(value: str) -> bool {
+    if is_ocr_unit(value) { return true }
+    value == "banana" || value == "bananas" || value == "beef" || value == "black"
+        || value == "butter" || value == "carrot" || value == "carrots" || value == "cheese"
+        || value == "chicken" || value == "chili" || value == "clove" || value == "cloves"
+        || value == "cream" || value == "egg" || value == "eggs" || value == "flour"
+        || value == "garlic" || value == "grain" || value == "handful" || value == "handfuls"
+        || value == "head" || value == "heads" || value == "heavy" || value == "juice"
+        || value == "meat" || value == "oil" || value == "onion" || value == "onions"
+        || value == "pancake" || value == "pancakes" || value == "paprika" || value == "pasta"
+        || value == "parmesan" || value == "pepper" || value == "pinch" || value == "piece"
+        || value == "pieces" || value == "pork" || value == "potato" || value == "potatoes"
+        || value == "rice" || value == "salt" || value == "sauce" || value == "servings"
+        || value == "spinach" || value == "spring" || value == "stalk" || value == "stalks"
+        || value == "stock" || value == "tomato" || value == "tomatoes" || value == "water"
+        || value == "white" || value == "yogurt" || value == "zucchini"
+}
+
+priv fn is_quantity_connector(value: str) -> bool {
+    value == "a" || value == "an" || value == "and" || value == "chopped"
+        || value == "cooked" || value == "diced" || value == "dried" || value == "fresh"
+        || value == "grain" || value == "large" || value == "long" || value == "of"
+        || value == "ripe" || value == "small" || value == "smoked" || value == "sun"
+        || value == "the"
+}
+
+priv fn numeric_token_has_context(tokens: Vec<str>, index: u64) -> bool {
+    let token: str = tokens[index].clone()
+    if alpha_count(token) > 0 { return true }
+    if index > 0 {
+        let prev: str = std.text.ascii_lower_str(tokens[index - 1].clone())
+        if prev == "step" || prev == "steps" { return true }
+    }
+    let end: u64 = if index + 4 < tokens.len() { index + 4 } else { tokens.len() }
+    let i: u64 = index + 1
+    while i < end {
+        let lower: str = std.text.ascii_lower_str(tokens[i].clone())
+        if is_quantity_context_word(lower) { return true }
+        if !is_quantity_connector(lower) { break }
+        i += 1
+    }
+    false
+}
+
+/// Word pairs OCR reads as one token when the space between them falls between two characters.
+priv const OCR_JOINED_PAIRS: [str; 15] = [
+    "a hefty", "all the", "cook on", "i got", "in the", "lightly oiled", "meat and",
+    "of long", "oiled pan", "the middle", "tsp of", "very well", "with a", "with the",
+    "you like",
+];
+
+priv fn repair_joined_token(token: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(token)
+    let i: u64 = 0
+    while i < OCR_JOINED_PAIRS.len {
+        let pair: str = OCR_JOINED_PAIRS[i].clone()
+        let j: u64 = 0
+        let ok: bool = true
+        let k: u64 = 0
+        while j < pair.len() {
+            let b: u8 = pair.byte(j)
+            if b != 32 {
+                if k >= lower.len() || lower.byte(k) != b { ok = false; break }
+                k += 1
+            }
+            j += 1
+        }
+        if ok && k == lower.len() { return Option.Some(pair) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn join_vec_str(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn repair_ocr_spacing(text: str) -> str {
+    let repaired: Vec<str> = Vec.new()
+    let tokens: Vec<str> = scale.split_whitespace(text)
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        let token: str = tokens[ti].clone()
+        let replacement_opt: Option<str> = repair_joined_token(token)
+        let source: str = match replacement_opt {
+            .Some(replacement) => {
+                let first: u8 = token.byte(0)
+                if first >= 65 && first <= 90 {
+                    let modified: str = ""
+                    let up: u8 = if first >= 97 && first <= 122 { first - 32 } else { first }
+                    modified.push_byte(up)
+                    if replacement.len() > 1 { modified.push(replacement[1..replacement.len()].clone()) }
+                    modified
+                } else {
+                    let owned: str = ""
+                    owned.push(replacement)
+                    owned
+                }
+            },
+            .None => token.clone(),
+        }
+        let words: Vec<str> = scale.split_whitespace(source)
+        let wi: u64 = 0
+        while wi < words.len() {
+            let word: str = words[wi].clone()
+            let is_upper_word: bool = false
+            let count_letters: u64 = 0
+            let all_upper: bool = true
+            let wb: [u8] = word
+            for b in wb {
+                if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+                    count_letters += 1
+                    if !(b >= 65 && b <= 90) { all_upper = false }
+                }
+            }
+            is_upper_word = count_letters >= 4 && all_upper
+            let duplicate: bool = false
+            if !repaired.is_empty() {
+                let last: u64 = repaired.len() - 1
+                if std.text.eq_ignore_ascii_case(repaired[last], word) { duplicate = true }
+            }
+            if is_upper_word && !duplicate {
+                let pi: u64 = 0
+                while pi < repaired.len() {
+                    if std.text.eq_ignore_ascii_case(repaired[pi], word) {
+                        duplicate = true
+                        break
+                    }
+                    pi += 1
+                }
+            }
+            if !duplicate { repaired.push(word) }
+            wi += 1
+        }
+        ti += 1
+    }
+    join_vec_str(repaired, " ")
+}
+
+/// Drops invisible marks and unreadable tokens from the rows of one frame while retaining
+/// quantities only when they are attached to a unit or an ingredient-like word.
+priv fn scrub_ocr_rows(rows: Vec<str>) -> (Vec<str>, u64) {
+    let tokens: Vec<str> = Vec.new()
+    let token_rows: Vec<u64> = Vec.new()
+    let r: u64 = 0
+    while r < rows.len() {
+        let raw_tokens: Vec<str> = scale.split_whitespace(rows[r].clone())
+        let i: u64 = 0
+        while i < raw_tokens.len() {
+            let pieces: Vec<str> = split_raw_ocr_token(raw_tokens[i].clone())
+            let j: u64 = 0
+            while j < pieces.len() {
+                match normalize_ocr_token(pieces[j].clone()) {
+                    .Some(tok) => {
+                        tokens.push(tok)
+                        token_rows.push(r)
+                    },
+                    .None => {}
+                }
+                j += 1
+            }
+            i += 1
+        }
+        r += 1
+    }
+    let kept: Vec<Vec<str>> = Vec.with_capacity(rows.len())
+    let k: u64 = 0
+    while k < rows.len() {
+        kept.push(Vec.new())
+        k += 1
+    }
+    let noise: u64 = 0
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        let tok: str = tokens[ti].clone()
+        if !is_numeric_ocr_token(tok) || numeric_token_has_context(tokens, ti) {
+            let row: u64 = token_rows[ti]
+            kept[row].push(tok)
+        } else {
+            noise += 1
+        }
+        ti += 1
+    }
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    let oi: u64 = 0
+    while oi < rows.len() {
+        let joined: str = join_vec_str(kept[oi].clone(), " ")
+        out.push(repair_ocr_spacing(joined))
+        oi += 1
+    }
+    (out, noise)
+}
+
+/// Whether any raw token is garbled beyond a misread.
+priv fn has_severe_ocr_noise(raw: str) -> bool {
+    let tokens: Vec<str> = scale.split_whitespace(raw)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token: str = ""
+        let at: u64 = 0
+        let src: str = tokens[i].clone()
+        while at < src.len() {
+            let (cp, len) = decode_at(src, at)
+            if !is_invisible_mark(cp) { push_cp(mut token, cp) }
+            at += len
+        }
+        let digits: u64 = 0
+        let tb: [u8] = token
+        for b in tb {
+            if b >= 48 && b <= 57 { digits += 1 }
+        }
+        let alphabetic: u64 = alpha_count(token)
+        let starts_digit: bool = false
+        if !token.is_empty() {
+            let first: u8 = token.byte(0)
+            starts_digit = first >= 48 && first <= 57
+        }
+        let colon: bool = false
+        let has_arabic: bool = false
+        let has_ascii_alpha: bool = false
+        let at2: u64 = 0
+        while at2 < token.len() {
+            let (cp, len) = decode_at(token, at2)
+            if cp == 58 { colon = true }
+            if cp >= 0x600 && cp <= 0x6ff { has_arabic = true }
+            if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { has_ascii_alpha = true }
+            at2 += len
+        }
+        if (digits >= 7 && !colon)
+            || (digits > 0 && alphabetic > 0 && !starts_digit)
+            || (has_arabic && has_ascii_alpha)
+        {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_readability_anchor(text: str) -> bool {
+    let tokens: Vec<str> = scale.split_whitespace(text)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let w: str = std.text.ascii_lower_str(tokens[i].clone())
+        if w == "add" || w == "ahead" || w == "all-purpose" || w == "and" || w == "aromatic"
+            || w == "asian" || w == "basmati" || w == "bbq" || w == "basic" || w == "before"
+            || w == "black" || w == "break" || w == "butter" || w == "chicken" || w == "chili"
+            || w == "cook" || w == "cooked" || w == "cooking" || w == "cream" || w == "cup"
+            || w == "cups" || w == "egg" || w == "easy" || w == "fold" || w == "for"
+            || w == "fried" || w == "garlic" || w == "get" || w == "gochujang" || w == "grill"
+            || w == "head" || w == "heat" || w == "in" || w == "ingredients" || w == "into"
+            || w == "just" || w == "later" || w == "let" || w == "light" || w == "like"
+            || w == "little" || w == "low" || w == "mash" || w == "master" || w == "me"
+            || w == "medium" || w == "mix" || w == "minutes" || w == "noodle"
+            || w == "noodles" || w == "oyster" || w == "oil" || w == "on" || w == "onion"
+            || w == "once" || w == "paprika" || w == "pan" || w == "pantry" || w == "pepper"
+            || w == "perfect" || w == "pinch" || w == "place" || w == "plate" || w == "pasta"
+            || w == "recipe" || w == "remove" || w == "rice" || w == "salt" || w == "sauce"
+            || w == "season" || w == "serve" || w == "serving" || w == "sesame"
+            || w == "shaoxing" || w == "skewers" || w == "soft" || w == "spring"
+            || w == "stock" || w == "sugar" || w == "table" || w == "till" || w == "timing"
+            || w == "tomato" || w == "tomatoes" || w == "top" || w == "touch" || w == "until"
+            || w == "very" || w == "well" || w == "with" || w == "wrong" || w == "you"
+        {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// A scrubbed reading is kept only when it carries real words rather than background noise.
+priv fn reading_is_useful(text: str) -> bool {
+    if alpha_count(text) < 3 || text.len() < 3 { return false }
+    let alphanumeric: u64 = alnum_count(text)
+    let digits: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (cp, len) = decode_at(text, at)
+        if scale.char_is_numeric(cp) { digits += 1 }
+        at += len
+    }
+    if alphanumeric > 0 && digits * 2 > alphanumeric { return false }
+    let words: Vec<str> = scale.split_whitespace(text)
+    let tokens: u64 = words.len()
+    let digit_tokens: u64 = 0
+    let i: u64 = 0
+    while i < tokens {
+        if alpha_count(words[i].clone()) == 0 { digit_tokens += 1 }
+        i += 1
+    }
+    if tokens > 0 && digit_tokens * 5 > tokens * 2 { return false }
+    has_real_words(text)
+}
+
+/// Real captions contain either two substantial words or one substantial cooking word.
+priv fn has_real_words(text: str) -> bool {
+    let words: Vec<str> = scale.split_whitespace(text)
+    let strong: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < words.len() {
+        let c: u64 = alpha_count(words[i].clone())
+        if c >= 3 { strong.push(c) }
+        i += 1
+    }
+    if strong.len() >= 2 {
+        let j: u64 = 0
+        while j < strong.len() {
+            if strong[j] >= 4 { return true }
+            j += 1
+        }
+    }
+    !strong.is_empty() && has_readability_anchor(text)
+}
+
+/// Full engine-agnostic cleanup for one frame.
+pub fn clean_ocr_rows(rows: Vec<OcrRow>) -> Option<OcrReading> {
+    let texts: Vec<str> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        texts.push(rows[i].text.clone())
+        i += 1
+    }
+    let raw: str = join_vec_str(texts, " ")
+    let scrubbed_result: (Vec<str>, u64) = scrub_ocr_rows(texts)
+    let scrubbed: Vec<str> = scrubbed_result.0
+    let numeric_noise: u64 = scrubbed_result.1
+    let budget: u64 = 2_400
+    let cleaned: Vec<OcrRow> = Vec.new()
+    let ri: u64 = 0
+    while ri < rows.len() {
+        let source_text: str = scrubbed[ri].clone()
+        let text: str = bounded_text(source_text, budget)
+        if alnum_count(text) < OCR_ROW_MIN_ALNUM {
+            ri += 1
+            continue
+        }
+        let consumed: u64 = std.text.char_count(text)
+        let budget2: u64 = if budget > consumed { budget - consumed } else { 0 }
+        cleaned.push(OcrRow { text: text, score: rows[ri].score })
+        if budget2 == 0 { break }
+        // budget is rebound for the next row
+        budget = budget2
+        ri += 1
+    }
+    let reading: OcrReading = OcrReading { rows: cleaned }
+    let text2: str = reading.plain()
+    if !reading_is_useful(text2) { return Option.None }
+    let words: Vec<str> = scale.split_whitespace(text2)
+    let substantial: u64 = 0
+    let wi: u64 = 0
+    while wi < words.len() {
+        if alpha_count(words[wi].clone()) >= 3 { substantial += 1 }
+        wi += 1
+    }
+    if numeric_noise >= 3 || (substantial < 2 && has_severe_ocr_noise(raw)) {
+        return Option.None
+    }
+    Option.Some { value: reading }
+}
+
+/// A chain backed by a single sample must carry an anchor word (or three substantial words)
+/// on its own.
+pub fn standalone_reading_is_strong(text: str) -> bool {
+    let words: Vec<str> = scale.split_whitespace(text)
+    let substantial: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        if alpha_count(words[i].clone()) >= 3 { substantial += 1 }
+        i += 1
+    }
+    let arabic: bool = false
+    let at: u64 = 0
+    while at < text.len() {
+        let (cp, len) = decode_at(text, at)
+        if cp >= 0x600 && cp <= 0x6ff { arabic = true; break }
+        at += len
+    }
+    has_real_words(text)
+        && substantial >= 2
+        && (has_readability_anchor(text) || substantial >= 3 || arabic)
+}
+
+// ---------------------------------------------------------------------------
+// OCR temporal collapse and caption chains
+// ---------------------------------------------------------------------------
+
+/// One chain member's reading of a visual row, filed under its row cluster.
+priv struct RowVariant {
+    member: u64
+    text: str
+    score: Option<f64>
+    key: Vec<u32>
+}
+
+/// The same on-screen row as read by different chain members.
+priv struct RowCluster {
+    id: u64
+    variants: Vec<RowVariant>
+    recent_keys: Vec<Vec<u32>>
+}
+
+priv fn RowCluster.push(mut c: RowCluster, move variant: RowVariant) {
+    let has_key: bool = false
+    let i: u64 = 0
+    while i < c.recent_keys.len() {
+        if c.recent_keys[i] == variant.key {
+            has_key = true
+            break
+        }
+        i += 1
+    }
+    if !has_key {
+        if c.recent_keys.len() == OCR_CLUSTER_KEYS {
+            let _ = c.recent_keys.remove(0) ?? Vec.new<u32>()
+        }
+        c.recent_keys.push(variant.key.clone())
+    }
+    c.variants.push(variant)
+}
+
+/// Best similarity between `key` and the cluster's recent readings when it clears the bar,
+/// which is stricter for very short rows.
+priv fn RowCluster.match_score(c: RowCluster, key: [u32]) -> Option<f64> {
+    let best: Option<f64> = Option.None
+    let i: u64 = 0
+    while i < c.recent_keys.len() {
+        let lk: u64 = c.recent_keys[i].len()
+        let kl: u64 = key.len()
+        let shortest: u64 = if lk < kl { lk } else { kl }
+        let bar: f64 = if shortest < OCR_SHORT_KEY { OCR_ROW_MATCH_SHORT } else { OCR_ROW_MATCH }
+        let sim: f64 = key_similarity(c.recent_keys[i], key)
+        if sim >= bar {
+            let better: bool = match best {
+                .None => true,
+                .Some(b) => f64_total_cmp(sim, b) == Ordering.Greater,
+            }
+            if better { best = Option.Some(sim) }
+        }
+        i += 1
+    }
+    best
+}
+
+/// Index of the variant most similar to all the others.
+priv fn RowCluster.medoid_index(c: RowCluster) -> u64 {
+    let keys: Vec<Vec<u32>> = Vec.with_capacity(c.variants.len())
+    let scores: Vec<f64> = Vec.with_capacity(c.variants.len())
+    let i: u64 = 0
+    while i < c.variants.len() {
+        keys.push(c.variants[i].key.clone())
+        scores.push(match c.variants[i].score { .Some(s) => s, .None => 0.0 })
+        i += 1
+    }
+    medoid_index(keys, scores)
+}
+
+/// Index of the item whose summed similarity to all the others is highest.
+priv fn medoid_index(keys: Vec<Vec<u32>>, scores: Vec<f64>) -> u64 {
+    let groups: Vec<MedoidGroup> = Vec.new()
+    let index: u64 = 0
+    while index < keys.len() {
+        let key: Vec<u32> = keys[index].clone()
+        let found: bool = false
+        let gi: u64 = 0
+        while gi < groups.len() {
+            let same: bool = groups[gi].key == key
+            if same {
+                let w: u64 = groups[gi].weight + 1
+                let b: u64 = groups[gi].best
+                if scores[index] > scores[b] {
+                    groups[gi].best = index
+                }
+                groups[gi].weight = w
+                found = true
+                break
+            }
+            gi += 1
+        }
+        if !found {
+            groups.push(MedoidGroup { key: key, weight: 1, best: index })
+        }
+        index += 1
+    }
+    // Stable sort by descending weight; equal weights keep first-seen order.
+    if groups.len() > 1 {
+        groups.sort_by(|a: MedoidGroup, b: MedoidGroup| -> std.Ordering {
+            if a.weight > b.weight { std.Ordering.Less }
+            else if a.weight < b.weight { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+    }
+    if groups.len() > OCR_MEDOID_GROUPS { groups.truncate(OCR_MEDOID_GROUPS) }
+    let has_best: bool = false
+    let best_sum: f64 = 0.0
+    let best_score: f64 = 0.0
+    let best_index: u64 = 0
+    let i: u64 = 0
+    while i < groups.len() {
+        let typical: f64 = 0.0
+        let j: u64 = 0
+        while j < groups.len() {
+            if j == i {
+                typical += (groups[i].weight - 1).to_f64()
+            } else {
+                typical += groups[j].weight.to_f64() * key_similarity(groups[i].key, groups[j].key)
+            }
+            j += 1
+        }
+        let cand_sum: f64 = typical
+        let cand_score: f64 = scores[groups[i].best]
+        let cand_index: u64 = groups[i].best
+        let better: bool = if !has_best { true } else {
+            cand_sum > best_sum
+                || (cand_sum == best_sum
+                    && (cand_score > best_score
+                        || (cand_score == best_score && cand_index < best_index)))
+        }
+        if better {
+            best_sum = cand_sum
+            best_score = cand_score
+            best_index = cand_index
+            has_best = true
+        }
+        i += 1
+    }
+    best_index
+}
+
+priv struct MedoidGroup {
+    key: Vec<u32>
+    weight: u64
+    best: u64
+}
+
+/// One caption-chain: consecutive samples of the same card.
+priv struct CaptionChain {
+    seconds: u64
+    members: Vec<OcrReading>
+    clusters: Vec<RowCluster>
+    next_cluster_id: u64
+}
+
+priv fn CaptionChain.new(seconds: u64) -> CaptionChain {
+    CaptionChain {
+        seconds: seconds,
+        members: Vec.new(),
+        clusters: Vec.new(),
+        next_cluster_id: 0,
+    }
+}
+
+priv fn CaptionChain.position_of(c: CaptionChain, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.clusters.len() {
+        if c.clusters[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+@derive(Copy)
+priv struct ChainCandidate {
+    sim: f64
+    row: u64
+    position: u64
+}
+
+/// Matches each row of `reading` to the cluster it repeats and decides whether the reading
+/// belongs to this chain.
+priv fn CaptionChain.join_plan(c: CaptionChain, reading: OcrReading) -> Option<Vec<Option<u64>>> {
+    let keys: Vec<Vec<u32>> = Vec.with_capacity(reading.rows.len())
+    let ri: u64 = 0
+    while ri < reading.rows.len() {
+        keys.push(text_key(reading.rows[ri].text.clone()))
+        ri += 1
+    }
+    let candidates: Vec<ChainCandidate> = Vec.new()
+    let row: u64 = 0
+    while row < keys.len() {
+        let pos: u64 = 0
+        while pos < c.clusters.len() {
+            match c.clusters[pos].match_score(keys[row]) {
+                .Some(similarity) => candidates.push(ChainCandidate { sim: similarity, row: row, position: pos }),
+                .None => {}
+            }
+            pos += 1
+        }
+        row += 1
+    }
+    // Stable descending sort by similarity.
+    if candidates.len() > 1 {
+        candidates.sort_by(|a: ChainCandidate, b: ChainCandidate| -> std.Ordering {
+            f64_total_cmp(b.sim, a.sim)
+        })
+    }
+    let plan: Vec<Option<u64>> = Vec.with_capacity(keys.len())
+    let nk: u64 = keys.len()
+    let i: u64 = 0
+    while i < nk {
+        plan.push(Option<u64>.None)
+        i += 1
+    }
+    let taken: Vec<u64> = Vec.with_capacity(c.clusters.len())
+    let j: u64 = 0
+    while j < c.clusters.len() {
+        taken.push(0)
+        j += 1
+    }
+    let sc: u64 = 0
+    while sc < candidates.len() {
+        let cand_row: u64 = candidates[sc].row
+        let cand_pos: u64 = candidates[sc].position
+        if plan[cand_row] is .None && taken[cand_pos] == 0 {
+            let id: u64 = c.clusters[cand_pos].id
+            let _ = std.mem.replace(mut plan[cand_row], Option.Some(id))
+            let _ = std.mem.replace(mut taken[cand_pos], 1)
+        }
+        sc += 1
+    }
+    let total: u64 = 0
+    let matched: u64 = 0
+    let k: u64 = 0
+    while k < keys.len() {
+        let kl: u64 = keys[k].len()
+        total += kl
+        if plan[k] is .Some(_) { matched += kl }
+        k += 1
+    }
+    if c.members.is_empty() { return Option.None }
+    let previous: u64 = c.members.len() - 1
+    let previous_total: u64 = 0
+    let previous_matched: u64 = 0
+    let p: u64 = 0
+    while p < c.clusters.len() {
+        let variants: u64 = c.clusters[p].variants.len()
+        if variants > 0 {
+            let last: u64 = variants - 1
+            if c.clusters[p].variants[last].member == previous {
+                let kl: u64 = c.clusters[p].variants[last].key.len()
+                previous_total += kl
+                if taken[p] != 0 { previous_matched += kl }
+            }
+        }
+        p += 1
+    }
+    let mostly_matched: bool = total >= OCR_JOIN_MIN_CHARS && matched * 100 >= total * OCR_JOIN_CONTAINED_PERCENT
+    let mostly_previous: bool = previous_total >= OCR_JOIN_MIN_CHARS
+        && previous_matched * 100 >= previous_total * OCR_JOIN_CONTAINED_PERCENT
+    let concat: Vec<u32> = Vec.new()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let part: Vec<u32> = keys[ki].clone()
+        let pi: u64 = 0
+        while pi < part.len() {
+            concat.push(part[pi])
+            pi += 1
+        }
+        ki += 1
+    }
+    let prev_key: Vec<u32> = reading_key(c.members[previous].clone())
+    let whole_sim: f64 = key_similarity(concat, prev_key)
+    if mostly_matched || mostly_previous || whole_sim >= OCR_JOIN_WHOLE {
+        Option.Some(plan)
+    } else {
+        Option.None
+    }
+}
+
+/// Adds a reading, filing rows under the clusters `plan` names and opening new clusters for
+/// unseen rows right after their upper neighbour.
+priv fn CaptionChain.absorb(mut c: CaptionChain, move reading: OcrReading, plan: Vec<Option<u64>>) {
+    let member: u64 = c.members.len()
+    let cursor: Option<u64> = Option.None
+    let idx: u64 = 0
+    while idx < reading.rows.len() {
+        let row_text: str = reading.rows[idx].text.clone()
+        let row_score: Option<f64> = reading.rows[idx].score
+        let key: Vec<u32> = text_key(row_text)
+        let known_pos: Option<u64> = Option.None
+        if idx < plan.len() {
+            if plan[idx] is .Some(id) {
+                known_pos = c.position_of(id)
+            }
+        }
+        let variant: RowVariant = RowVariant { member: member, text: row_text, score: row_score, key: key }
+        let position: u64 = 0
+        if known_pos is .Some(pos) {
+            RowCluster.push(mut c.clusters[pos], move variant)
+            position = pos
+        } else {
+            let new_pos: u64 = c.clusters.len()
+            if cursor is .Some(cur) {
+                new_pos = cur
+            } else {
+                let j: u64 = idx
+                let resolved: bool = false
+                while j < plan.len() {
+                    if plan[j] is .Some(id) {
+                        match c.position_of(id) {
+                            .Some(p) => { new_pos = p; resolved = true; break },
+                            .None => {}
+                        }
+                    }
+                    j += 1
+                }
+                if !resolved { new_pos = c.clusters.len() }
+            }
+            let id: u64 = c.next_cluster_id
+            c.next_cluster_id += 1
+            let cluster: RowCluster = RowCluster { id: id, variants: Vec.new(), recent_keys: Vec.new() }
+            cluster.push(move variant)
+            if new_pos >= c.clusters.len() {
+                c.clusters.push(cluster)
+            } else {
+                let _ = c.clusters.insert(new_pos, cluster) ?? ()
+            }
+            position = new_pos
+        }
+        cursor = Option.Some(position + 1)
+        idx += 1
+    }
+    c.members.push(move reading)
+}
+
+/// The member reading most similar to all the others.
+priv fn CaptionChain.representative_index(c: CaptionChain) -> u64 {
+    let keys: Vec<Vec<u32>> = Vec.with_capacity(c.members.len())
+    let scores: Vec<f64> = Vec.with_capacity(c.members.len())
+    let i: u64 = 0
+    while i < c.members.len() {
+        keys.push(reading_key(c.members[i].clone()))
+        let scored: Vec<f64> = Vec.new()
+        let j: u64 = 0
+        while j < c.members[i].rows.len() {
+            match c.members[i].rows[j].score {
+                .Some(s) => scored.push(s),
+                .None => {}
+            }
+            j += 1
+        }
+        let sum: f64 = 0.0
+        let k: u64 = 0
+        while k < scored.len() {
+            sum += scored[k]
+            k += 1
+        }
+        let count: u64 = if scored.len() == 0 { 1 } else { scored.len() }
+        scores.push(sum / count.to_f64())
+        i += 1
+    }
+    medoid_index(keys, scores)
+}
+
+/// Rows of a reading nobody corroborated. Rows the engine was unsure of are dropped, and
+/// what remains must read as real text on its own.
+priv fn standalone_rows(reading: OcrReading) -> Option<Vec<str>> {
+    let rows: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < reading.rows.len() {
+        let keep: bool = match reading.rows[i].score {
+            .Some(s) => s >= OCR_LOW_ROW_SCORE,
+            .None => true,
+        }
+        if keep { rows.push(reading.rows[i].text.clone()) }
+        i += 1
+    }
+    let joined: str = join_vec_str(rows, " ")
+    if standalone_reading_is_strong(joined) { Option.Some(rows) } else { Option.None }
+}
+
+/// Rows of a chain backed by several samples.
+priv fn CaptionChain.consolidated_rows(c: CaptionChain) -> Option<Vec<str>> {
+    let rows: Vec<str> = Vec.new()
+    let ci: u64 = 0
+    while ci < c.clusters.len() {
+        if c.clusters[ci].variants.len() >= OCR_MIN_SUPPORT {
+            let tidx: u64 = c.clusters[ci].medoid_index()
+            let template_text: str = c.clusters[ci].variants[tidx].text.clone()
+            let tokens: Vec<str> = scale.split_whitespace(template_text)
+            let kept: Vec<str> = Vec.new()
+            let ti: u64 = 0
+            while ti < tokens.len() {
+                let support: u64 = 0
+                let vi: u64 = 0
+                while vi < c.clusters[ci].variants.len() {
+                    let other: str = c.clusters[ci].variants[vi].text.clone()
+                    if token_supported(tokens, ti, other) { support += 1 }
+                    vi += 1
+                }
+                if support >= OCR_MIN_SUPPORT { kept.push(tokens[ti].clone()) }
+                ti += 1
+            }
+            let text: str = join_vec_str(kept, " ")
+            if alnum_count(text) >= OCR_ROW_MIN_ALNUM { rows.push(text) }
+        }
+        ci += 1
+    }
+    if !rows.is_empty() && reading_is_useful(join_vec_str(rows, " ")) {
+        return Option.Some(rows)
+    }
+    let rep: u64 = c.representative_index()
+    standalone_rows(c.members[rep].clone())
+}
+
+priv fn key_contains_at(hay: [u32], at: u64, needle: [u32]) -> bool {
+    if at > hay.len() || needle.len() > hay.len() - at { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        if hay[at + i] != needle[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Drops a row whose letters are wholly inside another row of the same card.
+priv fn without_repeated_rows(rows: Vec<str>) -> Vec<str> {
+    let keys: Vec<Vec<u32>> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        keys.push(text_key(rows[i].clone()))
+        i += 1
+    }
+    let kept_rows: Vec<str> = Vec.new()
+    let idx: u64 = 0
+    while idx < rows.len() {
+        let repeated: bool = false
+        if keys[idx].len() >= OCR_REPEAT_MIN_KEY {
+            let other: u64 = 0
+            while other < rows.len() {
+                if other != idx {
+                    let longer_len: u64 = keys[other].len()
+                    let key_len: u64 = keys[idx].len()
+                    let dominates: bool = longer_len > key_len || (longer_len == key_len && other < idx)
+                    if dominates && longer_len >= key_len {
+                        let start: u64 = 0
+                        while start + key_len <= longer_len {
+                            if key_contains_at(keys[other], start, keys[idx]) {
+                                repeated = true
+                                break
+                            }
+                            start += 1
+                        }
+                    }
+                }
+                if repeated { break }
+                other += 1
+            }
+        }
+        if !repeated { kept_rows.push(rows[idx].clone()) }
+        idx += 1
+    }
+    kept_rows
+}
+
+/// One chain's outcome for the debugger.
+pub struct CardTrace {
+    pub seconds: u64
+    pub text: str
+    pub kept: bool
+}
+
+/// Outcome of collapsing per-frame OCR readings into caption chains.
+pub struct CollapseOutcome {
+    pub snippets: Vec<OcrSnippet>
+    pub card_of_slot: Vec<Option<u64>>
+    pub cards: Vec<CardTrace>
+}
+
+priv struct EmitOutcome {
+    kept: bool
+    text: str
+    seconds: u64
+}
+
+priv fn emit_card(state: CaptionChain) -> EmitOutcome {
+    let seconds: u64 = state.seconds
+    let rows_opt: Option<Vec<str>> = if state.members.len() == 1 {
+        standalone_rows(state.members[0].clone())
+    } else {
+        state.consolidated_rows()
+    }
+    match rows_opt {
+        .None => {
+            let rep: u64 = state.representative_index()
+            EmitOutcome { kept: false, text: state.members[rep].display(), seconds: seconds }
+        },
+        .Some(rows) => {
+            let text: str = join_vec_str(without_repeated_rows(rows), OCR_ROW_SEPARATOR)
+            EmitOutcome { kept: true, text: text, seconds: seconds }
+        },
+    }
+}
+
+priv struct CollapseAcc {
+    snippets: Vec<OcrSnippet>
+    total_chars: u64
+    cards: Vec<CardTrace>
+}
+
+priv fn CollapseAcc.settle(mut acc: CollapseAcc, state: CaptionChain) {
+    let out: EmitOutcome = emit_card(state)
+    if out.kept {
+        acc.total_chars += std.text.char_count(out.text)
+        acc.snippets.push(OcrSnippet { timestamp_seconds: out.seconds, text: out.text.clone() })
+    }
+    if acc.cards.len() > 0 {
+        let last: u64 = acc.cards.len() - 1
+        acc.cards[last].kept = out.kept
+        acc.cards[last].text = out.text
+    }
+}
+
+priv fn round_seconds(seconds: f64) -> u64 {
+    let r: f64 = std.f64.round(seconds)
+    if r > 0.0 { r.to_u64() } else { 0 }
+}
+
+/// Collapses per-frame OCR readings into caption chains.
+pub fn collapse_ocr_readings(times: Vec<f64>, readings: Vec<Option<OcrReading>>) -> CollapseOutcome {
+    let acc: CollapseAcc = CollapseAcc { snippets: Vec.new(), total_chars: 0, cards: Vec.new() }
+    let card_slots: Vec<Option<u64>> = Vec.with_capacity(times.len())
+    let si: u64 = 0
+    while si < times.len() {
+        card_slots.push(Option<u64>.None)
+        si += 1
+    }
+    let has_card: bool = false
+    let card_state: CaptionChain = CaptionChain.new(0)
+    let slot: u64 = 0
+    while slot < times.len() {
+        if acc.total_chars >= OCR_MAX_CHARS { break }
+        let reading_opt: Option<OcrReading> = if slot < readings.len() {
+            readings[slot].clone()
+        } else {
+            Option.None
+        }
+        if reading_opt is .None { slot += 1; continue }
+        let reading: OcrReading = match reading_opt { .Some(r) => r, .None => OcrReading { rows: [] } }
+        let seconds: u64 = round_seconds(times[slot])
+        if has_card {
+            let plan_opt: Option<Vec<Option<u64>>> = card_state.join_plan(reading)
+            match plan_opt {
+                .Some(plan) => card_state.absorb(move reading, plan),
+                .None => {
+                    acc.settle(card_state)
+                    acc.cards.push(CardTrace { seconds: seconds, text: "", kept: false })
+                    card_state = CaptionChain.new(seconds)
+                    card_state.absorb(move reading, Vec.new())
+                },
+            }
+        } else {
+            acc.cards.push(CardTrace { seconds: seconds, text: "", kept: false })
+            card_state = CaptionChain.new(seconds)
+            card_state.absorb(move reading, Vec.new())
+            has_card = true
+        }
+        let last: u64 = acc.cards.len() - 1
+        let _ = std.mem.replace(mut card_slots[slot], Option<u64>.Some(last))
+        slot += 1
+    }
+    if has_card { acc.settle(card_state) }
+    CollapseOutcome { snippets: acc.snippets, card_of_slot: card_slots, cards: acc.cards }
+}
+
+/// Applies the OCR cleaner to a `{"frames": [...]}` JSON envelope (the `--clean-ocr` input).
+pub fn clean_ocr_batch(value: std.json.Value, default_step_seconds: f64) -> Vec<OcrSnippet> {
+    let frames_opt: Option<view std.json.Value> = obj_field(value, "frames")
+    let Some(frames) = frames_opt else { return Vec.new() }
+    if !(frames is .List { .. }) { return Vec.new() }
+    let count: u64 = std.json.Value.len(frames)
+    let times: Vec<f64> = Vec.new()
+    let readings: Vec<Option<OcrReading>> = Vec.new()
+    let index: u64 = 0
+    while index < count {
+        if arr_elem(frames, index) is .Some(frame) {
+            if frame_capture_view(frame) is .Some(capture) {
+                if capture.cleaned is .Some(cleaned) {
+                    let sec_opt: Option<f64> = match obj_field(frame, "seconds") {
+                        .Some(sv) => json_f64_view(sv),
+                        .None => Option.None,
+                    }
+                    let seconds: f64 = match sec_opt {
+                        .Some(s) => s,
+                        .None => index.to_f64() * default_step_seconds,
+                    }
+                    times.push(seconds)
+                    readings.push(Option.Some(cleaned))
+                }
+            }
+        }
+        index += 1
+    }
+    collapse_ocr_readings(times, readings).snippets
+}
+
+/// The `--clean-ocr` CLI envelope: parses a JSON value, cleans its frames, and returns the
+/// pretty-printed snippets with the trailing newline `println!` writes.
+pub fn clean_ocr_envelope(input_json: str) -> str fails { std.json.Bad } {
+    match serde_json_syntax_error(input_json) {
+        .Some(message) => fail std.json.Bad { at: input_json.len(), field: .None, expected: message, found: .Other },
+        .None => {},
+    }
+    let value: std.json.Value = pj_parse_valid(input_json)
+    let snippets: Vec<OcrSnippet> = clean_ocr_batch(value, 0.5)
+    let out: str = std.json.encode_pretty(snippets)
+    out.push("\n")
+    out
+}

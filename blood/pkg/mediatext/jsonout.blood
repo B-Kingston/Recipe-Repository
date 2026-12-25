@@ -1,0 +1,432 @@
+namespace mediatext;
+
+/// Longest transcript kept from Whisper output.
+pub const TRANSCRIPT_MAX_CHARS: u64 = 24_000;
+
+/// Geometry, frame rate, and length of the first video stream.
+@derive(Copy)
+pub struct VideoProbe {
+    pub width: u32
+    pub height: u32
+    pub frame_rate: f64
+    pub duration_seconds: Option<f64>
+}
+
+@derive(Eq)
+pub enum JsonOutputError {
+    MissingObject
+    IncompleteObject
+    Malformed { message: str }
+}
+
+pub fn JsonOutputError.message(e: JsonOutputError) -> str {
+    match e {
+        .MissingObject => "JSON object was not found",
+        .IncompleteObject => "JSON object was incomplete",
+        .Malformed { message } => message.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ProbeError {
+    NoStream
+    BadWidth
+    BadHeight
+}
+
+pub fn ProbeError.message(e: ProbeError) -> str {
+    match e {
+        .NoStream => "the file has no video stream",
+        .BadWidth => "the video width was not readable",
+        .BadHeight => "the video height was not readable",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// serde_json-compatible parser producing normalized Values
+// ---------------------------------------------------------------------------
+
+priv struct ObjPair {
+    key: str
+    value: std.json.Value
+}
+
+priv fn pj_skip_ws(text: view str, at0: u64) -> u64 {
+    let n: u64 = text.len()
+    let p: u64 = at0
+    while p < n {
+        let c: u8 = text.byte(p)
+        if c == 32 || c == 10 || c == 9 || c == 13 { p += 1 } else { break }
+    }
+    p
+}
+
+priv fn pj_hex4(text: view str, at0: u64) -> u32 {
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let c: u8 = text.byte(at0 + i)
+        let d: u32 = if c >= 48 && c <= 57 { c.to_u32() - 48 }
+            else if c >= 65 && c <= 70 { c.to_u32() - 65 + 10 }
+            else { c.to_u32() - 97 + 10 }
+        v = (v << 4) | d
+        i += 1
+    }
+    v
+}
+
+/// Parses a validated JSON string starting at the byte after its opening quote.
+priv fn pj_string(text: view str, at0: u64) -> (str, u64) {
+    let out: str = ""
+    let chunk: u64 = at0
+    let p: u64 = at0
+    loop {
+        let b: u8 = text.byte(p)
+        if b == 34 {
+            if chunk < p { out.push(text[chunk..p]) }
+            return (out, p + 1)
+        }
+        if b == 92 {
+            if chunk < p { out.push(text[chunk..p]) }
+            let e: u8 = text.byte(p + 1)
+            if e == 34 { push_cp(mut out, 34); p += 2 }
+            else if e == 92 { push_cp(mut out, 92); p += 2 }
+            else if e == 47 { push_cp(mut out, 47); p += 2 }
+            else if e == 98 { push_cp(mut out, 8); p += 2 }
+            else if e == 102 { push_cp(mut out, 12); p += 2 }
+            else if e == 110 { push_cp(mut out, 10); p += 2 }
+            else if e == 114 { push_cp(mut out, 13); p += 2 }
+            else if e == 116 { push_cp(mut out, 9); p += 2 }
+            else {
+                let h: u32 = pj_hex4(text, p + 2)
+                if h >= 0xd800 && h <= 0xdbff {
+                    let l: u32 = pj_hex4(text, p + 8)
+                    let cp: u32 = 0x10000 + ((h - 0xd800) << 10) + (l - 0xdc00)
+                    push_cp(mut out, cp)
+                    p += 12
+                } else {
+                    push_cp(mut out, h)
+                    p += 6
+                }
+            }
+            chunk = p
+            continue
+        }
+        p += 1
+    }
+}
+
+priv fn pj_numscan(b: [u8], at: u64) -> NumScan {
+    try { scan_serde_number(b, at)? } catch {
+        NumErr { .. } => { assert false; NumScan { end: at, value: 0.0 } },
+    }
+}
+
+priv fn pj_number(text: view str, at0: u64) -> (std.json.Value, u64) {
+    let b: [u8] = text
+    let scan: NumScan = pj_numscan(b, at0)
+    let end: u64 = scan.end
+    let tok: view str = text[at0..end]
+    let plain_int: bool = true
+    let j: u64 = 0
+    while j < tok.len() {
+        let c: u8 = tok.byte(j)
+        if c == 46 || c == 101 || c == 69 { plain_int = false; break }
+        j += 1
+    }
+    if plain_int {
+        let neg: bool = tok.byte(0) == 45
+        let start: u64 = if neg { 1 } else { 0 }
+        let mag: u64 = 0
+        let overflow: bool = false
+        let k: u64 = start
+        while k < tok.len() {
+            let d: u64 = (tok.byte(k) - 48).to_u64()
+            if mag > (std.u64.MAX - d) / 10 { overflow = true; break }
+            mag = mag * 10 + d
+            k += 1
+        }
+        let keep: bool = if overflow { false }
+            else if !neg { true }
+            else { mag > 0 && mag <= 9223372036854775808u64 }
+        if keep {
+            let owned: str = ""
+            owned.push(tok)
+            return (.Number { value: std.json.Number { text: owned } }, end)
+        }
+    }
+    let f: f64 = scan.value
+    let ft: str = std.json.encode(f)
+    (.Number { value: std.json.Number { text: ft } }, end)
+}
+
+priv fn pj_value(text: view str, at0: u64) -> (std.json.Value, u64) {
+    let p: u64 = pj_skip_ws(text, at0)
+    let c: u8 = text.byte(p)
+    if c == 123 { return pj_object(text, p + 1) }
+    if c == 91 { return pj_array(text, p + 1) }
+    if c == 34 {
+        let r = pj_string(text, p + 1)
+        return (.Str { value: r.0 }, r.1)
+    }
+    if c == 116 { return (.Bool { value: true }, p + 4) }
+    if c == 102 { return (.Bool { value: false }, p + 5) }
+    if c == 110 { return (.Null, p + 4) }
+    pj_number(text, p)
+}
+
+priv fn pj_array(text: view str, at0: u64) -> (std.json.Value, u64) {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let p: u64 = pj_skip_ws(text, at0)
+    if text.byte(p) == 93 {
+        return (.List { items: items }, p + 1)
+    }
+    loop {
+        let r = pj_value(text, p)
+        items.push(move r.0)
+        p = pj_skip_ws(text, r.1)
+        let c: u8 = text.byte(p)
+        if c == 44 {
+            p += 1
+            continue
+        }
+        return (.List { items: items }, p + 1)
+    }
+}
+
+priv fn pj_object(text: view str, at0: u64) -> (std.json.Value, u64) {
+    let pairs: Vec<ObjPair> = Vec.new()
+    let p: u64 = pj_skip_ws(text, at0)
+    if text.byte(p) == 125 {
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        return (.Object { keys: keys, values: values }, p + 1)
+    }
+    loop {
+        let kr = pj_string(text, p + 1)
+        p = pj_skip_ws(text, kr.1)
+        p += 1
+        let vr = pj_value(text, p)
+        pairs.push(ObjPair { key: kr.0, value: move vr.0 })
+        p = pj_skip_ws(text, vr.1)
+        let c: u8 = text.byte(p)
+        if c == 44 {
+            p = pj_skip_ws(text, p + 1)
+            continue
+        }
+        break
+    }
+    if pairs.len() > 1 {
+        pairs.sort_by(|a: ObjPair, b: ObjPair| -> std.Ordering {
+            if a.key > b.key { std.Ordering.Less }
+            else if a.key < b.key { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let last_key: str = ""
+    let has_last: bool = false
+    while pairs.len() > 0 {
+        let item: ObjPair = pairs.pop() ?? ObjPair { key: "", value: std.json.Value.Null }
+        if has_last && item.key == last_key { continue }
+        last_key = item.key.clone()
+        has_last = true
+        keys.push(item.key)
+        values.push(move item.value)
+    }
+    (.Object { keys: keys, values: values }, p + 1)
+}
+
+priv fn pj_parse_valid(text: view str) -> std.json.Value {
+    let r = pj_value(text, 0)
+    r.0
+}
+
+/// Parses yt-dlp/ffprobe JSON output: the whole bytes when valid JSON, otherwise the first
+/// `{` through the last `}` (matching serde_json's recovery from a tool's noise).
+pub fn parse_json_output(bytes: [u8]) -> std.json.Value fails { JsonOutputError } {
+    let raw_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(raw) {
+        if serde_json_syntax_error_view(raw) is .None {
+            return pj_parse_valid(raw)
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let start_opt: Option<u64> = find_char_opt(text, '{')
+    let Some(start) = start_opt else { fail JsonOutputError.MissingObject }
+    let end_opt: Option<u64> = rfind_char_opt(text, '}')
+    let Some(end) = end_opt else { fail JsonOutputError.IncompleteObject }
+    if end < start {
+        // Known safe divergence from Rust (review item 10): the original slices
+        // `&text[start..=end]` and panics when `}` precedes `{`. Return the serde error for an
+        // empty slice instead of trapping.
+        let message: str = serde_json_syntax_error_view("") ?? "EOF while parsing a value at line 1 column 0"
+        fail JsonOutputError.Malformed { message: message }
+    }
+    let piece: view str = text[start..end + 1]
+    if serde_json_syntax_error_view(piece) is .Some(message) {
+        fail JsonOutputError.Malformed { message: message }
+    }
+    pj_parse_valid(piece)
+}
+
+priv fn find_char_opt(s: str, b: u8) -> Option<u64> {
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == b { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn rfind_char_opt(s: str, b: u8) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads the helper's `segments` array (`start`, `end`, `text`). Unusable entries are
+/// skipped, and the kept text is bounded like the flat transcript.
+pub fn parse_transcript_segments(value: std.json.Value) -> Vec<TranscriptSegment> {
+    let segs: Vec<TranscriptSegment> = Vec.new()
+    let segs_val: Option<view std.json.Value> = obj_field(value, "segments")
+    let Some(sv) = segs_val else { return segs }
+    if !(sv is .List { .. }) { return segs }
+    let count: u64 = std.json.Value.len(sv)
+    let kept_chars: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let entry_opt: Option<view std.json.Value> = arr_elem(sv, i)
+        let Some(entry) = entry_opt else { i += 1; continue }
+        let text_opt: Option<str> = match obj_field(entry, "text") {
+            .Some(tv) => match std.json.Value.as_str_view(tv) {
+                .Some(ts) => {
+                    let trimmed: view str = scale.trim_unicode_view(ts)
+                    let owned: str = ""
+                    owned.push(trimmed)
+                    .Some(owned)
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let text: str = match text_opt { .Some(t) => t, .None => "" }
+        let start_opt: Option<f64> = match obj_field(entry, "start") {
+            .Some(sv2) => json_f64_view(sv2),
+            .None => .None,
+        }
+        let valid: bool = false
+        let start: f64 = 0.0
+        if start_opt is .Some(s) {
+            if std.f64.is_finite(s) && s >= 0.0 { valid = true; start = s }
+        }
+        if !valid { i += 1; continue }
+        if text.is_empty() { i += 1; continue }
+        kept_chars = std.u64.wrapping_add(kept_chars, std.text.char_count(text))
+        if kept_chars > TRANSCRIPT_MAX_CHARS { break }
+        let end_opt: Option<f64> = match obj_field(entry, "end") {
+            .Some(ev) => json_f64_view(ev),
+            .None => .None,
+        }
+        let end: f64 = match end_opt {
+            .Some(e) => if std.f64.is_finite(e) && e >= start { e } else { start },
+            .None => start,
+        }
+        segs.push(TranscriptSegment {
+            start_seconds: start,
+            end_seconds: end,
+            text: text,
+        })
+        i += 1
+    }
+    segs
+}
+
+priv fn probe_dim(stream: view std.json.Value, field: str) -> Option<u32> {
+    let v_opt: Option<view std.json.Value> = obj_field(stream, field)
+    let Some(v) = v_opt else { return .None }
+    let n_opt: Option<u64> = v.as_u64()
+    let Some(n) = n_opt else { return .None }
+    if n > 0 && n <= 0xffff_ffff { .Some(n.to_u32()) } else { .None }
+}
+
+/// Parses one ffprobe JSON document into its video geometry, frame rate, rotation, and
+/// container duration.
+pub fn parse_probe_json(value: std.json.Value) -> VideoProbe fails { ProbeError } {
+    let streams_opt: Option<view std.json.Value> = obj_field(value, "streams")
+    let Some(streams) = streams_opt else { fail ProbeError.NoStream }
+    let stream_opt: Option<view std.json.Value> = arr_elem(streams, 0)
+    let Some(stream) = stream_opt else { fail ProbeError.NoStream }
+    let width_opt: Option<u32> = probe_dim(stream, "width")
+    let Some(width) = width_opt else { fail ProbeError.BadWidth }
+    let height_opt: Option<u32> = probe_dim(stream, "height")
+    let Some(height) = height_opt else { fail ProbeError.BadHeight }
+    let rotation: i64 = match obj_field(stream, "side_data_list") {
+        .Some(sides) => first_rotation(sides),
+        .None => 0,
+    }
+    let frame_rate: f64 = match obj_field(stream, "avg_frame_rate") {
+        .Some(v) => match std.json.Value.as_str_view(v) {
+            .Some(s) => {
+                let trimmed: view str = scale.trim_unicode_view(s)
+                parse_frame_rate(trimmed) ?? 30.0
+            },
+            .None => 30.0,
+        },
+        .None => 30.0,
+    }
+    let duration_seconds: Option<f64> = match obj_field(value, "format") {
+        .Some(format) => match obj_field(format, "duration") {
+            .Some(dur) => {
+                let from_text: Option<f64> = match std.json.Value.as_str_view(dur) {
+                    .Some(t) => parse_f64_opt(scale.trim_unicode_view(t)),
+                    .None => .None,
+                }
+                let parsed: Option<f64> = match from_text {
+                    .Some(f) => .Some(f),
+                    .None => json_f64_view(dur),
+                }
+                match parsed {
+                    .Some(f) => if std.f64.is_finite(f) && f > 0.0 { .Some(f) } else { .None },
+                    .None => .None,
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let dims = oriented_dimensions(width, height, rotation)
+    VideoProbe {
+        width: dims.0,
+        height: dims.1,
+        frame_rate: frame_rate,
+        duration_seconds: duration_seconds,
+    }
+}
+
+priv fn first_rotation(sides: view std.json.Value) -> i64 {
+    let count: u64 = std.json.Value.len(sides)
+    let i: u64 = 0
+    while i < count {
+        match arr_elem(sides, i) {
+            .Some(side) => match obj_field(side, "rotation") {
+                .Some(r) => match r.as_i64() {
+                    .Some(v) => return v,
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+        i += 1
+    }
+    0
+}

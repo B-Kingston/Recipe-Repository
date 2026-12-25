@@ -1,0 +1,594 @@
+/// Ported `src/tests/transfer.rs` tests plus the import/export HTTP routes.
+namespace transfer
+
+priv const NOW: str = "2026-01-01T00:00:00+00:00"
+priv const TOKEN_ANN: str = "anntok"
+priv const TOKEN_BOB: str = "bobtok"
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") ?? "" {
+            "anntok" => web.Admit.Pass(web.Session { user_id: "ann", menu: .None, cookies: [] }),
+            "bobtok" => web.Admit.Pass(web.Session { user_id: "bob", menu: .None, cookies: [] }),
+            _ => web.Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+}
+
+priv layer TestErrors: web.ErrorPage {
+    fn render(_call: web.Call, err: web.Error) -> http.Response {
+        let v: web.ErrorView = err.view()
+        http.Response.text(v.status, "error: ${err.detail()}").with_content_type("text/html; charset=utf-8")
+    }
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn get_req(path: str, token: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", "recipe_session=$token")
+}
+priv fn post_form(path: str, token: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("Cookie", "recipe_session=$token")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+priv fn import_req(token: str, data: Vec<u8>) -> http.TestReq {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("--imp\r\nContent-Disposition: form-data; name=\"file\"; filename=\"import.json\"\r\nContent-Type: application/json\r\n\r\n")
+    out.push_bytes(data.view_of())
+    out.push_str("\r\n--imp--\r\n")
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    http.TestReq.post("/settings/library-data").header("Cookie", "recipe_session=$token")
+        .header("Content-Type", "multipart/form-data; boundary=imp").body_bytes(body.view_of())
+}
+
+priv fn seed_user(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,'',?)", [sql.text(id), sql.text(id), sql.text(NOW)])?
+    ()
+}
+
+const SHAKSHUKA: str = r#"{"format":"recipe-repository","version":1,"recipes":[{"title":"Shakshuka","plateName":"Skillet eggs","servings":4,"servingChoices":[1,2,4,6,8],"prepMinutes":10,"cookMinutes":25,"folder":"breakfast","cuisine":"other","ingredients":[{"name":"eggs","quantity":"6","unit":"","optional":false}],"steps":[{"text":"Poach the eggs.","ingredients":["eggs"]}],"sources":[{"title":"Reel","url":"https://example.com/reel"}]}]}"#
+
+priv fn png_bytes() -> Vec<u8> {
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=", .Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+    decoded
+}
+priv fn png_base64() -> str { "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=" }
+
+priv fn snapshot(title: str) -> str {
+    let base: str = "{\"schemaVersion\":1,\"title\":"
+    base.push(std.json.encode<str>(title))
+    base.push(",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}")
+    base
+}
+
+priv fn full_recipe() -> str {
+    let photo: str = png_base64()
+    let v1: str = snapshot("Soup")
+    let v4: str = snapshot("Soup v4")
+    let out: str = "{\"title\":\"Soup\",\"photo\":\"$photo\",\"versions\":[{\"version\":1,\"label\":\"Recipe created with AI\",\"createdAt\":\"2026-12-01T09:00:00+00:00\",\"snapshot\":$v1},{\"version\":4,\"label\":\"Chat: Less salt\",\"createdAt\":\"2026-12-02T09:00:00+00:00\",\"snapshot\":$v4}],\"chat\":[{\"role\":\"user\",\"content\":\"Less salt?\",\"status\":\"done\",\"createdAt\":\"2026-12-02T08:00:00+00:00\"},{\"role\":\"assistant\",\"content\":\"Yes.\",\"status\":\"done\",\"changeLabel\":\"Less salt\",\"changeState\":\"applied\",\"sources\":[{\"title\":\"Salt\",\"url\":\"https://example.com/salt\"}],\"createdAt\":\"2026-12-02T08:01:00+00:00\"},{\"role\":\"change\",\"content\":\"Less salt\",\"status\":\"done\",\"createdAt\":\"2026-12-02T08:02:00+00:00\"}],\"notes\":[{\"version\":null,\"body\":\"Lovely.\",\"createdAt\":\"2026-12-03T10:00:00+00:00\",\"updatedAt\":\"2026-12-03T10:00:00+00:00\"},{\"version\":4,\"body\":\"\",\"photo\":\"$photo\",\"createdAt\":\"2026-12-03T11:00:00+00:00\",\"updatedAt\":\"2026-12-03T11:00:00+00:00\"},{\"version\":5,\"body\":\"Kept from chat.\",\"chatMessage\":1,\"createdAt\":\"2026-12-03T12:00:00+00:00\",\"updatedAt\":\"2026-12-03T12:00:00+00:00\"}]}"
+    out
+}
+
+priv fn file_of(recipe: str) -> str { "{\"format\":\"recipe-repository\",\"version\":1,\"recipes\":[$recipe]}" }
+
+priv fn import_text(user_id: str, text: str) -> Result<(), Vec<str>> needs { sql.Db, photos.Images, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let entries: Vec<library.RecipeData> = match read(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let normalized: Vec<library.RecipeData> = match normalize_photos(entries) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    save(user_id, normalized.view_of())?
+    .Ok(())
+}
+
+priv fn count_table(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let q: str = "SELECT COUNT(*) FROM $table"
+    sql.scalar<i64>(q, [])?
+}
+
+priv fn first_recipe_id(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT id FROM recipes WHERE user_id=?", [sql.text(user_id)])?
+}
+
+// src/tests/transfer.rs: exported_file_reads_back_to_the_same_recipe
+test "src/tests/transfer.rs exported file reads back to the same recipe" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let entries: Vec<library.RecipeData> = match read(SHAKSHUKA) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; [] },
+        }
+        save("ann", entries.view_of())?
+        let id: str = first_recipe_id("ann")?
+        let response: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_ANN))
+        assert response.status == 200u16
+        assert header_of(response, "Content-Disposition") == "attachment; filename=\"shakshuka.json\""
+        let exported: str = text_of(response)
+        let again: Vec<library.RecipeData> = match read(exported) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; [] },
+        }
+        assert again.len() == 1u64
+        let recipe = again[0u64].clone()
+        assert recipe.title == "Shakshuka"
+        assert recipe.plate_name == "Skillet eggs"
+        assert recipe.servings == .Some(4i64) && recipe.prep_minutes == .Some(10i64) && recipe.cook_minutes == .Some(25i64)
+        assert recipe.serving_choices == [1i64, 2i64, 4i64, 6i64, 8i64]
+        assert recipe.folder == "breakfast" && recipe.cuisine == "other"
+        assert recipe.ingredients[0u64].name == "eggs"
+        assert recipe.steps[0u64].ingredients == ["eggs"]
+        assert recipe.sources[0u64].url == "https://example.com/reel"
+    }
+}
+
+// src/tests/transfer.rs: export_refuses_another_accounts_recipe
+test "src/tests/transfer.rs export refuses another account's recipe" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        seed_user("bob")?
+        let entries: Vec<library.RecipeData> = match read(SHAKSHUKA) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; [] },
+        }
+        save("ann", entries.view_of())?
+        let id: str = first_recipe_id("ann")?
+        let res: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_BOB))
+        assert res.status == 404u16
+    }
+}
+
+// src/tests/transfer.rs: one_bad_recipe_refuses_the_whole_file
+test "src/tests/transfer.rs one bad recipe refuses the whole file" {
+    let input: str = r#"{"format":"recipe-repository","version":1,"recipes":[{"title":"Soup"},{"title":"  "}]}"#
+    match read(input) {
+        .Err(errors) => assert errors == ["Recipe 2: the title is required."],
+        .Ok(_) => assert false,
+    }
+}
+
+// src/tests/transfer.rs: other_versions_and_formats_are_refused
+test "src/tests/transfer.rs other versions and formats are refused" {
+    let newer: str = r#"{"format":"recipe-repository","version":2,"recipes":[{"title":"A"}]}"#
+    match read(newer) {
+        .Err(e) => assert e == ["This file is version 2; this app reads version 1."],
+        .Ok(_) => assert false,
+    }
+    let other: str = r#"{"format":"other","version":1,"recipes":[{"title":"A"}]}"#
+    match read(other) {
+        .Err(e) => assert e == ["This is not a Recipe Repository JSON file."],
+        .Ok(_) => assert false,
+    }
+    let no_version: str = r#"{"format":"recipe-repository","recipes":[{"title":"A"}]}"#
+    match read(no_version) {
+        .Err(e) => assert e == ["This file is version none; this app reads version 1."],
+        .Ok(_) => assert false,
+    }
+}
+
+// src/tests/transfer.rs: a_bare_list_and_an_object_without_the_envelope_are_refused
+test "src/tests/transfer.rs a bare list and an object without the envelope are refused" {
+    let refused: Vec<str> = ["This is not a Recipe Repository JSON file."]
+    match read(r#"[{"title":"A"},{"title":"B"}]"#) {
+        .Err(e) => assert e == refused,
+        .Ok(_) => assert false,
+    }
+    match read(r#"{"title":"Soup"}"#) {
+        .Err(e) => assert e == refused,
+        .Ok(_) => assert false,
+    }
+    match read(r#"{"format":"recipe-repository","version":1,"recipes":{"title":"A"}}"#) {
+        .Err(e) => assert e == ["The file has no \"recipes\" list."],
+        .Ok(_) => assert false,
+    }
+}
+
+// src/tests/transfer.rs: an_empty_list_has_no_recipes
+test "src/tests/transfer.rs an empty list has no recipes" {
+    match read(r#"{"format":"recipe-repository","version":1,"recipes":[]}"#) {
+        .Err(e) => assert e == ["The file has no recipes."],
+        .Ok(_) => assert false,
+    }
+}
+
+// src/tests/transfer.rs: a_source_that_is_not_a_web_link_refuses_the_file
+test "src/tests/transfer.rs a source that is not a web link refuses the file" {
+    for url in ["javascript:alert(1)", "intent://x#Intent;end", " ", "ftp://x"] {
+        let input: str = "{\"format\":\"recipe-repository\",\"version\":1,\"recipes\":[{\"title\":\"Soup\",\"sources\":[{\"title\":\"x\",\"url\":\"$url\"}]}]}"
+        match read(input) {
+            .Err(e) => assert e == ["Recipe 1: source 1 is not a web link."],
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// src/tests/transfer.rs: photo_versions_chat_and_notes_round_trip_between_accounts
+test "src/tests/transfer.rs photo versions chat and notes round trip between accounts" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        seed_user("bob")?
+        let text: str = file_of(full_recipe())
+        let r = import_text("ann", text.clone())?
+        assert r is .Ok(_)
+        let id: str = first_recipe_id("ann")?
+        let response: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_ANN))
+        assert response.status == 200u16
+        let exported: str = text_of(response)
+        let r2 = import_text("bob", exported)?
+        assert r2 is .Ok(_)
+        let bob: str = first_recipe_id("bob")?
+        let photo: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id=?", [sql.text(bob.clone())])?
+        let bytes: Vec<u8> = match photo { .Some(v) => v, .None => [] }
+        assert bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8
+        let vers = sql.query_as<VersionLabelRow>("SELECT version,label FROM recipe_versions WHERE recipe_id=? ORDER BY version", [sql.text(bob.clone())])?
+        assert vers.len() == 4u64
+        assert vers[0u64].version == 1i64 && vers[0u64].label == "Recipe created with AI"
+        assert vers[1u64].version == 4i64 && vers[1u64].label == "Chat: Less salt"
+        assert vers[2u64].version == 5i64 && vers[2u64].label == "Imported from JSON"
+        assert vers[3u64].version == 6i64 && vers[3u64].label == "Imported from JSON"
+        let last: i64 = sql.scalar<i64>("SELECT last_version FROM recipe_version_counters WHERE recipe_id=?", [sql.text(bob.clone())])?
+        assert last == 6i64
+        let chats = sql.query_as<ChatCheckRow>("SELECT id,role,change_state,proposal_json,proposal_base,sources_json FROM recipe_chat_messages WHERE recipe_id=? ORDER BY rowid", [sql.text(bob.clone())])?
+        assert chats.len() == 3u64
+        assert chats[0u64].role == "user" && chats[1u64].role == "assistant" && chats[2u64].role == "change"
+        assert chats[1u64].change_state == "applied"
+        for c in chats { assert c.proposal_json == "" && c.proposal_base == "" }
+        assert chats[1u64].sources_json.contains("https://example.com/salt")
+        assert chats[0u64].sources_json == ""
+        let notes = sql.query_as<NoteCheckRow>("SELECT version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id FROM recipe_notes WHERE recipe_id=? ORDER BY created_at", [sql.text(bob.clone())])?
+        assert notes.len() == 3u64
+        assert notes[0u64].version is .None && notes[0u64].body == "Lovely." && !notes[0u64].has_photo
+        assert notes[1u64].version == .Some(4i64) && notes[1u64].body == "" && notes[1u64].has_photo
+        assert notes[2u64].version == .Some(5i64)
+        match notes[2u64].chat_message_id {
+            .Some(id) => assert id == chats[1u64].id,
+            .None => assert false,
+        }
+        assert count_table("recipe_chat_messages")? == 6i64
+    }
+}
+
+@derive(sql.Row)
+priv struct VersionLabelRow { priv version: i64, priv label: str }
+@derive(sql.Row)
+priv struct ChatCheckRow {
+    priv id: str, priv role: str, priv change_state: str, priv proposal_json: str, priv proposal_base: str, priv sources_json: str,
+}
+@derive(sql.Row)
+priv struct NoteCheckRow {
+    priv version: Option<i64>, priv body: str, priv has_photo: bool, priv chat_message_id: Option<str>,
+}
+
+// src/tests/transfer.rs: pending_answers_and_proposals_do_not_travel
+test "src/tests/transfer.rs pending answers and proposals do not travel" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let r = import_text("ann", file_of(r#"{"title":"Soup"}"#))?
+        assert r is .Ok(_)
+        let id: str = first_recipe_id("ann")?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,change_state,proposal_json,proposal_base,created_at) VALUES('m1','ann',?,'assistant','pending','','{\"secret\":1}','base',?)", [sql.text(id.clone()), sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,change_state,proposal_json,proposal_base,created_at) VALUES('m2','ann',?,'assistant','done','ready','{\"secret\":1}','base',?)", [sql.text(id.clone()), sql.text(NOW)])?
+        let res: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_ANN))
+        let exported: str = text_of(res)
+        assert !exported.contains("secret")
+        assert !exported.contains("pending")
+        assert exported.contains("\"changeState\":\"discarded\"")
+    }
+}
+
+priv fn refused_saves_nothing(recipe: str, expected: str) needs { sql.Db, photos.Images, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let result = import_text("ann", file_of(recipe.clone()))?
+    match result {
+        .Err(errors) => assert errors == [expected.clone()],
+        .Ok(_) => assert false,
+    }
+    assert count_table("recipes")? == 0i64
+    assert count_table("recipe_versions")? == 0i64
+    assert count_table("recipe_chat_messages")? == 0i64
+    assert count_table("recipe_notes")? == 0i64
+}
+
+// src/tests/transfer.rs: bad_history_refuses_the_file_and_saves_nothing
+test "src/tests/transfer.rs bad history refuses the file and saves nothing" {
+    provide {
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        refused_saves_nothing(r#"{"title":"A","photo":"not base64!"}"#, "Recipe 1: the photo could not be read.")?
+        refused_saves_nothing(r#"{"title":"A","notes":[{"body":"x","photo":"***","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}]}"#, "Recipe 1: note 1's photo could not be read.")?
+        refused_saves_nothing(r#"{"title":"A","chat":[{"role":"assistant","content":"","status":"pending","createdAt":"2026-12-01T00:00:00Z"}]}"#, "Recipe 1: chat message 1 has an unknown status.")?
+        let one: str = snapshot("A")
+        let two: str = snapshot("B")
+        refused_saves_nothing("{\"title\":\"A\",\"versions\":[{\"version\":2,\"createdAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":$one},{\"version\":2,\"createdAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":$two}]}", "Recipe 1: saved versions must be in ascending order, and version 2 is not.")?
+        refused_saves_nothing(r#"{"title":"A","versions":[{"version":1,"createdAt":"2026-12-01T00:00:00Z","snapshot":{"title":"A"}}]}"#, "Recipe 1: version 1 has a snapshot that could not be read.")?
+        refused_saves_nothing(r#"{"title":"A","notes":[{"body":"x","chatMessage":0,"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}]}"#, "Recipe 1: note 1 points at a chat message that is not there.")?
+        refused_saves_nothing(r#"{"title":"A","notes":[{"version":2,"body":"x","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}]}"#, "Recipe 1: note 1 is about a version the recipe will not have.")?
+    }
+}
+
+// src/tests/transfer.rs: a_photo_that_does_not_convert_refuses_the_file
+test "src/tests/transfer.rs a photo that does not convert refuses the file" {
+    provide {
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let junk: str = std.enc.base64_str([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8, 3u8, 4u8], .Standard)
+        let text: str = file_of("{\"title\":\"A\",\"notes\":[{\"body\":\"x\",\"photo\":\"$junk\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"updatedAt\":\"2026-12-01T00:00:00Z\"}]}")
+        match import_text("ann", text)? {
+            .Err(errors) => assert errors == ["Recipe 1: note 1's photo could not be read."],
+            .Ok(_) => assert false,
+        }
+        assert count_table("recipes")? == 0i64
+    }
+}
+
+// src/tests/transfer.rs + routes: page, import and export
+test "library data routes import, refuse and export" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let page: http.TestRes = http.call_exchange(get_req("/settings/library-data", TOKEN_ANN))
+        assert page.status == 200u16 && text_of(page).contains("Library data")
+        let good: Vec<u8> = std.bytes.of_str(SHAKSHUKA)
+        let imported: http.TestRes = http.call_exchange(import_req(TOKEN_ANN, good))
+        assert imported.status == 303u16
+        assert header_of(imported, "Location") == "/settings/library-data#library-data-import"
+        assert header_of(imported, "Set-Cookie").starts_with("recipe_flash=library_imported;")
+        let after: http.TestRes = http.call_exchange(get_req("/settings/library-data", TOKEN_ANN).header("Cookie", "recipe_session=$TOKEN_ANN; recipe_flash=library_imported"))
+        assert after.status == 200u16 && text_of(after).contains("Recipes imported.")
+        let exported: http.TestRes = http.call_exchange(get_req("/settings/library-data/export", TOKEN_ANN))
+        assert exported.status == 200u16
+        assert header_of(exported, "Content-Disposition").starts_with("attachment; filename=\"recipes-")
+        assert header_of(exported, "Content-Type") == "application/json"
+        let bad: http.TestRes = http.call_exchange(import_req(TOKEN_ANN, std.bytes.of_str("not json")))
+        assert bad.status == 200u16 && text_of(bad).contains("The JSON could not be read:")
+        let empty: http.TestRes = http.call_exchange(import_req(TOKEN_ANN, []))
+        assert empty.status == 200u16 && text_of(empty).contains("Choose a JSON file to import.")
+        let no_multipart: http.TestRes = http.call_exchange(post_form("/settings/library-data", TOKEN_ANN, ""))
+        assert no_multipart.status == 400u16
+    }
+}
+
+// Follow-up review: chrono-compatible timestamps, Unicode whitespace and serde's depth limit.
+test "timestamps accept chrono RFC3339 forms and rewrite them in UTC" {
+    assert timestamp("2026-01-02 03:04:05Z") == .Some("2026-01-02T03:04:05+00:00")
+    assert timestamp("2026-01-02t03:04:05z") == .Some("2026-01-02T03:04:05+00:00")
+    assert timestamp("0000-01-01T00:00:00Z") == .Some("0000-01-01T00:00:00+00:00")
+    assert timestamp("9999-12-31T23:59:59Z") == .Some("9999-12-31T23:59:59+00:00")
+    assert timestamp("2026-01-02T23:59:60Z") == .Some("2026-01-02T23:59:60+00:00")
+    assert timestamp("2026-01-02T23:59:60.5Z") == .Some("2026-01-02T23:59:60.500+00:00")
+    assert timestamp("2026-01-02T03:04:05+02:00") == .Some("2026-01-02T01:04:05+00:00")
+    assert timestamp("2026-01-02T03:04:05-05:30") == .Some("2026-01-02T08:34:05+00:00")
+    assert timestamp("2026-01-02T03:04:05.1234567890Z") == .Some("2026-01-02T03:04:05.123456789+00:00")
+    assert timestamp(" 2026-01-02T03:04:05Z ") == .Some("2026-01-02T03:04:05+00:00")
+    assert timestamp("0000-01-01T00:00:00+01:00") == .Some("-0001-12-31T23:00:00+00:00")
+    // Refused as chrono does.
+    assert timestamp("2025-02-29T00:00:00Z") is .None
+    assert timestamp("2026-01-02T03:04:05+24:00") is .None
+    assert timestamp("2026-01-02T03:04:05+02:00:30") is .None
+    assert timestamp("2026-01-02T03:04:05+0200") is .None
+    assert timestamp("2026-01-02T03:04:05,5Z") is .None
+    assert timestamp("2026-01-02T03:04:05.Z") is .None
+}
+
+test "photo base64 and plate names fold Unicode whitespace through scale" {
+    let photo: str = png_base64()
+    let mid: u64 = photo.len() / 2u64
+    let spaced: str = "${photo[0..mid]}\u{a0}${photo[mid..photo.len()]}\\u000b${photo[0..0]}"
+    let input: str = "{\"format\":\"recipe-repository\",\"version\":1,\"recipes\":[{\"title\":\"Plate\",\"plateName\":\" a\u{a0}b \",\"photo\":\"$spaced\"}]}"
+    let entries: Vec<library.RecipeData> = match read(input) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; [] },
+    }
+    assert entries.len() == 1u64
+    assert entries[0u64].plate_name == "a b"
+    match entries[0u64].photo {
+        .Some(p) => assert p.len() > 0u64,
+        .None => assert false,
+    }
+}
+
+test "JSON nesting stops at serde's 127 containers and errors carry line and column" {
+    let open: str = ""
+    let close: str = ""
+    for _ in 0..124u64 { open.push("["); close.push("]") }
+    let ok: str = "{\"format\":\"recipe-repository\",\"version\":1,\"recipes\":[{\"title\":\"Deep\",\"extra\":$open$close}]}"
+    match read(ok) {
+        .Ok(v) => assert v.len() == 1u64,
+        .Err(e) => { dbg(e); assert false },
+    }
+    let deep_open: str = "$open["
+    let deep_close: str = "]$close"
+    let too_deep: str = "{\"format\":\"recipe-repository\",\"version\":1,\"recipes\":[{\"title\":\"Deep\",\"extra\":$deep_open$deep_close}]}"
+    match read(too_deep) {
+        .Err(errors) => {
+            assert errors.len() == 1u64
+            assert errors[0u64].contains("The JSON could not be read:")
+            assert errors[0u64].contains("at line 1, column ")
+        },
+        .Ok(_) => assert false,
+    }
+    match read("{\"format\":\"recipe-repository\",\"version\":1,\"recipes\":[{\"title\":}]}") {
+        .Err(errors) => {
+            assert errors.len() == 1u64
+            assert errors[0u64].contains("The JSON could not be read:")
+            assert errors[0u64].contains("at line 1, column ")
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "import refuses a 66 MiB body with the readable HTML page" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        web.LiveTokens.add(.Session, web.token_hash(TOKEN_ANN))
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let chunk: Vec<u8> = Vec.filled(1024u64 * 1024u64, 32u8)
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66u64 * 1024u64 * 1024u64 + 256u64)
+        body.push_str("--imp\r\nContent-Disposition: form-data; name=\"file\"; filename=\"import.json\"\r\nContent-Type: application/json\r\n\r\n")
+        for _ in 0..66u64 { body.push_bytes(chunk.view_of()) }
+        body.push_str("\r\n--imp--\r\n")
+        let req: http.TestReq = http.TestReq.post("/settings/library-data")
+            .header("Cookie", "recipe_session=$TOKEN_ANN")
+            .header("Content-Type", "multipart/form-data; boundary=imp")
+            .body_bytes(body.view_of())
+        let res: http.TestRes = http.call_exchange(req, web.http_config())
+        assert res.status == 200u16
+        assert text_of(res).contains("The import could not be read. Files are limited to 64 MiB.")
+    }
+}
+
+test "negative servings and times are refused" {
+    for (recipe, expected) in [
+        ("{\"title\":\"A\",\"servings\":-1}", "Recipe 1: servings cannot be negative."),
+        ("{\"title\":\"A\",\"prepMinutes\":-1}", "Recipe 1: prep time cannot be negative."),
+        ("{\"title\":\"A\",\"cookMinutes\":-1}", "Recipe 1: cook time cannot be negative."),
+    ] {
+        match read(file_of(recipe)) {
+            .Err(errors) => assert errors == [expected.clone()],
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "imported note bodies fold CRLF to LF" {
+    let input: str = file_of(r#"{"title":"A","notes":[{"body":"line1\r\nline2","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}]}"#)
+    let entries: Vec<library.RecipeData> = match read(input) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; [] },
+    }
+    assert entries.len() == 1u64 && entries[0u64].notes[0u64].body == "line1\nline2"
+}
+
+test "notes may name only a version the imported recipe will have" {
+    let ok_one: str = file_of(r#"{"title":"V","notes":[{"version":1,"body":"ok","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}]}"#)
+    match read(ok_one) { .Ok(v) => assert v.len() == 1u64, .Err(_) => assert false }
+    let bad_two: str = file_of(r#"{"title":"V","notes":[{"version":2,"body":"no","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z"}]}"#)
+    match read(bad_two) {
+        .Err(e) => assert e == ["Recipe 1: note 1 is about a version the recipe will not have."],
+        .Ok(_) => assert false,
+    }
+    let snap: str = snapshot("S")
+    let base: str = "{\"title\":\"V\",\"versions\":[{\"version\":5,\"label\":\"\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":$snap}],\"notes\":[{\"version\":6,\"body\":\"ok\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"updatedAt\":\"2026-12-01T00:00:00Z\"}]}"
+    match read(file_of(base)) { .Ok(v) => assert v.len() == 1u64, .Err(_) => assert false }
+    let bad: str = "{\"title\":\"V\",\"versions\":[{\"version\":5,\"label\":\"\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"snapshot\":$snap}],\"notes\":[{\"version\":7,\"body\":\"no\",\"createdAt\":\"2026-12-01T00:00:00Z\",\"updatedAt\":\"2026-12-01T00:00:00Z\"}]}"
+    match read(file_of(bad)) {
+        .Err(e) => assert e == ["Recipe 1: note 1 is about a version the recipe will not have."],
+        .Ok(_) => assert false,
+    }
+}
+
+test "exported snapshots include plateName in serde key order only when present" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory,
+        base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let with_plate: str = r#"{"schemaVersion":1,"title":"S","description":"","servings":null,"prepMinutes":null,"cookMinutes":null,"ingredients":[],"steps":[],"plateName":"Toast"}"#
+        let no_plate: str = r#"{"schemaVersion":1,"title":"S","description":"","servings":null,"prepMinutes":null,"cookMinutes":null,"ingredients":[],"steps":[]}"#
+        let input: str = file_of("{\"title\":\"Snap\",\"versions\":[{\"version\":1,\"label\":\"a\",\"createdAt\":\"2026-12-01T09:00:00+00:00\",\"snapshot\":$with_plate},{\"version\":2,\"label\":\"b\",\"createdAt\":\"2026-12-02T09:00:00+00:00\",\"snapshot\":$no_plate}]}")
+        let entries: Vec<library.RecipeData> = match read(input) { .Ok(v) => v, .Err(_) => { assert false; [] } }
+        save("ann", entries.view_of())?
+        let id: str = first_recipe_id("ann")?
+        let res: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_ANN))
+        let exported: str = text_of(res)
+        assert exported.contains("\"cookMinutes\":null,\"description\":\"\",\"ingredients\":[],\"plateName\":\"Toast\",\"prepMinutes\":null,")
+        assert exported.contains("\"cookMinutes\":null,\"description\":\"\",\"ingredients\":[],\"prepMinutes\":null,")
+        assert exported.contains("\"ingredients\":[],\"prepMinutes\":null,\"schemaVersion\":1,\"servings\":null,\"steps\":[],\"title\":\"S\"")
+    }
+}
+
+priv layer BackupWarn: site.HealthDetail {
+    fn health() -> site.HealthStatus { site.HealthStatus { backup: "warning", backup_at: "2026-12-24" } }
+}
+
+priv layer BackupFailed: site.HealthDetail {
+    fn health() -> site.HealthStatus { site.HealthStatus { backup: "failed", backup_at: "2026-12-23" } }
+}
+
+test "library data page shows the last backup date or the backup notices" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let page: http.TestRes = http.call_exchange(get_req("/settings/library-data", TOKEN_ANN))
+        assert page.status == 200u16 && text_of(page).contains("Last backup: never")
+    }
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, BackupWarn, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let page: http.TestRes = http.call_exchange(get_req("/settings/library-data", TOKEN_ANN))
+        let body: str = text_of(page)
+        assert page.status == 200u16
+        assert body.contains("The daily backup found an unexplained change; see the server log.")
+        assert !body.contains("Last backup:") && !body.contains("hidden warning detail")
+    }
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
+        std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, BackupFailed, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("ann")?
+        let page: http.TestRes = http.call_exchange(get_req("/settings/library-data", TOKEN_ANN))
+        let body: str = text_of(page)
+        assert page.status == 200u16
+        assert body.contains("The daily backup failed")
+        assert !body.contains("Last backup:")
+    }
+}
+

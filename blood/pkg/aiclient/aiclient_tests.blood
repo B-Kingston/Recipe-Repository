@@ -1,0 +1,1304 @@
+namespace aiclient;
+
+priv fn j(text: str) -> std.json.Value {
+    aiwire.parse_json(text) ?? .Null
+}
+
+priv fn header_of(req: https.Request, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return try { Option.Some(std.text.from_utf8_slice(req.headers[i].value.view_of())?) } catch { std.Malformed { .. } => Option.None }
+        }
+    }
+    Option.None
+}
+
+priv fn body_text(req: https.Request) -> str {
+    std.text.from_utf8_lossy(req.body.view_of())
+}
+
+priv fn stub_json(body: str) -> https.StubReply {
+    https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn snapshot() -> recipe.Proposal {
+    match recipe_draft(j("{\"schemaVersion\":1,\"title\":\"Shortbread\",\"description\":\"Buttery.\",\"servings\":12,\"prepMinutes\":15,\"cookMinutes\":null,\"ingredients\":[{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\",\"optional\":false},{\"name\":\"sugar\",\"quantity\":\"100\",\"unit\":\"g\",\"optional\":false},{\"name\":\"flour\",\"quantity\":\"300\",\"unit\":\"g\",\"optional\":false}],\"steps\":[{\"text\":\"Cream the butter and sugar.\",\"ingredients\":[\"200 g butter\",\"100 g sugar\"]},{\"text\":\"Work in the flour.\",\"ingredients\":[\"300 g flour\"]},{\"text\":\"Bake at 160C for 25 minutes.\",\"ingredients\":[]}]}")) {
+        .Some(d) => d,
+        .None => recipe.Proposal { title: "", description: "", servings: Option.None, prep_minutes: Option.None, cook_minutes: Option.None, ingredients: [], steps: [] },
+    }
+}
+
+test "edit tools expose the ten names" {
+    let names: Vec<str> = []
+    for t in edit_tools() {
+        names.push(t.name.clone())
+        assert is_edit_tool(t.name)
+    }
+    assert names == ["show_recipe", "change_details", "add_ingredient", "change_ingredient", "remove_ingredient", "move_ingredient", "add_step", "change_step", "remove_step", "move_step"]
+    assert !is_edit_tool("recipe_notes")
+}
+
+// pi/recipe-edits.test.ts: recipeDraft reads the host's snapshot and marks where each item came from
+test "recipeDraft reads the host's snapshot and marks where each item came from" {
+    let draft: recipe.Proposal = snapshot()
+    assert draft.cook_minutes is .None
+    assert draft.ingredients[0].from == .Some(0u64) && draft.ingredients[1].from == .Some(1u64) && draft.ingredients[2].from == .Some(2u64)
+    assert draft.steps[0].from == .Some(0u64) && draft.steps[2].from == .Some(2u64)
+    assert recipe_draft(j("{\"title\":\" \"}")) is .None
+    assert recipe_draft(.Null) is .None
+    assert recipe_draft(j("{\"title\":\"X\"}")) is .Some { .. }
+}
+
+// pi/recipe-edits.test.ts: the ingredient tools add, change, move, and remove on the working copy
+test "the ingredient tools add, change, move, and remove on the working copy" {
+    let original: recipe.Proposal = snapshot()
+    let draft: recipe.Proposal = copy_draft(original.clone())
+    let added: ToolOutput = run_edit_tool(mut draft, "add_ingredient", j("{\"name\":\"salt\",\"quantity\":\"1\",\"unit\":\"pinch\",\"position\":2}"))
+    assert !added.is_error
+    assert added.text.starts_with("Added as ingredient 2.")
+    assert added.text.contains("2. 1 pinch salt")
+    assert draft.ingredients[0].name == "butter" && draft.ingredients[1].name == "salt" && draft.ingredients[1].from is .None && draft.ingredients[2].name == "sugar"
+    let _ = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":1,\"quantity\":\"250\",\"optional\":true}"))
+    assert draft.ingredients[0].quantity == "250" && draft.ingredients[0].optional && draft.ingredients[0].name == "butter"
+    let _ = run_edit_tool(mut draft, "move_ingredient", j("{\"ingredient\":4,\"to\":1}"))
+    assert draft.ingredients[0].name == "flour"
+    let _ = run_edit_tool(mut draft, "remove_ingredient", j("{\"ingredient\":4}"))
+    assert draft.ingredients.len() == 3u64
+    assert draft.ingredients[0].name == "flour" && draft.ingredients[1].name == "butter" && draft.ingredients[2].name == "salt"
+    assert original.ingredients.len() == 3u64
+}
+
+// pi/recipe-edits.test.ts: the step tools add, rewrite, move, and remove steps
+test "the step tools add, rewrite, move, and remove steps" {
+    let draft: recipe.Proposal = snapshot()
+    let _ = run_edit_tool(mut draft, "add_step", j("{\"text\":\"Chill for 30 minutes.\",\"ingredients\":[\" \",\"1 egg\"],\"position\":3}"))
+    assert draft.steps[2].from is .None && draft.steps[2].text == "Chill for 30 minutes." && draft.steps[2].ingredients.len() == 1u64 && draft.steps[2].ingredients[0] == "1 egg"
+    let changed: ToolOutput = run_edit_tool(mut draft, "change_step", j("{\"step\":1,\"ingredients\":[\"250 g butter\",\"100 g sugar\"]}"))
+    assert changed.text == "Step 1 is now: Cream the butter and sugar. [uses: 250 g butter; 100 g sugar]"
+    assert draft.steps[0].text == "Cream the butter and sugar."
+    let _ = run_edit_tool(mut draft, "move_step", j("{\"step\":4,\"to\":1}"))
+    assert draft.steps[0].text == "Bake at 160C for 25 minutes."
+    let _ = run_edit_tool(mut draft, "remove_step", j("{\"step\":1}"))
+    assert draft.steps[0].from == .Some(0u64) && draft.steps[1].from == .Some(1u64) && draft.steps[2].from is .None
+}
+
+// pi/recipe-edits.test.ts: details change only what the call names
+test "details change only what the call names" {
+    let draft: recipe.Proposal = snapshot()
+    let result: ToolOutput = run_edit_tool(mut draft, "change_details", j("{\"servings\":24,\"title\":\"Big shortbread\"}"))
+    assert result.text == "Changed title, servings."
+    assert draft.servings == .Some(24i64)
+    assert draft.prep_minutes == .Some(15i64)
+    assert run_edit_tool(mut draft, "change_details", j("{}")).is_error
+    assert run_edit_tool(mut draft, "change_details", j("{\"title\":\"  \"}")).is_error
+    assert draft.title == "Big shortbread"
+}
+
+// pi/recipe-edits.test.ts: bad numbers and empty text are errors that leave the copy alone
+test "bad numbers and empty text are errors that leave the copy alone" {
+    let draft: recipe.Proposal = snapshot()
+    let before: str = aiwire.canonical_json(aiwire.proposal_to_value(draft.clone()))
+    let missing: ToolOutput = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":9,\"quantity\":\"1\"}"))
+    assert missing.is_error
+    assert missing.text.starts_with("There is no ingredient 9. Ingredients now:\n1. 200 g butter")
+    let bads: [str; 8] = [
+        "{\"name\":\"remove_step\",\"args\":{\"step\":0}}",
+        "{\"name\":\"move_step\",\"args\":{\"step\":1,\"to\":7}}",
+        "{\"name\":\"add_step\",\"args\":{\"text\":\" \"}}",
+        "{\"name\":\"change_step\",\"args\":{\"step\":1}}",
+        "{\"name\":\"add_ingredient\",\"args\":{\"name\":\"\"}}",
+        "{\"name\":\"change_ingredient\",\"args\":{\"ingredient\":1,\"name\":\"\"}}",
+        "{\"name\":\"change_ingredient\",\"args\":{\"ingredient\":1}}",
+        "{\"name\":\"rename_recipe\",\"args\":{}}",
+    ]
+    for b in bads {
+        let v: std.json.Value = j(b)
+        let name: str = match field(v, "name") { .Some(.Str { value }) => value, _ => "" }
+        let args: std.json.Value = field_or_null(v, "args")
+        assert run_edit_tool(mut draft, name, args).is_error
+    }
+    assert aiwire.canonical_json(aiwire.proposal_to_value(draft)) == before
+}
+
+// pi/recipe-edits.test.ts: draftChanged ignores where items came from and sees what the cook would
+test "draftChanged ignores where items came from and sees what the cook would" {
+    let original: recipe.Proposal = snapshot()
+    let draft: recipe.Proposal = copy_draft(original.clone())
+    assert !draft_changed(original.clone(), draft.clone())
+    let _ = run_edit_tool(mut draft, "remove_ingredient", j("{\"ingredient\":1}"))
+    let _ = run_edit_tool(mut draft, "add_ingredient", j("{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\",\"position\":1}"))
+    assert !draft_changed(original.clone(), draft.clone())
+    let _ = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":1,\"unit\":\"grams\"}"))
+    assert draft_changed(original, draft)
+}
+
+// pi/recipe-edits.test.ts: a step's ingredient lines sent back as they were are no change
+test "a step's ingredient lines sent back as they were are no change" {
+    let original: recipe.Proposal = match recipe_draft(j("{\"title\":\"Dal\",\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\" 2 tsp salt \",\"  \"]}]}")) {
+        .Some(d) => d,
+        .None => snapshot(),
+    }
+    assert original.steps[0].ingredients.len() == 1u64 && original.steps[0].ingredients[0] == "2 tsp salt"
+    let draft: recipe.Proposal = copy_draft(original.clone())
+    let _ = run_edit_tool(mut draft, "change_step", j("{\"step\":1,\"ingredients\":[\"2 tsp salt\"]}"))
+    assert !draft_changed(original, draft)
+}
+
+// pi/recipe-edits.test.ts: any sequence of edits keeps every origin real and distinct, as the host requires
+test "any sequence of edits keeps every origin real and distinct, as the host requires" {
+    let state: u64 = 7u64
+    let pick_names: [str; 10] = ["show_recipe", "change_ingredient", "add_ingredient", "remove_ingredient", "move_ingredient", "add_step", "change_step", "remove_step", "move_step", "change_details"]
+    let original: recipe.Proposal = snapshot()
+    let draft: recipe.Proposal = copy_draft(original.clone())
+    for at in 0..500u64 {
+        state = (state.wrapping_mul(1_103_515_245u64).wrapping_add(12_345u64)) % 2_147_483_648u64
+        let r1: u64 = state / 2_147_483_648u64
+        let name: str = pick_names[(r1 % 10u64)].clone()
+        state = (state.wrapping_mul(1_103_515_245u64).wrapping_add(12_345u64)) % 2_147_483_648u64
+        let r2: u64 = state / 2_147_483_648u64
+        let number: i64 = (r2 % 8u64).to_i64() - 1i64
+        let arg_str: str = ""
+        arg_str.push("{\"ingredient\":")
+        arg_str.push_i64(number)
+        arg_str.push(",\"step\":")
+        arg_str.push_i64(number)
+        arg_str.push(",\"to\":")
+        arg_str.push_i64(number)
+        arg_str.push(",\"position\":")
+        arg_str.push_i64(number)
+        arg_str.push(",\"name\":\"crème fraîche\",\"text\":\"Fold gently — don't overmix.\",\"quantity\":\"½\",\"unit\":\"g\",\"optional\":true,\"ingredients\":[\"1 egg\",\"1 egg\"],\"servings\":2,\"title\":\"New\"}")
+        let _ = run_edit_tool(mut draft, name, j(arg_str))
+        let ing_origins: Vec<u64> = []
+        for g in draft.ingredients {
+            match g.from { .Some(f) => ing_origins.push(f), .None => () }
+        }
+        let step_origins: Vec<u64> = []
+        for s in draft.steps {
+            match s.from { .Some(f) => step_origins.push(f), .None => () }
+        }
+        for origins in [ing_origins, step_origins] {
+            for i in 0..origins.len() {
+                assert origins[i] < 3u64
+                for j in i + 1u64..origins.len() { assert origins[i] != origins[j] }
+            }
+        }
+        assert !mediatext.uni_trim(draft.title).is_empty()
+        assert match draft.servings { .None => true, .Some(v) => v >= 1i64 }
+        let _ = at
+    }
+    assert original.ingredients.len() == 3u64
+}
+
+// pi/recipe-edits.test.ts: edits keep unicode and repeated ingredient lines as given
+test "edits keep unicode and repeated ingredient lines as given" {
+    let draft: recipe.Proposal = snapshot()
+    let _ = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":1,\"name\":\"beurre demi-sel 🧈\",\"quantity\":\"½\"}"))
+    let _ = run_edit_tool(mut draft, "change_step", j("{\"step\":1,\"ingredients\":[\"½ beurre\",\"½ beurre\"]}"))
+    assert draft.ingredients[0].name == "beurre demi-sel 🧈"
+    assert draft.steps[0].ingredients.len() == 2u64 && draft.steps[0].ingredients[0] == "½ beurre" && draft.steps[0].ingredients[1] == "½ beurre"
+}
+
+// pi/recipe-edits.test.ts: numbers sent as numeric strings still find the item
+test "numbers sent as numeric strings still find the item" {
+    let draft: recipe.Proposal = snapshot()
+    let result: ToolOutput = run_edit_tool(mut draft, "remove_ingredient", j("{\"ingredient\":\"2\"}"))
+    assert !result.is_error
+}
+
+// pi/recipe-edits.test.ts: show_recipe reads the working copy without changing it
+test "show_recipe reads the working copy without changing it" {
+    let draft: recipe.Proposal = snapshot()
+    let _ = run_edit_tool(mut draft, "change_details", j("{\"servings\":24}"))
+    let before: str = aiwire.canonical_json(aiwire.proposal_to_value(draft.clone()))
+    let shown: ToolOutput = run_edit_tool(mut draft, "show_recipe", j("{}"))
+    assert !shown.is_error
+    assert shown.text.starts_with("Title: Shortbread\nDescription: Buttery.\nServings: 24 · Prep: 15 min · Cook: not set\n\nIngredients now:\n1. 200 g butter")
+    assert shown.text.contains("Method now:\n1. Cream the butter and sugar.")
+    assert aiwire.canonical_json(aiwire.proposal_to_value(draft.clone())) == before
+    let empty: ToolOutput = run_edit_tool(mut draft, "change_details", j("{}"))
+    assert empty.text.contains("call show_recipe.\nTitle: Shortbread")
+}
+
+// pi/web-search.test.ts: webSearchConfig keeps a known provider with a key and drops the rest
+test "webSearchConfig keeps a known provider with a key and drops the rest" {
+    let a: Option<WebSearchConfig> = web_search_config(j("{\"provider\":\" exa \",\"apiKey\":\" k \"}"))
+    match a {
+        .Some(c) => {
+            assert c.provider == "exa" && c.api_key == "k"
+        },
+        .None => assert false,
+    }
+    assert web_search_config(j("{\"provider\":\"bing\",\"apiKey\":\"k\"}")) is .None
+    assert web_search_config(j("{\"provider\":\"brave\",\"apiKey\":\"\"}")) is .None
+    assert web_search_config(.Null) is .None
+}
+
+// pi/web-search.test.ts: Brave searches with its token header and joins the extra snippets
+test "Brave searches with its token header and joins the extra snippets" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Prefix { prefix: "https://api.search.brave.com/res/v1/web/search?" },
+            stub_json("{\"web\":{\"results\":[{\"title\":\"Dal <strong>tadka</strong>\",\"url\":\"https://example.com/dal\",\"description\":\"Temper the <strong>spices</strong> &amp; pour.\",\"extra_snippets\":[\"Use ghee.\"]},{\"title\":\"No link\",\"url\":\"ftp://example.com\"}]}}"))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "brave", api_key: "brave-key" }, "dal tadka")?
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64
+        assert !seen[0].allow_private_ips
+        assert seen[0].url.starts_with("https://api.search.brave.com/res/v1/web/search?")
+        assert seen[0].url.contains("q=dal+tadka")
+        assert seen[0].url.contains("count=6")
+        assert seen[0].url.contains("extra_snippets=true")
+        assert header_of(seen[0], "X-Subscription-Token") == .Some("brave-key")
+        assert results.len() == 1u64
+        assert results[0].title == "Dal tadka"
+        assert results[0].url == "https://example.com/dal"
+        assert results[0].snippet == "Temper the spices & pour. … Use ghee."
+    }
+}
+
+// pi/web-search.test.ts: Exa posts the query with its key header and reads the highlights
+test "Exa posts the query with its key header and reads the highlights" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.exa.ai/search" },
+            stub_json("{\"results\":[{\"title\":\"Paneer\",\"url\":\"https://example.com/paneer\",\"highlights\":[\"Press for 20 minutes.\",\"Salt the whey.\"]},{\"title\":\"\",\"url\":\"https://example.com/text-only\",\"text\":\"Full text.\"}]}"))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "exa", api_key: "exa-key" }, "pressing paneer")?
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen[0].url == "https://api.exa.ai/search"
+        assert seen[0].method is .Post
+        assert header_of(seen[0], "x-api-key") == .Some("exa-key")
+        let body: std.json.Value = aiwire.parse_json(body_text(seen[0])) ?? .Null
+        assert field(body, "query") == .Some(.Str { value: "pressing paneer" })
+        assert field_or_null(body, "contents") is .Object { .. }
+        assert results.len() == 2u64
+        assert results[0].title == "Paneer" && results[0].snippet == "Press for 20 minutes. … Salt the whey."
+        assert results[1].title == "https://example.com/text-only" && results[1].snippet == "Full text."
+    }
+}
+
+// pi/web-search.test.ts: Tavily posts the query with a bearer key and reads the content
+test "Tavily posts the query with a bearer key and reads the content" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        let long: str = ""
+        for _i in 0..900 { long.push("x") }
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
+            stub_json("{\"results\":[{\"title\":\"Ghee\",\"url\":\"https://example.com/ghee\",\"content\":\"$long\"}]}"))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "tvly-key" }, "ghee smoke point")?
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen[0].url == "https://api.tavily.com/search"
+        assert header_of(seen[0], "Authorization") == .Some("Bearer tvly-key")
+        let body: std.json.Value = aiwire.parse_json(body_text(seen[0])) ?? .Null
+        assert field(body, "query") == .Some(.Str { value: "ghee smoke point" })
+        assert std.text.char_count(results[0].snippet) == 701u64
+        assert results[0].snippet.ends_with("…")
+    }
+}
+
+// pi/web-search.test.ts: a rejected key and a failing API are WebSearchErrors
+test "a rejected key and a failing API are WebSearchErrors" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.exa.ai/search" },
+            https.StubReply { status: 401u16, headers: [], body: std.bytes.of_str("{}") })
+        let bad: Result<Vec<SearchResult>, SearchError> = try { .Ok(web_search(WebSearchConfig { provider: "exa", api_key: "bad" }, "q")?) } catch { e => .Err(e) }
+        match bad {
+            .Err(e) => {
+                assert e.auth
+                assert e.message == "Exa rejected the search API key."
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
+            https.StubReply { status: 500u16, headers: [], body: std.bytes.of_str("{}") })
+        let failing: Result<Vec<SearchResult>, SearchError> = try { .Ok(web_search(WebSearchConfig { provider: "tavily", api_key: "k" }, "q")?) } catch { e => .Err(e) }
+        match failing {
+            .Err(e) => {
+                assert !e.auth
+                assert e.message == "Tavily search failed with HTTP 500."
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        let offline: Result<Vec<SearchResult>, SearchError> = try { .Ok(web_search(WebSearchConfig { provider: "exa", api_key: "k" }, "q")?) } catch { e => .Err(e) }
+        match offline {
+            .Err(e) => assert e.message.starts_with("Exa could not be reached ("),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// pi/web-search.test.ts: formatSearchResults numbers the results with their URLs
+test "formatSearchResults numbers the results with their URLs" {
+    assert format_search_results("q", []) == "No web results for \"q\"."
+    let out: str = format_search_results("ghee", [SearchResult { title: "Ghee", url: "https://example.com", snippet: "Clarified butter." }])
+    assert out == "Web results for \"ghee\":\n\n1. Ghee\nhttps://example.com\nClarified butter."
+}
+
+// pi/web-search.test.ts: a search failure never repeats the key, whatever went wrong
+test "a search failure never repeats the key, whatever went wrong" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        let providers: [str; 3] = ["brave", "exa", "tavily"]
+        for i in 0..3u64 {
+            let provider: str = providers[i].clone()
+            let api_key: str = "key-SECRET\u{0000}tail"
+            let result: Result<Vec<SearchResult>, SearchError> = try { .Ok(web_search(WebSearchConfig { provider, api_key }, "q")?) } catch { e => .Err(e) }
+            match result {
+                .Err(e) => assert !e.message.contains("SECRET"),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+// pi/web-search.test.ts: status and network failures name the provider, not the key
+test "status and network failures name the provider, not the key" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        let cases: [str; 3] = ["brave", "exa", "tavily"]
+        let statuses: [u16; 3] = [429u16, 500u16, 403u16]
+        for i in 0..3u64 {
+            https.StubCtrl.clear()
+            let provider: str = cases[i].clone()
+            let url: str = if provider == "brave" { "https://api.search.brave.com/res/v1/web/search?q=q&count=6&extra_snippets=true" }
+                else if provider == "exa" { "https://api.exa.ai/search" } else { "https://api.tavily.com/search" }
+            let method: https.Method = if provider == "brave" { https.Method.Get } else { https.Method.Post }
+            https.StubCtrl.on(method, https.StubMatch.Exact { url }, https.StubReply { status: statuses[i], headers: [], body: std.bytes.of_str("{\"error\":\"nope\"}") })
+            let result: Result<Vec<SearchResult>, SearchError> = try { .Ok(web_search(WebSearchConfig { provider: provider.clone(), api_key: "key-SECRET" }, "q")?) } catch { e => .Err(e) }
+            match result {
+                .Err(e) => {
+                    assert e.auth == (statuses[i] == 403u16)
+                    assert !e.message.contains("SECRET")
+                },
+                .Ok(_) => assert false,
+            }
+        }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.exa.ai/search" },
+            https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str("<html>") })
+        let notjson: Result<Vec<SearchResult>, SearchError> = try { .Ok(web_search(WebSearchConfig { provider: "exa", api_key: "key-SECRET" }, "q")?) } catch { e => .Err(e) }
+        match notjson {
+            .Err(e) => assert e.message == "Exa returned a response that is not JSON.",
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
+            https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str("null") })
+        let empty: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "k" }, "q")?
+        assert empty.len() == 0u64
+    }
+}
+
+// pi/web-search.test.ts: results keep only web URLs, plain text, and at most the result count
+test "results keep only web URLs, plain text, and at most the result count" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        let long: str = ""
+        for _i in 0..900 { long.push("x") }
+        let body: str = "{\"results\":[{\"title\":\"Bad\",\"url\":\"javascript:alert(1)\",\"content\":\"\"},{\"title\":\"\",\"url\":\"ftp://example.com\",\"content\":\"\"}"
+        for at in 0..10u64 {
+            body.push(",{\"title\":\"<b>Result</b> $at &amp; more\",\"url\":\"https://example.com/$at\",\"content\":\"$long\"}")
+        }
+        body.push("]}")
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" }, stub_json(body))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "k" }, "q")?
+        assert results.len() == 6u64
+        for r in results { assert r.url.starts_with("https://") }
+        assert results[0].title == "Result 0 & more"
+        assert std.text.char_count(results[0].snippet) <= 701u64 && results[0].snippet.ends_with("…")
+    }
+}
+
+// pi/web-search.test.ts: snippet entities are decoded once
+test "snippet entities are decoded once" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
+            stub_json("{\"results\":[{\"title\":\"Tags &amp;lt;b&amp;gt;\",\"url\":\"https://example.com/t\",\"content\":\"Write &lt;b&gt; for bold &amp; &quot;more&quot;\"}]}"))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "k" }, "q")?
+        assert results[0].title == "Tags &lt;b&gt;"
+        assert results[0].snippet == "Write <b> for bold & \"more\""
+    }
+}
+
+// pi/recipe-worker.test.ts: recipePrompt tail matches the request's search mode
+test "recipePrompt tail matches the request's search mode" {
+    assert recipe_prompt("sys", prompts.SearchMode.Off).contains("Use an empty sources array.")
+    assert recipe_prompt("sys", prompts.SearchMode.Grounded).contains("Research before preparing the recipe.")
+    let gap: str = recipe_prompt("sys", prompts.SearchMode.GapFill)
+    assert gap.contains("available but not required")
+    assert gap.contains("imported social video")
+}
+
+// pi/recipe-worker.test.ts: cleanedEvidence keeps recipe fields and discards cleaner prose and unknown fields
+test "cleanedEvidence keeps recipe fields and discards cleaner prose and unknown fields" {
+    let cleaned: str = cleaned_evidence("```json\n{\"title\":\"Chilli tofu\",\"ingredients\":[{\"quantity\":\"200\",\"unit\":\"g\",\"name\":\"tofu\"},\"1 tbsp oil\"],\"steps\":[\"Crisp the tofu\"],\"timings\":[\"Fry for 5 minutes\"],\"relevant_notes\":[\"Serve hot\"],\"rambling\":\"Follow me for more recipes\"}\n```")?
+    assert cleaned == "Dish: Chilli tofu\nIngredients:\n- 200 g tofu\n- 1 tbsp oil\nMethod:\n1. Crisp the tofu\nTimings and temperatures:\n- Fry for 5 minutes\nRelevant recipe notes:\n- Serve hot"
+    assert !cleaned.contains("Follow me")
+}
+
+// pi/recipe-worker.test.ts: cleanedEvidence finds the JSON object between prose that contains braces
+test "cleanedEvidence finds the JSON object between prose that contains braces" {
+    let cleaned: str = cleaned_evidence("Here it is: {\"title\":\"Soup\",\"steps\":[\"Simmer {gently}\"]} (see {ref})")?
+    assert cleaned == "Dish: Soup\nMethod:\n1. Simmer {gently}"
+}
+
+// pi/recipe-worker.test.ts: formatRecipeEvidence rejects cleaner output without ingredients or steps
+test "formatRecipeEvidence rejects cleaner output without ingredients or steps" {
+    let result: Result<str, llm.Error> = format_recipe_evidence(j("{\"title\":\"A story\",\"relevant_notes\":[\"Like and follow\"]}"))
+    match result {
+        .Err(e) => {
+            assert e.kind is .Output
+            assert e.message == "The video cleaner found no recipe facts in the video evidence."
+        },
+        .Ok(_) => assert false,
+    }
+    let invalid: Result<str, llm.Error> = format_recipe_evidence(j("[1,2]"))
+    match invalid {
+        .Err(e) => assert e.message == "The video cleaner returned an invalid object.",
+        .Ok(_) => assert false,
+    }
+}
+
+// pi/recipe-worker.test.ts: chatReply reads the answer and the change's label from the JSON reply
+test "chatReply reads the answer and the change's label from the JSON reply" {
+    let reply: ChatAnswer = chat_reply("```json\n{\"reply\":\"Swapped the eggs for tofu.\",\"label\":\"Egg-free\"}\n```")?
+    assert reply.reply == "Swapped the eggs for tofu." && reply.label == "Egg-free"
+}
+
+// pi/recipe-worker.test.ts: chatReply finds the JSON after prose that has braces of its own
+test "chatReply finds the JSON after prose that has braces of its own" {
+    let reply: ChatAnswer = chat_reply("Sure {metric}: {\"reply\":\"Use 200 g {not 7 oz}.\",\"label\":\"Metric\"}")?
+    assert reply.reply == "Use 200 g {not 7 oz}." && reply.label == "Metric"
+}
+
+// pi/recipe-worker.test.ts: chatReply takes prose that ignored the format as the answer
+test "chatReply takes prose that ignored the format as the answer" {
+    let reply: ChatAnswer = chat_reply("Use about 1 kg of fresh tomatoes {chopped}.")?
+    assert reply.reply == "Use about 1 kg of fresh tomatoes {chopped}." && reply.label == ""
+}
+
+// pi/recipe-worker.test.ts: chatReply refuses an empty answer as retryable output
+test "chatReply refuses an empty answer as retryable output" {
+    let a: Result<ChatAnswer, llm.Error> = chat_reply("")
+    match a { .Err(e) => assert e.kind is .Output && e.message == "The model returned an empty chat answer.", .Ok(_) => assert false }
+    let b: Result<ChatAnswer, llm.Error> = chat_reply("{\"reply\":\"  \",\"label\":\"Less salt\"}")
+    match b { .Err(e) => assert e.kind is .Output, .Ok(_) => assert false }
+}
+
+// pi/recipe-worker.test.ts: chatReply falls back to the text when the JSON has no usable reply
+test "chatReply falls back to the text when the JSON has no usable reply" {
+    let lines: ChatAnswer = chat_reply("{\"reply\":[\"Use less salt.\",\"Taste first.\"],\"label\":\"\"}")?
+    assert lines.reply == "Use less salt.\nTaste first."
+}
+
+// pi/recipe-worker.test.ts: chatReply drops the cite tags Claude's web search puts around quotes
+test "chatReply drops the cite tags Claude's web search puts around quotes" {
+    let text: str = "{\"reply\":\"Cover for <cite index=\\\"1-10\\\">about 5 minutes</cite>, or <cite index=\\\"2-11\\\">4-7 minutes</cite>.\",\"label\":\"\"}"
+    assert chat_reply(text)?.reply == "Cover for about 5 minutes, or 4-7 minutes."
+    assert chat_reply("Use <CITE index=\"3\">ghee</CITE>.")?.reply == "Use ghee."
+}
+
+priv fn test_library() -> ChatLibrary {
+    chat_library(j("{\"notes\":[{\"version\":null,\"createdAt\":\"26 Oct 2026, 09:00\",\"text\":\"Kids want it milder.\",\"hasPhoto\":false,\"photo\":null},{\"version\":1,\"createdAt\":\"20 Oct 2026, 19:30\",\"text\":\"Too salty.\",\"hasPhoto\":true,\"photo\":\"aGVsbG8=\"},{\"version\":\"2\",\"text\":5},\"junk\"],\"versions\":[{\"version\":2,\"label\":\"Chat: Less salt\",\"createdAt\":\"21 Oct 2026, 10:00\",\"recipe\":{\"title\":\"Dal\"}},{\"version\":1,\"label\":\"Original recipe\",\"createdAt\":\"19 Oct 2026, 10:00\",\"recipe\":{\"title\":\"Dal\"}},{\"label\":\"no number\"}],\"currentVersion\":2}"))
+}
+
+// pi/recipe-worker.test.ts: chatLibrary keeps well-formed notes and versions and drops the rest
+test "chatLibrary keeps well-formed notes and versions and drops the rest" {
+    let parsed: ChatLibrary = test_library()
+    assert parsed.notes.len() == 3u64
+    assert parsed.notes[2].version is .None && parsed.notes[2].created_at == "" && parsed.notes[2].text == "" && !parsed.notes[2].has_photo && parsed.notes[2].photo is .None
+    assert parsed.versions.len() == 2u64 && parsed.versions[0].version == 2i64 && parsed.versions[1].version == 1i64
+    assert parsed.current_version == .Some(2i64)
+    let empty: ChatLibrary = chat_library(.Null)
+    assert empty.notes.len() == 0u64 && empty.versions.len() == 0u64 && empty.current_version is .None
+}
+
+// pi/recipe-worker.test.ts: recipe_notes lists each note with what it is about and its photo
+test "recipe_notes lists each note with what it is about and its photo" {
+    let listing: str = format_chat_notes(test_library())
+    assert listing.starts_with("Note 1 · written 26 Oct 2026, 09:00 · about the whole recipe\nKids want it milder.")
+    assert listing.contains("Note 2 · written 20 Oct 2026, 19:30 · about version 1 (Original recipe) · has a photo (note_photo)\nToo salty.")
+    assert format_chat_notes(chat_library(j("{\"notes\":[]}"))) == "The cook has not kept any notes on this recipe."
+    let current: ChatLibrary = chat_library(j("{\"notes\":[{\"version\":2,\"text\":\"Better\"}],\"versions\":[{\"version\":2,\"label\":\"Less salt\"}],\"currentVersion\":2}"))
+    assert format_chat_notes(current).contains("about version 2 (Less salt), which is the current recipe")
+}
+
+// pi/recipe-worker.test.ts: note_photo returns the photo only when there is one the model can see
+test "note_photo returns the photo only when there is one the model can see" {
+    let lib: ChatLibrary = test_library()
+    let shown: ToolOutput = run_chat_tool(lib.clone(), "note_photo", j("{\"note\":2}"), true)
+    assert !shown.is_error && shown.photo == .Some("aGVsbG8=")
+    assert run_chat_tool(lib.clone(), "note_photo", j("{\"note\":1}"), true).is_error
+    assert run_chat_tool(lib.clone(), "note_photo", j("{\"note\":9}"), true).is_error
+    let blind: ToolOutput = run_chat_tool(lib.clone(), "note_photo", j("{\"note\":2}"), false)
+    assert blind.is_error && blind.text.contains("cannot view photos")
+    let withheld: ChatLibrary = chat_library(j("{\"notes\":[{\"version\":null,\"text\":\"\",\"hasPhoto\":true,\"photo\":null}]}"))
+    assert run_chat_tool(withheld, "note_photo", j("{\"note\":1}"), true).text.contains("work from the note's text")
+}
+
+// pi/recipe-worker.test.ts: recipe_version returns a saved version, and unknown versions and tools are errors
+test "recipe_version returns a saved version, and unknown versions and tools are errors" {
+    let lib: ChatLibrary = test_library()
+    let old: ToolOutput = run_chat_tool(lib.clone(), "recipe_version", j("{\"version\":1}"), true)
+    assert !old.is_error
+    let parsed: std.json.Value = aiwire.parse_json(old.text) ?? .Null
+    assert field(parsed, "version") == .Some(.Number { value: std.json.Number { text: "1" } })
+    assert field(parsed, "label") == .Some(.Str { value: "Original recipe" })
+    assert field(parsed, "savedAt") == .Some(.Str { value: "19 Oct 2026, 10:00" })
+    assert field(parsed, "current") == .Some(.Bool { value: false })
+    let missing: ToolOutput = run_chat_tool(lib.clone(), "recipe_version", j("{\"version\":5}"), true)
+    assert missing.is_error && missing.text.contains("Saved versions: 2, 1")
+    assert run_chat_tool(lib.clone(), "delete_recipe", j("{}"), true).is_error
+    let names: Vec<str> = []
+    for t in chat_tools() { names.push(t.name.clone()) }
+    assert names == ["recipe_notes", "note_photo", "recipe_version"]
+    assert answer_tool().name == "answer"
+    assert web_search_tool().name == "search_web"
+}
+
+// pi/recipe-worker.test.ts: the chat tools read numbers sent as numeric strings, as the edit tools do
+test "the chat tools read numbers sent as numeric strings, as the edit tools do" {
+    let lib: ChatLibrary = test_library()
+    let photo: ToolOutput = run_chat_tool(lib.clone(), "note_photo", j("{\"note\":\"2\"}"), true)
+    assert !photo.is_error
+    let version: ToolOutput = run_chat_tool(lib.clone(), "recipe_version", j("{\"version\":\" 1 \"}"), true)
+    assert !version.is_error
+    let parsed: std.json.Value = aiwire.parse_json(version.text) ?? .Null
+    assert field(parsed, "version") == .Some(.Number { value: std.json.Number { text: "1" } })
+}
+
+// pi/recipe-worker.test.ts: searchResultPages reads the URLs of a listed and of a prose search result
+test "searchResultPages reads the URLs of a listed and of a prose search result" {
+    let listed: Vec<llm.Citation> = search_result_pages("Web results for \"hing\":\n\n1. Hing, explained\nhttps://example.com/hing\nGarlic powder works.\n\n2. Substitutes\nhttps://www.example.org/subs/#top")
+    assert listed.len() == 2u64
+    assert listed[0].url == "https://example.com/hing" && listed[0].title == "Hing, explained"
+    assert listed[1].url == "https://www.example.org/subs" && listed[1].title == "Substitutes"
+    let prose: Vec<llm.Citation> = search_result_pages("Web search for \"rest\":\nRest it 5 minutes (https://example.com/rest).\nhttps://example.com/other.\nnot a url: ftp://example.com/x")
+    assert prose.len() == 2u64
+    assert prose[0].url == "https://example.com/rest" && prose[0].title == ""
+    assert prose[1].url == "https://example.com/other" && prose[1].title == ""
+}
+
+// pi/recipe-worker.test.ts: chatSources keeps claimed pages a search returned, else the pages found
+test "chatSources keeps claimed pages a search returned, else the pages found" {
+    let seen: Vec<llm.Citation> = [
+        llm.Citation { url: "https://example.com/a", title: "A page" },
+        llm.Citation { url: "https://www.example.org/b", title: "" },
+        llm.Citation { url: "https://example.com/c", title: "C" },
+    ]
+    let claimed: std.json.Value = j("[{\"title\":\"My title\",\"url\":\"https://example.com/a#frag\"},{\"title\":\"Invented\",\"url\":\"https://made-up.example/x\"},{\"title\":\"\",\"url\":\"https://www.example.org/b\"},{\"title\":\"Dup\",\"url\":\"https://example.com/a\"},null]")
+    let got: Vec<recipe.Source> = chat_sources(claimed, seen.clone())
+    assert got.len() == 2u64
+    assert got[0].url == "https://example.com/a" && got[0].title == "My title"
+    assert got[1].url == "https://www.example.org/b" && got[1].title == "example.org"
+    let invented: Vec<recipe.Source> = chat_sources(j("[{\"title\":\"Invented\",\"url\":\"https://made-up.example/x\"}]"), seen.clone())
+    assert invented.len() == 3u64 && invented[0].url == "https://example.com/a"
+    assert chat_sources(j("[{\"title\":\"x\",\"url\":\"https://example.com/a\"}]"), []).len() == 0u64
+    let many: Vec<llm.Citation> = []
+    for n in 0..12u64 { many.push(llm.Citation { url: "https://example.com/$n", title: "" }) }
+    assert chat_sources(.Null, many).len() == 8u64
+}
+
+// pi/recipe-worker.test.ts: verifiedSources keeps claimed sources that match citations
+test "verifiedSources keeps claimed sources that match citations" {
+    let cited: Vec<llm.Citation> = [
+        llm.Citation { url: "https://example.com/a", title: "From API" },
+        llm.Citation { url: "https://example.com/b", title: "B" },
+    ]
+    let claimed: std.json.Value = j("[{\"title\":\"Mine\",\"url\":\"https://example.com/a/\"},{\"title\":\"\",\"url\":\"https://example.com/b\"},{\"title\":\"Other\",\"url\":\"https://other.example/\"}]")
+    let got: Vec<recipe.Source> = verified_sources(claimed.clone(), cited.clone(), false)
+    assert got.len() == 2u64
+    assert got[0].url == "https://example.com/a" && got[0].title == "Mine"
+    assert got[1].url == "https://example.com/b" && got[1].title == "B"
+    let dropped: Vec<recipe.Source> = verified_sources(j("[{\"title\":\"X\",\"url\":\"https://other.example/\"}]"), cited.clone(), false)
+    assert dropped.len() == 0u64
+    let fallback: Vec<recipe.Source> = verified_sources(claimed.clone(), [], true)
+    assert fallback.len() == 3u64 && fallback[2].title == "Other"
+    let strict: Vec<recipe.Source> = verified_sources(claimed, [], false)
+    assert strict.len() == 0u64
+}
+
+priv const SAMPLE_RECIPE: str = "{\"title\":\"Toast\",\"plateName\":\"Toast\",\"description\":\"\",\"prepMinutes\":1,\"cookMinutes\":3,\"servings\":1,\"servingChoices\":[1,2,4],\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\",\"optional\":false}],\"steps\":[{\"text\":\"Heat pan.\",\"chartLabel\":\"heat pan\",\"timerSeconds\":0,\"ingredientUses\":[],\"inputSteps\":[],\"ingredients\":[]},{\"text\":\"Toast until golden.\",\"chartLabel\":\"toast bread\",\"timerSeconds\":180,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1 slice\"}],\"inputSteps\":[0],\"ingredients\":[\"1 slice bread\"]}]}"
+priv const TOOL_OK: str = "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"Toast\",\"url\":\"https://example.com/toast\"}]}"
+priv const TOOL_OK_EMPTY: str = "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[]}"
+priv const TOOL_OK_CLAIM: str = "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"Mine\",\"url\":\"https://example.com/toast/\"}]}"
+
+priv enum ModelReply {
+    R(llm.Reply)
+    E(llm.Error)
+}
+
+priv struct SeenRequest {
+    pub model: str
+    pub system: str
+    pub tool_names: Vec<str>
+    pub messages_len: u64
+    pub roles: Vec<str>
+    pub last_texts: Vec<str>
+    pub last_errors: Vec<bool>
+    pub search_enabled: bool
+    pub search_force: bool
+    pub search_max_uses: u64
+    pub follow_pause: bool
+}
+
+priv fn summarize_request(r: llm.Request) -> SeenRequest {
+    let tool_names: Vec<str> = []
+    for t in r.tools { tool_names.push(t.name.clone()) }
+    let roles: Vec<str> = []
+    for m in r.messages {
+        roles.push(match m.role { .User => "user", .Assistant => "assistant" })
+    }
+    let last_texts: Vec<str> = []
+    let last_errors: Vec<bool> = []
+    if r.messages.len() > 0u64 {
+        let last: llm.Message = r.messages[r.messages.len() - 1u64].clone()
+        for c in last.content {
+            match c {
+                .ToolResult { content, is_error, .. } => {
+                    for part in content {
+                        match part { .Text { text } => { last_texts.push(text.clone()); last_errors.push(is_error) }, _ => () }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    SeenRequest {
+        model: r.model.clone(),
+        system: r.system.clone(),
+        tool_names,
+        messages_len: r.messages.len(),
+        roles,
+        last_texts,
+        last_errors,
+        search_enabled: r.search.enabled,
+        search_force: r.search.force,
+        search_max_uses: r.search.max_uses,
+        follow_pause: r.follow_pause,
+    }
+}
+
+priv struct ModelState {
+    replies: Vec<ModelReply>,
+    at: u64,
+    seen: Vec<SeenRequest>,
+}
+
+priv shareable service ModelCtrl {
+    fn seen() -> Vec<SeenRequest>;
+    fn count() -> u64;
+}
+
+priv fn model_state_new(move replies: Vec<ModelReply>) -> std.sync.Shared<std.sync.Mutex<ModelState>> {
+    std.sync.Shared.new_mutex<ModelState>(ModelState { replies: move replies, at: 0u64, seen: [] })
+}
+
+priv layer ScriptedModel(move replies: Vec<ModelReply>): llm.Model, ModelCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<ModelState>> = model_state_new(move replies)
+    fn send(request: llm.Request) -> llm.Reply fails { llm.Error } {
+        let out: Option<ModelReply> = Option.None
+        std.sync.Shared.with_mutex<ModelState, ()>(store, |mut st: ModelState| {
+            st.seen.push(summarize_request(request))
+            if st.at < st.replies.len() {
+                out = Option.Some(st.replies[st.at].clone())
+                st.at += 1u64
+            }
+        })
+        match out {
+            .Some(.R(r)) => r,
+            .Some(.E(e)) => fail e,
+            .None => fail llm.Error.bad_reply("no scripted model reply"),
+        }
+    }
+    fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } { [] }
+    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {}
+    fn seen() -> Vec<SeenRequest> {
+        std.sync.Shared.with_mutex<ModelState, Vec<SeenRequest>>(store, |mut st: ModelState| -> Vec<SeenRequest> { st.seen.clone() })
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<ModelState, u64>(store, |mut st: ModelState| -> u64 { st.seen.len() })
+    }
+}
+
+priv fn m_reply_text(text: str) -> ModelReply {
+    .R(llm.Reply { content: [llm.Content.text(text)], stop: .EndTurn })
+}
+
+priv fn m_reply_tool(name: str, args: std.json.Value) -> ModelReply {
+    .R(llm.Reply { content: [llm.Content.tool_use("call-$name", name.clone(), args.clone())], stop: .ToolUse })
+}
+
+priv fn m_reply_calls(calls: Vec<llm.CalledTool>) -> ModelReply {
+    let content: Vec<llm.Content> = []
+    for c in calls { content.push(llm.Content.tool_use(c.id.clone(), c.name.clone(), c.input.clone())) }
+    .R(llm.Reply { content, stop: .ToolUse })
+}
+
+priv fn call_of(name: str, args: std.json.Value) -> llm.CalledTool {
+    llm.CalledTool { id: "call-$name", name: name.clone(), input: args.clone() }
+}
+
+// pi/recipe-worker.test.ts: chatWithTools runs the model's lookups, then returns its answer
+test "chatWithTools runs the model's lookups, then returns its answer" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_tool("recipe_notes", j("{}")),
+        m_reply_calls([call_of("note_photo", j("{\"note\":2}")), call_of("recipe_version", j("{\"version\":1}"))]),
+        m_reply_text("{\"reply\":\"Use half the salt.\",\"label\":\"\"}"),
+    ]) } {
+        let input: ChatInput = ChatInput {
+            model: "m",
+            prompt: "It was too salty",
+            system_prompt: "system",
+            library: j("{\"notes\":[{\"version\":null,\"createdAt\":\"26 Oct 2026, 09:00\",\"text\":\"Kids want it milder.\",\"hasPhoto\":false,\"photo\":null},{\"version\":1,\"createdAt\":\"20 Oct 2026, 19:30\",\"text\":\"Too salty.\",\"hasPhoto\":true,\"photo\":\"aGVsbG8=\"}],\"versions\":[{\"version\":1,\"label\":\"Original recipe\",\"createdAt\":\"19 Oct 2026, 10:00\",\"recipe\":{\"title\":\"Dal\"}}],\"currentVersion\":2}"),
+            recipe: .Null,
+            can_see_photos: true,
+        }
+        let out: ChatOutcome = chat(input)?
+        assert out.reply == "Use half the salt." && out.label == ""
+        assert out.tool_calls == ["recipe_notes", "note_photo", "recipe_version"]
+        assert out.search == "none"
+        assert ModelCtrl.count() == 3u64
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[0].tool_names == ["recipe_notes", "note_photo", "recipe_version", "answer"]
+        // The last turn saw the question, both assistant turns and their tool results.
+        assert seen[2].messages_len == 5u64
+        assert seen[2].roles == ["user", "assistant", "user", "assistant", "user"]
+    }
+}
+
+// pi/recipe-worker.test.ts: chatWithTools stops a model that never answers and reports failed calls
+test "chatWithTools stops a model that never answers and reports failed calls" {
+    let replies: Vec<ModelReply> = []
+    for _i in 0..9u64 { replies.push(m_reply_tool("recipe_notes", j("{}"))) }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel(replies) } {
+        let result: Result<ChatOutcome, llm.Error> = try { .Ok(chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .Output
+                assert e.message == "The model kept calling tools without answering."
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.E(llm.Error.new(llm.ErrorKind.Server, "overloaded", true))]) } {
+        let result: Result<ChatOutcome, llm.Error> = try { .Ok(chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => assert e.retryable && e.message == "overloaded",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// pi/recipe-worker.test.ts: chatWithTools offers the edit tools with a recipe and returns what they changed
+test "chatWithTools offers the edit tools with a recipe and returns what they changed" {
+    let recipe: std.json.Value = j("{\"title\":\"Dal\",\"ingredients\":[{\"name\":\"salt\",\"quantity\":\"2\",\"unit\":\"tsp\"}],\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\"2 tsp salt\"]}]}")
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_calls([call_of("change_ingredient", j("{\"ingredient\":1,\"quantity\":\"1\"}")), call_of("change_step", j("{\"step\":1,\"ingredients\":[\"1 tsp salt\"]}"))]),
+        m_reply_text("{\"reply\":\"Halved the salt.\",\"label\":\"Less salt\"}"),
+    ]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Too salty", system_prompt: "s", library: j("{}"), recipe: recipe.clone() })?
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[0].tool_names.contains("change_ingredient") && seen[0].tool_names.contains("answer")
+        assert !seen[0].tool_names.contains("search_web")
+        assert out.tool_calls == ["change_ingredient", "change_step"]
+        assert out.reply == "Halved the salt." && out.label == "Less salt"
+        match out.proposal {
+            .Some(p) => {
+                assert p.ingredients[0].quantity == "1" && p.ingredients[0].from == .Some(0u64)
+                assert p.steps[0].ingredients[0] == "1 tsp salt"
+            },
+            .None => assert false,
+        }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([m_reply_text("Fine as is.")]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe })?
+        assert out.proposal is .None
+    }
+}
+
+// pi/recipe-worker.test.ts: chatWithTools offers web_search with a search key and answers it through the API
+test "chatWithTools offers web_search with a search key and answers it through the API" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_tool("search_web", j("{\"query\":\"asafoetida substitute\"}")),
+        m_reply_text("{\"reply\":\"Use garlic powder.\\nhttps://example.com/hing\",\"label\":\"\"}"),
+    ]) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
+            stub_json("{\"results\":[{\"title\":\"Hing\",\"url\":\"https://example.com/hing\",\"content\":\"Garlic powder works.\"}]}"))
+        let input: ChatInput = ChatInput {
+            model: "m",
+            prompt: "No hing?",
+            system_prompt: "s",
+            search_mode: prompts.SearchMode.GapFill,
+            web_search: Option.Some(WebSearchConfig { provider: "tavily", api_key: "tvly-secret" }),
+            library: j("{}"),
+            recipe: .Null,
+        }
+        let out: ChatOutcome = chat(input)?
+        assert out.tool_calls == ["search_web"]
+        assert out.search == "api"
+        assert out.sources.len() == 1u64 && out.sources[0].url == "https://example.com/hing" && out.sources[0].title == "Hing"
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[0].tool_names.contains("search_web")
+        assert seen[1].last_texts[0] == "Web results for \"asafoetida substitute\":\n\n1. Hing\nhttps://example.com/hing\nGarlic powder works."
+        assert !seen[1].last_errors[0]
+        assert !out.reply.contains("tvly-secret")
+        // Without a search key the tool is not offered.
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([m_reply_text("Plain.")]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        assert out.reply == "Plain."
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert !seen[0].tool_names.contains("search_web")
+    }
+}
+
+// pi/recipe-worker.test.ts: a failed web search is an error result, not a failed chat
+test "a failed web search is an error result, not a failed chat" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_tool("search_web", j("{\"query\":\"q\"}")),
+        m_reply_text("{\"reply\":\"From what I know, 160C.\",\"label\":\"\"}"),
+    ]) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.exa.ai/search" },
+            https.StubReply { status: 401u16, headers: [], body: std.bytes.of_str("{}") })
+        let input: ChatInput = ChatInput {
+            model: "m",
+            prompt: "q",
+            system_prompt: "s",
+            search_mode: prompts.SearchMode.GapFill,
+            web_search: Option.Some(WebSearchConfig { provider: "exa", api_key: "k-secret-123" }),
+            library: j("{}"),
+            recipe: .Null,
+        }
+        let out: ChatOutcome = chat(input)?
+        assert out.reply == "From what I know, 160C."
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[1].last_errors[0]
+        assert seen[1].last_texts[0] == "Exa rejected the search API key. Answer without the web."
+        assert !seen[1].last_texts[0].contains("k-secret-123")
+    }
+}
+
+// pi/recipe-worker.test.ts: a search_web call without a query does not use up a search
+test "a search_web call without a query does not use up a search" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_tool("search_web", j("{}")),
+        m_reply_tool("search_web", j("{\"query\":\"q1\"}")),
+        m_reply_tool("search_web", j("{\"query\":\"q2\"}")),
+        m_reply_tool("search_web", j("{\"query\":\"q3\"}")),
+        m_reply_tool("search_web", j("{\"query\":\"q4\"}")),
+        m_reply_text("Done."),
+    ]) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" }, stub_json("{\"results\":[]}"))
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", search_mode: prompts.SearchMode.GapFill, web_search: Option.Some(WebSearchConfig { provider: "tavily", api_key: "k" }), library: j("{}"), recipe: .Null })?
+        assert out.reply == "Done."
+        assert https.StubCtrl.count() == 3u64
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[5].last_errors[0]
+        assert seen[5].last_texts[0] == "That is the most searches for one answer (3). Answer now with what you found."
+    }
+}
+
+// pi/recipe-worker.test.ts: the answer tool finishes the turn, with edits called alongside it
+test "the answer tool finishes the turn, with edits called alongside it" {
+    let recipe: std.json.Value = j("{\"title\":\"Dal\",\"ingredients\":[{\"name\":\"salt\",\"quantity\":\"2\",\"unit\":\"tsp\"}],\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\"2 tsp salt\"]}]}")
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_calls([
+            call_of("change_ingredient", j("{\"ingredient\":1,\"quantity\":\"1\"}")),
+            call_of("answer", j("{\"reply\":\"Halved the salt.\",\"label\":\"Less salt\"}")),
+        ]),
+    ]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Too salty", system_prompt: "s", library: j("{}"), recipe: recipe.clone() })?
+        assert ModelCtrl.count() == 1u64
+        assert out.reply == "Halved the salt." && out.label == "Less salt"
+        assert out.tool_calls == ["change_ingredient"]
+        match out.proposal { .Some(p) => assert p.ingredients[0].quantity == "1", .None => assert false }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_calls([call_of("answer", j("{\"reply\":\" \"}")), call_of("json", j("{}"))]),
+        m_reply_tool("answer", j("{\"reply\":\"Done.\"}")),
+    ]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        assert out.reply == "Done."
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[1].last_texts[0] == "Give answer your reply to the cook as `reply`."
+        assert seen[1].last_texts[1] == "There is no tool json. When you are done, call answer with your reply."
+    }
+}
+
+// pi/recipe-worker.test.ts: a model still editing when the rounds run out keeps its proposal
+test "a model still editing when the rounds run out keeps its proposal" {
+    let ings: str = ""
+    for at in 0..12u64 {
+        if at > 0u64 { ings.push(",") }
+        ings.push("{\"name\":\"item ${at + 1u64}\",\"quantity\":\"1\",\"unit\":\"\"}")
+    }
+    let recipe: std.json.Value = j("{\"title\":\"Shortbread\",\"ingredients\":[$ings],\"steps\":[]}")
+    let replies: Vec<ModelReply> = []
+    for turn in 1..=9u64 {
+        replies.push(m_reply_tool("change_ingredient", j("{\"ingredient\":$turn,\"quantity\":\"2\"}")))
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel(replies) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Double everything", system_prompt: "s", library: j("{}"), recipe })?
+        assert ModelCtrl.count() == 9u64
+        assert out.reply.contains("may be incomplete")
+        match out.proposal {
+            .Some(p) => {
+                let changed: u64 = 0u64
+                for g in p.ingredients { if g.quantity == "2" { changed += 1u64 } }
+                assert changed == 9u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+// pi/recipe-worker.test.ts: chatWithTools asks once more after an empty turn
+test "chatWithTools asks once more after an empty turn" {
+    let empty: ModelReply = .R(llm.Reply { content: [], stop: .ToolUse })
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([empty, m_reply_text("{\"reply\":\"Rest it 5 minutes.\",\"label\":\"\"}")]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        assert out.reply == "Rest it 5 minutes."
+        assert ModelCtrl.count() == 2u64
+    }
+}
+
+// pi/recipe-worker.test.ts: hostedSearchAnswer makes one search request and reads its text
+test "hostedSearchAnswer makes one search request and reads its text" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        .R(llm.Reply { content: [llm.Content.text("Rest it <cite index=\"1-2\">5 minutes</cite>.\nhttps://example.com/rest")], stop: .EndTurn }),
+    ]) } {
+        let text: str = hosted_search_answer("m", "shakshuka resting time")?
+        assert text == "Web search for \"shakshuka resting time\":\nRest it 5 minutes.\nhttps://example.com/rest"
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen.len() == 1u64
+        assert seen[0].tool_names.len() == 0u64
+        assert seen[0].search_enabled && seen[0].search_max_uses == 4u64
+        assert seen[0].follow_pause == false
+        assert seen[0].system == HOSTED_SEARCH_PROMPT
+    }
+}
+
+// pi/recipe-worker.test.ts: hostedSearchAnswer refuses an empty, paused, or failed search
+test "hostedSearchAnswer refuses an empty, paused, or failed search" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.R(llm.Reply { content: [], stop: .ToolUse })]) } {
+        let r: Result<str, SearchError> = hosted_search_answer("m", "q")
+        match r { .Err(e) => assert e.message == "The web search came back empty.", .Ok(_) => assert false }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.R(llm.Reply { content: [llm.Content.text("Let me look.")], stop: .Pause, raw_stop: "pause_turn" })]) } {
+        let r: Result<str, SearchError> = hosted_search_answer("m", "q")
+        match r { .Err(e) => assert e.message == "The web search took too long and was paused.", .Ok(_) => assert false }
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.E(llm.Error.new(llm.ErrorKind.Server, "400 tool not supported", false))]) } {
+        let r: Result<str, SearchError> = hosted_search_answer("m", "q")
+        match r { .Err(e) => assert e.message == "The web search failed (400 tool not supported).", .Ok(_) => assert false }
+    }
+}
+
+// pi/recipe-worker.test.ts: hostedSearchAnswer keeps an answer cut off at the output limit and says so
+test "hostedSearchAnswer keeps an answer cut off at the output limit and says so" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.R(llm.Reply { content: [llm.Content.text("Rest it 5")], stop: .MaxTokens })]) } {
+        let text: str = hosted_search_answer("m", "q")?
+        assert text == "Web search for \"q\":\nRest it 5\n(The search answer was cut off here.)"
+    }
+}
+
+// pi/recipe-worker.test.ts: generateRecipe runs pi-ai providers without search and drops their unverifiable sources
+test "generateRecipe keeps a native endpoint's gap-fill sources when the API returns no citations" {
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_CLAIM)], stop: .EndTurn, served_search: true })]) } {
+        let got: aiwire.GeneratedReply = generate(GenerateInput { model: "m", prompt: "Toast", system_prompt: "sys", effort: "low", search_mode: prompts.SearchMode.GapFill, label: "Anthropic" })?
+        assert got.recipe.title == "Toast"
+        assert got.sources.len() == 1u64 && got.sources[0].url == "https://example.com/toast" && got.sources[0].title == "Mine"
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[0].search_enabled && !seen[0].search_force
+        assert seen[0].system.contains("available but not required")
+        assert seen[0].follow_pause
+    }
+}
+
+// pi/recipe-worker.test.ts: generateRecipe requires a search on grounded requests
+test "generateRecipe requires a search on grounded requests" {
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_CLAIM)], stop: .EndTurn, served_search: false })]) } {
+        let result: Result<aiwire.GeneratedReply, llm.Error> = try {
+            .Ok(generate(GenerateInput { model: "m", prompt: "Toast", system_prompt: "sys", effort: "low", search_mode: prompts.SearchMode.Grounded, label: "Anthropic" })?)
+        } catch { e => .Err(e) }
+        match result {
+            .Err(e) => assert e.message == "Anthropic returned a recipe without running web search.",
+            .Ok(_) => assert false,
+        }
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[0].search_enabled && seen[0].search_force
+    }
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_EMPTY)], stop: .EndTurn, served_search: true })]) } {
+        let result: Result<aiwire.GeneratedReply, llm.Error> = try {
+            .Ok(generate(GenerateInput { model: "m", prompt: "Toast", system_prompt: "sys", effort: "low", search_mode: prompts.SearchMode.Grounded, label: "Anthropic" })?)
+        } catch { e => .Err(e) }
+        match result { .Err(e) => assert e.message == "Anthropic did not use any valid web-search sources.", .Ok(_) => assert false }
+    }
+}
+
+// pi/recipe-worker.test.ts: grounded sources must match the provider's citations
+test "generateRecipe verifies grounded sources against citations" {
+    let cited: Vec<llm.Citation> = [llm.Citation { url: "https://example.com/toast", title: "From API" }]
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_CLAIM)], stop: .EndTurn, served_search: true, citations: cited })]) } {
+        let got: aiwire.GeneratedReply = generate(GenerateInput { model: "m", prompt: "Toast", system_prompt: "sys", effort: "low", search_mode: prompts.SearchMode.Grounded, label: "Anthropic" })?
+        assert got.sources.len() == 1u64 && got.sources[0].title == "Mine"
+    }
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_CLAIM)], stop: .EndTurn, served_search: true, citations: [llm.Citation { url: "https://other.example/x", title: "X" }] })]) } {
+        let result: Result<aiwire.GeneratedReply, llm.Error> = try {
+            .Ok(generate(GenerateInput { model: "m", prompt: "Toast", system_prompt: "sys", effort: "low", search_mode: prompts.SearchMode.Grounded, label: "Anthropic" })?)
+        } catch { e => .Err(e) }
+        match result { .Err(e) => assert e.message == "Anthropic did not use any valid web-search sources.", .Ok(_) => assert false }
+    }
+}
+
+test "generateRecipe maps refusal, truncation and incomplete stops" {
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [], stop: .Refusal })]) } {
+        let r: Result<aiwire.GeneratedReply, llm.Error> = try { .Ok(generate(GenerateInput { model: "m", prompt: "p", system_prompt: "s", label: "OpenAI" })?) } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.message == "OpenAI refused the request.", .Ok(_) => assert false }
+    }
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_EMPTY)], stop: .MaxTokens })]) } {
+        let r: Result<aiwire.GeneratedReply, llm.Error> = try { .Ok(generate(GenerateInput { model: "m", prompt: "p", system_prompt: "s", label: "Anthropic" })?) } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.message == "Anthropic response was truncated by max_tokens.", .Ok(_) => assert false }
+    }
+    provide { std.Log.Null, ScriptedModel([.R(llm.Reply { content: [llm.Content.text(TOOL_OK_EMPTY)], stop: .Incomplete { reason: "max_output_tokens" } })]) } {
+        let r: Result<aiwire.GeneratedReply, llm.Error> = try { .Ok(generate(GenerateInput { model: "m", prompt: "p", system_prompt: "s", label: "OpenAI" })?) } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.message == "OpenAI response incomplete: max_output_tokens" && !e.retryable, .Ok(_) => assert false }
+    }
+}
+
+test "generateRecipe rejects prose and invalid recipes as output errors" {
+    provide { std.Log.Null, ScriptedModel([m_reply_text("not json")]) } {
+        let r: Result<aiwire.GeneratedReply, llm.Error> = try { .Ok(generate(GenerateInput { model: "m", prompt: "p", system_prompt: "s" })?) } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.kind is .Output && e.message == "Pi did not return the required JSON response.", .Ok(_) => assert false }
+    }
+    provide { std.Log.Null, ScriptedModel([m_reply_text("{\"recipe\":\"no\"}")]) } {
+        let r: Result<aiwire.GeneratedReply, llm.Error> = try { .Ok(generate(GenerateInput { model: "m", prompt: "p", system_prompt: "s" })?) } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.kind is .Output && e.message == "Pi did not return a recipe object.", .Ok(_) => assert false }
+    }
+    provide { std.Log.Null, ScriptedModel([m_reply_text("{\"recipe\":{\"title\":\"Toast\"},\"sources\":[]}")]) } {
+        let r: Result<aiwire.GeneratedReply, llm.Error> = try { .Ok(generate(GenerateInput { model: "m", prompt: "p", system_prompt: "s" })?) } catch { e => .Err(e) }
+        match r { .Err(e) => assert e.kind is .Output && e.message == "The AI service could not prepare the recipe. Please try again.", .Ok(_) => assert false }
+    }
+}
+
+test "cleanMedia uses the cleaner prompt and returns only known evidence" {
+    provide { std.Log.Null, ScriptedModel([m_reply_text("{\"title\":\"Soup\",\"ingredients\":[\"2 carrots\"],\"steps\":[\"Boil.\"]}")]) } {
+        let evidence: mediatext.MediaEvidence = mediatext.MediaEvidence {
+            source_url: "https://example.com/v",
+            title: "Video",
+            description: "A soup",
+            duration_seconds: Option.None,
+            audio_transcript: "",
+            audio_segments: [],
+            ocr: [],
+            warnings: [],
+        }
+        let cleaned: str = clean(CleanInput { model: "m", evidence, effort: "low", label: "Anthropic" })?
+        assert cleaned == "Dish: Soup\nIngredients:\n- 2 carrots\nMethod:\n1. Boil."
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[0].system == prompts.MEDIA_CLEANER_SYSTEM_PROMPT
+        assert seen[0].system.contains("strict recipe-evidence cleaning filter")
+        assert !seen[0].search_enabled
+    }
+}
+
+test "JSON integers accept decimals, exponents and negative zero like JS" {
+    assert json_integer(Option.Some(j("1.0"))) == .Some(1i64)
+    assert json_integer(Option.Some(j("1e2"))) == .Some(100i64)
+    assert json_integer(Option.Some(j("4.0"))) == .Some(4i64)
+    assert json_integer(Option.Some(j("-0.0"))) == .Some(0i64)
+    assert json_integer(Option.Some(j("1.5"))) is .None
+    assert js_string(Option.Some(j("1e2"))) == "100"
+    assert js_string(Option.Some(j("2.0"))) == "2"
+    assert js_string(Option.Some(j("-0.0"))) == "0"
+    assert js_string(Option.Some(j("1.50"))) == "1.5"
+    assert js_string(Option.Some(j("1e-7"))) == "1e-7"
+    assert js_string(Option.Some(j("0.000001"))) == "0.000001"
+    assert js_string(Option.Some(j("1e20"))) == "100000000000000000000"
+    assert js_string(Option.Some(j("1e21"))) == "1e+21"
+    assert js_string(Option.Some(j("9223372036854775807"))) == "9223372036854776000"
+    assert js_string(Option.Some(j("-42.0"))) == "-42"
+    assert js_string(Option.Some(j("1e-7"))) == "1e-7"
+    assert js_string(Option.Some(j("-1e-7"))) == "-1e-7"
+    assert whole(Option.Some(.Str { value: "-1" })) is .None
+    assert insert_at(Option.Some(j("99")), 3u64) == 3u64
+    assert insert_at(Option.Some(j("0")), 3u64) == 0u64
+    assert insert_at(Option.Some(j("-5")), 3u64) == 0u64
+    assert insert_at(Option.None, 3u64) == 3u64
+    let draft: recipe.Proposal = snapshot()
+    let added: ToolOutput = run_edit_tool(mut draft, "add_ingredient", j("{\"name\":\"salt\",\"quantity\":\"1\",\"unit\":\"pinch\",\"position\":2.0}"))
+    assert !added.is_error && added.text.starts_with("Added as ingredient 2.")
+    let removed: ToolOutput = run_edit_tool(mut draft, "remove_ingredient", j("{\"ingredient\":2e0}"))
+    assert !removed.is_error && draft.ingredients.len() == 3u64
+    let details: ToolOutput = run_edit_tool(mut draft, "change_details", j("{\"servings\":2.0,\"prepMinutes\":1e2,\"cookMinutes\":-0.0}"))
+    assert !details.is_error
+    assert draft.servings == .Some(2i64) && draft.prep_minutes == .Some(100i64) && draft.cook_minutes == .Some(0i64)
+    let read: recipe.Proposal = recipe_draft(j("{\"title\":\"Dal\",\"prepMinutes\":1e2,\"cookMinutes\":-0.0,\"servings\":4.0}")) ?? snapshot()
+    assert read.prep_minutes == .Some(100i64) && read.cook_minutes == .Some(0i64) && read.servings == .Some(4i64)
+    let missing: ToolOutput = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":9.0,\"quantity\":\"1\"}"))
+    assert missing.is_error && missing.text.starts_with("There is no ingredient 9. ")
+    assert run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":\"-2\",\"quantity\":\"1\"}")).is_error
+}
+
+test "step_preview truncates in UTF-16 code units at the exact boundary" {
+    let emoji: str = ""
+    for _i in 0..100 { emoji.push("😀") }
+    let preview: str = step_preview(recipe.ProposedStep { from: Option.None, text: emoji, ingredients: [] })
+    assert std.text.char_count(preview) == 46u64 && preview.ends_with("…")
+    assert llm.utf16_len(preview) == 91u64
+    let exact: str = ""
+    for _i in 0..90 { exact.push("a") }
+    assert step_preview(recipe.ProposedStep { from: Option.None, text: exact.clone(), ingredients: [] }) == exact
+    exact.push("a")
+    let cut: str = step_preview(recipe.ProposedStep { from: Option.None, text: exact.clone(), ingredients: [] })
+    assert llm.utf16_len(cut) == 91u64 && std.text.char_count(cut) == 91u64 && cut.ends_with("…") && cut != exact
+}
+
+test "search snippets cut at exactly 700 UTF-16 units without adding an ellipsis" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        let exact: str = ""
+        for _i in 0..700 { exact.push("x") }
+        let long: str = exact.clone()
+        long.push("y")
+        let body: str = "{\"results\":[{\"title\":\"Exact\",\"url\":\"https://example.com/e\",\"content\":\"$exact\"},{\"title\":\"Long\",\"url\":\"https://example.com/l\",\"content\":\"$long\"}]}"
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" }, stub_json(body))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "k" }, "q")?
+        assert llm.utf16_len(results[0].snippet) == 700u64 && !results[0].snippet.ends_with("…")
+        assert llm.utf16_len(results[1].snippet) == 701u64 && results[1].snippet.ends_with("…")
+    }
+}
+
+test "search_result_pages checks punctuation before alone and stops on JS whitespace" {
+    let trailing: Vec<llm.Citation> = search_result_pages("1. T\nhttps://x.com.")
+    assert trailing.len() == 1u64 && trailing[0].url == "https://x.com/" && trailing[0].title == "T"
+    let nbsp: Vec<llm.Citation> = search_result_pages("https://x.com/a\u{00a0}b")
+    assert nbsp.len() == 1u64 && nbsp[0].url == "https://x.com/a"
+    let formfeed: Vec<llm.Citation> = search_result_pages("https://x.com/a\u{000c}b")
+    assert formfeed.len() == 1u64 && formfeed[0].url == "https://x.com/a"
+    let emspace: Vec<llm.Citation> = search_result_pages("https://x.com/a\u{2003}b")
+    assert emspace.len() == 1u64 && emspace[0].url == "https://x.com/a"
+    let ok: Vec<llm.Citation> = search_result_pages("2. Titled\nhttps://x.com/ok")
+    assert ok.len() == 1u64 && ok[0].title == "Titled"
+}
+
+test "formatRecipeEvidence rejects array recipeEvidence and uses numeric truthiness" {
+    let listed: Result<str, llm.Error> = format_recipe_evidence(j("{\"recipeEvidence\":[]}"))
+    match listed { .Err(e) => assert e.message == "The video cleaner returned an invalid object.", .Ok(_) => assert false }
+    let nested: Result<str, llm.Error> = format_recipe_evidence(j("{\"recipeEvidence\":[{\"ingredients\":[\"x\"]}],\"ingredients\":[\"x\"]}"))
+    match nested { .Err(e) => assert e.message == "The video cleaner returned an invalid object.", .Ok(_) => assert false }
+    let wrapped: str = format_recipe_evidence(j("{\"recipeEvidence\":{\"ingredients\":[\"2 carrots\"]},\"steps\":[\"ignored\"]}"))?
+    assert wrapped == "Ingredients:\n- 2 carrots"
+    let zero: str = format_recipe_evidence(j("{\"ingredients\":[{\"text\":0.00,\"quantity\":\"2\",\"unit\":\"cup\",\"name\":\"flour\"}],\"steps\":[]}"))?
+    assert zero == "Ingredients:\n- 2 cup flour"
+    let exp: str = format_recipe_evidence(j("{\"ingredients\":[{\"text\":0e0,\"name\":\"salt\"}],\"steps\":[]}"))?
+    assert exp == "Ingredients:\n- salt"
+}
+
+priv fn large_evidence(last_len: u64) -> str {
+    let ings: str = ""
+    for i in 0..30u64 {
+        if i > 0u64 { ings.push(",") }
+        let n: u64 = if i == 29u64 { last_len } else { 800u64 }
+        let s: str = ""
+        for _j in 0..n { s.push("x") }
+        ings.push("\"$s\"")
+    }
+    "{\"ingredients\":[$ings]}"
+}
+
+test "formatRecipeEvidence caps cleaner scalar and total text in UTF-16 units" {
+    let emoji: str = ""
+    for _i in 0..500 { emoji.push("😀") }
+    let body: str = "{\"title\":\"$emoji\",\"ingredients\":[\"salt\"]}"
+    let out: str = format_recipe_evidence(j(body))?
+    let first: str = out.split("\n")[0]
+    assert llm.utf16_len(first) == 6u64 + 800u64
+    let exact: str = format_recipe_evidence(j(large_evidence(698u64)))?
+    assert llm.utf16_len(exact) == 24_000u64
+    let too_long: Result<str, llm.Error> = format_recipe_evidence(j(large_evidence(699u64)))
+    match too_long { .Err(e) => assert e.message == "The video cleaner returned too much text.", .Ok(_) => assert false }
+}
+
+test "chatReply trims label and offer; chatLibrary reads a photo without hasPhoto" {
+    let reply: ChatAnswer = chat_reply("{\"reply\":\"Use butter.\",\"label\":\"  Butter swap  \",\"offer\":\"  Make it vegan  \"}")?
+    assert reply.label == "Butter swap" && reply.offer == "Make it vegan"
+    let lib: ChatLibrary = chat_library(j("{\"notes\":[{\"text\":\"soft\",\"photo\":\"abc\"},{\"text\":\"hard\",\"hasPhoto\":true,\"photo\":null}]}"))
+    assert lib.notes[0].has_photo && lib.notes[0].photo == .Some("abc")
+    assert lib.notes[1].has_photo && lib.notes[1].photo is .None
+}
+
+test "answer tool schema includes offer and edit schema keeps minLength on add_ingredient name" {
+    let answer_json: str = std.json.encode(answer_tool().schema)
+    assert answer_json.contains("\"offer\"") && answer_json.contains("at most eight words")
+    let edit_json: str = ""
+    for t in edit_tools() {
+        if t.name == "add_ingredient" { edit_json = std.json.encode(t.schema) }
+    }
+    let schema: std.json.Value = aiwire.parse_json(edit_json) ?? .Null
+    let props: std.json.Value = aiwire.json_field_or_null(schema, "properties")
+    let name: std.json.Value = aiwire.json_field_or_null(props, "name")
+    assert aiwire.json_string(aiwire.json_field_or_null(name.clone(), "type")) == .Some("string")
+    assert aiwire.json_i64(aiwire.json_field_or_null(name, "minLength")) == .Some(1i64)
+}
+
+test "chat preserves offer without edits and clears it with a proposal" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_text("{\"reply\":\"You could use butter.\",\"label\":\"Ignored\",\"offer\":\"Use butter instead\"}"),
+    ]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        assert out.reply == "You could use butter."
+        assert out.label == ""
+        assert out.offer == "Use butter instead"
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_calls([
+            call_of("change_ingredient", j("{\"ingredient\":1,\"quantity\":\"250\"}")),
+            call_of("answer", j("{\"reply\":\"Used more butter.\",\"label\":\"More butter\",\"offer\":\"Add salt\"}")),
+        ]),
+    ]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: j("{\"title\":\"Toast\",\"ingredients\":[{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\"}],\"steps\":[]}") })?
+        assert out.reply == "Used more butter."
+        assert out.label == "More butter"
+        assert out.offer == ""
+        assert out.proposal is .Some { .. }
+    }
+}
+
+test "chat clears label when no edit was applied and keeps search errors redacted" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_text("{\"reply\":\"Just a question.\",\"label\":\"Looks changed\"}"),
+    ]) } {
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: j("{\"title\":\"Toast\",\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\"}],\"steps\":[]}") })?
+        assert out.label == "" && out.proposal is .None
+    }
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
+        m_reply_tool("search_web", j("{\"query\":\"q\"}")),
+        m_reply_text("{\"reply\":\"From knowledge.\",\"label\":\"\"}"),
+    ]) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.exa.ai/search" },
+            https.StubReply { status: 401u16, headers: [], body: std.bytes.of_str("{}") })
+        let out: ChatOutcome = chat(ChatInput {
+            model: "m",
+            prompt: "q",
+            system_prompt: "s",
+            search_mode: prompts.SearchMode.GapFill,
+            web_search: Option.Some(WebSearchConfig { provider: "exa", api_key: "Exa" }),
+            library: j("{}"),
+            recipe: .Null,
+        })?
+        assert out.reply == "From knowledge."
+        let seen: Vec<SeenRequest> = ModelCtrl.seen()
+        assert seen[1].last_errors[0]
+        assert seen[1].last_texts[0] == "[key] rejected the search API key. Answer without the web."
+        assert !seen[1].last_texts[0].contains("Exa")
+    }
+}
+
+test "web search allows private parity stub hosts only when configured" {
+    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
+            stub_json("{\"results\":[{\"title\":\"Toast\",\"url\":\"https://example.com/toast\",\"content\":\"Butter.\"}]}"))
+        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "k", allow_private: true }, "toast")?
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64 && seen[0].allow_private_ips && results.len() == 1u64
+    }
+}

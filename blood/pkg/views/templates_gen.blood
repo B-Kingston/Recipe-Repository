@@ -1,0 +1,2477 @@
+/// Translated Askama templates embedded in the binary; kept in sync with templates/*.html by gen_templates.py.
+namespace views
+
+/// Translated base.html (Askama source in templates/).
+pub const BASE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>{{block "title" .}}Recipe Repository{{end}}</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  {{block "head" .}}{{end}}
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        {{template "brand_mark" .}}
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end{{if (ne $.account_menu nil)}} has-account{{end}}">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/"{{block "nav_library" .}}{{end}}>Library</a>
+          <a href="/recipes/new"{{block "nav_add" .}}{{end}}>Add recipe</a>
+          <a class="nav-settings" href="/settings"{{block "nav_settings" .}}{{end}}>Settings</a>
+        </nav>
+        {{if (ne $.account_menu nil)}}
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: {{$.account_menu.username}}">
+            <span class="account-avatar" aria-hidden="true">{{$.account_menu.initial}}</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: {{$.account_menu.username}}</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">{{$.account_menu.initial}}</span>
+                <p><span class="account-name">{{$.account_menu.username}}</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              {{if (not (not $.account_menu.others))}}
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                {{range $.account_menu.others}}
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="{{.id}}">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">{{.initial}}</span>
+                      <span class="account-name">{{.username}}</span>
+                    </button>
+                  </form>
+                </li>
+                {{end}}
+              </ul>
+              {{end}}
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of {{$.account_menu.username}}</button>
+                </form>
+                {{if $.account_menu.several_signed_in}}
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                {{end}}
+              </div>
+            </div>
+          </div>
+        </details>
+        {{end}}
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      {{block "content" .}}{{end}}
+    </div>
+  </main>
+</body>
+</html>"##
+
+/// Translated recipe.html (Askama source in templates/).
+pub const RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.recipe.title}} · Recipe Repository{{end}}{{define "content"}}
+<a class="back-link" href="/"><span aria-hidden="true">←</span> Recipes</a>
+{{template "version_tabs" .}}
+<article class="recipe-sheet">
+<header class="page-header">
+  
+  {{if $.read_only}}
+  <div class="hero-plate">
+  {{else}}
+  
+  <a class="hero-plate photo-plate-trigger" href="{{link "/recipes/" $.recipe.id "#dish-photo"}}" data-photo-trigger aria-label="{{if $.has_photo}}Change dish photo{{else}}Add dish photo{{end}}">
+  {{end}}
+    <div class="plate-disc">
+      <div class="plate-well">
+        <span class="plate-initial" aria-hidden="true" style="font-size: {{$.plate_text_scale}}em">{{$.plate_text}}</span>
+        {{if $.has_photo}}<img class="plate-photo" src="{{link "/recipes/" $.recipe.id "/thumbnail"}}" alt="Dish photo">{{end}}
+      </div>
+    </div>
+    {{if (or (ne $.rim_title "") (ne $.rim_facts ""))}}
+    <svg class="plate-rim-text" viewBox="0 0 240 240" aria-hidden="true" focusable="false">
+      <defs>
+        <path id="rim-top" d="M 21,120 A 99,99 0 0 1 219,120"/>
+        <path id="rim-bottom" d="M 8,120 A 112,112 0 0 0 232,120"/>
+      </defs>
+      {{if (ne $.rim_title "")}}<text font-size="13.5"><textPath href="#rim-top" xlink:href="#rim-top" startOffset="50%" text-anchor="middle">{{$.rim_title}}</textPath></text>{{end}}
+      {{if (ne $.rim_facts "")}}<text class="rim-facts" font-size="11"><textPath href="#rim-bottom" xlink:href="#rim-bottom" startOffset="50%" text-anchor="middle">{{$.rim_facts}}</textPath></text>{{end}}
+    </svg>
+    {{end}}
+  {{if $.read_only}}
+  </div>
+  {{else}}
+  </a>
+  {{end}}
+  <div class="page-header-copy">
+    <h1>{{$.recipe.title}}</h1>
+    {{if (ne $.recipe.description "")}}<p class="deck">{{$.recipe.description}}</p>{{end}}
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-info">
+  
+  <div class="recipe-facts">
+    {{if (ne $.scale.original nil)}}
+    <nav class="serves-picker" aria-label="Scale to servings" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+      <span class="serves-picker-label">Serves</span>
+      {{range $.scale.links}}
+      <a class="serves-choice{{if .active}} is-active{{end}}" href="{{link "/recipes/" $.recipe.id}}?{{if $.chart_view}}view=chart&{{if (ne $.chart.detail nil)}}step={{$.chart.detail.step}}&{{end}}{{end}}serves={{.serves}}"{{if .active}} aria-current="true"{{end}}{{if .as_written}} title="As written"{{end}}>{{.serves}}</a>
+      {{end}}
+    </nav>
+    {{end}}
+    {{if (or (ne $.prep_value "") (ne $.cook_value ""))}}
+    <dl class="fact-list">
+      {{if (ne $.prep_value "")}}<div><dt>Prep</dt><dd>{{$.prep_value}} min</dd></div>{{end}}
+      {{if (ne $.cook_value "")}}<div><dt>Cook</dt><dd>{{$.cook_value}} min</dd></div>{{end}}
+    </dl>
+    {{end}}
+  </div>
+  
+  {{if (ne $.scale.original nil)}}{{if $.scale.is_scaled}}<p class="muted serves-note">Amounts scaled from {{$.scale.original}} servings. Pan size and cooking times may need adjusting.</p>{{end}}{{end}}
+  
+  <div class="recipe-meta">
+    {{if $.read_only}}<p class="shared-by">Shared by {{$.shared_by}}</p>{{end}}
+    {{template "recipe_sources" .}}
+    
+    {{if (ne $.filing nil)}}
+    <details class="source-disclosure filing-disclosure">
+      <summary><svg class="filing-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>{{if (ne $.filing.summary "")}}{{$.filing.summary}}{{else}}Folder{{end}}</summary>
+      <form class="source-popover filing-form" method="post" action="{{link "/recipes/" $.recipe.id "/filing"}}" hx-target="closest .filing-disclosure" hx-select=".filing-disclosure" hx-swap="outerHTML show:none" hx-push-url="false">
+        <label>Folder
+          <select name="folder">
+            <option value="">Automatic{{if (ne $.filing.folder.automatic "")}} ({{$.filing.folder.automatic}}){{end}}</option>
+            {{range $.filing.folder.options}}<option value="{{.slug}}"{{if (eq .slug $.filing.folder.pinned)}} selected{{end}}>{{.name}}</option>{{end}}
+          </select>
+        </label>
+        <label>Cuisine
+          <select name="cuisine">
+            <option value="">Automatic{{if (ne $.filing.cuisine.automatic "")}} ({{$.filing.cuisine.automatic}}){{end}}</option>
+            {{range $.filing.cuisine.options}}<option value="{{.slug}}"{{if (eq .slug $.filing.cuisine.pinned)}} selected{{end}}>{{.name}}</option>{{end}}
+          </select>
+        </label>
+        <p class="actions"><button class="primary compact">Save</button></p>
+      </form>
+    </details>
+    {{end}}
+  </div>
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    {{if (and (not $.chart_view) (gt (len $.steps) 0))}}<a class="button primary" href="{{link "/recipes/" $.recipe.id "?view=chart&step=1" $.scale.query}}" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">Start cooking</a>{{end}}
+    {{if $.read_only}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/copy"}}" data-busy-label="Saving…">
+      <button class="quiet">Save a copy to my library</button>
+    </form>
+    {{else}}
+    
+    <details class="action-menu" data-action-menu>
+      <summary class="button quiet action-menu-toggle" title="More actions" aria-label="More actions"><span aria-hidden="true">⋯</span></summary>
+      <div class="action-menu-panel">
+        
+        {{if (ne $.share nil)}}
+        <form method="post" action="{{link "/recipes/" $.recipe.id "/share"}}" hx-target="closest .action-menu" hx-select=".action-menu" hx-swap="outerHTML show:none" hx-push-url="false">
+          <input type="hidden" name="shared" value="{{if $.share}}off{{else}}on{{end}}">
+          <button class="share-pill{{if $.share}} is-shared{{end}}" aria-pressed="{{$.share}}">{{if $.share}}&#10003; Shared with group{{else}}Share with group{{end}}</button>
+        </form>
+        {{end}}
+        <a href="{{link "/recipes/" $.recipe.id "?edit_meta=1" $.scale.query "#recipe-details"}}">Edit</a>
+        <a href="{{link "/recipes/" $.recipe.id "/export"}}" hx-boost="false">Export</a>
+        <a class="danger-link" href="{{link "/recipes/" $.recipe.id "/delete"}}">Delete</a>
+      </div>
+    </details>
+    {{end}}
+  </div>
+  
+  <nav class="view-toggle" aria-label="Recipe view" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+    <a class="view-tab{{if (not $.chart_view)}} is-active{{end}}" data-recipe-view="standard" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}"{{if (not $.chart_view)}} aria-current="page"{{end}}>Card</a>
+    <a class="view-tab{{if $.chart_view}} is-active{{end}}" data-recipe-view="chart" href="{{link "/recipes/" $.recipe.id "?view=chart" $.scale.query}}"{{if $.chart_view}} aria-current="page"{{end}}>Flow chart</a>
+  </nav>
+</div>
+
+{{if $.chart_view}}{{if (ne $.chat nil)}}{{template "recipe_chat" .}}{{end}}{{end}}
+
+{{if (not $.chart_view)}}
+{{if (and $.edit_meta (not $.read_only))}}
+<form id="recipe-details" class="panel form-panel recipe-details-form" method="post" action="{{link "/recipes/" $.recipe.id}}">
+  <p class="eyebrow">Edit recipe details</p>
+  <label>Title<input name="title" value="{{$.recipe.title}}" required maxlength="180"></label>
+  <label>Plate name<input name="plate_name" value="{{$.recipe.plate_name}}" maxlength="16" pattern="\s*\S+(\s+\S+)?\s*" title="One or two words" placeholder="One or two words, like “Roti”"></label>
+  <label>Description<textarea name="description" maxlength="1000">{{$.recipe.description}}</textarea></label>
+  <div class="two-col">
+    <label>Servings<input name="servings" type="number" min="0" value="{{$.servings_value}}"></label>
+    <div class="two-col">
+      <label>Prep minutes<input name="prep_minutes" type="number" min="0" value="{{$.prep_value}}"></label>
+      <label>Cook minutes<input name="cook_minutes" type="number" min="0" value="{{$.cook_value}}"></label>
+    </div>
+  </div>
+  <p class="actions"><button class="primary">Save details</button><a class="button quiet" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}">Cancel</a></p>
+</form>
+{{end}}
+
+<div class="card-body">
+<div class="card-side">
+{{if (ne $.chat nil)}}{{template "recipe_chat" .}}
+{{else}}
+{{end}}<section class="recipe-section ingredients-section">
+  <h2 class="section-label">Ingredients</h2>
+  {{if (not $.ingredients)}}<p class="muted empty-section">No ingredients yet.{{if (not $.read_only)}} Add the first one below.{{end}}</p>{{end}}
+  <ul class="ingredient-list">
+    {{range $.ingredients}}
+    <li>
+      {{if $.read_only}}
+      <div class="ingredient-row">
+        <span class="ingredient-qty">{{.shown_quantity}}</span>
+        <span class="block-text">{{.text}}{{if .optional}} <em>(optional)</em>{{end}}</span>
+      </div>
+      {{else}}
+      <a class="block-link ingredient-row" data-edit-block="{{.id}}" hx-boost="false" href="{{link "/recipes/" $.recipe.id "?edit=" .id $.scale.query "#edit-" .id}}">
+        <span class="ingredient-qty">{{.shown_quantity}}</span>
+        <span class="block-text">{{.text}}{{if .optional}} <em>(optional)</em>{{end}}</span>
+      </a>
+      <form id="edit-{{.id}}" class="edit-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks/" .id}}" hx-swap="innerHTML show:none" {{if (not .editing)}}hidden{{end}}>
+        <label>Name<input name="text" value="{{.text}}" required></label>
+        <label class="inline">Quantity <input name="quantity" value="{{.quantity}}"></label>
+        <label class="inline">Unit <input name="unit" value="{{.unit}}"></label>
+        <label><input type="checkbox" name="optional" {{if .optional}}checked{{end}}> Optional</label>
+        <p class="actions"><button>Save</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .id "/move/up"}}" aria-label="Move ingredient up">↑</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .id "/move/down"}}" aria-label="Move ingredient down">↓</button><a class="button quiet" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}" data-edit-cancel="{{.id}}" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .id "/delete"}}" data-confirm="Delete this ingredient? This cannot be undone.">Delete ingredient</button></p>
+      </form>
+      {{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{if (not $.read_only)}}
+  <details class="add-block"{{if (not $.ingredients)}} open{{end}}>
+    <summary>Add ingredient</summary>
+    <form class="add-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks"}}" data-busy-label="Adding…" hx-swap="innerHTML show:none">
+      <input type="hidden" name="section" value="ingredient">
+      <label>Name<input name="text" required placeholder="e.g. plain flour"></label>
+      <label class="inline">Quantity <input name="quantity" placeholder="200"></label>
+      <label class="inline">Unit <input name="unit" placeholder="g"></label>
+      <label><input type="checkbox" name="optional"> Optional</label>
+      <p class="actions"><button class="primary">Add ingredient</button></p>
+    </form>
+  </details>
+  {{end}}
+</section>
+</div>
+
+<section class="recipe-section method-section">
+  <h2 class="section-label">Method</h2>
+  {{if (not $.steps)}}<p class="muted empty-section">No steps yet.{{if (not $.read_only)}} Add the first one below.{{end}}</p>{{end}}
+  <ol class="step-list">
+  {{range $.steps}}
+  <li class="step-group">
+    <article class="block step-block">
+      {{if $.read_only}}
+      <p class="block-link block-static"><span class="block-index">{{(add .block.position 1)}}</span><span class="block-text">{{.block.text}}</span></p>
+      {{else}}
+      <a class="block-link" data-edit-block="{{.block.id}}" hx-boost="false" href="{{link "/recipes/" $.recipe.id "?edit=" .block.id $.scale.query "#edit-" .block.id}}">
+        <span class="block-index">{{(add .block.position 1)}}</span><span class="block-text">{{.block.text}}</span>
+      </a>
+      <form id="edit-{{.block.id}}" class="edit-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks/" .block.id}}" hx-swap="innerHTML show:none" {{if (not .block.editing)}}hidden{{end}}>
+        <label>Step<textarea name="text" required>{{.block.text}}</textarea></label>
+        <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="500 ml water">{{.ingredients_text}}</textarea></label>
+        <p class="actions"><button>Save</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .block.id "/move/up"}}" aria-label="Move step up">↑</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .block.id "/move/down"}}" aria-label="Move step down">↓</button><a class="button quiet" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}" data-edit-cancel="{{.block.id}}" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .block.id "/delete"}}" data-confirm="Delete this step? This cannot be undone.">Delete step</button></p>
+      </form>
+      {{end}}
+    </article>
+    {{template "step_ingredients" .}}
+    {{if (ne .moment nil)}}{{template "step_moment" .moment}}{{else}}{{end}}
+  </li>
+  {{end}}
+  </ol>
+  {{if $.moments_pending}}
+  
+  <p class="muted step-moments-note" data-moments-pending="{{$.recipe.id}}">Finding step moments in the video… <a href="{{link "/recipes/" $.recipe.id $.scale.page_query}}">Check again</a><span hidden hx-get="{{link "/recipes/" $.recipe.id $.scale.page_query}}" hx-trigger="every 3s" hx-target="body" hx-swap="innerHTML show:none" hx-indicator="this" data-swap-when-gone="[data-moments-pending]" data-poll-unless-editing></span></p>
+  {{else if $.can_find_moments}}
+  <form class="step-moments-note" method="post" action="{{link "/recipes/" $.recipe.id "/moments/capture"}}" data-busy-label="Starting…" hx-swap="innerHTML show:none">
+    <p class="muted">This recipe has no video step moments yet.</p>
+    <button class="compact">Find step moments in the video</button>
+  </form>
+  {{end}}
+  {{if (not $.read_only)}}
+  <details class="add-block"{{if (not $.steps)}} open{{end}}>
+    <summary>Add step</summary>
+    <form class="add-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks"}}" data-busy-label="Adding…" hx-swap="innerHTML show:none">
+      <input type="hidden" name="section" value="step">
+      <label>Step<textarea name="text" required placeholder="e.g. Whisk the eggs until pale"></textarea></label>
+      <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="2 eggs"></textarea></label>
+      <p class="actions"><button class="primary">Add step</button></p>
+    </form>
+  </details>
+  {{end}}
+</section>
+</div>
+
+{{if (ne $.notes nil)}}{{template "recipe_notes" $.notes}}{{end}}
+
+{{if (not $.read_only)}}
+<section class="thumb-manage" id="dish-photo"{{if (eq $.thumb_state "pending")}} data-thumb-pending="{{$.recipe.id}}"{{end}}>
+  <h2 class="section-label">Dish photo</h2>
+  {{if (eq $.thumb_state "pending")}}
+  
+  <p class="muted">Picking new frames from the video… <a href="{{link "/recipes/" $.recipe.id}}">Check again</a><span hidden hx-get="{{link "/recipes/" $.recipe.id}}" hx-trigger="every 3s" hx-target="closest .thumb-manage" hx-select=".thumb-manage" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone="[data-thumb-pending]" data-poll-unless-editing></span></p>
+  {{else if (eq $.thumb_state "choosing")}}
+  <p class="muted">Fresh frames from the video are ready. Pick one, or discard them.</p>
+  <form method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/choose"}}" hx-swap="innerHTML show:none">
+    <div class="thumb-options">
+      {{range $i, $option := $.thumb_options}}
+      <label class="thumb-option">
+        <input type="radio" name="choice" value="{{.index}}"{{if (eq $i 0)}} checked{{end}}>
+        <img src="{{link "/recipes/" $.recipe.id "/candidate/" .index}}" alt="Frame about {{.seconds}} seconds into the video">
+        <span>~{{.seconds}}s</span>
+      </label>
+      {{end}}
+    </div>
+    <p class="actions"><button class="primary">Save choice</button></p>
+  </form>
+  <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/discard"}}" hx-swap="innerHTML show:none"><button>Discard these frames</button></form>
+  {{else}}
+  {{if (not $.has_photo)}}<p class="muted">No dish photo yet. Upload one{{if $.can_pick_video_frames}}, or pick frames from the video{{end}}.</p>{{end}}
+  <div class="thumb-actions">
+    
+    <form class="inline thumb-upload" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/upload"}}" enctype="multipart/form-data" hx-boost="false">
+      <input type="file" name="image" accept="image/jpeg,image/png,image/webp" required aria-label="Photo file">
+      <button class="compact">Upload photo</button>
+    </form>
+    {{if $.can_pick_video_frames}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/recompute"}}" hx-swap="innerHTML show:none"><button class="compact">Pick new frames from the video</button></form>
+    {{end}}
+    {{if $.has_photo}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/remove"}}" hx-swap="innerHTML show:none"><button class="compact danger">Remove photo</button></form>
+    {{end}}
+  </div>
+  {{end}}
+</section>
+{{end}}
+{{else}}
+
+<section class="chart-view" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+  <div class="chart-heading">
+    <div><p class="eyebrow">Cooking flow</p><h2>Ingredients into actions</h2></div>
+    {{if (eq $.chart.detail nil)}}{{if (gt $.chart.step_count 0)}}<a class="button primary" href="{{link "/recipes/" $.recipe.id "?view=chart&step=1" $.scale.query}}">Start cooking</a>{{end}}
+    {{else}}<a class="button" href="{{link "/recipes/" $.recipe.id "?view=chart" $.scale.query}}">Exit</a>{{end}}
+  </div>
+  <p class="chart-help">Select an action to focus its ingredients, instruction, and timer.</p>
+  <div class="chart-scroll" tabindex="0" role="region" aria-label="Cooking-flow chart">
+    <div class="chart-table" role="group" aria-label="Recipe ingredients and cooking stages" style="--chart-steps: {{$.chart.step_count}}; --chart-rows: {{(len $.chart.leaves)}}">
+      {{range $.chart.leaves}}
+      <div class="chart-leaf{{if .active}} is-active{{end}}{{if .dimmed}} is-dimmed{{end}}" style="grid-column: 1; grid-row: {{(add .row 1)}}">{{.label}}</div>
+      {{end}}
+      {{range $.chart.cells}}
+      <a class="chart-cell{{if .active}} is-active{{end}}{{if .dimmed}} is-dimmed{{end}}" href="{{.href}}"{{if .active}} aria-current="step"{{end}} style="grid-column: {{(add .step 1)}}; grid-row: {{(add .row 1)}} / span {{.span}}"><span>{{.label}}</span></a>
+      {{end}}
+    </div>
+  </div>
+  {{if (gt (len $.chart.unlinked) 0)}}<p class="chart-unlinked"><strong>Ingredients not linked to a step:</strong>{{range $.chart.unlinked}} <span>{{.}}</span>{{end}}</p>{{end}}
+  {{if (eq $.chart.detail nil)}}
+  {{if (gt $.chart.step_count 0)}}
+  <p class="chart-overview">Choose any segment above, or start at step 1.</p>
+  {{else}}
+  <p class="chart-overview">Add method steps on the card to see how ingredients flow into each action.</p>
+  {{end}}
+  {{else}}
+  <article class="chart-detail" data-chart-detail data-timer-seconds="{{$.chart.detail.timer_seconds}}">
+    <p class="eyebrow">Step {{$.chart.detail.step}}</p>
+    <h3>{{$.chart.detail.text}}</h3>
+    {{if (gt (len $.chart.detail.additions) 0)}}<p class="chart-additions"><strong>Add:</strong>{{range $.chart.detail.additions}} <span>{{.}}</span>{{end}}</p>{{end}}
+    {{if (ne $.chart.detail.moment nil)}}{{template "step_moment" $.chart.detail.moment}}{{else}}{{end}}
+    {{if (gt $.chart.detail.timer_seconds 0)}}<p class="chart-timer"><span data-timer-value>{{(div $.chart.detail.timer_seconds 60)}}:{{if (lt (mod $.chart.detail.timer_seconds 60) 10)}}0{{end}}{{(mod $.chart.detail.timer_seconds 60)}}</span> timer</p>{{end}}
+    <p class="visually-hidden" aria-live="polite" data-timer-announce></p>
+    <p class="chart-controls">
+      {{if $.chart.detail.has_previous}}<a class="button" data-chart-back href="{{$.chart.detail.previous_href}}">← Back</a>{{else}}<span class="button is-disabled">← Back</span>{{end}}
+      {{if $.chart.detail.has_next}}<a class="button primary" data-chart-next href="{{$.chart.detail.next_href}}">Next →</a>{{else}}<span class="button is-disabled">Next →</span>{{end}}
+      <a class="button" href="{{link "/recipes/" $.recipe.id "?view=chart" $.scale.query}}">Exit</a>
+    </p>
+  </article>
+  {{end}}
+</section>
+{{end}}
+<section class="print-standard" aria-label="Printable recipe">
+  <h2>Ingredients</h2>
+  <ul>{{range $.ingredients}}<li>{{if (ne .shown_quantity "")}}{{.shown_quantity}} {{end}}{{.text}}</li>{{end}}</ul>
+  <h2>Method</h2>
+  <ol>{{range $.steps}}<li>{{.block.text}}</li>{{end}}</ol>
+</section>
+</article>
+{{if (not $.read_only)}}
+
+<div class="photo-prompt" data-photo-prompt role="dialog" aria-modal="true" aria-labelledby="photo-prompt-title" hidden>
+  <div class="photo-prompt-card">
+    <h2 id="photo-prompt-title">{{if $.has_photo}}Change dish photo{{else}}Add dish photo{{end}}</h2>
+    <p class="muted">Choose an image from your device, or take a new photo.</p>
+    <form method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/upload"}}" enctype="multipart/form-data" hx-boost="false">
+      <label class="button primary photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/jpeg,image/png,image/webp" data-photo-file>
+        <span>Upload image</span>
+      </label>
+    </form>
+    <form method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/upload"}}" enctype="multipart/form-data" hx-boost="false">
+      <label class="button photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/*" capture="environment" data-photo-file>
+        <span>Take photo</span>
+      </label>
+    </form>
+    <button class="quiet photo-prompt-cancel" type="button" data-photo-close>Cancel</button>
+  </div>
+</div>
+{{end}}
+{{end}}"##
+
+/// Translated settings.html (Askama source in templates/).
+pub const SETTINGS_HTML: str = r##"{{template "base" .}}{{define "title"}}Settings · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro settings-intro">
+  <h1>Settings</h1>
+</div>
+
+<div class="compact-panel" id="settings">
+  <div class="block" id="settings-ai">
+    <div class="ai-main">
+    <h2>AI provider{{if $.uses_shared_ai}} <span class="codex-status{{if $.ai_ready}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if $.ai_ready}}&#10003; Shared by {{$.shared_ai_owner}}{{else}}Not connected{{end}}</span>{{end}}</h2>
+    <form method="post" action="/settings/onboarding/restart" data-busy-label="Opening…">
+      <p class="actions"><button class="primary" type="submit">{{if $.ai_ready}}Reopen AI setup guide{{else if $.onboarding_skipped}}Continue AI setup{{else}}Open AI setup guide{{end}}</button></p>
+    </form>
+    {{if $.uses_shared_ai}}
+    
+    <p class="muted block-note">Using {{$.shared_ai_owner}}'s AI logins: <strong>{{$.shared_ai_summary}}</strong>. Connect your own below.</p>
+    <p class="muted block-note">{{if (ne $.shared_web_search "")}}Chat web search: {{$.shared_ai_owner}}'s {{$.shared_web_search}} key.{{else}}Chat web search: built-in only.{{end}}</p>
+    {{if $.active_login_refused}}<p class="error" role="alert">{{$.shared_ai_owner}}'s sign-in expired or revoked. They must reconnect it, or connect your own below.</p>{{end}}
+    {{else if $.owns_shared_ai}}<p class="muted block-note">Shared with chosen group members.</p>
+    {{end}}
+    {{if (ne $.ai_notice "")}}<p class="notice" role="status">{{$.ai_notice}}</p>{{end}}
+    {{if (ne $.ai_error "")}}<p class="error" role="alert">{{$.ai_error}}</p>{{end}}
+    
+    {{if (and (and $.active_login_refused (eq $.ai_error "")) (not $.uses_shared_ai))}}<p class="error" role="alert">Sign-in expired or revoked. Reconnect below.</p>{{end}}
+    
+    <form method="post" action="/settings" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-provider-form>
+      <fieldset>
+        <legend class="muted">Generate recipes with</legend>
+        <div class="ai-tiles">
+          <label class="ai-tile{{if $.codex_selected}} sel{{end}}">
+            <input type="radio" name="provider" value="pi"{{if $.codex_selected}} checked{{end}}>
+            <span class="chk" aria-hidden="true">&#10003;</span>
+            <span class="nm">Codex (ChatGPT)</span>
+            {{if (not $.codex_authorised)}}<span class="st"><span class="dot dot-off" aria-hidden="true"></span><span class="muted">Not connected</span></span>
+            {{else if $.codex_refused}}<span class="codex-status codex-status--missing">Sign-in expired</span>
+            {{else}}<span class="st"><span class="dot" aria-hidden="true"></span>Connected</span>{{end}}
+            {{if $.codex_authorised}}<span class="mdl">{{range $.model_options}}{{if .selected}}{{.value}}{{end}}{{end}}</span>{{end}}
+          </label>
+          <label class="ai-tile{{if $.claude_selected}} sel{{end}}">
+            <input type="radio" name="provider" value="claude"{{if $.claude_selected}} checked{{end}}>
+            <span class="chk" aria-hidden="true">&#10003;</span>
+            <span class="nm">Claude (Pro/Max)</span>
+            {{if (not $.claude_authorised)}}<span class="st"><span class="dot dot-off" aria-hidden="true"></span><span class="muted">Not connected</span></span>
+            {{else if $.claude_refused}}<span class="codex-status codex-status--missing">Sign-in expired</span>
+            {{else}}<span class="st"><span class="dot" aria-hidden="true"></span>Connected</span>{{end}}
+            {{if $.claude_authorised}}<span class="mdl">{{range $.claude_model_options}}{{if .selected}}{{.value}}{{end}}{{end}}</span>{{end}}
+          </label>
+          {{range $.endpoints}}
+          <label class="ai-tile{{if .selected}} sel{{end}}">
+            <input type="radio" name="provider" value="{{.id}}"{{if .selected}} checked{{end}}>
+            <span class="chk" aria-hidden="true">&#10003;</span>
+            <span class="nm">{{.name}}</span>
+            <span class="key">key {{.key_masked}}</span>
+            {{if .auth_failed}}<span class="codex-status codex-status--missing">Key rejected</span>
+            {{else}}<span class="st"><span class="dot" aria-hidden="true"></span>Connected</span>{{end}}
+            <span class="mdl">{{if (ne .model "")}}{{.model}}{{else}}{{.default_model}}{{end}}</span>
+          </label>
+          {{end}}
+          <button type="button" class="ai-tile add" data-open-add-provider>
+            <span class="plus" aria-hidden="true">+</span>
+            <span>Add API provider</span>
+          </button>
+        </div>
+      </fieldset>
+      <div class="ai-model-row">
+        <div>
+          <div data-model-panel="pi"{{if (not $.codex_selected)}} hidden{{end}}>
+            {{if $.codex_authorised}}
+            <label for="model">Model</label>
+            <select id="model" name="model">
+              {{range $.model_options}}
+              <option value="{{.value}}"{{if .selected}} selected{{end}}>{{.value}}</option>
+              {{end}}
+            </select>
+            {{else}}
+            <p class="muted">ChatGPT Plus/Pro required.</p>
+            <p class="actions"><a class="button primary" href="/settings/authorise-codex" hx-get="/settings/authorise-codex" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">Connect ChatGPT</a></p>
+            {{end}}
+          </div>
+          <div data-model-panel="claude"{{if (not $.claude_selected)}} hidden{{end}}>
+            {{if $.claude_authorised}}
+            <label for="claude_model">Model</label>
+            <select id="claude_model" name="claude_model">
+              {{range $.claude_model_options}}
+              <option value="{{.value}}"{{if .selected}} selected{{end}}>{{.value}}</option>
+              {{end}}
+            </select>
+            {{else}}
+            <p class="muted">Claude Pro/Max required.</p>
+            <p class="actions"><a class="button primary" href="/settings/authorise-claude" hx-get="/settings/authorise-claude" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">Connect Claude</a></p>
+            {{end}}
+          </div>
+          {{range $.endpoints}}
+          <div data-model-panel="{{.id}}"{{if (not .selected)}} hidden{{end}}>
+            <input type="hidden" name="endpoint_model_for" value="{{.id}}"{{if (not .selected)}} disabled{{end}}>
+            <label for="endpoint-model-{{.id}}">Model</label>
+            <input type="text" id="endpoint-model-{{.id}}" name="endpoint_model" value="{{.model}}" placeholder="{{if (ne .default_model "")}}{{.default_model}}{{else}}Model name{{end}}" list="endpoint-models-{{.id}}" autocomplete="off" autocapitalize="off" spellcheck="false"{{if (not .selected)}} disabled{{end}}>
+            <datalist id="endpoint-models-{{.id}}">
+              {{range .model_options}}
+              <option value="{{.}}">
+              {{end}}
+            </datalist>
+            {{if (not .web_search)}}<p class="muted">No web research.</p>{{end}}
+          </div>
+          {{end}}
+        </div>
+        <fieldset>
+          <legend class="muted">Reasoning effort</legend>
+          <div class="effort-seg">
+            {{range $.effort_options}}<label class="effort-opt"><input type="radio" name="reasoning_effort" value="{{.value}}"{{if .selected}} checked{{end}}><span>{{.value}}</span></label>{{end}}
+          </div>
+        </fieldset>
+      </div>
+      <div class="ai-actions-row">
+        <span class="autosave-status" data-autosave-status="ai" hidden></span>
+        {{if $.codex_authorised}}
+        <div class="ai-actions" data-action-panel="pi"{{if (not $.codex_selected)}} hidden{{end}}>
+          <button class="compact" type="submit" form="check-codex">Refresh</button>
+          <a class="button compact{{if $.codex_refused}} primary{{end}}" href="/settings/authorise-codex" hx-get="/settings/authorise-codex" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">Reconnect</a>
+          <button class="quiet danger compact" type="submit" form="disconnect-codex">Disconnect</button>
+        </div>
+        {{end}}
+        {{if $.claude_authorised}}
+        <div class="ai-actions" data-action-panel="claude"{{if (not $.claude_selected)}} hidden{{end}}>
+          <button class="compact" type="submit" form="check-claude">Refresh</button>
+          <a class="button compact{{if $.claude_refused}} primary{{end}}" href="/settings/authorise-claude" hx-get="/settings/authorise-claude" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">Reconnect</a>
+          <button class="quiet danger compact" type="submit" form="disconnect-claude">Disconnect</button>
+        </div>
+        {{end}}
+        {{range $.endpoints}}
+        <div class="ai-actions" data-action-panel="{{.id}}"{{if (not .selected)}} hidden{{end}}>
+          <button class="compact" type="submit" form="check-endpoint-{{.id}}">Test key</button>
+          <button class="quiet danger compact" type="submit" form="remove-endpoint-{{.id}}" aria-label="Remove {{.name}}">Remove</button>
+        </div>
+        {{end}}
+        <button class="primary autosave-save" type="submit">Save</button>
+      </div>
+    </form>
+    
+    {{if $.codex_authorised}}
+    <form id="check-codex" method="post" action="/settings/check/codex" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…"></form>
+    <form id="disconnect-codex" method="post" action="/settings/disconnect/codex" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Disconnect Codex?"></form>
+    {{end}}
+    {{if $.claude_authorised}}
+    <form id="check-claude" method="post" action="/settings/check/claude" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…"></form>
+    <form id="disconnect-claude" method="post" action="/settings/disconnect/claude" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Disconnect Claude?"></form>
+    {{end}}
+    {{range $.endpoints}}
+    <form id="check-endpoint-{{.id}}" method="post" action="{{link "/settings/endpoints/" .id_url "/check"}}" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Testing…"></form>
+    <form id="remove-endpoint-{{.id}}" method="post" action="{{link "/settings/endpoints/" .id_url "/delete"}}" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove {{.name}} and its API key?"></form>
+    {{end}}
+    </div>
+    <div class="ai-side">
+    {{if (not $.uses_shared_ai)}}
+    <div class="cleaner-sub" id="settings-cleaner">
+      <div class="cleaner-head">
+        <h3>Video cleaner</h3>
+        <span class="codex-status{{if $.cleaner_configured}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if $.cleaner_configured}}&#10003; Ready{{else}}Not connected{{end}}</span>
+      </div>
+      {{if (ne $.cleaner_notice "")}}<p class="notice" role="status">{{$.cleaner_notice}}</p>{{end}}
+      <form method="post" action="/settings/media-cleaner" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-cleaner-form>
+        <label for="cleaner_provider">Provider</label>
+        <select id="cleaner_provider" name="provider">
+          <option value=""{{if (eq $.cleaner_provider "")}} selected{{end}}>Same as AI provider</option>
+          <option value="pi"{{if (eq $.cleaner_provider "pi")}} selected{{end}}>Codex (ChatGPT)</option>
+          <option value="claude"{{if (eq $.cleaner_provider "claude")}} selected{{end}}>Claude (Pro/Max)</option>
+          {{range $.endpoints}}
+          <option value="{{.id}}"{{if (eq $.cleaner_provider .id)}} selected{{end}}>{{.name}}</option>
+          {{end}}
+        </select>
+        <div data-cleaner-modelwrap{{if (eq $.cleaner_model "")}} hidden{{end}}>
+          <label for="cleaner_model">Model</label>
+          <select id="cleaner_model" name="model" data-ai-provider="{{$.ai_provider}}">
+            <option value=""{{if (eq $.cleaner_model "")}} selected{{end}}>Provider's model</option>
+            {{range $.cleaner_model_options}}
+            <option value="{{.value}}"{{if .selected}} selected{{end}}>{{.value}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="cleaner-model-line">
+          <span class="muted">Cleaner model: <b data-cleaner-model-name>{{if (eq $.cleaner_model "")}}Provider's model{{else}}{{$.cleaner_model}}{{end}}</b></span>
+          <button type="button" class="quiet compact" data-cleaner-model-toggle>{{if (eq $.cleaner_model "")}}Use a different model…{{else}}Use provider's model{{end}}</button>
+          <span class="autosave-status" data-autosave-status="cleaner" hidden></span>
+          <button class="primary autosave-save" type="submit">Save video cleaner</button>
+        </div>
+      </form>
+    </div>
+    {{end}}
+    {{if (not $.uses_shared_ai)}}
+    <div class="websearch-sub" id="settings-web-search">
+      <div class="websearch-head">
+        <h3>Web search</h3>
+        <span class="codex-status{{if (ne $.web_search_label "")}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if (ne $.web_search_label "")}}&#10003; {{$.web_search_label}}{{else}}Built-in only{{end}}</span>
+      </div>
+      <p class="muted block-note">For models without built-in search.{{if $.owns_shared_ai}} Shared.{{end}}</p>
+      {{if (ne $.web_search_notice "")}}<p class="notice" role="status">{{$.web_search_notice}}</p>{{end}}
+      {{if (ne $.web_search_label "")}}
+      <div class="actions">
+        <span>{{$.web_search_label}} <span class="muted">key {{$.web_search_key_masked}}</span></span>
+        <form class="inline" method="post" action="/settings/web-search/delete" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+          <button type="submit">Remove</button>
+        </form>
+      </div>
+      {{end}}
+      <details class="add-block">
+        <summary>{{if (ne $.web_search_label "")}}Replace the search key{{else}}Add a search API key{{end}}</summary>
+        <form method="post" action="/settings/web-search" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+          <label for="web_search_provider">Search provider</label>
+          <select id="web_search_provider" name="provider">
+            {{range $.web_search_providers}}
+            <option value="{{.key}}">{{.label}}</option>
+            {{end}}
+          </select>
+          <label for="web_search_api_key">API key</label>
+          <input type="password" id="web_search_api_key" name="api_key" autocomplete="off">
+          <button class="primary" type="submit">Save search key</button>
+        </form>
+      </details>
+    </div>
+    {{end}}
+    <details class="add-block" id="add-provider-block">
+      <summary>Add a provider with an API key</summary>
+      <form method="post" action="/settings/endpoints" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-add-provider>
+        <label for="add_provider">Provider</label>
+        <select id="add_provider" name="provider">
+          {{range $.presets}}
+          <option value="{{.key}}" data-custom="{{.custom}}">{{.label}}</option>
+          {{end}}
+        </select>
+        <div data-custom-fields>
+          <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+          <input type="url" id="add_base_url" name="base_url" placeholder="http://localhost:11434/v1">
+          <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+          <input type="text" id="add_model" name="model" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <label for="add_api_key">API key</label>
+        <input type="password" id="add_api_key" name="api_key" autocomplete="off">
+        <button class="primary" type="submit">Add and use</button>
+      </form>
+    </details>
+    </div>
+  </div>
+  <div class="settings-rest">
+  <div class="block" id="settings-group">
+    <h2>Group{{if $.group.in_group}} <span class="codex-status codex-status--connected">{{(len $.group.members)}} members</span>{{end}}</h2>
+    {{if $.group.in_group}}
+    <p class="muted block-note">Read-only in Group view.</p>
+    <ul class="group-members">
+      {{range $.group.members}}<li>{{.username}}{{if (eq .id $.group.user_id)}} <span class="muted">(you)</span>{{end}}</li>{{end}}
+    </ul>
+    {{else}}
+    <p class="muted block-note">Invite the people you cook with.</p>
+    {{end}}
+    {{if (ne $.group.notice "")}}<p class="notice" role="status">{{$.group.notice}}</p>{{end}}
+    {{if (ne $.group.extras.error "")}}<p class="error" role="alert">{{$.group.extras.error}}</p>{{end}}
+    {{if (ne $.group.extras.invite_link "")}}
+    <div class="notice invite-link" role="status">
+      <p>Invite for {{$.group.extras.invite_to}} — once, 7 days, shown only now:</p>
+      <input type="text" readonly value="{{$.group.extras.invite_link}}" aria-label="Invite link">
+    </div>
+    {{else if (ne $.group.extras.invite_to "")}}
+    <p class="notice" role="status">Invite sent to {{$.group.extras.invite_to}}.</p>
+    {{end}}
+    {{if (not (not $.group.invites))}}
+    <h3>Pending invites</h3>
+    <ul class="group-invites">
+      {{range $.group.invites}}
+      <li><span>{{.email}} <span class="muted">until {{.expires}}</span></span>
+        <form class="inline" method="post" action="{{link "/settings/group/invites/" .id "/cancel"}}" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none"><button class="compact" type="submit" aria-label="Cancel the invite for {{.email}}">Cancel</button></form>
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    <details class="add-block"{{if (ne $.group.extras.error "")}} open{{end}}>
+      <summary>Invite someone</summary>
+      <form method="post" action="/settings/group/invite" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Inviting…">
+        <label for="invite_email">Email address</label>
+        <input type="email" id="invite_email" name="email" autocomplete="off" maxlength="254" required>
+        <p class="muted">{{if $.group.mail_enabled}}They'll be emailed a link{{if (not $.group.in_group)}} to join you{{end}}.{{else}}No email sent: you send the link.{{end}}</p>
+        <button class="primary" type="submit">Invite</button>
+      </form>
+    </details>
+    {{if $.group.in_group}}
+    <h3>AI sharing</h3>
+    {{if $.group.shows_grant_form}}
+    <form method="post" action="/settings/group/ai-grants" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">Members who may use your AI logins</legend>
+        {{range $.group.grants}}
+        <label><input type="checkbox" name="grantee" value="{{.id}}"{{if .checked}} checked{{end}}> {{.username}}</label>
+        {{end}}
+      </fieldset>
+      {{if (not $.group.can_grant)}}<p class="muted">No provider connected.</p>{{end}}
+      <button class="primary" type="submit">Save AI sharing</button>
+    </form>
+    {{else if (not $.group.can_grant)}}
+    <p class="muted">Connect a provider above.</p>
+    {{end}}
+    {{if (gt (len $.group.received) 1)}}
+    <form method="post" action="/settings/group/ai-source" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">{{if $.group.uses_own_ai}}Members sharing with you. Without yours, use{{else}}Generate recipes with the AI logins of{{end}}</legend>
+        {{range $.group.received}}
+        <label><input type="radio" name="granter" value="{{.id}}"{{if .checked}} checked{{end}}> {{.username}}</label>
+        {{end}}
+      </fieldset>
+      <button type="submit">Save</button>
+    </form>
+    {{else}}{{range $.group.received}}
+    <p class="muted">{{.username}} shares logins{{if $.group.uses_own_ai}} — yours active{{end}}.</p>
+    {{end}}{{end}}
+    <form method="post" action="/settings/group/leave" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Leave group? Shared recipes and AI sharing end.">
+      <p class="actions"><button class="danger" type="submit">Leave group</button></p>
+    </form>
+    {{end}}
+  </div>
+  <div class="block" id="settings-units">
+    <h2>Units <span class="codex-status codex-status--connected">{{if (eq $.measurement "metric")}}Metric{{else if (eq $.measurement "imperial")}}Imperial{{else}}As written{{end}}</span></h2>
+    {{if (ne $.units_notice "")}}<p class="notice" role="status">{{$.units_notice}}</p>{{end}}
+    <form method="post" action="/settings/measurements" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="radio" name="system" value="metric"{{if (eq $.measurement "metric")}} checked{{end}}> Metric (g, ml, °C)</label>
+      <label><input type="radio" name="system" value="imperial"{{if (eq $.measurement "imperial")}} checked{{end}}> Imperial (cups, oz, °F)</label>
+      <label><input type="radio" name="system" value="source"{{if (eq $.measurement "source")}} checked{{end}}> As written</label>
+      <button class="primary" type="submit">Save units</button>
+    </form>
+  </div>
+  <div class="block" id="settings-moments">
+    <h2>Video step moments <span class="codex-status{{if (and $.step_moments $.embeddings_configured)}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if (not $.embeddings_configured)}}Needs embedding service{{else if $.step_moments}}&#10003; On{{else}}Off{{end}}</span></h2>
+    {{if (ne $.moments_notice "")}}<p class="notice" role="status">{{$.moments_notice}}</p>{{end}}
+    <form method="post" action="/settings/step-moments" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="checkbox" name="enabled" value="on"{{if $.step_moments}} checked{{end}}> Capture and show video step moments</label>
+      <button class="primary" type="submit">Save step moments</button>
+    </form>
+  </div>
+  <div class="block" id="settings-chat">
+    <h2>Recipe chat <span class="codex-status{{if $.recipe_chat}} codex-status--connected{{else}} codex-status--missing{{end}}">{{if $.recipe_chat}}&#10003; On{{else}}Off{{end}}</span></h2>
+    {{if (ne $.chat_notice "")}}<p class="notice" role="status">{{$.chat_notice}}</p>{{end}}
+    <form method="post" action="/settings/recipe-chat" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="checkbox" name="enabled" value="on"{{if $.recipe_chat}} checked{{end}}> Show the recipe chat</label>
+      <button class="primary" type="submit">Save recipe chat</button>
+    </form>
+  </div>
+  <div class="block" id="settings-display">
+    <h2>Display</h2>
+    <p class="actions"><a class="button" href="/settings/display">Display settings</a></p>
+  </div>
+  <div class="block" id="settings-library-data">
+    <h2>Library data</h2>
+    <p class="actions"><a class="button" href="/settings/library-data">Import or export</a></p>
+  </div>
+  <div class="block" id="devices">
+    <h2>Devices</h2>
+    {{if (ne $.devices.notice "")}}<p class="notice" role="status">{{$.devices.notice}}</p>{{end}}
+    {{if (ne $.devices.error "")}}<p class="error" role="alert">{{$.devices.error}}</p>{{end}}
+    {{if (ne $.devices.pairing nil)}}
+    <div class="pairing-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 {{$.devices.pairing.svg_size}} {{$.devices.pairing.svg_size}}" role="img" aria-label="Pairing QR code">
+        <title>{{$.devices.pairing.url}}</title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="{{$.devices.pairing.svg_path}}" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">Enter on phone, or scan:</p>
+        <p class="pairing-address"><span class="muted">Server address</span><br><code>{{$.devices.pairing.base_url}}</code></p>
+        <p class="pairing-code"><code>{{$.devices.pairing.code}}</code></p>
+        <p class="muted">Works once, 10 minutes.</p>
+      </div>
+    </div>
+    {{end}}
+    <form method="post" action="/settings/devices/pair" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="primary" type="submit">Link a device</button>
+    </form>
+    {{if (not (not $.devices.devices))}}
+    <ul class="device-list">
+      {{range $.devices.devices}}
+      <li class="device-row">
+        <span class="device-name">{{.name}}</span>
+        <span class="muted">Last synced {{.last_sync}}{{if (ne .created "")}} · linked {{.created}}{{end}}</span>{{if (ne .ignored_notice "")}}
+        <span class="error" role="status">{{.ignored_notice}}</span>{{end}}
+        <form class="inline" method="post" action="{{link "/settings/devices/" .id "/remove"}}" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove {{.name}}? It stops syncing on that device.">
+          <button class="compact" type="submit" aria-label="Remove {{.name}}">Remove</button>
+        </form>
+      </li>
+      {{end}}
+    </ul>
+    {{else}}
+    <p class="muted">No devices linked yet.</p>
+    {{end}}
+  </div>
+  {{if (ne $.cloud nil)}}
+  <div class="block" id="cloud">
+    <h2>Cloud sync{{if (eq $.cloud.stage "linked")}} <span class="codex-status codex-status--connected">&#10003; Linked</span>{{end}}</h2>
+    {{if (ne $.cloud.notice "")}}<p class="notice" role="status">{{$.cloud.notice}}</p>{{end}}
+    {{if (ne $.cloud.error "")}}<p class="error" role="alert">{{$.cloud.error}}</p>{{end}}
+    {{if (eq $.cloud.stage "email")}}
+    <p class="muted block-note">Emailed code sign-in. End-to-end encrypted.</p>
+    <form method="post" action="/settings/cloud/start" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Sending…">
+      <label for="cloud_email">Email address</label>
+      <input type="email" id="cloud_email" name="email" value="{{$.cloud.email}}" autocomplete="email" maxlength="320" required>
+      <button class="primary" type="submit">Send code</button>
+    </form>
+    {{else if (eq $.cloud.stage "code")}}
+    <p class="muted block-note">Code sent to <strong>{{$.cloud.email}}</strong> — 10 minutes, once.</p>
+    <form method="post" action="/settings/cloud/verify" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…">
+      <label for="cloud_code">Code from the email</label>
+      <input type="text" id="cloud_code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required>
+      <button class="primary" type="submit">Continue</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Use a different email</button>
+    </form>
+    {{else if (eq $.cloud.stage "unlock")}}
+    <p class="muted block-note">Enter your sync passphrase.</p>
+    <form method="post" action="/settings/cloud/unlock" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Unlocking…">
+      <label for="cloud_unlock_passphrase">Sync passphrase</label>
+      <input type="password" id="cloud_unlock_passphrase" name="passphrase" autocomplete="off" required>
+      <button class="primary" type="submit">Unlock and link</button>
+    </form>
+    <details class="add-block">
+      <summary>Paste a key from another linked device</summary>
+      <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+        <label for="cloud_paste_key_unlock">Sync key (rrkey:1:…)</label>
+        <input type="text" id="cloud_paste_key_unlock" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="primary" type="submit">Link with key</button>
+      </form>
+    </details>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {{else if (eq $.cloud.stage "paste")}}
+    <p class="muted block-note">Paste the key from another device (Settings → Sync → Show key).</p>
+    <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+      <label for="cloud_paste_key">Sync key (rrkey:1:…)</label>
+      <input type="text" id="cloud_paste_key" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <button class="primary" type="submit">Link with key</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {{else if (eq $.cloud.stage "new")}}
+    <p class="muted block-note">New cloud account. Add a passphrase so other devices can unlock it.</p>
+    <form method="post" action="/settings/cloud/new-key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Creating…">
+      <label for="cloud_new_passphrase">Sync passphrase <span class="muted">(optional)</span></label>
+      <input type="password" id="cloud_new_passphrase" name="passphrase" autocomplete="new-password">
+      <p class="muted">{{$.cloud.key_warning}}</p>
+      <button class="primary" type="submit">Create cloud sync</button>
+    </form>
+    <details class="add-block">
+      <summary>Paste a key from another device instead</summary>
+      <form method="post" action="/settings/cloud/key" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Linking…">
+        <label for="cloud_paste_key_new">Sync key (rrkey:1:…)</label>
+        <input type="text" id="cloud_paste_key_new" name="key" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="primary" type="submit">Link with key</button>
+      </form>
+    </details>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Cancel</button>
+    </form>
+    {{else if (eq $.cloud.stage "linked")}}
+    <p class="cloud-status{{if $.cloud.status_error}} cloud-status--error{{end}}" role="status">{{$.cloud.status}}</p>
+    {{if (ne $.cloud.hub_notice "")}}<p class="notice" role="status">{{$.cloud.hub_notice}}</p>{{end}}
+    {{if (ne $.cloud.email "")}}<p class="muted">Signed in as {{$.cloud.email}}</p>{{end}}
+    <div class="actions">
+      <form class="inline" method="post" action="/settings/cloud/sync" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Syncing…">
+        <button class="primary" type="submit">Sync now</button>
+      </form>
+      <form class="inline" method="post" action="/settings/cloud/unlink" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Unlink cloud sync? Recipes on this device are kept.">
+        <button type="submit">Unlink</button>
+      </form>
+    </div>
+    <h3>Linked devices</h3>
+    {{if $.cloud.devices_available}}
+      {{if (not (not $.cloud.devices))}}
+      <ul class="device-list">
+        {{range $.cloud.devices}}
+        <li class="device-row">
+          <span class="device-name">{{.name}}</span>
+          {{if .current}}<span class="muted">(this server)</span>{{end}}
+          <span class="muted">Last active {{.last_seen}}</span>
+        </li>
+        {{end}}
+      </ul>
+      {{else}}
+      <p class="muted">No devices linked.</p>
+      {{end}}
+    {{else}}
+      <p class="muted">Device list unavailable offline.</p>
+    {{end}}
+    <div class="actions cloud-key-actions">
+      <a class="button" href="/settings/cloud/show-key" hx-boost="false">Show key</a>
+    </div>
+    {{if (ne $.cloud.key nil)}}
+    <div class="pairing-panel cloud-key-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 {{$.cloud.key.svg_size}} {{$.cloud.key.svg_size}}" role="img" aria-label="Sync key QR code">
+        <title>{{$.cloud.key.url}}</title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="{{$.cloud.key.svg_path}}" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">Scan, or paste there:</p>
+        <p class="cloud-key-text"><code>{{$.cloud.key.url}}</code></p>
+        <p class="muted">Keep private — holders can read your cloud recipes.</p>
+      </div>
+    </div>
+    {{end}}
+    <h3 id="cloud-passphrase">Sync passphrase</h3>
+    <p class="muted">{{if $.cloud.has_passphrase}}Passphrase set.{{else}}No passphrase set.{{end}} {{$.cloud.key_warning}}</p>
+    <form method="post" action="/settings/cloud/passphrase" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Saving…">
+      <label for="cloud_set_passphrase">{{if $.cloud.has_passphrase}}New sync passphrase{{else}}Sync passphrase{{end}}</label>
+      <input type="password" id="cloud_set_passphrase" name="passphrase" autocomplete="new-password" required>
+      <button type="submit">{{if $.cloud.has_passphrase}}Change passphrase{{else}}Set passphrase{{end}}</button>
+    </form>
+    <p class="actions cloud-delete-entry"><a class="button danger" href="/settings/cloud/delete" hx-boost="false">Delete…</a></p>
+    {{else if (eq $.cloud.stage "delete")}}
+    <p class="muted block-note">Other devices keep their recipes.</p>
+    {{if $.cloud.guard_applies}}<p class="error cloud-guard" role="alert">{{$.cloud.guard_message}} <a href="/settings#cloud-passphrase">Set a sync passphrase</a>.</p>{{end}}
+    <form class="cloud-delete-form" method="post" action="/settings/cloud/delete" hx-boost="false" data-cloud-delete data-confirm-cloud="Delete cloud" data-confirm-local="Wipe this device" data-confirm-all="Wipe everything">
+      <input type="radio" name="scope" value="cloud" id="cloud-scope-cloud" checked>
+      <label for="cloud-scope-cloud">Delete cloud<span class="visually-hidden">: unlink, delete cloud copy</span></label>
+      <input type="radio" name="scope" value="local" id="cloud-scope-local"{{if $.cloud.guard_applies}} disabled{{end}}>
+      <label for="cloud-scope-local"{{if $.cloud.guard_applies}} class="is-disabled"{{end}}>Wipe server<span class="visually-hidden">: delete server recipes, keep cloud</span></label>
+      <input type="radio" name="scope" value="all" id="cloud-scope-all">
+      <label for="cloud-scope-all">Wipe both<span class="visually-hidden">: delete server and cloud recipes</span></label>
+      <div class="cloud-track" aria-hidden="true"></div>
+      <p class="cloud-explain cloud-explain--cloud">Server kept. Cloud deleted everywhere.</p>
+      <p class="cloud-explain cloud-explain--local">{{if $.cloud.guard_applies}}{{$.cloud.guard_message}} <a href="/settings#cloud-passphrase">Set a sync passphrase</a>.{{else}}Server recipes deleted. Cloud kept.{{end}}</p>
+      <p class="cloud-explain cloud-explain--all">Recipes deleted here and in the cloud.</p>
+      <div class="cloud-confirm-row">
+        <button class="button danger cloud-confirm-button" type="submit">Confirm</button>
+        <a class="button quiet" href="/settings#cloud">Cancel</a>
+      </div>
+    </form>
+    {{end}}
+  </div>
+  {{end}}
+  <div class="block" id="settings-account">
+    <h2>Account</h2>
+    {{if (ne $.account_notice "")}}<p class="notice" role="status">{{$.account_notice}}</p>{{end}}
+    <p class="muted">Requires current password; signs out other devices.</p>
+    {{if (ne $.recovery_email nil)}}
+    <p>Recovery email: {{if (not $.recovery_email.verified)}}none{{else}}{{$.recovery_email.verified}} <span class="muted">(verified)</span>{{end}}</p>
+    {{if (not (not $.recovery_email.pending))}}<p class="muted">{{$.recovery_email.pending}} awaiting verification.</p>{{end}}
+    {{end}}
+    <div class="actions">
+      <a class="button" href="/settings/password">Reset password</a>
+      {{if (ne $.recovery_email nil)}}<a class="button" href="/settings/email">Recovery email</a>{{end}}
+      <form class="inline" method="post" action="/logout" hx-boost="false">
+        <button type="submit">Sign out</button>
+      </form>
+      <a class="button danger" href="/settings/delete-account">Delete account</a>
+    </div>
+  </div>
+  <details class="block developer-tools"{{if (ne $.search_notice "")}} open{{end}}>
+    <summary>Developer tools</summary>
+    <h3>Media extraction debugger</h3>
+    <p class="actions"><a class="button" href="/settings/media-debug">Open debugger</a></p>
+    <h3 id="settings-search">Library search</h3>
+    {{if (ne $.search_notice "")}}<p class="notice" role="status">{{$.search_notice}}</p>{{end}}
+    <form method="post" action="/settings/search-engine" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">Search the library with</legend>
+        {{if $.uses_shared_ai}}<label class="toggle-row"><input type="radio" name="engine" value="shared"{{if (eq $.search_choice "shared")}} checked{{end}}><span>Same as {{$.shared_ai_owner}}</span><span class="muted">{{if $.shared_search_bm25}}Word search{{else}}Search by meaning{{end}}</span></label>{{end}}
+        <label class="toggle-row"><input type="radio" name="engine" value="embeddings"{{if (eq $.search_choice "embeddings")}} checked{{end}}><span>Search by meaning (EmbeddingGemma)</span>{{if (not $.embeddings_configured)}}<span class="muted">Not configured</span>{{end}}</label>
+        <label class="toggle-row"><input type="radio" name="engine" value="bm25"{{if (eq $.search_choice "bm25")}} checked{{end}}><span>Word search (BM25)</span></label>
+      </fieldset>
+      <button class="primary" type="submit">Save search</button>
+    </form>
+  </details>
+  </div>
+</div>
+
+<div class="auth-popup" data-auth-popup role="dialog" aria-modal="true" aria-label="Sign in" hidden>
+  <div class="auth-popup-card">
+    <button class="auth-popup-close" type="button" data-auth-close aria-label="Close">&times;</button>
+    <div id="auth-popup-body"></div>
+  </div>
+</div>
+{{end}}"##
+
+/// Translated brand_mark.html (Askama source in templates/).
+pub const BRAND_MARK_HTML: str = r##"
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>"##
+
+/// Translated version_tabs.html (Askama source in templates/).
+pub const VERSION_TABS_HTML: str = r##"{{if (gt (len $.versions) 0)}}
+<nav class="version-tabs" id="version-history" aria-label="Recipe versions">
+  {{if (eq $.active_version 0)}}<span class="version-tab is-current" aria-current="page">Current</span>{{else}}<a class="version-tab" href="{{link "/recipes/" $.recipe.id}}">Current</a>{{end}}
+  {{range $.versions}}
+  {{if (eq .version $.active_version)}}<span class="version-tab is-current" aria-current="page" title="{{.label}}, {{.created_display}}"><span class="version-tab-label">v{{.version}} · {{.label}}</span></span>{{else}}<a class="version-tab" href="{{link "/recipes/" $.recipe.id "/versions/" .version}}" title="{{.label}}, {{.created_display}}"><span class="version-tab-label">v{{.version}} · {{.label}}</span></a>{{end}}
+  {{end}}
+</nav>
+{{end}}"##
+
+/// Translated recipe_sources.html (Askama source in templates/).
+pub const RECIPE_SOURCES_HTML: str = r##"
+{{if (gt (len $.sources) 0)}}
+<details class="source-disclosure">
+  <summary>{{(len $.sources)}} source{{if (ne (len $.sources) 1)}}s{{end}}</summary>
+  <ol class="source-popover">
+    {{range $.sources}}
+    <li><a href="{{.url_href}}" target="_blank" rel="noopener noreferrer">{{if (ne .title "")}}{{.title}}{{else}}{{.url}}{{end}}</a></li>
+    {{end}}
+  </ol>
+</details>
+{{end}}"##
+
+/// Translated recipe_chat.html (Askama source in templates/).
+pub const RECIPE_CHAT_HTML: str = r##"
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{$.recipe.id}}" hx-indicator="this">{{if $.chat.needs_api_key}}
+  <p class="error chat-needs-key" role="alert">An API key is needed. <a href="/onboarding/api-key">Add an API key</a>.</p>{{end}}
+  <details class="chat-disclosure"{{if $.chat.open}} open{{end}}>
+  <summary data-chat-toggle><h2 id="recipe-chat-title" class="section-label">Recipe chat</h2></summary>
+  <div class="chat-head">
+    <details class="chat-help">
+      <summary title="About recipe chat" aria-label="About recipe chat"><svg class="chat-help-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="8.25"/><path d="M7.6 7.7a2.5 2.5 0 1 1 4 2c-.9.6-1.6 1-1.6 2.1"/><circle class="chat-help-dot" cx="10" cy="14.3" r=".95"/></svg></summary>
+      <p class="chat-help-text">Ask about substitutions, timing, or scaling, or request a change to accept or deny.</p>
+    </details>
+    <div class="chat-head-actions">
+    {{if (not (not $.chat.messages))}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/clear"}}" data-confirm="Clear this conversation? It cannot be undone." hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+      <input type="hidden" name="back" value="{{$.chat.back}}">
+      <button class="quiet compact">Clear</button>
+    </form>
+    {{end}}
+    <button type="button" class="quiet compact" data-chat-expand hidden>Expand</button>
+    </div>
+  </div>
+  {{if (ne $.chat.notice "")}}<p class="notice" role="status">{{$.chat.notice}}</p>{{end}}
+  {{if (not (not $.chat.messages))}}
+  <ol class="chat-thread" data-chat-thread>
+    {{range $.chat.messages}}
+    {{if (eq .role "user")}}
+    <li class="chat-turn chat-question"><p class="chat-bubble">{{.content}}</p></li>
+    {{else if (eq .role "change")}}
+    <li class="chat-change">
+      <span class="chat-change-line" aria-hidden="true"></span>
+      <span class="chat-change-label" title="Saved {{.time}}"><span class="visually-hidden">Recipe changed here: </span>{{.content}}</span>
+      <span class="chat-change-line" aria-hidden="true"></span>
+    </li>
+    {{else}}
+    <li class="chat-turn chat-answer">
+      {{if (eq .status "pending")}}
+      <p class="chat-bubble is-pending">Thinking…</p>
+      {{else if (eq .status "done")}}
+      <p class="chat-bubble">{{.content}}</p>
+      {{if (ne .offer "")}}
+      
+      {{if (eq .offer_state "undo")}}
+      <form class="chat-offer" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/undo"}}" data-busy-label="Undoing…" data-chat-collapse hx-swap="innerHTML show:none">
+        <input type="hidden" name="back" value="{{$.chat.back}}">
+        <button class="compact" title="Undo: {{.offer}}">Undo</button>
+      </form>
+      {{else if (eq .offer_state "working")}}
+      <p class="chat-offer"><button type="button" class="compact is-offer" disabled>Working…</button></p>
+      {{else if (eq .offer_state "changed")}}
+      <p class="chat-kept">Applied. The recipe has changed since.</p>
+      {{else}}
+      <form class="chat-offer" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/offer"}}" data-busy-label="Working…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+        <input type="hidden" name="back" value="{{$.chat.back}}">
+        <button class="compact is-offer"{{if (ne $.chat.poll_state "")}} disabled{{end}}>{{.offer}}</button>
+      </form>
+      {{end}}
+      {{end}}
+      {{if (not (not .sources))}}
+      <details class="chat-sources">
+        <summary>{{(len .sources)}} source{{if (ne (len .sources) 1)}}s{{end}}</summary>
+        <ol class="chat-source-list">
+          {{range .sources}}
+          <li><a href="{{.url_href}}" target="_blank" rel="noopener noreferrer">{{.title}}</a></li>
+          {{end}}
+        </ol>
+      </details>
+      {{end}}
+      {{if .kept}}
+      <p class="chat-kept"><a href="{{link "/recipes/" $.recipe.id "#notes"}}">Kept in notes</a></p>
+      {{else}}
+      <form class="chat-keep" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/note"}}" data-busy-label="Keeping…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+        <input type="hidden" name="back" value="{{$.chat.back}}">
+        <button class="quiet compact">Keep as note</button>
+      </form>
+      {{end}}
+      {{if (ne .change_state "")}}
+      <div class="chat-proposal">
+        <p class="chat-proposal-label">{{if (ne .change_label "")}}{{.change_label}}{{else}}Suggested change{{end}}</p>
+        {{if (eq .change_state "ready")}}
+        {{if (ne .proposal nil)}}
+        <p class="muted chat-proposal-summary">{{.proposal.summary}}</p>
+        {{if (not (not .proposal.details))}}
+        <h3 class="chat-diff-heading">Details</h3>
+        <ul class="chat-diff">
+          {{range .proposal.details}}
+          <li class="chat-diff-item chat-diff-detail is-changed"><span class="chat-diff-place">{{.name}}</span> <del>{{.before}}</del> <span class="chat-diff-arrow" aria-hidden="true">→</span><span class="visually-hidden">becomes</span> <ins>{{.after}}</ins></li>
+          {{end}}
+        </ul>
+        {{end}}
+        {{if (not (not .proposal.ingredients))}}
+        <h3 class="chat-diff-heading">Ingredients</h3>
+        <ul class="chat-diff">
+          {{range .proposal.ingredients}}{{template "recipe_chat_change" .}}{{end}}
+        </ul>
+        {{end}}
+        {{if (not (not .proposal.steps))}}
+        <h3 class="chat-diff-heading">Method</h3>
+        <ul class="chat-diff">
+          {{range .proposal.steps}}{{template "recipe_chat_change" .}}{{end}}
+        </ul>
+        {{end}}
+        {{if .proposal.stale}}
+        <p class="muted" role="note">The recipe has changed since this was suggested, so it can no longer be saved. Ask again for a fresh change.</p>
+        {{end}}
+        <div class="chat-proposal-actions">
+          {{if (not .proposal.stale)}}
+          <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/accept"}}" data-busy-label="Saving…" data-chat-collapse hx-swap="innerHTML show:none">
+            <input type="hidden" name="back" value="{{$.chat.back}}">
+            <button class="primary compact">Accept</button>
+          </form>
+          {{end}}
+          <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/deny"}}" data-busy-label="Denying…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+            <input type="hidden" name="back" value="{{$.chat.back}}">
+            <button class="compact">{{if .proposal.stale}}Dismiss{{else}}Deny{{end}}</button>
+          </form>
+        </div>
+        {{else}}
+        <p class="muted">This change can no longer be shown. Ask again to redo it.</p>
+        <div class="chat-proposal-actions">
+          <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/chat/" .id "/deny"}}" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+            <input type="hidden" name="back" value="{{$.chat.back}}">
+            <button class="compact">Dismiss</button>
+          </form>
+        </div>
+        {{end}}
+        {{else if (eq .change_state "applied")}}
+        <p class="muted">Saved to the recipe.</p>
+        {{else if (eq .change_state "discarded")}}
+        <p class="muted">Denied. The recipe was left as it was.</p>
+        {{else}}
+        <p class="muted">This change was not made. Ask again to retry.</p>
+        {{end}}
+      </div>
+      {{end}}
+      {{else}}
+      <p class="chat-bubble is-failed" role="alert">{{.content}}{{if (eq .status "needs_settings")}} <a href="/settings#settings-ai">Open Settings</a>{{end}}</p>
+      {{end}}
+    </li>
+    {{end}}
+    {{end}}
+  </ol>
+  {{end}}
+  {{if (ne $.chat.poll_state "")}}
+  
+  <p class="muted chat-waiting">The assistant is working on it. <a href="{{link $.chat.back_href "#recipe-chat"}}">Check again</a><span hidden data-chat-state="{{$.chat.poll_state}}" hx-get="{{$.chat.poll_url}}" hx-trigger="every 1500ms" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="{{$.chat.poll_state}}"]' data-poll-unless-editing></span></p>
+  {{end}}
+  <form class="chat-ask" method="post" action="{{link "/recipes/" $.recipe.id "/chat"}}" data-busy-label="Asking…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+    <input type="hidden" name="back" value="{{$.chat.back}}">
+    <label class="visually-hidden" for="chat-question">Question about this recipe</label>
+    <textarea id="chat-question" name="question" rows="2" maxlength="{{$.chat.max_question}}" required placeholder="Ask a question, or ask for a change" data-chat-question{{if (ne $.chat.poll_state "")}} disabled{{end}}></textarea>
+    <button class="primary"{{if (ne $.chat.poll_state "")}} disabled{{end}}>Ask</button>
+  </form>
+  </details>
+</section>"##
+
+/// Translated recipe_chat_change.html (Askama source in templates/).
+pub const RECIPE_CHAT_CHANGE_HTML: str = r##"
+<li class="chat-diff-item is-{{$.kind}}">
+  <span class="chat-diff-mark" aria-hidden="true">{{if (eq $.kind "added")}}+{{else if (eq $.kind "removed")}}−{{else if (eq $.kind "moved")}}↕{{else}}~{{end}}</span>
+  <span class="visually-hidden">{{if (eq $.kind "added")}}Added{{else if (eq $.kind "removed")}}Removed{{else if (eq $.kind "moved")}}Moved{{else}}Changed{{end}}: </span>
+  <span class="chat-diff-body">
+    {{if (or (ne $.place "") (ne $.moved_from ""))}}<span class="chat-diff-place">{{$.place}}{{if (ne $.moved_from "")}} <span class="muted">({{$.moved_from}})</span>{{end}}</span>{{end}}
+    <span class="chat-diff-text">{{range $i, $run := $.words}}{{if (eq .kind "ins")}}<ins>{{.text}}</ins>{{else if (eq .kind "del")}}<del>{{.text}}</del>{{else}}{{.text}}{{end}}{{if (not (eq (add $i 1) (len $.words)))}} {{end}}{{end}}</span>
+    {{if (not (not $.uses))}}
+    <span class="chat-diff-uses"><span class="muted">Uses:</span> {{range $i, $line := $.uses}}{{if (eq .kind "ins")}}<ins>{{.text}}</ins>{{else if (eq .kind "del")}}<del>{{.text}}</del>{{else}}{{.text}}{{end}}{{if (not (eq (add $i 1) (len $.uses)))}}; {{end}}{{end}}</span>
+    {{end}}
+  </span>
+</li>"##
+
+/// Translated step_ingredients.html (Askama source in templates/).
+pub const STEP_INGREDIENTS_HTML: str = r##"
+{{if (gt (len $.ingredients) 0)}}
+<div class="step-ingredients" role="group" aria-label="Ingredients used in step {{$.step_number}}">
+  <span class="step-ingredients-label">Add</span>
+  {{range $.ingredients}}<span class="step-ingredient">{{.}}</span>{{end}}
+</div>
+{{end}}"##
+
+/// Translated step_moment.html (Askama source in templates/).
+pub const STEP_MOMENT_HTML: str = r##"<div class="step-moment">
+  <span class="step-moment-source" title="{{$.source}}">{{$.label}} in the video</span>
+  {{if (gt (len $.stills) 0)}}<span class="step-moment-stills">{{range $.stills}}<a href="{{.}}" data-still-viewer hx-boost="false"><img src="{{.}}" alt="Video frame near {{$.label}}" loading="lazy"></a>{{end}}</span>{{end}}
+</div>"##
+
+/// Translated recipe_notes.html (Askama source in templates/).
+pub const RECIPE_NOTES_HTML: str = r##"
+<section class="recipe-notes" id="notes" aria-labelledby="notes-title">
+  <h2 class="section-label" id="notes-title">{{if (ne $.fixed_version nil)}}Notes about this version{{else}}Notes{{end}}</h2>
+  <p class="muted block-note">{{if (ne $.fixed_version nil)}}What you noted when you made this version. Notes about the whole recipe are on the recipe card.{{else}}How it went, what to change next time, a photo of the result. A note is about the whole recipe, or about the version you cooked. The recipe chat can read your notes.{{end}}</p>
+  {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+  {{if (not (not $.notes))}}
+  <ul class="note-list">
+    {{range $.notes}}
+    <li class="note" id="note-{{.id}}">
+      <p class="note-meta">{{.time}} · {{if (ne .version_link nil)}}<a href="{{link "/recipes/" $.recipe_id "/versions/" .version_link}}">{{.about}}</a>{{else}}{{.about}}{{end}}{{if .from_chat}} · From the chat{{end}}</p>
+      {{if (ne .body "")}}<p class="note-body">{{.body}}</p>{{end}}
+      {{if .has_photo}}<a class="note-photo" href="{{link "/recipes/" $.recipe_id "/notes/" .id "/photo"}}" data-still-viewer hx-boost="false"><img src="{{link "/recipes/" $.recipe_id "/notes/" .id "/photo"}}" alt="Photo kept with this note, {{.time}}" loading="lazy"></a>{{end}}
+      <details class="note-edit">
+        <summary>Edit</summary>
+        <form method="post" action="{{link "/recipes/" $.recipe_id "/notes/" .id}}" hx-swap="innerHTML show:none">
+          <input type="hidden" name="back" value="{{$.back}}">
+          <label>Note<textarea class="compact-textarea" name="body" maxlength="4000">{{.body}}</textarea></label>
+          <label>About<select name="about">{{range .choices}}<option value="{{.value}}"{{if .selected}} selected{{end}}>{{.label}}</option>{{end}}</select></label>
+          <p class="actions"><button class="primary">Save note</button><button class="danger" formaction="{{link "/recipes/" $.recipe_id "/notes/" .id "/delete"}}" data-confirm="Delete this note{{if .has_photo}} and its photo{{end}}? This cannot be undone.">Delete note</button></p>
+        </form>
+      </details>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  <details class="add-block"{{if (not $.notes)}} open{{end}}>
+    <summary>Add note</summary>
+    <form class="add-form" method="post" action="{{link "/recipes/" $.recipe_id "/notes"}}" enctype="multipart/form-data" hx-boost="false" data-busy-label="Saving…">
+      <input type="hidden" name="back" value="{{$.back}}">
+      <label>Note<textarea class="compact-textarea" name="body" maxlength="4000" placeholder="e.g. Too salty with a whole stock cube. Use half next time."></textarea></label>
+      <div class="field-pair">
+        <label>Photo <span class="field-help">(optional)</span><input type="file" name="photo" accept="image/*"></label>
+        {{if (ne $.fixed_version nil)}}<input type="hidden" name="about" value="{{$.fixed_version}}">
+        {{else}}<label>About<select name="about">{{range $.choices}}<option value="{{.value}}"{{if .selected}} selected{{end}}>{{.label}}</option>{{end}}</select></label>
+        {{end}}
+      </div>
+      <p class="actions"><button class="primary">Add note</button></p>
+    </form>
+  </details>
+</section>"##
+
+/// Translated ingredient_row.html (Askama source in templates/).
+pub const INGREDIENT_ROW_HTML: str = r##"
+<li class="ingredient-row"><span class="ingredient-qty">{{$.quantity}}{{if (ne $.unit "")}} {{$.unit}}{{end}}</span><span class="block-text">{{$.name}}{{if $.optional}} <em>(optional)</em>{{end}}</span></li>"##
+
+/// Translated account_delete.html (Askama source in templates/).
+pub const ACCOUNT_DELETE_HTML: str = r##"{{template "base" .}}{{define "title"}}Delete account · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Account</p>
+  <h1>Delete account {{$.username}}?</h1>
+  <p class="deck">Everything this account owns is deleted for good: every recipe with its notes and photos, chats, drafts, and versions, and every AI login, API key, search key, and setting. This cannot be undone.</p>
+</div>
+<div class="compact-panel">
+  {{if (not (not $.sharing))}}
+  <div class="notice" role="alert">
+    <p><strong>This account shares its AI logins with your group.</strong> {{$.sharing_text}} generate{{if (eq (len $.sharing) 1)}}s{{end}} recipes with them now and lose{{if (eq (len $.sharing) 1)}}s{{end}} them with this account. Each switches to another member’s shared AI logins if one shares theirs, or needs an AI login of their own in Settings.</p>
+  </div>
+  {{end}}
+  <p>Other accounts and their libraries are not touched, though recipes this account shared with your group go with it. This browser signs out of {{$.username}} and moves to another account it is signed in to, if any.</p>
+  
+  <form method="post" action="/settings/delete-account" hx-boost="false" data-confirm="Delete account {{$.username}} and everything it owns? This cannot be undone." data-busy-label="Deleting…">
+    <p class="actions">
+      <a class="button" href="/settings">Cancel</a>
+      <button class="button danger" type="submit">Delete account {{$.username}}</button>
+    </p>
+  </form>
+</div>
+{{end}}"##
+
+/// Translated account_new.html (Askama source in templates/).
+pub const ACCOUNT_NEW_HTML: str = r##"{{template "base" .}}{{define "title"}}Create account · Recipe Repository{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Accounts</p>
+  <h1>Create account</h1>
+  <p class="deck">A new account starts with its own empty library and no AI login: connect one in Settings, or invite it to your group from the Group block in Settings, where members can share theirs. This browser switches to it and stays signed in to your current account too.</p>
+</div>
+<div class="compact-panel">
+  
+  <form method="post" action="/accounts/new" hx-boost="false">
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" value="{{$.username}}" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="40" required autofocus>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required aria-describedby="password-hint">
+    <p class="muted" id="password-hint">At least 8 characters.</p>
+    <label for="confirm_password">Confirm password</label>
+    <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required aria-describedby="confirm-hint">
+    <p class="muted" id="confirm-hint">Both passwords must match.</p>
+    {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+    <p class="actions">
+      <a class="button" href="/">Cancel</a>
+      <button class="button primary" type="submit">Create account</button>
+    </p>
+  </form>
+</div>
+{{end}}"##
+
+/// Translated add_recipe.html (Askama source in templates/).
+pub const ADD_RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}Add recipe · Recipe Repository{{end}}{{define "nav_add"}} aria-current="page"{{end}}{{define "content"}}
+<section class="add-recipe" data-add-recipe>
+  <form class="recipe-sheet add-card" method="post" action="/ai/generate" data-busy-label="Researching…" data-video-busy-label="Starting…">
+    <div class="add-card-top">
+      <p class="eyebrow">Cookbook / Add recipe</p>
+      <span class="add-card-number" aria-hidden="true">No. ___</span>
+    </div>
+    <h1><label for="recipe-prompt">What are we cooking?</label></h1>
+    <p class="deck">{{$.guidance}}</p>
+    <div class="card-rule" aria-hidden="true"></div>
+    {{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+    <textarea id="recipe-prompt" class="ruled-input" name="prompt" required maxlength="4000" placeholder="A dish, a recipe name, a recipe link, or a reel…" aria-describedby="add-card-hint">{{$.prompt}}</textarea>
+    <div class="link-slips" data-link-slips data-page-note="{{if $.search_grounding}}studied &amp; cited{{else}}sent with your note{{end}}" aria-live="polite" hidden></div>
+    <div class="video-options" data-video-options>
+      {{if $.ai_key_needed}}<p class="error" role="alert">An API key is needed. <a href="/onboarding/api-key">Add an API key</a>.</p>{{else if (not $.cleaner_configured)}}<p class="error">Reading a video needs a connected AI provider for the video cleaner. <a href="/settings">Set one up in Settings</a> first.</p>{{end}}
+      <details class="advanced-options"{{if (or (or (not $.use_description) (not $.use_audio)) (not $.use_ocr))}} open{{end}}>
+        <summary>Video options</summary>
+        <input type="hidden" name="video_options" value="on">
+        <fieldset class="media-channels">
+          <legend>Read a reel from</legend>
+          <label class="check-row"><input type="checkbox" name="use_description" data-channel="caption"{{if $.use_description}} checked{{end}}> Caption<span class="field-help">The text under the post. Quickest.</span></label>
+          <label class="check-row"><input type="checkbox" name="use_audio" data-channel="speech"{{if $.use_audio}} checked{{end}}> Speech<span class="field-help">A transcript of what is said. Slowest.</span></label>
+          <label class="check-row"><input type="checkbox" name="use_ocr" data-channel="on-screen text"{{if $.use_ocr}} checked{{end}}> On-screen text<span class="field-help">Ingredient cards and captions read from the frames.</span></label>
+          <p class="field-help">Unticked sources are not downloaded or read. Keep at least one.</p>
+        </fieldset>
+        <p class="field-help">Used when the card links an Instagram or Facebook reel, one per recipe. Private, login-only, or region-blocked posts may not download. The video is processed on this server and deleted afterwards.</p>
+      </details>
+    </div>
+    <div class="add-card-actions">
+      <p class="add-card-hint" id="add-card-hint">Ideas, recipe names, links and reels: all on one card.</p>
+      <a class="button" href="/">Cancel</a>
+      <button class="primary" type="submit" data-add-submit data-video-label="Import recipe">Research &amp; generate</button>
+    </div>
+  </form>
+</section>
+{{end}}"##
+
+/// Translated claude_authorise.html (Askama source in templates/).
+pub const CLAUDE_AUTHORISE_HTML: str = r##"{{template "base" .}}{{define "title"}}Authorise Claude · Recipe Repository{{end}}{{define "content"}}
+
+<div class="auth-flow" id="auth-flow">
+{{if $.onboarding}}
+<div class="onboarding-cue" role="group" aria-label="Step 2 of 3, connect your AI provider">
+  <span class="onboarding-cue-label">Step 2 of 3 · Connect</span>
+  <span class="onboarding-dots" aria-hidden="true"><span class="is-done"></span><span class="is-current"></span><span></span></span>
+</div>
+{{end}}
+<div class="form-intro">
+  <p class="eyebrow">{{if $.onboarding}}Connect your AI · Claude (Pro/Max){{else}}Configuration / AI{{end}}</p>
+  <h1>Authorise Claude</h1>
+  <p class="deck">Sign in with your Claude Pro or Max account so Recipe Repository can generate recipes with Claude.</p>
+</div>
+<div class="compact-panel">
+  <div class="block">
+    <h2>1. Open the sign-in page</h2>
+    <p class="muted"><a href="{{$.url}}" target="_blank" rel="noopener">Sign in to Claude</a> (it opens in a new tab) and approve access. Then come back here.</p>
+    <h2>2. Paste the code</h2>
+    <p class="muted">Claude shows a code once you approve. Paste it here. This sign-in expires in {{$.expires_minutes}} minutes.</p>
+    <form method="post" action="/settings/authorise-claude" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" data-busy-label="Connecting…">
+      <input type="hidden" name="flow_id" value="{{$.flow_id}}">
+      {{if $.onboarding}}<input type="hidden" name="onboarding" value="1">{{end}}
+      <label for="claude-code">Code</label>
+      <input type="text" id="claude-code" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+      <p class="actions"><button class="primary" type="submit">Connect Claude</button><a class="button" href="{{if $.onboarding}}/onboarding{{else}}/settings{{end}}" data-auth-close>Cancel</a></p>
+    </form>
+  </div>
+</div>
+</div>
+{{end}}"##
+
+/// Translated codex_authorise.html (Askama source in templates/).
+pub const CODEX_AUTHORISE_HTML: str = r##"{{template "base" .}}{{define "title"}}Authorise Codex · Recipe Repository{{end}}{{define "content"}}
+
+<div class="auth-flow" id="auth-flow">
+{{if $.onboarding}}
+<div class="onboarding-cue" role="group" aria-label="Step 2 of 3, connect your AI provider">
+  <span class="onboarding-cue-label">Step 2 of 3 · Connect</span>
+  <span class="onboarding-dots" aria-hidden="true"><span class="is-done"></span><span class="is-current"></span><span></span></span>
+</div>
+{{end}}
+<div class="form-intro">
+  <p class="eyebrow">{{if $.onboarding}}Connect your AI · ChatGPT (Codex){{else}}Configuration / AI{{end}}</p>
+  <h1>Authorise Codex</h1>
+  <p class="deck">Sign in with your ChatGPT Plus or Pro account so Recipe Repository can generate recipes with Codex.</p>
+</div>
+<div class="compact-panel" data-codex-flow="{{$.flow_id}}" data-codex-interval="{{$.interval_seconds}}"{{if $.onboarding}} data-auth-finish="/onboarding"{{end}}>
+  <div class="block" id="codex-flow-waiting"{{if $.failed}} hidden{{end}}>
+    <h2>1. Open the sign-in page</h2>
+    <p class="muted">Open <a href="{{$.verification_uri}}" target="_blank" rel="noopener">chatgpt.com/codex/device</a> (it opens in a new tab) and sign in to ChatGPT. Then come back here.</p>
+    <h2>2. Enter this code</h2>
+    <p class="codex-user-code">{{$.user_code}}</p>
+    <p class="muted">This checks automatically and finishes as soon as your account is connected. The code expires in {{$.expires_seconds}} seconds.</p>
+    {{if (not (not $.notice))}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+    <div class="actions">
+      <form class="inline" method="post" action="{{$.check_action}}" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" data-busy-label="Checking…">
+        <button class="primary" type="submit">I’ve approved — check now</button>
+      </form>
+      <a class="button" href="{{if $.onboarding}}/onboarding{{else}}/settings{{end}}" data-auth-close>Cancel</a>
+    </div>
+  </div>
+  <div class="block" id="codex-flow-done" hidden>
+    <h2>Connected</h2>
+    <p class="muted">Your Codex account is connected. Returning to {{if $.onboarding}}AI setup{{else}}Settings{{end}}…</p>
+  </div>
+  <div class="block" id="codex-flow-failed"{{if (not $.failed)}} hidden{{end}}>
+    <h2>Authorisation incomplete</h2>
+    <p class="error" role="alert" id="codex-flow-failed-message">{{$.message}}</p>
+    <p class="actions"><a class="button primary" href="/settings/authorise-codex{{if $.onboarding}}?onboarding=1{{end}}" hx-get="/settings/authorise-codex{{if $.onboarding}}?onboarding=1{{end}}" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" hx-push-url="false">Try again</a><a class="button" href="{{if $.onboarding}}/onboarding{{else}}/settings{{end}}" data-auth-close>{{if $.onboarding}}Back to AI setup{{else}}Back to Settings{{end}}</a></p>
+  </div>
+</div>
+</div>
+{{end}}"##
+
+/// Translated delete.html (Askama source in templates/).
+pub const DELETE_HTML: str = r##"{{template "base" .}}{{define "title"}}Delete {{$.recipe.title}}{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Cookbook / Remove card</p>
+  <h1>Delete this recipe?</h1>
+  <p class="deck">“{{$.recipe.title}}” and every ingredient, step, and source will be removed.</p>
+</div>
+<form class="panel form-panel" method="post" action="{{link "/recipes/" $.recipe.id "/delete"}}" data-busy-label="Deleting…">
+  <p>This action cannot be undone.</p>
+  <p class="actions"><a class="button quiet" href="{{link "/recipes/" $.recipe.id}}">Keep recipe</a><button class="danger">Delete permanently</button></p>
+</form>
+{{end}}"##
+
+/// Translated display.html (Askama source in templates/).
+pub const DISPLAY_HTML: str = r##"{{template "base" .}}{{define "title"}}Display · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro compact-panel">
+  <p class="breadcrumb"><a href="/settings">Settings</a> / Display</p>
+  <h1>Display</h1>
+  <p class="deck">Saved in this browser only, so the Kindle in the kitchen and the laptop at the desk can each keep their own.</p>
+</div>
+<div class="compact-panel">
+  {{if $.saved}}<p class="notice" role="status">Display saved.</p>{{end}}
+  
+  <form class="block" method="post" action="/settings/display" hx-boost="false">
+    <fieldset>
+      <legend class="section-label">Show recipes in</legend>
+      <label class="toggle-row"><input type="radio" name="mode" value="auto"{{if (eq $.mode "auto")}} checked{{end}}><span class="choice-text"><span>Automatic</span><span class="field-help">E-ink on Kindle browsers, colour everywhere else.{{if $.kindle}} This browser is a Kindle, so it gets e-ink.{{end}}</span></span></label>
+      <label class="toggle-row"><input type="radio" name="mode" value="colour"{{if (eq $.mode "colour")}} checked{{end}}><span class="choice-text"><span>Colour</span><span class="field-help">Photos, soft shadows and the red card rule.</span></span></label>
+      <label class="toggle-row"><input type="radio" name="mode" value="eink"{{if (eq $.mode "eink")}} checked{{end}}><span class="choice-text"><span>E-ink</span><span class="field-help">Black on white, larger type, grey photos, no shadows or animation.</span></span></label>
+    </fieldset>
+    <p class="actions form-actions"><a class="button quiet" href="/settings">Back to settings</a><button class="primary" type="submit">Save display</button></p>
+  </form>
+  <p class="muted">If an e-reader isn't recognised, choose E-ink on it here.</p>
+</div>
+{{end}}"##
+
+/// Translated draft.html (Askama source in templates/).
+pub const DRAFT_HTML: str = r##"{{template "base" .}}{{define "title"}}AI Draft · Recipe Repository{{end}}{{define "content"}}
+{{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Draft for review · not saved yet</p>
+    <h1>{{$.recipe.title}}</h1>
+    <p class="deck">{{$.recipe.description}}</p>
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Serves</dt><dd>{{$.recipe.servings}}</dd></div>
+    <div><dt>Prep</dt><dd>{{$.recipe.prep_minutes}} min</dd></div>
+    <div><dt>Cook</dt><dd>{{$.recipe.cook_minutes}} min</dd></div>
+  </dl>
+  {{template "recipe_sources" .}}
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    {{if (not $.thumbs)}}<form class="inline" method="post" action="{{link "/ai/drafts/" $.id "/apply"}}" data-busy-label="Saving…"><button class="primary">Save recipe</button></form>{{end}}
+    <form class="inline" method="post" action="{{link "/ai/drafts/" $.id "/cancel"}}" data-confirm="Discard this draft? You will need to research it again to get it back." data-busy-label="Discarding…"><button class="quiet danger">Discard</button></form>
+  </div>
+</div>
+{{if (not (not $.thumbs))}}
+<form class="panel thumb-picker" method="post" action="{{link "/ai/drafts/" $.id "/apply"}}" data-busy-label="Saving…">
+  <h2 class="section-label">Dish photo</h2>
+  <p class="muted">Choose the photo for this recipe's card, then save.</p>
+  <div class="thumb-options">
+    {{range $i, $thumb := $.thumbs}}
+    <label class="thumb-option">
+      <input type="radio" name="thumbnail" value="{{.index}}"{{if (eq $i 0)}} checked{{end}}>
+      <img src="{{link "/ai/drafts/" $.id "/thumb/" .index}}" alt="Dish photo candidate {{(add $i 1)}}, about {{.seconds}} seconds into the video">
+      <span>~{{.seconds}}s</span>
+    </label>
+    {{end}}
+  </div>
+  <p class="actions form-actions"><button class="primary">Save recipe</button></p>
+</form>
+{{end}}
+<div class="card-body draft-panel">
+  <section class="recipe-section ingredients-section">
+    <h2 class="section-label">Ingredients</h2>
+    <ul class="ingredient-list">{{range $.recipe.ingredients}}{{template "ingredient_row" .}}{{end}}</ul>
+  </section>
+  <section class="recipe-section method-section">
+    <h2 class="section-label">Method</h2>
+    <ol class="step-list">
+    {{range $i, $step := $.recipe.steps}}
+    <li class="step-group">
+      <div class="block step-block"><span class="block-index">{{(add $i 1)}}</span><span class="block-text">{{.text}}</span></div>
+      {{template "step_ingredients" .}}
+      {{if (ne (index $.step_moments $i) nil)}}{{template "step_moment" (index $.step_moments $i)}}{{else}}{{end}}
+    </li>
+    {{end}}
+    </ol>
+  </section>
+</div>
+</article>
+{{if (ne $.evidence nil)}}
+<details class="panel evidence-panel">
+  <summary>From the video{{if (gt (len $.evidence.warnings) 0)}} <span class="muted">· {{(len $.evidence.warnings)}} note{{if (ne (len $.evidence.warnings) 1)}}s{{end}}</span>{{end}}</summary>
+  <p class="muted">The caption, speech, and on-screen text{{if (ne $.evidence.duration_seconds nil)}} from the first {{$.evidence.duration_seconds}} seconds{{end}} were reduced to recipe-only facts before this draft was written. <a href="{{$.evidence.source_url_href}}" target="_blank" rel="noopener noreferrer">Open the original post</a></p>
+  {{if (ne $.evidence.cleaned_recipe_text "")}}<details class="cleaned-evidence"><summary>Recipe-only evidence sent to the final model</summary><p class="evidence-text">{{$.evidence.cleaned_recipe_text}}</p></details>{{end}}
+  {{if (ne $.evidence.description "")}}<details><summary>Raw post description (cleaner input only)</summary><p class="evidence-text">{{$.evidence.description}}</p></details>{{end}}
+  {{if (ne $.evidence.audio_transcript "")}}<details><summary>Raw audio transcript (cleaner input only)</summary><p class="evidence-text">{{$.evidence.audio_transcript}}</p></details>{{end}}
+  {{if (gt (len $.evidence.ocr) 0)}}<details><summary>{{(len $.evidence.ocr)}} on-screen text capture{{if (ne (len $.evidence.ocr) 1)}}s{{end}} (cleaner input only)</summary><ul class="evidence-ocr">{{range $.evidence.ocr}}<li><span class="muted">~{{.timestamp_seconds}}s</span> {{.text}}</li>{{end}}</ul></details>{{end}}
+  {{if (gt (len $.evidence.warnings) 0)}}<p class="evidence-warning"><strong>Extraction notes:</strong> {{range $i, $warning := $.evidence.warnings}}{{.}}{{if (not (eq (add $i 1) (len $.evidence.warnings)))}} {{end}}{{end}}</p>{{end}}
+</details>
+{{else}}
+{{end}}
+<form class="panel form-panel top-spacer" method="post" action="{{link "/ai/drafts/" $.id "/alter"}}" data-busy-label="Generating">
+  <h2>Alter this draft</h2>
+  <label>What should change?<textarea name="prompt" required maxlength="4000" placeholder="e.g. make it vegetarian, swap the chicken for tofu, cut the servings in half…">{{$.prompt}}</textarea></label>
+  <p class="muted">The assistant returns a complete replacement draft for review. This draft stays untouched until you save one.</p>
+  <p class="actions form-actions"><button class="primary">Create altered draft</button></p>
+</form>
+{{end}}"##
+
+/// Translated draft_expired.html (Askama source in templates/).
+pub const DRAFT_EXPIRED_HTML: str = r##"{{template "base" .}}{{define "title"}}Draft unavailable · Recipe Repository{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Recipe research</p>
+  <h1>This draft is no longer available</h1>
+  <p class="deck">Drafts are kept for 24 hours. This one has expired, or it was already saved to your library.</p>
+</div>
+<p class="actions"><a class="button primary" href="/recipes/new">Research a new recipe</a><a class="button" href="/">Back to library</a></p>
+{{end}}"##
+
+/// Translated email.html (Askama source in templates/).
+pub const EMAIL_HTML: str = r##"{{template "base" .}}{{define "title"}}Recovery email · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Account</p>
+  <h1>Recovery email</h1>
+  <p class="deck">If you forget your password, a reset link goes to this address. A new address takes over once you follow the link sent to it.</p>
+</div>
+<div class="compact-panel">
+  <p>{{if (not $.status.verified)}}No recovery email yet.{{else}}Now: {{$.status.verified}} (verified){{end}}</p>
+  {{if (not (not $.status.pending))}}<p class="muted">Waiting for verification: {{$.status.pending}}. The link sent to it works for 24 hours.</p>{{end}}
+  <form method="post" action="/settings/email">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" value="{{$.email}}" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint">
+    <p class="muted" id="email-hint">Leave it blank to remove your recovery email.</p>
+    <label for="current_password">Current password</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+    <p class="actions">
+      <a class="button" href="/settings">Cancel</a>
+      <button class="button primary" type="submit">Save</button>
+    </p>
+  </form>
+</div>
+{{end}}"##
+
+/// Translated error.html (Askama source in templates/).
+pub const ERROR_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.heading}} · Recipe Repository{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Recipe Repository</p>
+  <h1>{{$.heading}}</h1>
+  <p class="deck">{{$.message}}</p>
+</div>
+<p class="actions">{{if $.settings_link}}<a class="button primary" href="/settings">Open Settings</a>{{end}}<a class="button" href="/">Back to library</a></p>
+{{end}}"##
+
+/// Translated home.html (Askama source in templates/).
+pub const HOME_HTML: str = r##"{{template "base" .}}{{define "title"}}Recipes · Recipe Repository{{end}}{{define "nav_library"}} aria-current="page"{{end}}{{define "content"}}
+<section id="all-recipes">
+  <div class="library-sign">
+    <div class="library-sign-copy">
+    <div id="search-title">
+      {{if $.results}}
+      <p class="eyebrow">Search</p>
+      <h1>Results for “{{$.query}}”</h1>
+      {{else}}{{if (ne $.open_folder nil)}}
+      <p class="eyebrow" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/"><a href="/">{{$.open_folder.shelf}}</a></p>
+      <h1>{{$.open_folder.name}}</h1>
+      <p class="library-count">{{(len $.recipes)}} ticket{{if (ne (len $.recipes) 1)}}s{{end}}</p>
+      {{else}}
+      <h1>Recipes</h1>
+      {{if (eq $.view "group")}}<p class="library-count">{{(len $.recipes)}} ticket{{if (ne (len $.recipes) 1)}}s{{end}} shared in your group</p>
+      {{else if (gt $.total 0)}}<p class="library-count">{{$.total}} ticket{{if (ne $.total 1)}}s{{end}}, {{if (eq $.view "folders")}}by folder{{else if (eq $.view "cuisines")}}by cuisine{{else}}filed A to Z{{end}}</p>{{end}}
+      {{end}}{{end}}
+    </div>
+    
+    {{if (or (gt $.total 0) $.in_group)}}
+    <form class="view-toggle library-toggle" method="post" action="/library/view" aria-label="Library view" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/">
+      <button class="view-tab{{if (eq $.view "az")}} is-active{{end}}" name="view" value="az" aria-pressed="{{(eq $.view "az")}}">A–Z</button>
+      <button class="view-tab{{if (eq $.view "folders")}} is-active{{end}}" name="view" value="folders" aria-pressed="{{(eq $.view "folders")}}"><svg class="toggle-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>Folders</button>
+      <button class="view-tab{{if (eq $.view "cuisines")}} is-active{{end}}" name="view" value="cuisines" aria-pressed="{{(eq $.view "cuisines")}}">Cuisines</button>
+      {{if $.in_group}}<button class="view-tab{{if (eq $.view "group")}} is-active{{end}}" name="view" value="group" aria-pressed="{{(eq $.view "group")}}">Group</button>{{end}}
+    </form>
+    {{end}}
+    </div>
+    
+    <form class="search-form" method="get" action="/" role="search" data-live-search hx-get="/" hx-trigger="submit" hx-target="#search-results" hx-select="#search-results" hx-select-oob="#search-title" hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:replace">
+      <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+      <label class="visually-hidden" for="search-q">Search recipes</label>
+      <input id="search-q" type="text" name="q" value="{{$.query}}" maxlength="200" placeholder="Dish, ingredient or cuisine" hx-get="/" hx-trigger="input changed delay:350ms" hx-sync="closest form:replace">
+      <button class="primary" type="submit">Search</button>
+    </form>
+  </div>
+
+  
+  <div id="search-results"{{if (ne $.open_folder nil)}} data-open-folder="{{$.open_folder.slug}}"{{end}}>
+  {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+  {{if (ne $.update nil)}}
+  <form class="notice" method="post" action="/model-updates/dismiss" role="status">
+    {{if $.update.rebuild}}{{$.update.newer}} is out. Rebuild the app to update Pi before you can choose it.
+    {{else}}A newer model is available on your connected account. <a href="/settings#settings-ai">Change model</a>{{end}}
+    <button class="quiet compact">Dismiss</button>
+  </form>
+  {{end}}
+  {{if $.results}}<div class="actions"><a class="button" href="/">Show all recipes</a></div>{{end}}
+  {{if (ne $.open_folder nil)}}<div class="actions" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/"><a class="button" href="/"><span aria-hidden="true">←</span> All {{(lower $.open_folder.shelf)}}</a></div>
+  {{if (eq (len $.recipes) 0)}}<div class="empty-state"><h2>Nothing in this folder.</h2><p>Recipes filed here will show up as you add them.</p></div>{{end}}
+  {{end}}
+
+  {{if (and (eq (len $.recipes) 0) $.results)}}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{{template "brand_mark" .}}</span>
+    <h2>No dishes match.</h2>
+    <p>Nothing in your library is close to “{{$.query}}”. Try different words.</p>
+  </div>
+  {{end}}
+  {{if (and (and (eq $.view "group") (not $.recipes)) (not $.results))}}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{{template "brand_mark" .}}</span>
+    <h2>Nothing shared yet.</h2>
+    <p>Recipes you and the other members share from their pages show up here.</p>
+  </div>
+  {{else if (and (eq $.total 0) (not $.results))}}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{{template "brand_mark" .}}</span>
+    <h2>No recipes yet.</h2>
+    <p>Describe a dish, mention a recipe you love, or paste a link to research.</p>
+    <div class="actions centered"><a class="button primary" href="/recipes/new">Add recipe</a></div>
+  </div>
+  {{end}}
+
+  
+  {{if $.can_sort}}
+  <form class="actions" method="post" action="/library/sort" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/" hx-disabled-elt="find button">
+    <button class="primary">Sort now</button>
+  </form>
+  {{end}}
+  {{if (not (not $.stacks))}}
+  <div class="ticket-board stack-board" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/">
+  {{range $.stacks}}
+    <a class="ticket ticket-stack" href="{{link "/?folder=" .slug}}">
+      {{if (gt .layers 1)}}<span class="ticket-paper stack-under stack-under-2" aria-hidden="true"></span>{{end}}
+      {{if (gt .layers 0)}}<span class="ticket-paper stack-under stack-under-1" aria-hidden="true"></span>{{end}}
+      <span class="ticket-paper stack-top">
+        <span class="ticket-bar ticket-head stack-head"><span class="stack-name">{{.name}}</span><span class="stack-count">{{.count}}<span class="visually-hidden"> recipe{{if (ne .count 1)}}s{{end}}</span></span></span>
+        <span class="stack-titles">
+          {{range .titles}}<span class="stack-title">{{.}}</span>{{end}}
+          {{if (gt .more 0)}}<span class="stack-title stack-more">… {{.more}} more</span>{{end}}
+        </span>
+      </span>
+    </a>
+  {{end}}
+  </div>
+  {{end}}
+
+  
+  {{if (not (not $.recipes))}}
+  <div class="ticket-board">
+  {{range $.recipes}}
+    <article class="ticket">
+      <div class="ticket-paper">
+        <div class="ticket-bars">
+          <h2 class="ticket-bar ticket-head"><a class="ticket-link" href="{{link "/recipes/" .id}}">{{.title}}</a>{{if .has_thumbnail}}<button type="button" class="ticket-thumb-toggle" data-ticket-photo aria-expanded="false" aria-label="Show dish photo"><img class="ticket-thumb" src="{{link "/recipes/" .id "/thumbnail"}}" alt=""></button>{{end}}</h2>
+          {{if (ne .owner "")}}<p class="ticket-bar ticket-owner">Shared by {{.owner}}</p>{{end}}
+          {{if (ne .total_time "")}}<p class="ticket-bar">Ready in {{.total_time}}</p>{{end}}
+          {{if (ne .serves "")}}<p class="ticket-bar">{{.serves}}</p>{{end}}
+        </div>
+        {{if .has_thumbnail}}<img class="ticket-photo" src="{{link "/recipes/" .id "/thumbnail"}}" alt="" data-ticket-photo>{{end}}
+        {{if (ne .description "")}}
+        <div class="ticket-note">
+          <svg class="ticket-note-icon" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><circle cx="9" cy="9" r="9"/><path d="M9 4.6v5.4"/><circle class="ticket-note-dot" cx="9" cy="13.3" r="1.3"/></svg>
+          <p>{{.description}}</p>
+        </div>
+        {{end}}
+        {{if (not (not .ingredients))}}
+        <p class="ticket-label">Ingredients:</p>
+        <ul class="ticket-items{{if .packed}} is-packed{{end}}">
+          {{range .ingredients}}
+          <li><b class="ticket-qty">{{.quantity}}{{if (ne .unit "")}} {{.unit}}{{end}}</b> <span class="ticket-item">{{.text}}{{if (ne .optional 0)}} <em>(optional)</em>{{end}}</span></li>
+          {{end}}
+          {{if (gt .phone_hidden 0)}}<li class="ticket-more">… {{.phone_hidden}} more</li>{{end}}
+        </ul>
+        {{end}}
+        {{if (ne .added "")}}<p class="ticket-added"><time datetime="{{.created_at}}">{{.added}}</time></p>{{end}}
+      </div>
+    </article>
+  {{end}}
+  </div>
+  {{end}}
+  </div>
+</section>
+{{end}}"##
+
+/// Translated invite.html (Askama source in templates/).
+pub const INVITE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>Group invite · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        {{if (eq $.state "gone")}}
+        <h1>This invite has ended</h1>
+        <p class="deck">The link was already used, was cancelled, or is more than 7 days old. Ask for a new invite.</p>
+        {{else if (eq $.state "declined")}}
+        <h1>Invite declined</h1>
+        <p class="deck">Nothing was joined, and the link no longer works.</p>
+        {{else}}
+        <h1>Join {{$.inviter}}’s group</h1>
+        <p class="deck">Members of a group can open the recipes each other shares, read-only, and save copies to their own library. A member can also let others generate recipes with their AI logins.</p>
+        {{end}}
+      </div>
+      <div class="compact-panel">
+        {{if (or (eq $.state "gone") (eq $.state "declined"))}}
+        <p class="actions"><a class="button" href="/">Open Recipe Repository</a></p>
+        {{else if (eq $.state "accept")}}
+        <form method="post" action="{{link "/invites/" $.token "/accept"}}">
+          {{if $.recovery}}
+          <label for="email">Email for password recovery <span class="muted">(optional)</span></label>
+          <input id="email" name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254">
+          {{end}}
+          <p class="actions"><button class="button primary" type="submit">Join as {{$.viewer}}</button></p>
+        </form>
+        <p class="muted">Not {{$.viewer}}? <a href="{{link "/login?next=/invites/" $.token}}">Sign in to another account</a> to join with it.</p>
+        {{else if (eq $.state "own")}}
+        <p>You sent this invite. Send the link to the person you invited; it works once.</p>
+        <p class="muted"><a href="{{link "/login?next=/invites/" $.token}}">Sign in to another account</a> to accept it with that account.</p>
+        {{else if (eq $.state "member")}}
+        <p>{{$.viewer}} is already in {{$.inviter}}’s group.</p>
+        <p class="actions"><a class="button" href="/settings#settings-group">Open the group in Settings</a></p>
+        {{else if (eq $.state "other_group")}}
+        <p role="alert">{{$.viewer}} is already in another group, and an account can be in only one. Leave that group in Settings first, then open this link again.</p>
+        <p class="actions"><a class="button" href="/settings#settings-group">Open Settings</a></p>
+        <p class="muted"><a href="{{link "/login?next=/invites/" $.token}}">Sign in to another account</a> to join with it instead.</p>
+        {{else}}
+        <p><a class="button primary" href="{{link "/login?next=/invites/" $.token}}">Sign in to join</a></p>
+        <h2>New here? Create an account</h2>
+        <form method="post" action="{{link "/invites/" $.token "/signup"}}">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{$.username}}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="40" required>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="new-password" required aria-describedby="password-hint">
+          <p class="muted" id="password-hint">At least 8 characters.</p>
+          <label for="confirm_password">Confirm password</label>
+          <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
+          {{if $.recovery}}
+          <label for="email">Email for password recovery <span class="muted">(optional)</span></label>
+          <input id="email" name="email" type="email" value="{{$.email}}" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint">
+          <p class="muted" id="email-hint">The address this invite went to counts as verified; another gets a link to verify it.</p>
+          {{end}}
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><button class="button primary" type="submit">Create account and join</button></p>
+        </form>
+        {{end}}
+        {{if (and (and (and (ne $.state "gone") (ne $.state "declined")) (ne $.state "own")) (ne $.state "member"))}}
+        <form method="post" action="{{link "/invites/" $.token "/decline"}}">
+          <p class="actions"><button class="button quiet" type="submit">Decline the invite</button></p>
+        </form>
+        {{end}}
+      </div>
+    </div>
+  </main>
+</body>
+</html>"##
+
+/// Translated library_data.html (Askama source in templates/).
+pub const LIBRARY_DATA_HTML: str = r##"{{template "base" .}}{{define "title"}}Library data · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="breadcrumb"><a href="/settings">Settings</a> / Library data</p>
+  <h1>Library data</h1>
+  <p class="deck">Move your recipes between this library and the Android app as JSON. Each recipe travels with its dish photo, notes, chat history, and version history. Account data and settings never do.</p>
+</div>
+<div class="compact-panel">
+  <div class="block" id="library-data-export">
+    <h2>Export</h2>
+    <p class="muted block-note">{{$.total}} recipe{{if (ne $.total 1)}}s{{end}} in your library. The file holds each recipe's details, ingredients, steps, sources, and filing, with its dish photo, notes (and their photos), chat history, and version history. No account data or settings are included.</p>
+    <p class="actions"><a class="button" href="/settings/library-data/export" download hx-boost="false">Download recipes as JSON</a></p>
+    <p class="muted">One recipe at a time: open a recipe and choose Export.</p>
+  </div>
+  <div class="block" id="library-data-import">
+    <h2>Import</h2>
+    {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+    {{if (not (not $.errors))}}
+    <ul class="error" role="alert">{{range $.errors}}<li>{{.}}</li>{{end}}</ul>
+    <p class="muted">Nothing was saved. Fix the file and import it again.</p>
+    {{end}}
+    <p class="muted block-note">Choose a JSON file exported from this app or the Android app. Every recipe is added as a new one; nothing already in the library is replaced. The whole file is checked first, so one bad recipe saves nothing.</p>
+    
+    <form method="post" action="/settings/library-data" enctype="multipart/form-data" hx-boost="false">
+      <label>JSON file<input type="file" name="file" accept="application/json,.json"></label>
+      <p class="actions form-actions"><button class="primary" type="submit">Import recipes</button></p>
+    </form>
+  </div>{{if (ne $.backup_state "")}}
+  <div class="block" id="library-data-backup">
+    {{if (eq $.backup_state "failed")}}<p class="notice" role="status">The daily backup failed</p>
+    {{else if (eq $.backup_state "warning")}}<p class="notice" role="status">The daily backup found an unexplained change; see the server log.</p>
+    {{else}}<p>Last backup: {{$.backup_at}}</p>{{end}}
+  </div>{{end}}
+</div>
+{{end}}"##
+
+/// Translated login.html (Askama source in templates/).
+pub const LOGIN_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Sign in · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        <h1>{{if $.adding}}Add an account{{else}}Sign in{{end}}</h1>
+        <p class="deck">{{if $.adding}}Sign in to another account. This browser stays signed in to the ones it has, and the account menu switches between them.{{else}}Enter your username and password.{{end}}</p>
+      </div>
+      <div class="compact-panel">
+        {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+        <form method="post" action="/login">
+          <input type="hidden" name="next" value="{{$.next}}">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{$.username}}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required{{if (not $.username)}} autofocus{{end}}>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required{{if (not (not $.username))}} autofocus{{end}}>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions">{{if $.adding}}<a class="button" href="/">Cancel</a> {{end}}<button class="button primary" type="submit">Sign in</button></p>
+        </form>
+        {{if $.forgot}}<p class="muted"><a href="/forgot">Forgot password?</a></p>{{end}}
+      </div>
+    </div>
+  </main>
+</body>
+</html>"##
+
+/// Translated media_debug.html (Askama source in templates/).
+pub const MEDIA_DEBUG_HTML: str = r##"{{template "base" .}}{{define "title"}}Media extraction debugger · Recipe Repository{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Settings / Developer tools</p>
+  <h1>Media extraction debugger</h1>
+  <p class="deck">Run the Instagram and Facebook reel analysis on one or more public URLs and watch each phase report as it finishes: the caption, the audio transcript, and every on-screen text frame with its raw reading next to what the cleaner kept.</p>
+</div>
+{{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+<form class="panel form-panel media-debug-form" method="post" action="/settings/media-debug" data-busy-label="Starting…">
+  <label for="debug-urls">Facebook or Instagram URLs <span class="muted">(one per line, up to 5)</span><textarea id="debug-urls" name="urls" rows="6" required placeholder="https://www.instagram.com/reel/&#10;https://www.facebook.com/reel/...">{{$.urls_value}}</textarea></label>
+  <p class="field-help">Extraction shares the single local media slot with video imports, so URLs in a run are processed one after another. The run page reloads itself every few seconds while the run is in progress, and you can reopen it later.</p>
+  <p class="actions form-actions"><a class="button" href="/settings">Back to settings</a><button class="primary" type="submit">Run extraction</button></p>
+</form>
+{{if (not (not $.runs))}}
+<div class="compact-panel">
+  <div class="block">
+    <h2>Recent runs</h2>
+    <ul class="run-list">
+      {{range $.runs}}
+      <li class="run-row">
+        <div class="run-detail">
+          <strong><a href="{{link "/settings/media-debug/" .id}}">Run {{.short_id}}</a></strong>
+          <p class="muted">{{.url_count}} URL{{if (ne .url_count 1)}}s{{end}} &middot; {{.age_minutes}} min ago &middot;
+            {{if .finished}}finished{{else}}<span class="codex-status codex-status--connected">running</span>{{end}}</p>
+        </div>
+        <a class="button compact" href="{{link "/settings/media-debug/" .id}}">Open</a>
+      </li>
+      {{end}}
+    </ul>
+  </div>
+</div>
+{{end}}
+{{end}}"##
+
+/// Translated media_debug_run.html (Askama source in templates/).
+pub const MEDIA_DEBUG_RUN_HTML: str = r##"{{template "base" .}}{{define "title"}}Debug run · Recipe Repository{{end}}{{define "head"}}{{if (not $.finished)}}<noscript><meta http-equiv="refresh" content="3"></noscript>{{end}}{{end}}{{define "content"}}
+
+<div id="debug-run">
+{{if (not $.finished)}}<span hidden hx-get="{{link "/settings/media-debug/" $.run_id}}" hx-trigger="every 3s" hx-target="#debug-run" hx-select="#debug-run" hx-swap="outerHTML show:none" hx-indicator="this"></span>{{end}}
+<div class="form-intro">
+  <p class="eyebrow">Settings / Developer tools</p>
+  <h1>Extraction run</h1>
+  <p class="deck">
+    {{if $.finished}}All URLs finished. Review the extraction phases and the recipe cleaner's output below.{{else}}Running. This page updates every few seconds until the run finishes, and results appear as each phase reports.{{end}}
+    <span class="muted">Run {{$.short_run_id}}</span>
+  </p>
+  <p class="actions"><a class="button compact" href="/settings/media-debug">New run</a> <a class="button compact" href="/settings">Settings</a></p>
+</div>
+<div class="media-debug-run">
+    {{range $.urls}}
+    <section class="block debug-url-card">
+      <h2 class="debug-url-title"><span class="codex-status{{if (eq .status "done")}} codex-status--connected{{end}}{{if (eq .status "failed")}} codex-status--missing{{end}} debug-status">{{.status}}</span> {{.source_url}}</h2>
+      {{if (ne .error_message "")}}<p class="error" role="alert">{{.error_message}}</p>{{end}}
+      {{if (or (eq .status "queued") (eq .status "extracting"))}}<p class="muted">Waiting for the local media slot&hellip;</p>{{end}}
+      {{if (gt (len .warnings) 0)}}
+      <ul class="debug-warnings">{{range .warnings}}<li>{{.}}</li>{{end}}</ul>
+      {{end}}
+      {{if (or (ne .title "") (ne .description ""))}}
+      <h3>Description captures</h3>
+      {{if (ne .duration_seconds nil)}}<p class="muted">Duration: {{.duration_seconds}}s</p>{{else}}{{end}}
+      {{if (ne .title "")}}<p><strong>{{.title}}</strong></p>{{end}}
+      {{if (ne .description "")}}<p class="debug-description">{{.description}}</p>{{end}}
+      {{end}}
+      {{if (ne .transcript "")}}
+      <h3>Audio transcript</h3>
+      <div class="debug-mono">{{.transcript}}</div>
+      {{end}}
+      {{if (gt (len .captures) 0)}}
+      <h3>On-screen text captures <span class="muted">({{(len .captures)}} frames)</span></h3>
+      <div class="table-scroll">
+      <table class="debug-captures">
+        <thead><tr><th>Frame</th><th>t</th><th>Recognised text (kept)</th><th>Raw engine reading</th><th>Card</th></tr></thead>
+        <tbody>
+          {{range .captures}}
+          <tr>
+            <td class="debug-thumb">{{if (ne .image_url nil)}}<a href="{{.image_url}}" target="_blank"><img src="{{.image_url}}" alt="frame at {{.seconds}}s" loading="lazy"></a>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="debug-seconds">{{.seconds}}s</td>
+            <td class="debug-clean">{{if (ne .cleaned nil)}}{{.cleaned}}{{else}}<span class="debug-dropped">dropped by cleaner</span>{{end}}</td>
+            <td class="debug-mono debug-raw">{{.raw}}</td>
+            <td>{{if (ne .card nil)}}<span class="debug-cardref">#{{(add .card 1)}}</span>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      </div>
+      <h3>On-screen text cards</h3>
+      <ol class="debug-final-list">
+        {{range .cards}}
+        <li class="{{if (not .kept)}}debug-dropped{{end}}">[{{.seconds}}s] {{.text}}{{if (not .kept)}} <span class="muted">(not sent to the draft)</span>{{end}}</li>
+        {{end}}
+      </ol>
+      {{end}}
+      {{if (ne .cleaned_recipe_text "")}}
+      <h3>Recipe cleaner output</h3>
+      <div class="debug-mono">{{.cleaned_recipe_text}}</div>
+      {{end}}
+    </section>
+    {{end}}
+</div>
+</div>
+{{end}}"##
+
+/// Translated media_import_run.html (Askama source in templates/).
+pub const MEDIA_IMPORT_RUN_HTML: str = r##"{{template "base" .}}{{define "title"}}Importing video · Recipe Repository{{end}}{{define "content"}}
+<div class="media-import-progress" data-import-root data-import-finished="{{if $.finished}}1{{else}}0{{end}}" data-import-progress-state="{{$.evidence.status}}" data-import-progress-complete="{{if (ne $.draft_url nil)}}1{{else}}0{{end}}" data-events-url="/ai/import/{{$.run_id}}/events" data-frames-base="/ai/import/{{$.run_id}}/frames">
+  <div class="form-intro">
+    <p class="eyebrow">Cookbook / Video import</p>
+    <h1 data-import-heading>{{if (ne $.draft_url nil)}}Your recipe is ready{{else}}{{if (or (eq $.evidence.status "failed") $.finished)}}Import stopped{{else}}Importing the recipe{{end}}{{end}}</h1>
+    <p class="deck import-source-url"><a href="{{$.evidence.source_url_href}}" target="_blank" rel="noopener noreferrer">{{$.evidence.source_url}}</a></p>
+  </div>
+
+  <section class="panel import-progress" aria-labelledby="import-progress-heading">
+    <div class="import-progress-heading">
+      <strong id="import-progress-heading">Progress</strong>
+      <span class="muted" data-import-progress-copy aria-live="polite">Starting…</span>
+    </div>
+    <div class="import-progress-track" data-import-progressbar role="progressbar" aria-label="Video recipe import" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Starting">
+      <div class="import-progress-segment" data-progress-segment="extract"><span class="import-progress-fill" data-progress-fill="extract"></span></div>
+      <div class="import-progress-segment" data-progress-segment="clean"><span class="import-progress-fill" data-progress-fill="clean"></span></div>
+      <div class="import-progress-segment" data-progress-segment="generate"><span class="import-progress-fill" data-progress-fill="generate"></span></div>
+    </div>
+    <div class="import-progress-labels" aria-hidden="true">
+      <div class="import-progress-label"><span>1</span><strong>Watch the video</strong><em data-progress-status="extract">waiting</em></div>
+      <div class="import-progress-label"><span>2</span><strong>Pick out the recipe</strong><em data-progress-status="clean">waiting</em></div>
+      <div class="import-progress-label"><span>3</span><strong>Write the draft</strong><em data-progress-status="generate">waiting</em></div>
+    </div>
+    <ul class="import-found" aria-label="What the video gave">
+      {{range $.sources}}<li class="is-{{.state}}" data-found="{{.key}}"><strong>{{.label}}</strong><span data-found-detail>{{.detail}}</span></li>{{end}}
+    </ul>
+    <p class="error" role="alert" data-import-error{{if (eq $.evidence.error_message "")}} hidden{{end}}>{{$.evidence.error_message}}</p>
+    <p class="actions import-retry" data-import-retry{{if (ne $.evidence.status "failed")}} hidden{{end}}><a class="button primary" href="{{$.retry_url}}">Try again</a><a class="button" href="/settings" data-import-settings{{if (not $.evidence.error_settings)}} hidden{{end}}>Open Settings</a><a class="button" href="/recipes/new">Import another video</a></p>
+    <p class="actions import-ready" data-import-ready{{if (ne $.draft_url nil)}}{{else}} hidden{{end}}>
+      {{if (ne $.draft_url nil)}}<a class="button primary" data-import-draft href="{{$.draft_url}}">Review recipe</a>{{else}}<a class="button primary" data-import-draft href="#">Review recipe</a>{{end}}
+      <span class="muted" data-import-ready-copy></span>
+    </p>
+  </section>
+
+  <details class="import-details" data-import-details>
+    <summary>Technical details <span class="muted" data-import-notes-count>{{if (gt (len $.evidence.warnings) 0)}}· {{(len $.evidence.warnings)}} note{{if (ne (len $.evidence.warnings) 1)}}s{{end}}{{end}}</span></summary>
+    <p class="muted">Raw evidence from each stage, as the recipe cleaner and the draft model saw it. Stays here until the run expires.</p>
+    <p><strong>Status:</strong> <span class="codex-status import-overall-status" data-import-status>{{$.evidence.status}}</span></p>
+    <ul class="debug-warnings" data-import-warnings>{{range $.evidence.warnings}}<li>{{.}}</li>{{end}}</ul>
+    <div class="import-stage-grid">
+      <details class="panel import-stage" data-import-stage="description" data-stage-enabled="{{if $.use_description}}1{{else}}0{{end}}">
+        <summary><span>1</span> Caption / description <em data-stage-status>{{if $.use_description}}{{if (or (ne $.evidence.title "") (ne $.evidence.description ""))}}done{{else}}waiting{{end}}{{else}}skipped{{end}}</em></summary>
+        <div data-import-description>
+          {{if (ne $.evidence.duration_seconds nil)}}<p class="muted">Duration: {{$.evidence.duration_seconds}}s</p>{{else}}{{end}}
+          {{if (ne $.evidence.title "")}}<p><strong>{{$.evidence.title}}</strong></p>{{end}}
+          {{if (ne $.evidence.description "")}}<div class="debug-mono">{{$.evidence.description}}</div>{{else}}<p class="muted">{{if $.use_description}}Waiting for the post metadata…{{else}}This source was not selected.{{end}}</p>{{end}}
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="audio" data-stage-enabled="{{if $.use_audio}}1{{else}}0{{end}}">
+        <summary><span>2</span> Spoken audio <em data-stage-status>{{if $.use_audio}}{{if (ne $.evidence.transcript "")}}done{{else}}waiting{{end}}{{else}}skipped{{end}}</em></summary>
+        <div data-import-audio>{{if (ne $.evidence.transcript "")}}<div class="debug-mono">{{$.evidence.transcript}}</div>{{else}}<p class="muted">{{if $.use_audio}}Waiting for the audio transcript…{{else}}This source was not selected.{{end}}</p>{{end}}</div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="ocr" data-stage-enabled="{{if $.use_ocr}}1{{else}}0{{end}}">
+        <summary><span>3</span> On-screen text <em data-stage-status>{{if $.use_ocr}}{{if (gt (len $.evidence.captures) 0)}}done{{else}}waiting{{end}}{{else}}skipped{{end}}</em></summary>
+        <div data-import-ocr>
+          {{if (gt (len $.evidence.captures) 0)}}
+          <div class="table-scroll"><table class="debug-captures"><thead><tr><th>Frame</th><th>t</th><th>Recognised text</th><th>Raw engine reading</th></tr></thead><tbody>
+            {{range $.evidence.captures}}<tr><td class="debug-thumb">{{if (ne .image_url nil)}}<a href="{{.image_url}}" target="_blank"><img src="{{.image_url}}" alt="frame at {{.seconds}}s" loading="lazy"></a>{{else}}&mdash;{{end}}</td><td>{{.seconds}}s</td><td>{{if (ne .cleaned nil)}}{{.cleaned}}{{else}}<span class="debug-dropped">not kept</span>{{end}}</td><td class="debug-mono debug-raw">{{.raw}}</td></tr>{{end}}
+          </tbody></table></div>
+          {{else}}<p class="muted">{{if $.use_ocr}}Waiting for sampled frames and their on-screen text…{{else}}This source was not selected.{{end}}</p>{{end}}
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="cleaner">
+        <summary><span>4</span> Video cleaner <em data-stage-status>{{if (ne $.evidence.cleaned_recipe_text "")}}done{{else}}waiting{{end}}</em></summary>
+        <div data-import-cleaner>{{if (ne $.evidence.cleaned_recipe_text "")}}<div class="debug-mono">{{$.evidence.cleaned_recipe_text}}</div>{{else}}<p class="muted">Starts after the selected raw sources finish.</p>{{end}}</div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="draft">
+        <summary><span>5</span> Recipe draft <em data-stage-status>{{if (ne $.draft_url nil)}}done{{else}}waiting{{end}}</em></summary>
+        <p class="muted" data-import-draft-copy>{{if (ne $.draft_url nil)}}Ready for your review.{{else}}Starts after the cleaner has reduced the raw evidence to recipe facts.{{end}}</p>
+      </details>
+    </div>
+  </details>
+  <p class="muted import-leave">{{if (not $.finished)}}<noscript><a href="{{link "/ai/import/" $.run_id}}">Refresh</a> · </noscript>{{end}}<a href="/recipes/new">Import another video</a></p>
+</div>
+{{end}}"##
+
+/// Translated onboarding.html (Askama source in templates/).
+pub const ONBOARDING_HTML: str = r##"{{template "base" .}}{{define "title"}}Connect your AI · Recipe Repository{{end}}{{define "content"}}
+<section class="onboarding" aria-labelledby="onboarding-title">
+  <header class="onboarding-hero">
+    <div class="onboarding-hero-copy">
+      <p class="eyebrow">{{if (eq $.view "success")}}Step 3 of 3 · Start cooking{{else if (eq $.view "api-key")}}Step 2 of 3 · Connect{{else}}Step 1 of 3 · Choose your AI{{end}}</p>
+      <h1 id="onboarding-title">{{if (eq $.view "success")}}{{if (eq $.success_kind "codex")}}ChatGPT (Codex) is ready to cook{{else if (eq $.success_kind "claude")}}Claude is ready to cook{{else}}Your provider is ready to cook{{end}}{{else if (eq $.view "api-key")}}Add an API key{{else}}Let’s connect your AI{{end}}</h1>
+      <p class="deck">{{if (eq $.view "success")}}Everything is set up. Recipe Repository will use it to research recipes, clean up video imports, and answer questions in the recipe chat.{{else if (eq $.view "api-key")}}Pick any supported provider or point to a server of your own. Once the key is saved it becomes your active provider.{{else}}Recipe Repository uses an AI provider to research recipes, read videos, and power the recipe chat. Choose the one that suits you — you can switch or disconnect it anytime in Settings.{{end}}</p>
+    </div>
+    <ol class="onboarding-steps" aria-label="Setup progress">
+      <li class="onboarding-step{{if (eq $.view "choose")}} is-current{{else}} is-done{{end}}"{{if (eq $.view "choose")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">{{if (eq $.view "choose")}}1{{else}}&#10003;{{end}}</span>
+        <span class="onboarding-step-copy"><strong>Choose provider</strong><em>ChatGPT, Claude or a key</em></span>
+      </li>
+      <li class="onboarding-step{{if (eq $.view "api-key")}} is-current{{else if (eq $.view "success")}} is-done{{end}}"{{if (eq $.view "api-key")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">{{if (eq $.view "api-key")}}2{{else if (eq $.view "success")}}&#10003;{{else}}2{{end}}</span>
+        <span class="onboarding-step-copy"><strong>Connect</strong><em>Sign in or paste a key</em></span>
+      </li>
+      <li class="onboarding-step{{if (eq $.view "success")}} is-current{{end}}"{{if (eq $.view "success")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">3</span>
+        <span class="onboarding-step-copy"><strong>Start cooking</strong><em>Open your library</em></span>
+      </li>
+    </ol>
+  </header>
+
+  {{if (ne $.notice "")}}<p class="notice onboarding-message" role="status">{{$.notice}}</p>{{end}}
+  {{if (ne $.error "")}}<p class="error onboarding-message" role="alert">{{$.error}}</p>{{end}}
+
+  {{if (eq $.view "success")}}
+  <div class="onboarding-success">
+    <div class="onboarding-success-seal" aria-hidden="true">&#10003;</div>
+    <div class="onboarding-success-copy">
+      <p class="eyebrow">Connected</p>
+      <h2>{{if (eq $.success_kind "codex")}}ChatGPT (Codex) is connected{{else if (eq $.success_kind "claude")}}Claude is connected{{else}}Your provider is connected{{end}}</h2>
+      {{if (ne $.active_summary "")}}<p class="onboarding-success-summary"><span class="muted">Generating with</span> <strong>{{$.active_summary}}</strong></p>{{end}}
+      <p class="deck">Add a recipe whenever you are ready, or browse your library. You can change provider, model, or reasoning effort in Settings at any time.</p>
+      <ul class="onboarding-points onboarding-points--row">
+        <li>Research recipes with AI</li>
+        <li>Clean up video imports</li>
+        <li>Ask questions in recipe chat</li>
+      </ul>
+      <div class="onboarding-actions">
+        <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+          <button class="primary" type="submit">Start cooking</button>
+        </form>
+        <a class="button" href="/onboarding">Connect another provider</a>
+        <a class="button quiet" href="/settings#settings-ai">Review in Settings</a>
+      </div>
+    </div>
+  </div>
+  {{else if (eq $.view "api-key")}}
+  <div class="onboarding-panel">
+    <p class="breadcrumb onboarding-back"><a href="/onboarding"><span aria-hidden="true">←</span> Choose a different provider</a></p>
+    <h2>Connect with an API key</h2>
+    <p class="muted block-note">Pick a provider and paste its key. The key is stored in this server’s database and only ever shown masked in Settings.</p>
+    <form method="post" action="/onboarding/endpoint" data-add-provider data-busy-label="Connecting…">
+      <label for="add_provider">Provider</label>
+      <select id="add_provider" name="provider">
+        {{range $.presets}}
+        <option value="{{.key}}" data-custom="{{.custom}}"{{if (eq .key $.selected_preset)}} selected{{end}}>{{.label}}</option>
+        {{end}}
+      </select>
+      <div data-custom-fields>
+        <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+        <input type="url" id="add_base_url" name="base_url" value="{{$.custom_base_url}}" placeholder="http://localhost:11434/v1">
+        <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+        <input type="text" id="add_model" name="model" value="{{$.custom_model}}" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <label for="add_api_key">API key</label>
+      <input type="password" id="add_api_key" name="api_key" autocomplete="off" aria-describedby="onboarding-key-hint">
+      <p class="muted" id="onboarding-key-hint">Paste the key alone, without spaces. A custom server that needs no key can leave this empty.</p>
+      <div class="onboarding-actions">
+        <button class="primary" type="submit">Connect provider</button>
+        <a class="button" href="/onboarding">Back</a>
+      </div>
+    </form>
+  </div>
+  {{else}}
+  {{if $.ai_ready}}
+  <div class="onboarding-current">
+    <div>
+      <p class="eyebrow">{{if (ne $.shared_ai_owner "")}}Shared setup ready{{else}}Already connected{{end}}</p>
+      <h2>{{if (ne $.shared_ai_owner "")}}You’re using {{$.shared_ai_owner}}’s AI logins{{else}}You’re ready to cook{{end}}</h2>
+      <p class="muted">{{if (ne $.shared_ai_owner "")}}Your group shares {{$.active_summary}} with you. Connect your own provider below if you would rather use one of your own.{{else}}Recipes will generate with {{$.active_summary}}. You can change this anytime.{{end}}</p>
+    </div>
+    <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+      <button class="primary" type="submit">Start cooking</button>
+    </form>
+  </div>
+  {{end}}
+
+  <div class="onboarding-provider-grid">
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4.5 3.5V16A2.5 2.5 0 0 1 4 13.5z"/><path d="M8 8.5h8M8 11.5h5.5"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {{if (and $.ai_ready (eq $.active_provider "pi"))}}<span class="codex-status codex-status--connected">In use</span>
+          {{else if $.codex_refused}}<span class="codex-status codex-status--missing">Sign-in expired</span>
+          {{else if $.codex_authorised}}<span class="codex-status codex-status--connected">Connected</span>{{end}}
+        </span>
+      </div>
+      <h2>ChatGPT <span class="onboarding-provider-kind">Codex</span></h2>
+      <p class="deck">Use your ChatGPT Plus or Pro plan. We’ll show a one-time code to enter at chatgpt.com/codex/device — no API key or password needed.</p>
+      <ul class="onboarding-points">
+        <li>Uses your existing ChatGPT plan</li>
+        <li>Sign in with a simple device code</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/settings/authorise-codex?onboarding=1" hx-get="/settings/authorise-codex?onboarding=1" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">{{if $.codex_authorised}}Reconnect ChatGPT{{else}}Connect ChatGPT{{end}}</a>
+      </div>
+    </article>
+
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4M6 6l2.8 2.8M15.2 15.2 18 18M18 6l-2.8 2.8M8.8 15.2 6 18"/><circle cx="12" cy="12" r="2.2"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {{if (and $.ai_ready (eq $.active_provider "claude"))}}<span class="codex-status codex-status--connected">In use</span>
+          {{else if $.claude_refused}}<span class="codex-status codex-status--missing">Sign-in expired</span>
+          {{else if $.claude_authorised}}<span class="codex-status codex-status--connected">Connected</span>{{end}}
+        </span>
+      </div>
+      <h2>Claude <span class="onboarding-provider-kind">Pro / Max</span></h2>
+      <p class="deck">Use your Claude Pro or Max plan. Sign in at claude.ai, approve access, and paste the code Claude gives you.</p>
+      <ul class="onboarding-points">
+        <li>Uses your existing Claude subscription</li>
+        <li>Paste the code back when you’re done</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/settings/authorise-claude?onboarding=1" hx-get="/settings/authorise-claude?onboarding=1" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">{{if $.claude_authorised}}Reconnect Claude{{else}}Connect Claude{{end}}</a>
+      </div>
+    </article>
+
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H20M16.5 12v3M19 12v2.5"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {{if $.api_key_active}}<span class="codex-status codex-status--connected">In use</span>
+          {{else if (gt $.endpoint_count 0)}}<span class="codex-status codex-status--connected">Connected</span>{{end}}
+        </span>
+      </div>
+      <h2>API key</h2>
+      <p class="deck">Connect OpenAI, Anthropic, Gemini, Mistral, DeepSeek, OpenRouter, Groq, or another provider — including a server on your own network.</p>
+      <ul class="onboarding-points">
+        <li>Any major provider or a custom server</li>
+        <li>{{if (eq $.endpoint_count 1)}}1 key saved{{else if (gt $.endpoint_count 1)}}{{$.endpoint_count}} keys saved{{else}}Keys stay on this server{{end}}</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/onboarding/api-key">{{if (gt $.endpoint_count 0)}}Add another key{{else}}Use an API key{{end}}</a>
+      </div>
+    </article>
+  </div>
+  {{end}}
+
+  {{if (ne $.view "success")}}
+  <div class="onboarding-footer">
+    <p class="muted">No rush — you can connect or change your provider anytime in Settings. Logins and keys stay on this server.</p>
+    <form method="post" action="/onboarding/skip" data-busy-label="Skipping for now…">
+      <button class="quiet" type="submit">{{if (eq $.view "api-key")}}Skip for now{{else}}Skip for now — connect later in Settings{{end}}</button>
+    </form>
+  </div>
+  {{end}}
+</section>
+
+<div class="auth-popup" data-auth-popup data-auth-finish="/onboarding" role="dialog" aria-modal="true" aria-label="Sign in" hidden>
+  <div class="auth-popup-card">
+    <button class="auth-popup-close" type="button" data-auth-close aria-label="Close">&times;</button>
+    <div id="auth-popup-body"></div>
+  </div>
+</div>
+{{end}}"##
+
+/// Translated password_reset.html (Askama source in templates/).
+pub const PASSWORD_RESET_HTML: str = r##"{{template "base" .}}{{define "title"}}Reset password · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Account</p>
+  <h1>Reset password</h1>
+  <p class="deck">Pick a new password. Other devices sign out and must sign in with it; linked devices are unlinked.</p>
+</div>
+<div class="compact-panel">
+  <form method="post" action="/settings/password">
+    <label for="current_password">Current password</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    <label for="new_password">New password</label>
+    <input id="new_password" name="new_password" type="password" autocomplete="new-password" required aria-describedby="new-password-hint">
+    <p class="muted" id="new-password-hint">At least 8 characters.</p>
+    <label for="confirm_password">Confirm new password</label>
+    <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required aria-describedby="confirm-hint">
+    <p class="muted" id="confirm-hint">Both passwords must match.</p>
+    {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+    <p class="actions">
+      <a class="button" href="/settings">Cancel</a>
+      <button class="button primary" type="submit">Reset password</button>
+    </p>
+  </form>
+</div>
+{{end}}"##
+
+/// Translated recipe_chat_fragment.html (Askama source in templates/).
+pub const RECIPE_CHAT_FRAGMENT_HTML: str = r##"
+{{template "recipe_chat" .}}"##
+
+/// Translated recovery.html (Askama source in templates/).
+pub const RECOVERY_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>{{if (or (eq $.state "forgot") (eq $.state "sent"))}}Forgot password{{else if (or (or (eq $.state "verify") (eq $.state "verified")) (eq $.state "verify_expired"))}}Verify email{{else}}Set a new password{{end}} · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        {{if (eq $.state "forgot")}}
+        <h1>Forgot password</h1>
+        <p class="deck">Enter your username or recovery email. If the account has a verified recovery email, we send it a link to set a new password.</p>
+        {{else if (eq $.state "sent")}}
+        <h1>Check your email</h1>
+        <p class="deck">If an account matches and has a verified email, we've sent a link. It works once, for one hour.</p>
+        {{else if (eq $.state "reset")}}
+        <h1>Set a new password</h1>
+        <p class="deck">Every device signed in to the account signs out; this browser signs in with the new password. Linked devices are unlinked.</p>
+        {{else if (eq $.state "verify")}}
+        <h1>Verify your email</h1>
+        <p class="deck">Use this address to recover your account if you forget your password.</p>
+        {{else if (eq $.state "verified")}}
+        <h1>Email verified</h1>
+        <p class="deck">Password reset links now go to this address.</p>
+        {{else}}
+        <h1>This link has expired</h1>
+        <p class="deck">It was already used, a newer one replaced it, or it is too old.</p>
+        {{end}}
+      </div>
+      <div class="compact-panel">
+        {{if (eq $.state "forgot")}}
+        <form method="post" action="/forgot">
+          <label for="account">Username or email</label>
+          <input id="account" name="account" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="254" required autofocus>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><a class="button" href="/login">Cancel</a> <button class="button primary" type="submit">Send link</button></p>
+        </form>
+        {{else if (eq $.state "sent")}}
+        <p class="actions"><a class="button" href="/login">Back to sign in</a></p>
+        {{else if (eq $.state "reset")}}
+        <form method="post" action="{{link "/reset/" $.token}}">
+          <label for="new_password">New password</label>
+          <input id="new_password" name="new_password" type="password" autocomplete="new-password" required autofocus aria-describedby="new-password-hint">
+          <p class="muted" id="new-password-hint">At least 8 characters.</p>
+          <label for="confirm_password">Confirm new password</label>
+          <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><button class="button primary" type="submit">Set password</button></p>
+        </form>
+        {{else if (eq $.state "verify")}}
+        <form method="post" action="{{link "/email/verify/" $.token}}">
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><button class="button primary" type="submit">Verify email</button></p>
+        </form>
+        {{else if (eq $.state "verified")}}
+        <p class="actions"><a class="button primary" href="/">Open Recipe Repository</a></p>
+        {{else if (eq $.state "verify_expired")}}
+        <p>Send a new link from Settings, under Account.</p>
+        <p class="actions"><a class="button" href="/settings#settings-account">Open Settings</a></p>
+        {{else if (eq $.state "no_mail")}}
+        <p>This server does not send mail; ask the person who runs it for help.</p>
+        <p class="actions"><a class="button" href="/login">Back to sign in</a></p>
+        {{else}}
+        <p class="actions"><a class="button primary" href="/forgot">Ask for a new link</a></p>
+        {{end}}
+      </div>
+    </div>
+  </main>
+</body>
+</html>"##
+
+/// Translated setup.html (Askama source in templates/).
+pub const SETUP_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Set up · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">First access</p>
+        <h1>Set up Recipe Repository</h1>
+        <p class="deck">Choose a username and a password. This account will protect the recipe library.</p>
+      </div>
+      <div class="compact-panel">
+        <form method="post" action="/setup">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{$.username}}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="40" required>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="new-password" required aria-describedby="password-hint">
+          <p class="muted" id="password-hint">At least 8 characters.</p>
+          <label for="confirm_password">Confirm password</label>
+          <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required aria-describedby="confirm-hint">
+          <p class="muted" id="confirm-hint">Both passwords must match.</p>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><button class="button primary" type="submit">Create account</button></p>
+        </form>
+      </div>
+    </div>
+  </main>
+</body>
+</html>"##
+
+/// Translated version.html (Askama source in templates/).
+pub const VERSION_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.snapshot.title}} · Version {{$.version}} · Recipe Repository{{end}}{{define "content"}}
+<a class="back-link" href="{{link "/recipes/" $.recipe.id}}"><span aria-hidden="true">←</span> {{$.recipe.title}}</a>
+{{template "version_tabs" .}}
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Version {{$.version}} · {{$.label}}</p>
+    <h1>{{$.snapshot.title}}</h1>
+    {{if (ne $.snapshot.description "")}}<p class="deck">{{$.snapshot.description}}</p>{{end}}
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Recorded</dt><dd class="fact-text"><time datetime="{{$.created_at}}">{{$.created_display}}</time></dd></div>
+    {{if (ne $.servings_value "")}}<div><dt>Serves</dt><dd>{{$.servings_value}}</dd></div>{{end}}
+    {{if (ne $.prep_value "")}}<div><dt>Prep</dt><dd>{{$.prep_value}} min</dd></div>{{end}}
+    {{if (ne $.cook_value "")}}<div><dt>Cook</dt><dd>{{$.cook_value}} min</dd></div>{{end}}
+  </dl>
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    <a class="button" href="{{link "/recipes/" $.recipe.id}}">Back to current recipe</a>
+    {{if (not $.is_newest)}}<form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/versions/" $.version "/delete"}}" data-confirm="Delete version {{$.version}}? This saved copy cannot be restored afterwards." data-busy-label="Deleting…"><button class="quiet danger">Delete version</button></form>{{end}}
+  </div>
+</div>
+<form class="notice version-restore" method="post" action="{{link "/recipes/" $.recipe.id "/versions/" $.version "/restore"}}" data-confirm="Replace the current recipe with version {{$.version}}? The current recipe stays in the history." data-busy-label="Replacing…">
+  <span>Saved copy from {{$.created_display}}.</span>
+  <button class="primary" type="submit">Make this the current recipe</button>
+</form>
+
+<div class="card-body">
+<section class="recipe-section ingredients-section">
+  <h2 class="section-label">Ingredients</h2>
+  {{if (gt (len $.snapshot.ingredients) 0)}}
+  <ul class="ingredient-list">
+    {{range $.snapshot.ingredients}}
+    {{template "ingredient_row" .}}
+    {{end}}
+  </ul>
+  {{else}}<p class="muted">No ingredients in this version.</p>{{end}}
+</section>
+
+<section class="recipe-section method-section">
+  <h2 class="section-label">Method</h2>
+  {{if (gt (len $.snapshot.steps) 0)}}
+  <ol class="step-list">
+  {{range $i, $step := $.snapshot.steps}}
+  <li class="step-group">
+    <div class="block step-block">
+      <span class="block-index">{{(add $i 1)}}</span><span class="block-text">{{.text}}</span>
+    </div>
+    {{template "step_ingredients" .}}
+  </li>
+  {{end}}
+  </ol>
+  {{else}}<p class="muted">No steps in this version.</p>{{end}}
+</section>
+</div>
+
+{{template "recipe_notes" $.notes}}
+</article>
+{{end}}"##

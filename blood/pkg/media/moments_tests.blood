@@ -1,0 +1,278 @@
+/// Ports of `src/tests/moments.rs` pure tests (WAV windows, monotonic alignment, step
+/// matching and stills around a moment).
+namespace media;
+
+priv fn norm_axis(index: u64, mix: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(8u64)
+    for _ in 0..8u64 { v.push(0.0f32) }
+    v[index] = 1.0f32
+    v[7u64] = mix
+    let sum: f32 = 0.0f32
+    for i in 0..8u64 { sum = sum + v[i] * v[i] }
+    let len: f32 = std.f32.sqrt(sum)
+    for i in 0..8u64 { v[i] = v[i] / len }
+    v
+}
+
+priv fn mv(kind: library.MomentKind, seconds: f64, move vector: Vec<f32>) -> library.MomentVector {
+    library.MomentVector { kind, seconds, vector }
+}
+
+priv fn push_le16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+priv fn push_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn test_wav(seconds: u64, with_list_chunk: bool) -> Vec<u8> {
+    let rate: u32 = 16_000u32
+    let pcm_len: u64 = seconds * 16_000u64 * 2u64
+    let out: Vec<u8> = Vec.with_capacity(44u64 + pcm_len)
+    out.push_bytes(std.bytes.of_str("RIFF"))
+    push_le32(mut out, 0u32)
+    out.push_bytes(std.bytes.of_str("WAVE"))
+    out.push_bytes(std.bytes.of_str("fmt "))
+    push_le32(mut out, 16u32)
+    push_le16(mut out, 1u16)
+    push_le16(mut out, 1u16)
+    push_le32(mut out, rate)
+    push_le32(mut out, rate * 2u32)
+    push_le16(mut out, 2u16)
+    push_le16(mut out, 16u16)
+    if with_list_chunk {
+        out.push_bytes(std.bytes.of_str("LIST"))
+        push_le32(mut out, 5u32)
+        out.push_bytes(std.bytes.of_str("INFOx\0"))
+    }
+    out.push_bytes(std.bytes.of_str("data"))
+    push_le32(mut out, pcm_len.to_u32())
+    for _ in 0..pcm_len { out.push(0u8) }
+    out
+}
+
+// src/tests/moments.rs: alignment_never_moves_a_later_step_before_an_earlier_one
+test "alignment_never_moves_a_later_step_before_an_earlier_one" {
+    let scores: Vec<Vec<f32>> = [
+        [0.1f32, 0.2f32, 0.9f32, 0.3f32],
+        [0.8f32, 0.1f32, 0.7f32, 0.2f32],
+    ]
+    assert align_monotonic(scores) == [2u64, 2u64]
+    let free: Vec<Vec<f32>> = [
+        [0.9f32, 0.1f32, 0.1f32],
+        [0.1f32, 0.1f32, 0.9f32],
+    ]
+    assert align_monotonic(free) == [0u64, 2u64]
+}
+
+// src/tests/moments.rs: narrated_audio_wins_and_steps_take_their_spoken_moment
+test "narrated_audio_wins_and_steps_take_their_spoken_moment" {
+    let steps: Vec<Vec<f32>> = [norm_axis(0u64, 0.3f32), norm_axis(1u64, 0.3f32), norm_axis(2u64, 0.3f32)]
+    let pool: Vec<library.MomentVector> = Vec.new()
+    let topics: [u64; 6] = [3u64, 0u64, 4u64, 1u64, 5u64, 2u64]
+    for window in 0..6u64 {
+        pool.push(mv(library.MomentKind.Audio, window.to_f64() * 6.0f64, norm_axis(topics[window], 0.3f32)))
+    }
+    for second in [0.0f64, 10.0f64, 20.0f64, 30.0f64] {
+        pool.push(mv(library.MomentKind.Frame, second, norm_axis(6u64, 0.3f32)))
+    }
+    let matched = match_steps(steps, pool)
+    assert matched.len() == 3u64
+    assert matched[0] == library.StepMoment { step_index: 0u64, seconds: 6u64, source: library.MomentKind.Audio }
+    assert matched[1] == library.StepMoment { step_index: 1u64, seconds: 18u64, source: library.MomentKind.Audio }
+    assert matched[2] == library.StepMoment { step_index: 2u64, seconds: 30u64, source: library.MomentKind.Audio }
+}
+
+// src/tests/moments.rs: music_only_audio_falls_back_to_frames
+test "music_only_audio_falls_back_to_frames" {
+    let steps: Vec<Vec<f32>> = [norm_axis(0u64, 0.3f32), norm_axis(1u64, 0.3f32)]
+    let pool: Vec<library.MomentVector> = Vec.new()
+    for window in 0..4u64 {
+        pool.push(mv(library.MomentKind.Audio, window.to_f64() * 6.0f64, norm_axis(5u64, 0.3f32)))
+    }
+    let topics: [u64; 4] = [6u64, 0u64, 6u64, 1u64]
+    for index in 0..4u64 {
+        pool.push(mv(library.MomentKind.Frame, index.to_f64() * 2.0f64, norm_axis(topics[index], 0.3f32)))
+    }
+    let matched = match_steps(steps, pool)
+    assert matched.len() == 2u64
+    assert matched[0].seconds == 2u64 && matched[0].source == library.MomentKind.Frame
+    assert matched[1].seconds == 6u64 && matched[1].source == library.MomentKind.Frame
+}
+
+// src/tests/moments.rs: a_weak_spoken_step_takes_its_frame_only_between_its_spoken_neighbours
+test "a_weak_spoken_step_takes_its_frame_only_between_its_spoken_neighbours" {
+    let steps: Vec<Vec<f32>> = [norm_axis(0u64, 0.3f32), norm_axis(1u64, 0.3f32), norm_axis(2u64, 0.3f32)]
+    assert weak_case(steps.clone(), 20.0f64) == [
+        (0u64, 6u64, library.MomentKind.Audio),
+        (1u64, 20u64, library.MomentKind.Frame),
+        (2u64, 30u64, library.MomentKind.Audio),
+    ]
+    assert weak_case(steps, 40.0f64) == [
+        (0u64, 6u64, library.MomentKind.Audio),
+        (2u64, 30u64, library.MomentKind.Audio),
+    ]
+}
+
+priv fn weak_case(steps: Vec<Vec<f32>>, frame_seconds: f64) -> Vec<(u64, u64, library.MomentKind)> {
+    let audio_topics: [u64; 6] = [3u64, 0u64, 4u64, 4u64, 5u64, 2u64]
+    let pool: Vec<library.MomentVector> = Vec.new()
+    for window in 0..6u64 {
+        pool.push(mv(library.MomentKind.Audio, window.to_f64() * 6.0f64, norm_axis(audio_topics[window], 0.3f32)))
+    }
+    pool.push(mv(library.MomentKind.Frame, 2.0f64, norm_axis(0u64, 0.3f32)))
+    pool.push(mv(library.MomentKind.Frame, frame_seconds, norm_axis(1u64, 0.3f32)))
+    let out: Vec<(u64, u64, library.MomentKind)> = Vec.new()
+    for m in match_steps(steps, pool) {
+        out.push((m.step_index, m.seconds, m.source))
+    }
+    out
+}
+
+// src/tests/moments.rs: unrelated_video_matches_no_step
+test "unrelated_video_matches_no_step" {
+    let steps: Vec<Vec<f32>> = [norm_axis(0u64, 0.3f32), norm_axis(1u64, 0.3f32)]
+    let pool: Vec<library.MomentVector> = Vec.new()
+    for i in 0..4u64 {
+        pool.push(mv(library.MomentKind.Audio, i.to_f64() * 6.0f64, norm_axis(5u64, 0.3f32)))
+    }
+    for i in 0..4u64 {
+        pool.push(mv(library.MomentKind.Frame, i.to_f64() * 2.0f64, norm_axis(6u64, 0.3f32)))
+    }
+    assert match_steps(steps, pool).is_empty()
+}
+
+// src/tests/moments.rs: audio_is_cut_into_overlapping_twelve_second_windows
+test "audio_is_cut_into_overlapping_twelve_second_windows" {
+    let windows: Vec<(f64, Vec<u8>)> = match audio_windows(test_wav(30u64, true)) {
+        std.Result.Ok { value: w } => w,
+        std.Result.Err { error: _ } => { assert false; Vec.new() },
+    }
+    assert windows.len() == 4u64
+    assert windows[0].0 == 0.0f64 && windows[1].0 == 6.0f64 && windows[2].0 == 12.0f64 && windows[3].0 == 18.0f64
+    let first = windows[0].1.clone()
+    let data_bytes: u32 = first[40u64].to_u32()
+        | (first[41u64].to_u32() << 8u32)
+        | (first[42u64].to_u32() << 16u32)
+        | (first[43u64].to_u32() << 24u32)
+    assert data_bytes == 12u32 * 16_000u32 * 2u32
+    assert audio_windows(std.bytes.of_str("not a wav")).is_err()
+}
+
+// src/tests/moments.rs: short_audio_still_gets_one_window
+test "short_audio_still_gets_one_window" {
+    let windows: Vec<(f64, Vec<u8>)> = match audio_windows(test_wav(3u64, false)) {
+        std.Result.Ok { value: w } => w,
+        std.Result.Err { error: _ } => { assert false; Vec.new() },
+    }
+    assert windows.len() == 1u64 && windows[0].0 == 0.0f64
+}
+
+// src/tests/moments.rs: stills_spread_over_an_audio_window_and_around_a_frame
+test "stills_spread_over_an_audio_window_and_around_a_frame" {
+    let available: Vec<u64> = Vec.new()
+    for n in 0..21u64 { available.push(n * 2u64) }
+    let audio = library.StepMoment { step_index: 0u64, seconds: 18u64, source: library.MomentKind.Audio }
+    assert stills_around(available.clone(), audio) == [20u64, 24u64, 28u64]
+    let frame = library.StepMoment { step_index: 0u64, seconds: 10u64, source: library.MomentKind.Frame }
+    assert stills_around(available.clone(), frame) == [8u64, 10u64, 12u64]
+    let end = library.StepMoment { step_index: 0u64, seconds: 40u64, source: library.MomentKind.Frame }
+    assert stills_around(available, end) == [38u64, 40u64]
+}
+
+test "moment clock formats minutes and seconds" {
+    assert clock(0u64) == "0:00" && clock(65u64) == "1:05" && clock(600u64) == "10:00"
+}
+
+// H4 regression: ragged score rows truncate to the previous row like Rust's zip.
+test "align monotonic truncates ragged rows instead of trapping" {
+    let scores: Vec<Vec<f32>> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    ]
+    assert align_monotonic(scores) == [0u64, 0u64]
+}
+
+// H5 regression: the signed i64 distance key uses wrapping abs like Rust release.
+test "stills around handles the i64 minimum key like Rust" {
+    let available: Vec<u64> = [9u64, 12u64, 1u64, 11u64, 25u64, 16u64, 6u64]
+    let moment = library.StepMoment { step_index: 0u64, seconds: 9_223_372_036_854_775_808u64, source: library.MomentKind.Audio }
+    assert stills_around(available, moment) == [25u64, 6u64]
+}
+
+// Mutation regression: spread samples are centred across the full range.
+test "spread uses the centred rounding formula" {
+    assert spread(11u64, 4u64) == [0u64, 3u64, 7u64, 10u64]
+    assert spread(5u64, 9u64) == [0u64, 1u64, 2u64, 3u64, 4u64]
+}
+
+// Mutation regression: the RIFF chunk size is 36 + pcm bytes.
+test "wav_file writes the Rust RIFF and data sizes" {
+    let pcm: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let bytes: Vec<u8> = wav_file(pcm, 16_000u32, 1u16)
+    let riff: u32 = bytes[4u64].to_u32() | (bytes[5u64].to_u32() << 8u32)
+        | (bytes[6u64].to_u32() << 16u32) | (bytes[7u64].to_u32() << 24u32)
+    assert riff == 40u32
+    let data: u32 = bytes[40u64].to_u32() | (bytes[41u64].to_u32() << 8u32)
+        | (bytes[42u64].to_u32() << 16u32) | (bytes[43u64].to_u32() << 24u32)
+    assert data == 4u32
+    assert bytes.len() == 48u64
+}
+
+priv fn mix_vector(parts: Vec<(u64, f32)>) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(8u64)
+    for _ in 0..8u64 { v.push(0.0f32) }
+    for p in parts { v[p.0] = p.1 }
+    let sum: f32 = 0.0f32
+    for i in 0..8u64 { sum = sum + v[i] * v[i] }
+    let len: f32 = std.f32.sqrt(sum)
+    for i in 0..8u64 { v[i] = v[i] / len }
+    v
+}
+
+// Mutation regression: a frame falling back after a later spoken moment must still
+// be at or after the earliest matched second.
+test "fallback frames respect the monotonic earliest second" {
+    let mixed: Vec<f32> = mix_vector([(0u64, 1.0f32), (1u64, 1.0f32), (2u64, 6.0f32)])
+    let steps: Vec<Vec<f32>> = [mixed.clone(), mix_vector([(1u64, 1.0f32)]), mixed]
+    let pool: Vec<library.MomentVector> = [
+        mv(library.MomentKind.Audio, 6.0f64, mix_vector([(0u64, 1.0f32)])),
+        mv(library.MomentKind.Audio, 30.0f64, mix_vector([(1u64, 1.0f32)])),
+        mv(library.MomentKind.Frame, 20.0f64, mix_vector([(2u64, 1.0f32)])),
+        mv(library.MomentKind.Frame, 10.0f64, mix_vector([(3u64, 1.0f32)])),
+    ]
+    let matched: Vec<library.StepMoment> = match_steps(steps, pool)
+    assert matched.len() == 2u64
+    assert matched[0].step_index == 0u64 && matched[0].seconds == 20u64 && matched[0].source == library.MomentKind.Frame
+    assert matched[1].step_index == 1u64 && matched[1].seconds == 30u64 && matched[1].source == library.MomentKind.Audio
+}
+
+// Mutation regression: a tiny positive lift below AUDIO_MIN_STEP_LIFT is not spoken.
+test "audio step lift below the minimum is rejected" {
+    let tiny: Vec<f32> = mix_vector([(0u64, 0.72f32), (1u64, 0.70f32)])
+    let steps: Vec<Vec<f32>> = [tiny, mix_vector([(0u64, 1.0f32)])]
+    let pool: Vec<library.MomentVector> = [
+        mv(library.MomentKind.Audio, 6.0f64, mix_vector([(0u64, 1.0f32)])),
+        mv(library.MomentKind.Audio, 12.0f64, mix_vector([(1u64, 1.0f32)])),
+    ]
+    let matched = match_steps(steps, pool)
+    assert matched.len() == 1u64
+    assert matched[0].step_index == 1u64 && matched[0].seconds == 6u64
+}
+
+
+// Carried from final e1 search tests: a NaN lift never matches a step.
+test "nan step lift is not a match" {
+    let steps: Vec<Vec<f32>> = [[1.0f32]]
+    let pool: Vec<library.MomentVector> = [
+        mv(library.MomentKind.Audio, 0.0f64, [std.f32.from_bits(0x7fc00001u32)]),
+        mv(library.MomentKind.Audio, 1.0f64, [0.0f32]),
+        mv(library.MomentKind.Frame, 0.0f64, [std.f32.from_bits(0x7fc00000u32)]),
+        mv(library.MomentKind.Frame, 1.0f64, [0.0f32]),
+    ]
+    assert match_steps(steps, pool).is_empty()
+}

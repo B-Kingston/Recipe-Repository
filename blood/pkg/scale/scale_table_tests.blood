@@ -1,0 +1,75 @@
+namespace scale;
+
+test "scale_text covers boundaries and tricky branches" {
+    // S1: factor tolerance is 1e-9, not 1e-6.
+    assert scale_text("1000000", "", 1.0 + 5e-7) == "1000001"
+    assert scale_text("1000000", "", 1.0 + 1e-10) == "1000000"
+    // S2: non-positive factors leave text unchanged.
+    assert scale_text("2 eggs", "", -0.5) == "2 eggs"
+    assert scale_text("2 eggs", "", 0.0) == "2 eggs"
+    // S3: metric rounds by fives from 100, whole from 10.
+    assert scale_text("26", "g", 2.0) == "52"
+    assert scale_text("52", "g", 2.0) == "105"
+    // S4: fraction part 1.0 carries into the whole.
+    assert scale_text("8", "", 1.1171875) == "9"
+    // S5: grams are metric.
+    assert scale_text("15", "grams", 0.5) == "7.5"
+    // S6: the em dash separates a range.
+    assert scale_text("2 — 3 cups", "", 2.0) == "4 — 6 cups"
+    // S7: a mixed fraction must have top < bottom.
+    assert scale_text("1 2/2 cups", "", 2.0) == "1 2/2 cups"
+    assert scale_text("1 1/2 cups", "", 2.0) == "3 cups"
+    // S8: U+2189 is a fraction glyph that stops scaling.
+    assert scale_text("1↉", "", 2.0) == "1↉"
+    // S9: every digit counts after a comma, slash, glyph or number.
+    assert scale_text("1,5 kg", "", 2.0) == "1,5 kg"
+    assert scale_text("1,2 kg", "", 2.0) == "1,2 kg"
+    assert scale_text("1½2", "", 2.0) == "1½2"
+    // Slash chains still scale each segment.
+    assert scale_text("2 g / 7 oz", "", 0.5) == "1 g / 3½ oz"
+    assert scale_text("1g/1g/1g", "", 2.0) == "2g/2g/2g"
+}
+
+test "scale choices and links cover bounds and fallbacks" {
+    // S10: requested 48 is accepted.
+    let at_max = Scale.for_recipe(.Some(4i64), .Some(48i64), [])
+    assert at_max.serves == .Some(48i64) && at_max.query == "&serves=48"
+    // S11: original 2 balances a one-sided proposal with fallbacks.
+    assert serving_choices(.Some(2i64), [4i64]) == [1i64, 2i64, 3i64]
+    // S12: nearest_below accepts 48.
+    assert nearest_below([48i64], 49i64) == [48i64]
+    assert nearest_below([48i64, 49i64], 100i64) == [48i64]
+    // S13: links mark active and as-written entries.
+    let sc = Scale.for_recipe(.Some(4i64), .None, [2i64, 3i64, 6i64, 8i64])
+    let ls = sc.links()
+    assert ls.len() == 5u64
+    for link in ls {
+        assert link.active == (link.serves == 4i64)
+        assert link.as_written == (link.serves == 4i64)
+    }
+    let scaled = Scale.for_recipe(.Some(4i64), .Some(2i64), [])
+    let links2 = scaled.links()
+    for link in links2 {
+        assert link.active == (link.serves == 2i64)
+        assert link.as_written == (link.serves == 4i64)
+    }
+    assert scaled.page_query() == "?serves=2"
+    assert scale.parse_choices(scale.encode_choices([std.i64.MIN, 0i64, std.i64.MAX])) == [std.i64.MIN, 0i64, std.i64.MAX]
+    assert scale.parse_choices("[1]x").is_empty()
+}
+
+test "two megabytes of slash segments scale iteratively in a forked task" {
+    let n: u64 = 666666u64
+    let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork {
+                let input: str = std.text.repeat("1g/", n)
+                let out: str = scale_text(input, "", 2.0f64)
+                let want: str = std.text.repeat("2g/", n)
+                out == want
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+    assert ok
+}

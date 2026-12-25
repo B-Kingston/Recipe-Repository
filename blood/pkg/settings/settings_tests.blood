@@ -1,0 +1,705 @@
+namespace settings;
+
+priv const SCHEMA: str = "
+CREATE TABLE users (
+  id TEXT PRIMARY KEY NOT NULL,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE pi_credentials (
+  user_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  credential_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  auth_failed_at TEXT,
+  PRIMARY KEY (user_id, provider)
+);
+CREATE TABLE app_settings (
+  user_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, key)
+);
+CREATE TABLE ai_endpoints (
+  id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  api_key TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  auth_failed_at TEXT
+);
+CREATE TABLE web_search_keys (
+  user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  api_key TEXT NOT NULL CHECK(api_key <> ''),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE account_groups (
+  id TEXT PRIMARY KEY NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE group_members (
+  user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+  joined_at TEXT NOT NULL
+);
+CREATE TABLE ai_grants (
+  group_id TEXT NOT NULL REFERENCES account_groups(id) ON DELETE CASCADE,
+  granter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  grantee_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (granter_id, grantee_id)
+);
+";
+
+priv fn setup() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+}
+
+priv fn add_user(id: str, username: str, created_at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, '', ?)",
+        [sql.text(id), sql.text(username), sql.text(created_at)],
+    )?
+}
+
+priv fn add_group(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO account_groups (id, created_at) VALUES (?, '2026-01-01T00:00:00+00:00')",
+        [sql.text(id)],
+    )?
+}
+
+priv fn add_member(user_id: str, group_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO group_members (user_id, group_id, joined_at) VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
+        [sql.text(user_id), sql.text(group_id)],
+    )?
+}
+
+priv fn grant(group_id: str, granter_id: str, grantee_id: str, created_at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO ai_grants (group_id, granter_id, grantee_id, created_at) VALUES (?, ?, ?, ?)",
+        [sql.text(group_id), sql.text(granter_id), sql.text(grantee_id), sql.text(created_at)],
+    )?
+}
+
+priv fn add_endpoint(id: str, user_id: str, name: str, spec: str, base_url: str, key: str, model: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')",
+        [sql.text(id), sql.text(user_id), sql.text(name), sql.text(spec), sql.text(base_url), sql.text(key), sql.text(model)],
+    )?
+}
+
+priv fn json(text: str) -> std.json.Value {
+    parse_json(text) ?? .Null
+}
+
+priv fn cred_value(v: Option<std.json.Value>) -> std.json.Value {
+    match v {
+        .Some(x) => x.clone(),
+        .None => .Null,
+    }
+}
+
+// src/tests/settings.rs: ai_provider_defaults_to_codex
+test "ai_provider_defaults_to_codex" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        assert ai_provider("u1")? == "pi"
+    }
+}
+
+// src/tests/settings.rs: settings_belong_to_each_user
+test "settings_belong_to_each_user" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_endpoint("id-a", "u1", "A", "openai", "https://api.example.com/v1", "sk-1", "")?
+        set_app_setting("u1", "ai_provider", "id-a")?
+        set_app_setting("u1", "reasoning_effort", "high")?
+        assert ai_provider("u1")? == "id-a"
+        assert ai_provider("u2")? == "pi"
+        assert selected_effort("u2", "low")? == "low"
+        assert selected_model("u1", "gpt-5.5")? == "gpt-5.5"
+        assert selected_claude_model("u1")? == "claude-sonnet-5-5"
+    }
+}
+
+// src/tests/settings.rs: credentials_are_stored_per_provider
+test "credentials_are_stored_per_provider" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        let codex: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"codex\",\"refresh\":\"r\",\"expires\":1}")
+        let claude: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"sk-ant-oat-x\",\"refresh\":\"r\",\"expires\":1}")
+        store_pi_credential("u1", CODEX_PI_PROVIDER, codex)?
+        store_pi_credential("u1", CLAUDE_PI_PROVIDER, claude)?
+        assert canonical_json(cred_value(pi_credential("u1", CODEX_PI_PROVIDER)?)) == canonical_json(codex)
+        assert canonical_json(cred_value(pi_credential("u1", CLAUDE_PI_PROVIDER)?)) == canonical_json(claude)
+        assert pi_credential("u2", CODEX_PI_PROVIDER)? is .None
+        remove_pi_credential("u1", CODEX_PI_PROVIDER)?
+        assert pi_credential("u1", CODEX_PI_PROVIDER)? is .None
+        assert pi_credential("u1", CLAUDE_PI_PROVIDER)? is .Some(_)
+    }
+}
+
+// src/tests/settings.rs: any_stored_subscription_credential_can_be_selected_as_generation_would_use_it
+test "provider_configured counts only keyed API endpoints, never a subscription" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        assert !provider_configured("u1", "claude")?
+        let cred: std.json.Value = json("{\"type\":\"api_key\",\"key\":\"sk-ant-api-key\"}")
+        store_pi_credential("u1", CLAUDE_PI_PROVIDER, cred)?
+        assert !provider_configured("u1", "claude")?
+        assert own_ai_configured("u1")? == false
+        set_app_setting("u1", "ai_provider", "claude")?
+        assert !own_ai_configured("u1")?
+        assert !ai_ready("u1")?
+        // A legacy subscription login still keeps the guided setup away.
+        assert !needs_ai_onboarding("u1")?
+        add_endpoint("e1", "u1", "Custom", OPENAI_COMPATIBLE_SPEC, "http://ollama:11434/v1", "", "")?
+        assert provider_configured("u1", "e1")?
+        add_endpoint("e2", "u1", "Keyed", "openai", "https://api.example.com/v1", "  ", "")?
+        assert !provider_configured("u1", "e2")?
+        add_endpoint("e3", "u2", "Other", "openai", "https://api.example.com/v1", "sk-x", "")?
+        assert !provider_configured("u1", "e3")?
+    }
+}
+
+// src/tests/settings.rs: mask_key_never_exposes_the_full_key
+test "mask_key_never_exposes_the_full_key" {
+    assert mask_key("sk-ant-test-abcdefgh") == "••••efgh"
+    assert mask_key("abc") == "••••"
+    assert mask_key("") == "••••"
+    assert !mask_key("sk-ant-test-abcdefgh").contains("sk-ant")
+    // Unicode chars are counted as chars and only the last four scalars are shown.
+    assert mask_key("abcdefgh\u{00e9}\u{1f600}") == "••••gh\u{00e9}\u{1f600}"
+    assert mask_key("1234567") == "••••"
+    assert mask_key("12345678") == "••••5678"
+}
+
+// src/tests/settings.rs: only_the_native_apis_keep_grounded_search (web-search part)
+test "only_the_native_provider_apis_have_web_search" {
+    assert endpoint_has_web_search("openai", "https://api.openai.com/v1")
+    assert endpoint_has_web_search("anthropic", "https://api.anthropic.com")
+    assert endpoint_has_web_search("anthropic", "https://api.anthropic.com/")
+    assert endpoint_has_web_search("anthropic", "https://api.anthropic.com///")
+    assert !endpoint_has_web_search("google", "")
+    assert !endpoint_has_web_search("openai-compatible", "http://ollama:11434/v1")
+    assert !endpoint_has_web_search("anthropic", "https://api.example.com/anthropic")
+    assert !endpoint_has_web_search("openai", "https://proxy.example.com/v1")
+    assert !endpoint_has_web_search("openai", " https://api.openai.com/v1 ")
+}
+
+// src/tests/settings.rs: a_refreshed_token_is_written_back_only_over_the_login_it_came_from
+test "a_refreshed_token_is_written_back_only_over_the_login_it_came_from" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        let codex: str = CODEX_PI_PROVIDER
+        let login: Login = .Subscription { user_id: "u1", pi_provider: codex.clone() }
+        let started: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"a1\",\"refresh\":\"r1\",\"expires\":1}")
+        let refreshed: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"a2\",\"refresh\":\"r2\",\"expires\":2}")
+        store_pi_credential("u1", codex, started)?
+        mark_login_refused(login, true)?
+        store_refreshed_pi_credential("u1", codex, started, refreshed)?
+        assert canonical_json(cred_value(pi_credential("u1", codex)?)) == canonical_json(refreshed)
+        // A refresh alone does not clear an earlier refusal.
+        assert subscription_login_refused("u1", codex)?
+
+        let reconnected: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"b1\",\"refresh\":\"s1\",\"expires\":3}")
+        store_pi_credential("u1", codex, reconnected)?
+        store_refreshed_pi_credential("u1", codex, refreshed, started)?
+        assert canonical_json(cred_value(pi_credential("u1", codex)?)) == canonical_json(reconnected)
+
+        let _ = sql.exec("DELETE FROM pi_credentials WHERE user_id='u1'", [])?
+        store_refreshed_pi_credential("u1", codex, reconnected, refreshed)?
+        assert pi_credential("u1", codex)? is .None
+    }
+}
+
+// src/tests/settings.rs: a_refused_subscription_login_is_flagged_until_it_works_again (table part)
+test "a_refused_subscription_login_is_flagged_until_it_works_again" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        store_pi_credential("u1", CLAUDE_PI_PROVIDER, json("{\"type\":\"oauth\"}"))?
+        let login: Login = .Subscription { user_id: "u1", pi_provider: CLAUDE_PI_PROVIDER }
+        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
+        mark_login_refused(login, true)?
+        assert subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
+        // Clearing an earlier refusal.
+        mark_login_refused(login, false)?
+        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
+        // Clearing when none is recorded is a no-op and does not stamp.
+        mark_login_refused(login, false)?
+        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
+        // Reconnecting (storing a credential) clears it.
+        mark_login_refused(login, true)?
+        assert subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
+        store_pi_credential("u1", CLAUDE_PI_PROVIDER, json("{\"type\":\"oauth\",\"access\":\"new\"}"))?
+        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
+        // A missing login reads as not refused.
+        assert !subscription_login_refused("u2", CLAUDE_PI_PROVIDER)?
+    }
+}
+
+// src/tests/settings.rs: a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts (table part)
+test "a_rejected_endpoint_key_is_flagged_on_its_row" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_endpoint("e1", "u1", "Groq", "groq", "", "gsk-test-1234", "")?
+        let login: Login = .Endpoint { id: "e1" }
+        mark_login_refused(login, true)?
+        let found: Endpoint = find_endpoint("u1", "e1")? ?? (fail sql.Error.NotFound)
+        assert found.auth_failed
+        // Another user's row with the same id is not touched.
+        add_endpoint("e2", "u2", "Groq", "groq", "", "gsk-other", "")?
+        let login2: Login = .Endpoint { id: "e2" }
+        mark_login_refused(login2, false)?
+        assert !(find_endpoint("u2", "e2")? ?? (fail sql.Error.NotFound)).auth_failed
+        mark_login_refused(login, false)?
+        assert !(find_endpoint("u1", "e1")? ?? (fail sql.Error.NotFound)).auth_failed
+    }
+}
+
+// src/tests/settings.rs: a_group_member_generates_with_shared_ai_logins_until_connecting_their_own
+test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        assert ai_account("u1")? == "u1"
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        assert ai_account("u2")? == "u2"
+        add_group("g1")?
+        add_member("u1", "g1")?
+        add_member("u2", "g1")?
+        grant("g1", "u1", "u2", "2026-03-01T00:00:00+00:00")?
+        // Alice has no AI login yet: bob keeps his own.
+        assert ai_account("u2")? == "u2"
+        add_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-oat-x", "")?
+        set_app_setting("u1", "ai_provider", "alice-ep")?
+        assert ai_account("u2")? == "u1"
+        let granted: Vec<(str, str)> = ai_grants_received("u2")?
+        assert granted.len() == 1 && granted[0].0 == "u1" && granted[0].1 == "alice"
+        assert ai_grantees("u1")? == ["u2"]
+        // Bob connects his own: it wins.
+        add_endpoint("e1", "u2", "OpenAI", "openai", "https://api.openai.com/v1", "sk-b", "")?
+        set_app_setting("u2", "ai_provider", "e1")?
+        assert ai_account("u2")? == "u2"
+        assert ai_provider("u1")? == "alice-ep"
+        // Removing his own login goes back to alice's.
+        remove_endpoint("u2", "e1")?
+        assert ai_account("u2")? == "u1"
+        // Grant order picks the earliest, and ai_source overrides it.
+        add_user("u3", "carol", "2026-01-15T00:00:00+00:00")?
+        add_member("u3", "g1")?
+        stored_cred("u3")?
+        grant("g1", "u3", "u2", "2026-04-01T00:00:00+00:00")?
+        set_app_setting("u2", "ai_provider", "pi")?
+        set_app_setting("u2", "ai_source", "u3")?
+        assert ai_account("u2")? == "u3"
+        set_app_setting("u2", "ai_source", "u1")?
+        assert ai_account("u2")? == "u1"
+        // Selecting an account with no grant or AI setup falls back to earliest with setup.
+        set_app_setting("u2", "ai_source", "nobody")?
+        assert ai_account("u2")? == "u1"
+    }
+}
+
+priv fn stored_cred(user_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: str = "cred-${user_id}"
+    add_endpoint(id.clone(), user_id, "OpenAI", "openai", "https://api.openai.com/v1", "sk-cred", "")?
+    set_app_setting(user_id, "ai_provider", id)?
+}
+
+// src/tests/settings.rs: a grant counts only while both accounts are in its group
+test "a grant counts only while both accounts are in its group" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        add_user("u3", "carol", "2026-03-01T00:00:00+00:00")?
+        add_group("g1")?
+        add_member("u1", "g1")?
+        add_member("u2", "g1")?
+        stored_cred("u1")?
+        grant("g1", "u1", "u2", "2026-04-01T00:00:00+00:00")?
+        assert ai_grants_received("u2")? == [("u1", "alice")]
+        assert ai_grantees("u1")? == ["u2"]
+        assert ai_account("u2")? == "u1"
+        // The grantee leaves the group: the stale row no longer counts.
+        let _ = sql.exec("DELETE FROM group_members WHERE user_id='u2'", [])?
+        assert ai_grants_received("u2")?.len() == 0
+        assert ai_grantees("u1")?.len() == 0
+        assert ai_account("u2")? == "u2"
+        // Both back in the group, then the granter leaves: still no grant.
+        add_member("u2", "g1")?
+        let _ = sql.exec("DELETE FROM group_members WHERE user_id='u1'", [])?
+        assert ai_grants_received("u2")?.len() == 0
+        assert ai_grants_received("u2")?.len() == 0
+        add_member("u1", "g1")?
+        assert ai_account("u2")? == "u1"
+        // A grant row naming another group does not count for this membership.
+        add_group("g2")?
+        let _ = sql.exec("DELETE FROM group_members WHERE user_id='u2'", [])?
+        add_member("u2", "g2")?
+        add_member("u3", "g1")?
+        grant("g1", "u3", "u2", "2026-05-01T00:00:00+00:00")?
+        assert ai_grants_received("u2")?.len() == 0
+        assert ai_grantees("u1")?.len() == 0
+    }
+}
+
+// src/tests/settings.rs: set_ai_grants replaces members and keeps kept grants' dates.
+test "set_ai_grants keeps kept grants and their dates" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        add_user("u3", "carol", "2026-03-01T00:00:00+00:00")?
+        add_group("g1")?
+        add_member("u1", "g1")?
+        add_member("u2", "g1")?
+        add_member("u3", "g1")?
+        grant("g1", "u1", "u2", "2026-04-01T00:00:00+00:00")?
+        set_ai_grants("g1", "u1", ["u2", "u3"])?
+        assert ai_grantees("u1")? == ["u3", "u2"]
+        assert ai_grants_received("u2")?[0].0 == "u1"
+        let kept_at: str = sql.scalar<str>("SELECT created_at FROM ai_grants WHERE granter_id='u1' AND grantee_id='u2'", [])?
+        assert kept_at == "2026-04-01T00:00:00+00:00"
+        set_ai_grants("g1", "u1", ["u3"])?
+        assert ai_grantees("u1")? == ["u3"]
+        assert ai_grants_received("u2")?.len() == 0
+        set_ai_grants("g1", "u1", [])?
+        assert ai_grantees("u1")?.len() == 0
+    }
+}
+
+// src/tests/settings.rs: members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override (table part)
+test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        add_group("g1")?
+        add_member("u1", "g1")?
+        add_member("u2", "g1")?
+        stored_cred("u1")?
+        grant("g1", "u1", "u2", "2026-03-01T00:00:00+00:00")?
+        assert !keyword_search_selected("u1")?
+        assert !keyword_search_selected("u2")?
+        set_app_setting("u1", SEARCH_ENGINE_SETTING, "bm25")?
+        assert keyword_search_selected("u1")?
+        assert keyword_search_selected("u2")?
+        assert own_search_engine("u1")? == "bm25"
+        // An account's own choice wins until it returns to shared.
+        set_app_setting("u2", SEARCH_ENGINE_SETTING, "embeddings")?
+        assert !keyword_search_selected("u2")?
+        set_app_setting("u2", SEARCH_ENGINE_SETTING, "shared")?
+        assert keyword_search_selected("u2")?
+        // An unknown value falls back to the default.
+        set_app_setting("u1", SEARCH_ENGINE_SETTING, "vectors")?
+        assert own_search_engine("u1")? == "shared"
+        // Both on shared with no AI account: search by meaning.
+        assert !keyword_search_selected("u1")?
+        assert !keyword_search_selected("u2")?
+    }
+}
+
+// src/tests/settings.rs: the_media_cleaner_follows_the_ai_provider_until_one_is_chosen (table part)
+test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        assert media_cleaner_setting("u1")? is .None
+        assert media_cleaner_model("u1")? is .None
+        set_app_setting("u1", MEDIA_CLEANER_PROVIDER_SETTING, " groq-id ")?
+        set_app_setting("u1", MEDIA_CLEANER_MODEL_SETTING, " llama-3.1-8b-instant ")?
+        assert media_cleaner_setting("u1")? == .Some(" groq-id ")
+        assert media_cleaner_model("u1")? == .Some(" llama-3.1-8b-instant ")
+        set_app_setting("u1", MEDIA_CLEANER_PROVIDER_SETTING, "   ")?
+        set_app_setting("u1", MEDIA_CLEANER_MODEL_SETTING, "")?
+        assert media_cleaner_setting("u1")? is .None
+        assert media_cleaner_model("u1")? is .None
+    }
+}
+
+// src/tests/settings.rs: choice settings, onboarding, step moments, measurement rule
+test "choice settings defaults and onboarding state" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        assert measurement_system("u1")? == "source"
+        set_app_setting("u1", MEASUREMENT_SETTING, "metric")?
+        assert measurement_system("u1")? == "metric"
+        set_app_setting("u1", MEASUREMENT_SETTING, "imperial")?
+        assert measurement_system("u1")? == "imperial"
+        set_app_setting("u1", MEASUREMENT_SETTING, "bogus")?
+        assert measurement_system("u1")? == "source"
+        assert measurement_rule("metric") is .Some(_)
+        assert measurement_rule("imperial") is .Some(_)
+        assert measurement_rule("source") is .None
+        assert measurement_rule("metric") == .Some("Units: write every ingredient quantity, ingredientUses amount, temperature, and size in metric units (g, kg, ml, l, °C, cm). Weigh dry ingredients in grams where a cook would; keep tsp and tbsp for small amounts and counted items as counts. Convert any other units from the source or request, rounding to practical amounts.")
+
+        assert step_moments_enabled("u1")?
+        set_app_setting("u1", STEP_MOMENTS_SETTING, "off")?
+        assert !step_moments_enabled("u1")?
+        set_app_setting("u1", STEP_MOMENTS_SETTING, "on")?
+        assert step_moments_enabled("u1")?
+
+        assert ai_onboarding_state("u1")? is .None
+        set_ai_onboarding_state("u1", "completed")?
+        assert ai_onboarding_state("u1")? == .Some("completed")
+        set_ai_onboarding_state("u1", "skipped")?
+        assert ai_onboarding_state("u1")? == .Some("skipped")
+        set_ai_onboarding_state("u1", "other")?
+        assert ai_onboarding_state("u1")? is .None
+        set_ai_onboarding_state("u1", "completed")?
+        set_ai_onboarding_state("u1", "")?
+        assert ai_onboarding_state("u1")? is .None
+    }
+}
+
+// src/tests/settings.rs: endpoint list, insert, update model, remove
+test "endpoints list oldest first and belong to their owner" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        let id: str = insert_endpoint("u1", "OpenAI API", "openai", "https://api.openai.com/v1", "sk-test", "")?
+        assert id.len() == 36u64
+        let found: Endpoint = find_endpoint("u1", id)? ?? (fail sql.Error.NotFound)
+        assert found.name == "OpenAI API" && found.spec == "openai" && found.base_url == "https://api.openai.com/v1"
+        assert found.api_key == "sk-test" && found.model == "" && !found.auth_failed
+        assert endpoint_model(found) == "gpt-5.6-luna"
+        assert find_endpoint("u2", id)? is .None
+        update_endpoint_model("u1", id, "gpt-5.5")?
+        assert (find_endpoint("u1", id)? ?? (fail sql.Error.NotFound)).model == "gpt-5.5"
+        // Foreign update and remove do nothing.
+        update_endpoint_model("u2", id, "x")?
+        assert (find_endpoint("u1", id)? ?? (fail sql.Error.NotFound)).model == "gpt-5.5"
+        remove_endpoint("u2", id)?
+        assert find_endpoint("u1", id)? is .Some(_)
+        add_endpoint("older", "u1", "Older", "groq", "", "gsk-key", "")?
+        // All of u1's endpoints, oldest first.
+        let all: Vec<Endpoint> = list_endpoints("u1")?
+        assert all.len() == 2u64
+        remove_endpoint("u1", id)?
+        assert list_endpoints("u1")?.len() == 1u64
+        assert list_endpoints("u2")?.len() == 0u64
+    }
+}
+
+// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed (table part)
+test "a_search_key_is_saved_replaced_and_removed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        assert web_search_key("u1")? is .None
+        store_web_search_key("u1", "exa", "exa-secret-key-9876")?
+        let key: WebSearchKey = web_search_key("u1")? ?? (fail sql.Error.NotFound)
+        assert key.provider == "exa" && key.api_key == "exa-secret-key-9876"
+        assert web_search_key("u2")? is .None
+        store_web_search_key("u1", "brave", "brave-key-1111")?
+        let key2: WebSearchKey = web_search_key("u1")? ?? (fail sql.Error.NotFound)
+        assert key2.provider == "brave" && key2.api_key == "brave-key-1111"
+        remove_web_search_key("u1")?
+        assert web_search_key("u1")? is .None
+        remove_web_search_key("u1")?
+        assert web_search_key("u1")? is .None
+    }
+}
+
+// Rules: keys and tokens never appear in a Show.
+test "keys and tokens never appear in a Show" {
+    let endpoint: Endpoint = Endpoint {
+        id: "e1",
+        name: "Groq",
+        spec: "groq",
+        base_url: "",
+        api_key: "gsk-secret-token",
+        model: "m",
+        auth_failed: false,
+    }
+    let shown: str = std.text.show(endpoint)
+    assert !shown.contains("gsk-secret-token")
+    assert shown.contains("e1") && shown.contains("Groq")
+    let key: WebSearchKey = WebSearchKey { provider: "exa", api_key: "exa-secret-token" }
+    let key_shown: str = std.text.show(key)
+    assert !key_shown.contains("exa-secret-token")
+    assert key_shown.contains("exa")
+}
+
+// Pure helpers from src/main.rs and src/settings.rs.
+test "provider presets, specs, models and headers match Rust" {
+    assert PROVIDER_PRESETS.len() == 13u64
+    let first: ProviderPreset = PROVIDER_PRESETS[0]
+    assert first.key == "openai" && first.label == "OpenAI" && first.spec == "openai"
+    assert first.base_url == "https://api.openai.com/v1" && first.default_model == "gpt-5.6-luna" && !first.custom
+    let last: ProviderPreset = PROVIDER_PRESETS[12]
+    assert last.key == "custom-anthropic" && last.spec == "anthropic" && last.custom
+    assert last.default_model == "claude-sonnet-5-5"
+    let custom: ProviderPreset = PROVIDER_PRESETS[11]
+    assert custom.spec == "openai-compatible" && custom.default_model == "" && custom.custom
+    // Native preset wins over the custom one sharing its spec.
+    let anth: ProviderPreset = preset_for_spec("anthropic") ?? (fail sql.Error.NotFound)
+    assert anth.key == "anthropic"
+    assert spec_default_model("anthropic") == "claude-sonnet-5-5"
+    assert spec_default_model("openai-compatible") == ""
+    assert spec_default_model("unknown") == ""
+    assert pi_provider_for("pi") == .Some("openai-codex")
+    assert pi_provider_for("claude") == .Some("anthropic")
+    assert pi_provider_for("openai") == .None
+    assert web_search_label("brave") == "Brave Search"
+    assert web_search_label("exa") == "Exa"
+    assert web_search_label("tavily") == "Tavily"
+    assert web_search_label("bing") == "Web search"
+    assert subscription_name("anthropic") == "Claude"
+    assert subscription_name("openai-codex") == "ChatGPT (Codex)"
+    assert login_refused_message(.Subscription { user_id: "u", pi_provider: "anthropic" }, "Claude") == "Your Claude sign-in has expired or was revoked. Reconnect Claude in Settings, then try again."
+    assert login_refused_message(.Endpoint { id: "e" }, "Groq") == "Groq rejected its API key. Remove it in Settings and add it again with a working key, then try again."
+
+    assert header_safe_key("sk-ant-test")
+    assert header_safe_key("~!@#$%^&*()")
+    // Empty is technically all graphic; callers reject it, not this check.
+    assert header_safe_key("")
+    assert !header_safe_key("sk two words")
+    assert !header_safe_key("sk-ant\u{7}bell")
+    assert !header_safe_key("key\u{e9}")
+    let long: str = ""
+    for _ in 0..4096 { long.push("a") }
+    assert header_safe_key(long)
+    long.push("b")
+    assert !header_safe_key(long)
+}
+
+test "reasoning efforts and model option constants keep their order" {
+    assert REASONING_EFFORTS == ["low", "medium", "high", "xhigh", "max"]
+    assert MODEL_OPTIONS[0] == "gpt-6.1-sol"
+    assert MODEL_OPTIONS[8] == "gpt-5.3-codex-spark"
+    assert CLAUDE_MODEL_OPTIONS[0] == "claude-sonnet-5-5"
+    assert CLAUDE_MODEL_OPTIONS[5] == "claude-opus-5"
+    assert DEFAULT_MODEL == "gpt-6-luna"
+    assert DEFAULT_CLAUDE_MODEL == "claude-sonnet-5-5"
+    assert DEFAULT_REASONING_EFFORT == "low"
+}
+
+test "canonical credential JSON matches serde_json" {
+    let parsed: std.json.Value = json(" { \"b\" : 1.50, \"a\" : [true, null, \"x\\ny\"], \"b\" : 2 } ")
+    assert canonical_json(parsed) == "{\"a\":[true,null,\"x\\ny\"],\"b\":2}"
+    assert canonical_json(json("-0")) == "-0.0"
+    assert canonical_json(json("18446744073709551615")) == "18446744073709551615"
+    assert canonical_json(json("-9223372036854775808")) == "-9223372036854775808"
+    assert parse_json("not json") is .None
+    assert parse_json("{\"a\":1} trailing") is .None
+    // Lone surrogate refused like serde_json.
+    assert parse_json("\"\\ud800\"") is .None
+    // Last duplicate wins and keys sort.
+    assert canonical_json(json("{\"z\":1,\"a\":2,\"z\":3}")) == "{\"a\":2,\"z\":3}"
+}
+
+// src/tests/config.rs: env_bool_reads_the_usual_spellings_and_keeps_the_default_otherwise
+test "env_bool reads usual spellings and keeps the default otherwise" {
+    provide { std.sys.Env.Test } {
+        let name: str = "KINDLE_RECIPES_TEST_BOOL"
+        for off in ["false", "0", "no", "off", " OFF ", "False"] {
+            std.sys.Env.Test.set(name, off)
+            assert !base.env_bool(name, true)
+        }
+        for on in ["true", "1", "yes", "on", " Yes ", "TRUE"] {
+            std.sys.Env.Test.set(name, on)
+            assert base.env_bool(name, false)
+        }
+        for unknown in ["", "maybe", "2", "enabled"] {
+            std.sys.Env.Test.set(name, unknown)
+            assert base.env_bool(name, true)
+            assert !base.env_bool(name, false)
+        }
+        std.sys.Env.Test.unset(name)
+        assert base.env_bool(name, true)
+        assert !base.env_bool(name, false)
+    }
+}
+
+// F5: one readiness definition in pkg/settings; a subscription never counts.
+test "ai_ready media_cleaner_ready and needs_ai_onboarding agree on API keys only" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        add_user("u3", "carol", "2026-03-01T00:00:00+00:00")?
+        add_user("u4", "dave", "2026-04-01T00:00:00+00:00")?
+        // A fresh account with the default subscription provider needs the guide.
+        assert needs_ai_onboarding("u1")?
+        assert !ai_ready("u1")?
+        assert !media_cleaner_ready("u1")?
+        // A stored legacy subscription credential keeps the guide away, as in Rust,
+        // but is not configured/ready anywhere.
+        store_pi_credential("u1", CODEX_PI_PROVIDER, json("{\"type\":\"oauth\",\"access\":\"a\"}"))?
+        assert !needs_ai_onboarding("u1")?
+        assert !ai_ready("u1")?
+        assert !media_cleaner_ready("u1")?
+        assert !own_ai_configured("u1")?
+        // A keyed endpoint makes the account ready; a subscription grant never does.
+        add_endpoint("e1", "u1", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
+        set_app_setting("u1", "ai_provider", "e1")?
+        assert ai_ready("u1")?
+        assert media_cleaner_ready("u1")?
+        assert own_ai_configured("u1")?
+        add_group("g1")?
+        add_member("u1", "g1")?
+        add_member("u2", "g1")?
+        grant("g1", "u1", "u2", "2026-03-01T00:00:00+00:00")?
+        assert ai_ready("u2")?
+        assert media_cleaner_ready("u2")?
+        assert ai_account("u2")? == "u1"
+        // A subscription-only granter is neither configured nor followed.
+        store_pi_credential("u2", CLAUDE_PI_PROVIDER, json("{\"type\":\"oauth\"}"))?
+        set_app_setting("u2", "ai_provider", "claude")?
+        assert ai_account("u2")? == "u1"
+        remove_endpoint("u1", "e1")?
+        set_app_setting("u1", "ai_provider", "pi")?
+        assert !ai_ready("u2")?
+        assert !media_cleaner_ready("u2")?
+        // A lender with a stored subscription login sends neither itself nor a borrower
+        // to onboarding; a truly new account still does.
+        add_member("u3", "g1")?
+        grant("g1", "u1", "u3", "2026-03-02T00:00:00+00:00")?
+        assert !needs_ai_onboarding("u1")?
+        assert !needs_ai_onboarding("u3")?
+        assert needs_ai_onboarding("u4")?
+        // The cleaner follows its own endpoint choice.
+        add_endpoint("e2", "u1", "Groq", "groq", "", "gsk-key", "")?
+        set_app_setting("u1", "ai_provider", "e2")?
+        set_app_setting("u1", "media_cleaner_provider", "e1")?
+        assert !media_cleaner_ready("u1")?
+        set_app_setting("u1", "media_cleaner_provider", "e2")?
+        assert media_cleaner_ready("u1")?
+    }
+}
+
+// Audit break 17: removing one account's search key leaves another account's key.
+test "remove_web_search_key is scoped to its user" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        setup()?
+        add_user("u1", "alice", "2026-01-01T00:00:00+00:00")?
+        add_user("u2", "bob", "2026-02-01T00:00:00+00:00")?
+        store_web_search_key("u1", "brave", "brave-key-1111")?
+        store_web_search_key("u2", "exa", "exa-key-2222")?
+        remove_web_search_key("u1")?
+        assert web_search_key("u1")? is .None
+        let other: WebSearchKey = web_search_key("u2")? ?? (fail sql.Error.NotFound)
+        assert other.provider == "exa" && other.api_key == "exa-key-2222"
+    }
+}
+
+// Audit break 19: DEL and the 4096-byte boundary are refused.
+test "header_safe_key rejects DEL and over-length keys" {
+    assert !header_safe_key("abc\u{7f}")
+    let ok: str = "a".repeat(4096u64).clone()
+    assert header_safe_key(ok)
+    let long: str = "a".repeat(4097u64).clone()
+    assert !header_safe_key(long)
+}

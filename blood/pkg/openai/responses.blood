@@ -1,0 +1,51 @@
+/// `openai.Responses(options)`: the OpenAI Responses API with hosted web search,
+/// only at the native OpenAI address (https://api.openai.com/v1).
+namespace openai;
+
+/// Responses layer. Refuses any other provider or base URL so the key is never sent
+/// to a non-native host by mistake.
+pub layer Responses(options: Options): llm.Model needs { https.Https, std.sys.Clock, std.tasks.Tasks } {
+    fn send(request: llm.Request) -> llm.Reply fails { llm.Error } {
+        let cfg: Resolved = resolve_responses(options)?
+        let levels: Vec<Structured> = structured_levels(cfg.compat.structured, request.output)
+        let deadline: llm.Deadline = llm.deadline_at(std.sys.Clock.now(), request.deadline_ms)
+        let idx: u64 = 0u64
+        loop {
+            let level: Structured = levels[idx]
+            let body_value: std.json.Value = build_responses_body(cfg.compat, options, request, level)?
+            let body: str = std.json.encode(body_value)
+            let left_ms: u64 = remaining_or_timeout(deadline)?
+            let resp: https.Response = post_json(options, "responses", body, left_ms, request.cancel)?
+            let code: u64 = resp.status.to_u64()
+            if code >= 200u64 && code < 300u64 {
+                let text: str = response_text(resp)?
+                return parse_responses_reply(text, cfg.api_key, request.model)?
+            }
+            if idx + 1u64 < levels.len() && schema_rejected(resp, cfg.api_key) {
+                idx += 1u64
+                continue
+            }
+            ensure_status(resp, cfg.api_key)?
+            fail llm.Error.bad_reply("The provider reply was empty.")
+        }
+    }
+
+    fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } {
+        let _ = resolve_responses(options)?
+        list_models(options, cancel)?
+    }
+
+    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {
+        let _ = resolve_responses(options)?
+        check_models(options, cancel)?
+    }
+}
+
+/// Resolves and enforces the native OpenAI endpoint.
+priv fn resolve_responses(options: Options) -> Resolved fails { llm.Error } {
+    let cfg: Resolved = resolve(options)?
+    if cfg.record.spec != "openai" || !is_native_openai(cfg.base_url) {
+        fail llm.Error.config("The Responses API with hosted web search is only available for the openai provider at https://api.openai.com/v1.")
+    }
+    cfg
+}

@@ -1,0 +1,107 @@
+/// Recipe-layer types over the shared `llm.Model` service and the search APIs.
+namespace aiclient;
+
+@derive(Eq)
+pub struct WebSearchConfig {
+    pub provider: str
+    pub api_key: str
+    /// Opt in to private stub addresses (parity harness only).
+    pub allow_private: bool = false
+}
+
+@derive(Eq)
+pub struct SearchResult {
+    pub title: str
+    pub url: str
+    pub snippet: str
+}
+
+@derive(Eq, std.Show)
+pub struct SearchError {
+    pub message: str
+    pub auth: bool
+}
+
+pub fn SearchError.new(message: str, auth: bool) -> SearchError {
+    SearchError { message: message.clone(), auth }
+}
+
+/// One recipe-generation call: the host already built system_prompt with the
+/// schema and units; this layer adds the recipePrompt tail, calls the model and
+/// validates/normalizes the reply like the Node worker.
+pub struct GenerateInput {
+    pub model: str
+    pub prompt: str
+    pub system_prompt: str
+    pub effort: str = "low"
+    pub search_mode: prompts.SearchMode = prompts.SearchMode.Off
+    /// Provider label used in error texts ("Anthropic", "OpenAI", "AI provider").
+    pub label: str = "AI provider"
+    /// Whole-call deadline in milliseconds.
+    pub deadline_ms: u64 = llm.DEFAULT_DEADLINE_MS
+    /// Stops retries, retry waits and in-flight requests when cancelled.
+    pub cancel: Option<std.tasks.CancelToken> = Option.None
+}
+
+/// One video-evidence cleaner call. Always no search and effort from input.
+pub struct CleanInput {
+    pub model: str
+    pub evidence: mediatext.MediaEvidence
+    pub effort: str = "low"
+    pub label: str = "AI provider"
+    pub deadline_ms: u64 = llm.DEFAULT_DEADLINE_MS
+    pub cancel: Option<std.tasks.CancelToken> = Option.None
+}
+
+@derive(Eq)
+pub struct ChatAnswer {
+    pub reply: str
+    pub label: str
+    pub offer: str = ""
+}
+
+/// The chat turn's full result (Node ChatResponse fields).
+pub struct ChatOutcome {
+    pub reply: str
+    pub label: str
+    pub offer: str = ""
+    pub tool_calls: Vec<str> = []
+    /// "hosted", "api" or "none".
+    pub search: str = "none"
+    pub proposal: Option<recipe.Proposal> = Option.None
+    pub sources: Vec<recipe.Source> = []
+}
+
+/// One recipe-chat turn. `library` and `recipe` are the JSON values the host
+/// sends the worker (library notes/versions, recipe snapshot).
+pub struct ChatInput {
+    pub model: str
+    pub prompt: str
+    pub system_prompt: str
+    pub effort: str = "low"
+    pub search_mode: prompts.SearchMode = prompts.SearchMode.Off
+    pub web_search: Option<WebSearchConfig> = Option.None
+    pub hosted_search: bool = false
+    pub library: std.json.Value
+    pub recipe: std.json.Value
+    pub label: str = "AI provider"
+    pub can_see_photos: bool = true
+    pub deadline_ms: u64 = llm.DEFAULT_DEADLINE_MS
+    pub cancel: Option<std.tasks.CancelToken> = Option.None
+}
+
+/// The result of one local tool call: text plus an optional image part.
+@derive(Eq)
+pub struct ToolOutput {
+    pub text: str
+    pub is_error: bool = false
+    pub photo: Option<str> = Option.None
+}
+
+pub fn ToolOutput.ok(text: str) -> ToolOutput {
+    ToolOutput { text: text.clone(), is_error: false, photo: Option.None }
+}
+
+pub fn ToolOutput.err(text: str) -> ToolOutput {
+    ToolOutput { text: text.clone(), is_error: true, photo: Option.None }
+}

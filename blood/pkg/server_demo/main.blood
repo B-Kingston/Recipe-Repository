@@ -1,0 +1,179 @@
+/// `server_demo`: the features `Probe` and `Notes` on `pkg/web`, as an app's own `main` runs them.
+///
+/// `server_demo --port N [--workers N] [--max-inflight N] [--pool-max N] [--trust-proxy]`
+/// starts the demo server on `127.0.0.1:N` (default 18080) with the Rust web middleware order,
+/// a `http.WorkerPool` for blocking handlers, SSE streams, static files, background loops and
+/// graceful SIGTERM/SIGINT drain.
+namespace server_demo
+
+@derive(Copy)
+priv struct Options {
+    port: u16 = 18080u16,
+    workers: u64 = 32u64,
+    max_inflight: u64 = 64u64,
+    pool_max: u64 = 4u64,
+    /// `0`: what `web.http_config` says.
+    idle_ms: u64 = 0u64,
+    trust_proxy: bool = false,
+}
+
+priv fn parse_options(args: Vec<str>) -> Options fails { std.Malformed, std.Overflow } {
+    let opts: Options = Options {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--port" && i + 1u64 < args.len() {
+            let n: u64 = std.num.parse_u64(args[i + 1u64])?
+            if n == 0u64 || n > 65535u64 { fail std.Malformed { at: 0u64 } }
+            opts.port = n.to_u16()
+            i += 2u64
+        } else if a == "--workers" && i + 1u64 < args.len() {
+            opts.workers = std.num.parse_u64(args[i + 1u64])?
+            i += 2u64
+        } else if a == "--max-inflight" && i + 1u64 < args.len() {
+            opts.max_inflight = std.num.parse_u64(args[i + 1u64])?
+            i += 2u64
+        } else if a == "--pool-max" && i + 1u64 < args.len() {
+            opts.pool_max = std.num.parse_u64(args[i + 1u64])?
+            if opts.pool_max == 0u64 { fail std.Malformed { at: 0u64 } }
+            i += 2u64
+        } else if a == "--idle-ms" && i + 1u64 < args.len() {
+            opts.idle_ms = std.num.parse_u64(args[i + 1u64])?
+            if opts.idle_ms == 0u64 { fail std.Malformed { at: 0u64 } }
+            i += 2u64
+        } else if a == "--trust-proxy" {
+            opts.trust_proxy = true
+            i += 1u64
+        } else {
+            fail std.Malformed { at: 0u64 }
+        }
+    }
+    opts
+}
+
+/// Publishes demo events to SSE topic `"events"` every 250 ms and records a tick.
+priv fn bg_events(handle: http.ServerHandle) needs { DemoState, std.sys.Clock, http.SseHub } {
+    while !DemoState.stop_requested() {
+        std.sys.Clock.sleep(std.time.millis(250i64))
+        if DemoState.stop_requested() { break }
+        DemoState.note_tick()
+        if http.SseHub.subscriber_count("events") > 0u64 {
+            let data: str = "tick "
+            data.push_u64(DemoState.ticks())
+            let _ = server.publish_event(handle, "events", http.SseFrame.data(move data))
+        }
+    }
+}
+
+/// Stand-in for the hourly prune loop: ticks every second until stop.
+priv fn bg_prune() needs { DemoState, std.sys.Clock } {
+    while !DemoState.stop_requested() {
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        if DemoState.stop_requested() { break }
+        DemoState.note_prune()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let opts: Options = try {
+            parse_options(args)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("usage: server_demo [--port N] [--workers N] [--max-inflight N] [--pool-max N] [--trust-proxy]")
+                return 2u8
+            },
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("server_demo: numeric argument is too large")
+                return 2u8
+            },
+        }
+        let max_workers: u64 = http.WorkerPool.max_workers()
+        if opts.workers > max_workers {
+            std.sys.Stdio.eprintln("server_demo: --workers ${opts.workers} exceeds this host's limit of $max_workers")
+            return 2u8
+        }
+        // Open signals before spawning worker threads (Linux signalfd masking contract).
+        let signals: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+            e => {
+                std.sys.Stdio.eprintln("server_demo: could not open signal watcher: $e")
+                return 1u8
+            },
+        }
+        defer {
+            std.sys.SignalWatcher.close(move signals) catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("server_demo: could not close signal watcher: $kind"),
+            }
+        }
+        let pool: http.WorkerPool = try {
+            http.WorkerPool.new(web.worker_config(opts.workers, opts.max_inflight))?
+        } catch {
+            http.WorkerLimitExceeded { requested, limit } => {
+                std.sys.Stdio.eprintln("server_demo: requested $requested workers, limit is $limit")
+                return 1u8
+            },
+        }
+        defer pool.release()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+            let limits: http.Config = web.http_config()
+            if opts.idle_ms > 0u64 { limits.idle_ms = opts.idle_ms }
+            http.BoundServer.bind(http.ServerConfig {
+                addr: http.LOOPBACK,
+                port: opts.port,
+                config: limits,
+                max_conns: 10_000u64,
+                drain_ms: 5_000u64,
+            })?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("server_demo: could not bind port ${opts.port}: $e")
+                return 1u8
+            },
+        }
+        defer handle.release()
+        std.sys.Stdio.eprintln("server_demo: listening on http://127.0.0.1:${srv.port()} workers=${opts.workers} max_inflight=${opts.max_inflight} max_workers=$max_workers width=${std.tasks.Tasks.width()} carrier_limit=${std.tasks.Tasks.carrier_limit()}")
+        let hub_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7u8; 16])
+        let fault: str = provide {
+            std.Log.Null,
+            log.Stderr(log.Stderr.Config { min_level: std.log.Level.Warn }),
+            server.PeerNet,
+            server.PeerPoll,
+            server.Peers.Memory(web.MAX_BUFFERED, if opts.trust_proxy { 0u64 } else { server.MAX_CONNECTIONS_PER_PEER }),
+            http.SseHub.MemoryWithKey(hub_key, web.hub_config()),
+            web.Live.Hub(handle),
+            web.LiveTokens.Memory,
+            web.JobHooks.None,
+            web.Jobs.Memory,
+            KvStore.Pooled(opts.pool_max),
+            DemoState.Memory,
+            NoteStore.Memory,
+            web.JobWork.End, ProbeWork, NoteWork,
+            web.Feature.End, Probe, Notes,
+            DemoGate,
+            DemoErrors,
+            web.Web.Exchange(opts.trust_proxy),
+            web.Web.Worker(opts.trust_proxy),
+            http.WorkerLane.FromPool(pool),
+            http.Ticker.None,
+            http.PipeLane.None,
+        } {
+            web.LiveTokens.add(.Session, web.token_hash(DEMO_TOKEN))
+            scope {
+                let bg_e = fork { bg_events(handle) }
+                let bg_p = fork { bg_prune() }
+                let stop_err: str = web.serve(srv, pool, signals)
+                DemoState.request_stop()
+                bg_e.join_ok()
+                bg_p.join_ok()
+                stop_err
+            }
+        }
+        if fault.len() > 0u64 {
+            std.sys.Stdio.eprintln("server_demo: $fault")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("server_demo: stopped")
+        0u8
+    }
+}

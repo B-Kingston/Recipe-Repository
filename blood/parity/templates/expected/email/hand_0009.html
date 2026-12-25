@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Recovery email · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings" aria-current="page">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="form-intro">
+  <p class="eyebrow">Account</p>
+  <h1>Recovery email</h1>
+  <p class="deck">If you forget your password, a reset link goes to this address. A new address takes over once you follow the link sent to it.</p>
+</div>
+<div class="compact-panel">
+  <p>No recovery email yet.</p>
+  
+  <form method="post" action="/settings/email">
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" value="" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint">
+    <p class="muted" id="email-hint">Leave it blank to remove your recovery email.</p>
+    <label for="current_password">Current password</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+    
+    <p class="actions">
+      <a class="button" href="/settings">Cancel</a>
+      <button class="button primary" type="submit">Save</button>
+    </p>
+  </form>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,571 @@
+namespace secure
+
+priv fn hex_vec(text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(text) ?? []
+}
+
+test "RFC 9106 Argon2id vector" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let password: Vec<u8> = Vec.filled(32u64, 1u8)
+        let salt: Vec<u8> = Vec.filled(16u64, 2u8)
+        let secret: Vec<u8> = Vec.filled(8u64, 3u8)
+        let ad: Vec<u8> = Vec.filled(12u64, 4u8)
+        let tag: Vec<u8> = Crypto.argon2(
+            password.view_of(), salt.view_of(), secret.view_of(), ad.view_of(),
+            Argon2Variant.Argon2id, 32u32, 3u32, 4u32, 32u64,
+        )?
+        assert std.enc.hex_str(tag.view_of()) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+    }
+}
+
+test "AES-256-GCM NIST empty and known vectors" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let key: [u8; 32] = [0u8; 32]
+        let nonce: [u8; 12] = [0u8; 12]
+        let sealed: Vec<u8> = Crypto.seal(key, nonce, b"", b"")?
+        assert std.enc.hex_str(sealed.view_of()) == "530f8afbc74536b9a963b4f1c4cb738b"
+        assert Crypto.open(key, nonce, b"", sealed.view_of())? == []
+    }
+}
+
+test "SHA-256 SHA-384 HMAC-SHA-256 HKDF known answers" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        assert Crypto.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert Crypto.sha384_hex(b"abc") == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        let key: Vec<u8> = Vec.filled(20u64, 0x0bu8)
+        let tag: [u8; 32] = Crypto.hmac_sha256(key.view_of(), b"Hi There")
+        assert std.enc.hex_str(tag) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        let ikm: Vec<u8> = Vec.filled(22u64, 0x0bu8)
+        let salt: Vec<u8> = hex_vec("000102030405060708090a0b0c")
+        let info: Vec<u8> = hex_vec("f0f1f2f3f4f5f6f7f8f9")
+        let okm: Vec<u8> = Crypto.hkdf_sha256(salt.view_of(), ikm.view_of(), info.view_of(), 42u64)?
+        assert std.enc.hex_str(okm.view_of()) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    }
+}
+
+test "password PHC round trip rejects wrong and malformed" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let phc: str = Crypto.hash_password("correct horse battery staple")?
+        assert phc.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert Crypto.verify_password_checked("correct horse battery staple", phc)?
+        assert !Crypto.verify_password_checked("wrong", phc)?
+        assert !Crypto.verify_password_checked("correct horse battery staple", "not a phc string")?
+        assert !Crypto.verify_password_checked("x", "$$argon2id$$v=19$$m=0,t=2,p=1$$c2FsdHNhbHRzYWx0c2FsdA$$c2FsdA")?
+    }
+}
+
+priv fn seq(start: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n { out.push(start + i.to_u8()) }
+    out
+}
+
+priv fn expect_argon_params(
+    password: [u8], salt: [u8], mem: u32, iter: u32, par: u32, out_len: u64,
+) -> bool needs { Crypto } {
+    try {
+        let _ = Crypto.argon2id(password, salt, mem, iter, par, out_len)?;
+        false
+    } catch {
+        CryptoError.Argon2Parameters => true,
+        e => { assert false; let _ = e; false },
+    }
+}
+
+test "NIST AES-256-GCM non-empty vector and open round trip" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let key: Vec<u8> = hex_vec("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+        let iv: Vec<u8> = hex_vec("cafebabefacedbaddecaf888")
+        let aad: Vec<u8> = hex_vec("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        let plain: Vec<u8> = hex_vec("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        let sealed: Vec<u8> = Crypto.seal(key.view_of(), iv.view_of(), aad.view_of(), plain.view_of())?
+        assert std.enc.hex_str(sealed.view_of()) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+        let opened: Vec<u8> = Crypto.open(key.view_of(), iv.view_of(), aad.view_of(), sealed.view_of())?
+        assert opened == plain
+    }
+}
+
+test "HMAC-SHA-256 RFC 4231 cases 1 2 3 4 6 7" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        assert Crypto.hmac_sha256_hex(Vec.filled(20u64, 0x0bu8).view_of(), b"Hi There") ==
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        assert Crypto.hmac_sha256_hex(std.bytes.of_str("Jefe").view_of(), std.bytes.of_str("what do ya want for nothing?").view_of()) ==
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        assert Crypto.hmac_sha256_hex(Vec.filled(20u64, 0xaau8).view_of(), Vec.filled(50u64, 0xddu8).view_of()) ==
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        assert Crypto.hmac_sha256_hex(seq(1u8, 25u64).view_of(), Vec.filled(50u64, 0xcdu8).view_of()) ==
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        assert Crypto.hmac_sha256_hex(Vec.filled(131u64, 0xaau8).view_of(), std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First").view_of()) ==
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        assert Crypto.hmac_sha256_hex(Vec.filled(131u64, 0xaau8).view_of(), std.bytes.of_str("This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.").view_of()) ==
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+    }
+}
+
+test "HKDF-SHA-256 RFC 5869 cases 2 and 3 and FIPS SHA-256 SHA-384" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let ikm: Vec<u8> = seq(0u8, 80u64)
+        let salt: Vec<u8> = seq(0x60u8, 80u64)
+        let info: Vec<u8> = seq(0xb0u8, 80u64)
+        let okm: Vec<u8> = Crypto.hkdf_sha256(salt.view_of(), ikm.view_of(), info.view_of(), 82u64)?
+        assert std.enc.hex_str(okm.view_of()) ==
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        let okm3: Vec<u8> = Crypto.hkdf_sha256(b"", Vec.filled(22u64, 0x0bu8).view_of(), b"", 42u64)?
+        assert std.enc.hex_str(okm3.view_of()) ==
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        assert Crypto.sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert Crypto.sha384_hex(b"") == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        assert Crypto.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert Crypto.sha384_hex(b"abc") == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    }
+}
+
+test "base64 alphabets padding hex and constant time equality" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        assert Crypto.base64_encode(b"f", Base64Alphabet.Standard, true) == "Zg=="
+        assert Crypto.base64_encode(b"f", Base64Alphabet.Standard, false) == "Zg"
+        assert Crypto.base64_encode(b"f", Base64Alphabet.UrlSafe, true) == "Zg=="
+        assert Crypto.base64_encode(b"f", Base64Alphabet.UrlSafe, false) == "Zg"
+        assert Crypto.base64_encode([0xfbu8, 0xffu8], Base64Alphabet.Standard, true) == "+/8="
+        assert Crypto.base64_encode([0xfbu8, 0xffu8], Base64Alphabet.UrlSafe, false) == "-_8"
+        assert Crypto.base64_decode("Zg==", Base64Alphabet.Standard, true)? == std.bytes.of_str("f")
+        assert Crypto.base64_decode("Zg", Base64Alphabet.UrlSafe, false)? == std.bytes.of_str("f")
+        assert Crypto.base64_decode("-_8=", Base64Alphabet.UrlSafe, true)? == [0xfbu8, 0xffu8]
+        let bad_pad: bool = try { let _ = Crypto.base64_decode("Zg", Base64Alphabet.Standard, true)?; false }
+            catch { CryptoError.InvalidBase64 => true, e => { assert false; let _ = e; false } }
+        assert bad_pad
+        let bad_pad2: bool = try { let _ = Crypto.base64_decode("Zg==", Base64Alphabet.UrlSafe, false)?; false }
+            catch { CryptoError.InvalidBase64 => true, e => { assert false; let _ = e; false } }
+        assert bad_pad2
+        let bad_alpha: bool = try { let _ = Crypto.base64_decode("+/8", Base64Alphabet.UrlSafe, false)?; false }
+            catch { CryptoError.InvalidBase64 => true, e => { assert false; let _ = e; false } }
+        assert bad_alpha
+        let bad_bits: bool = try { let _ = Crypto.base64_decode("Zh==", Base64Alphabet.Standard, true)?; false }
+            catch { CryptoError.InvalidBase64 => true, e => { assert false; let _ = e; false } }
+        assert bad_bits
+        assert Crypto.hex_encode([0x00u8, 0x0fu8, 0xabu8, 0xffu8]) == "000fabff"
+        assert Crypto.hex_decode("000FABff")? == [0x00u8, 0x0fu8, 0xabu8, 0xffu8]
+        let bad_hex: bool = try { let _ = Crypto.hex_decode("abc")?; false }
+            catch { CryptoError.InvalidHex => true, e => { assert false; let _ = e; false } }
+        assert bad_hex
+        let bad_hex2: bool = try { let _ = Crypto.hex_decode("zz")?; false }
+            catch { CryptoError.InvalidHex => true, e => { assert false; let _ = e; false } }
+        assert bad_hex2
+        assert Crypto.constant_time_eq(b"abcdef", b"abcdef")
+        assert !Crypto.constant_time_eq(b"abcdef", b"abcdeg")
+        assert !Crypto.constant_time_eq(b"abc", b"abcd")
+    }
+}
+
+test "AES-GCM seal open rejections never trap" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let key: [u8; 32] = [7u8; 32]
+        let nonce: [u8; 12] = [9u8; 12]
+        let aad: [u8] = b"associated"
+        let plain: [u8] = b"secret payload"
+        let sealed: Vec<u8> = Crypto.seal(key, nonce, aad, plain)?
+        assert sealed.len() == plain.len() + 16u64
+        assert Crypto.open(key, nonce, aad, sealed.view_of())? == plain
+
+        // Flip every region and expect AuthenticationFailed.
+        let mut_tag: Vec<u8> = sealed.clone()
+        mut_tag.set(sealed.len() - 1u64, mut_tag[sealed.len() - 1u64] ^ 1u8) ?? ()
+        assert try { let _ = Crypto.open(key, nonce, aad, mut_tag.view_of())?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+        let mut_ct: Vec<u8> = sealed.clone()
+        mut_ct.set(0u64, mut_ct[0u64] ^ 1u8) ?? ()
+        assert try { let _ = Crypto.open(key, nonce, aad, mut_ct.view_of())?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+        let mut_aad: Vec<u8> = []
+        mut_aad.push_bytes(aad)
+        mut_aad.set(0u64, 0x41u8) ?? ()
+        assert try { let _ = Crypto.open(key, nonce, mut_aad.view_of(), sealed.view_of())?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+        let mut_nonce: Vec<u8> = []
+        mut_nonce.push_bytes(nonce)
+        mut_nonce.set(0u64, 8u8) ?? ()
+        assert try { let _ = Crypto.open(key, mut_nonce.view_of(), aad, sealed.view_of())?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+        assert try { let _ = Crypto.open(key, nonce, aad, sealed.view_of()[0..15])?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+        assert try { let _ = Crypto.open([0u8; 16], nonce, aad, sealed.view_of())?; false }
+            catch { CryptoError.InvalidKeyLength => true, e => { assert false; let _ = e; false } }
+        assert try { let _ = Crypto.seal(key, [0u8; 11], aad, plain)?; false }
+            catch { CryptoError.InvalidNonceLength => true, e => { assert false; let _ = e; false } }
+
+        // NIST-style sealed layout nonce || ciphertext || tag.
+        let blob: Vec<u8> = Crypto.seal_with_nonce(key, aad, plain, nonce)?
+        assert blob.len() == 12u64 + plain.len() + 16u64
+        assert blob[0u64..12u64] == nonce
+        assert Crypto.open_sealed(key, blob.view_of(), aad)? == plain
+        let mut_bad: Vec<u8> = blob.clone()
+        mut_bad.set(0u64, mut_bad[0u64] ^ 1u8) ?? ()
+        assert try { let _ = Crypto.open_sealed(key, mut_bad.view_of(), aad)?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+        assert try { let _ = Crypto.open_sealed(key, blob.view_of()[0..27], aad)?; false }
+            catch { CryptoError.AuthenticationFailed => true, e => { assert false; let _ = e; false } }
+    }
+}
+
+test "Argon2 parameter caps and malformed PHC reject without trap" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let pw: [u8] = b"password"
+        let salt: [u8] = b"12345678"
+        assert expect_argon_params(pw, salt, 0u32, 1u32, 1u32, 32u64)
+        assert expect_argon_params(pw, salt, 32u32, 0u32, 1u32, 32u64)
+        assert expect_argon_params(pw, salt, 32u32, 1u32, 0u32, 32u64)
+        assert expect_argon_params(pw, salt, 32u32, 1u32, 1u32, 3u64)
+        assert expect_argon_params(pw, salt, 32u32, 1u32, 1u32, 65u64)
+        assert expect_argon_params(pw, b"short", 32u32, 1u32, 1u32, 32u64)
+        assert expect_argon_params(pw, salt, 7u32, 1u32, 1u32, 32u64)
+        assert expect_argon_params(pw, salt, 4_294_967_295u32, 1u32, 1u32, 32u64)
+        assert expect_argon_params(pw, salt, 32u32, 4_294_967_295u32, 1u32, 32u64)
+        assert expect_argon_params(pw, salt, 32u32, 1u32, 4_294_967_295u32, 32u64)
+        for bad in [
+            "", "plain", "$$argon2id$$v=19$$m=19456,t=2,p=1$$c2FsdA", "$$argon2i$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=18$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1,q=2$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=0,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=4294967295,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$!!!$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$!!!",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg$$extra",
+            "$$argon2id$$v=19$$m=999999999999999999999,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            " $$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+        ] {
+            assert !Crypto.verify_password_checked("password", bad)?
+        }
+        let phc: str = Crypto.hash_password("")?
+        assert phc.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert Crypto.verify_password_checked("", phc)?
+        assert !Crypto.verify_password_checked("x", phc)?
+    }
+}
+
+priv fn measure_argon(password: str) -> bool needs { Crypto } {
+    let bytes: Vec<u8> = std.bytes.of_str(password)
+    try {
+        let _ = Crypto.argon2(
+            bytes.view_of(), b"12345678", b"", b"", Argon2Variant.Argon2id,
+            8192u32, 2u32, 1u32, 32u64,
+        )?;
+        true
+    } catch {
+        e => { assert false; let _ = e; false }
+    }
+}
+
+test "live layer bounds concurrent Argon2 to the configured limit" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Crypto.LiveWithLimit(1u64) } {
+        let ips: Vec<u64> = [1u64, 2u64, 3u64, 4u64]
+        let results: Vec<bool> = std.tasks.par_map<u64, bool>(ips.view_of(), { i => measure_argon("pw-$i") })
+        for ok in results { assert ok }
+        assert CryptoStats.max_in_flight() <= 1u64
+        assert CryptoStats.max_in_flight() == 1u64
+        assert CryptoStats.in_flight() == 0u64
+    }
+}
+
+test "live hashes use fresh random salts and random bytes are non-zero" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, Crypto.Live } {
+        let h1: str = Crypto.hash_password("same password")?
+        let h2: str = Crypto.hash_password("same password")?
+        assert h1 != h2
+        assert Crypto.verify_password_checked("same password", h1)?
+        assert Crypto.verify_password_checked("same password", h2)?
+        let r1: Vec<u8> = Crypto.random_bytes(32u64)?
+        let r2: Vec<u8> = Crypto.random_bytes(32u64)?
+        assert r1.len() == 32u64
+        assert r2.len() == 32u64
+        assert r1 != r2
+        let zeros: Vec<u8> = Vec.filled(32u64, 0u8)
+        assert r1 != zeros
+    }
+}
+
+test "constant-time equality scans the whole buffer" {
+    provide { std.sys.Clock.Live, std.sys.Random.Fixed, Crypto.Live } {
+        let n: u64 = 262_144u64
+        let a: Vec<u8> = Vec.filled(n, 1u8)
+        let b_first: Vec<u8> = a.clone()
+        b_first.set(0u64, 2u8) ?? ()
+        let b_last: Vec<u8> = a.clone()
+        b_last.set(n - 1u64, 2u8) ?? ()
+        assert !Crypto.constant_time_eq(a.view_of(), b_first.view_of())
+        assert !Crypto.constant_time_eq(a.view_of(), b_last.view_of())
+        let t0: u64 = std.sys.Clock.now()
+        for _ in 0..20u64 { assert !Crypto.constant_time_eq(a.view_of(), b_first.view_of()) }
+        let first_ns: u64 = std.sys.Clock.now() - t0
+        let t1: u64 = std.sys.Clock.now()
+        for _ in 0..20u64 { assert !Crypto.constant_time_eq(a.view_of(), b_last.view_of()) }
+        let last_ns: u64 = std.sys.Clock.now() - t1
+        assert first_ns > 0u64
+        assert last_ns > 0u64
+        assert first_ns >= last_ns / 4u64
+    }
+}
+
+test "verify_or_dummy checks known accounts and charges unknown accounts" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Live, Crypto.Live } {
+        let phc: str = Crypto.hash_password("right")?
+        assert Crypto.verify_or_dummy(Option.Some(phc.clone()), "right")?
+        let t_wrong: u64 = std.sys.Clock.now()
+        assert !Crypto.verify_or_dummy(Option.Some(phc.clone()), "wrong")?
+        let wrong_ns: u64 = std.sys.Clock.now() - t_wrong
+        let t_dummy: u64 = std.sys.Clock.now()
+        let unknown: bool = Crypto.verify_or_dummy(Option.None, "right")?
+        let dummy_ns: u64 = std.sys.Clock.now() - t_dummy
+        assert !unknown
+        assert wrong_ns > 0u64
+        assert dummy_ns > 0u64
+        assert dummy_ns >= wrong_ns / 3u64
+        assert dummy_ns <= std.u64.saturating_mul(wrong_ns, 3u64)
+    }
+}
+
+test "seal_random and argon2id key derivation policy" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, Crypto.Live } {
+        let key: Vec<u8> = Vec.filled(32u64, 7u8)
+        let aad: [u8] = b"aad"
+        let plain: [u8] = b"hello"
+        let blob1: Vec<u8> = Crypto.seal_random(key.view_of(), aad, plain)?
+        let blob2: Vec<u8> = Crypto.seal_random(key.view_of(), aad, plain)?
+        assert blob1.len() == 33u64
+        assert blob2.len() == 33u64
+        assert blob1 != blob2
+        assert Crypto.open_sealed(key.view_of(), blob1.view_of(), aad)? == plain
+        assert Crypto.open_sealed(key.view_of(), blob2.view_of(), aad)? == plain
+
+        let bad_m: bool = try {
+            let _ = Crypto.argon2id(b"pw", b"0123456789abcdef", 8_192u32, 2u32, 1u32, 32u64)?; false
+        } catch { CryptoError.Argon2Parameters => true, e => { assert false; let _ = e; false } }
+        assert bad_m
+        let bad_t: bool = try {
+            let _ = Crypto.argon2id(b"pw", b"0123456789abcdef", 65_536u32, 2u32, 1u32, 32u64)?; false
+        } catch { CryptoError.Argon2Parameters => true, e => { assert false; let _ = e; false } }
+        assert bad_t
+        let bad_salt: bool = try {
+            let _ = Crypto.argon2id(b"pw", b"12345678", 65_536u32, 3u32, 1u32, 32u64)?; false
+        } catch { CryptoError.Argon2Parameters => true, e => { assert false; let _ = e; false } }
+        assert bad_salt
+        let good: Vec<u8> = Crypto.argon2id(b"pw", b"0123456789abcdef", 65_536u32, 3u32, 1u32, 32u64)?
+        assert good.len() == 32u64
+    }
+}
+
+priv fn hash_one(i: u64) -> bool needs { Crypto } {
+    try {
+        let phc: str = Crypto.hash_password("batch-$i")?
+        Crypto.verify_password_checked("batch-$i", phc)?
+    } catch { CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InvalidKeyLength | CryptoError.InvalidNonceLength | CryptoError.AuthenticationFailed | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.InvalidHex | CryptoError.RandomFailed | CryptoError.InvalidLength | CryptoError.Busy => false }
+}
+
+test "default sign-in Argon2 concurrency limit is two" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Crypto.Live } {
+        let results: Vec<bool> = scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for i in 0..8u64 {
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { hash_one(i) }
+                tasks.push_linear(move t)
+            }
+            let out: Vec<bool> = []
+            for t in move tasks {
+                out.push(std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false)
+            }
+            out
+        }
+        for ok in results { assert ok }
+        assert CryptoStats.max_in_flight() <= ARGON2_DEFAULT_MAX_CONCURRENT
+        assert CryptoStats.max_in_flight() <= 2u64
+        assert CryptoStats.in_flight() == 0u64
+    }
+}
+
+priv fn busy_probe(i: u64) -> str needs { Crypto } {
+    try {
+        let _ = Crypto.hash_password("wait-$i")?;
+        "ok"
+    } catch {
+        CryptoError.Busy => "busy",
+        CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InvalidKeyLength | CryptoError.InvalidNonceLength | CryptoError.AuthenticationFailed | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.InvalidHex | CryptoError.RandomFailed | CryptoError.InvalidLength => "other",
+    }
+}
+
+test "sign-in waiting queue over 16 returns Busy without trapping" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Crypto.LiveWithLimit(1u64) } {
+        let results: Vec<str> = scope {
+            let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in 0..24u64 {
+                let t: std.tasks.Task<str, std.tasks.NoError> = fork { busy_probe(i) }
+                tasks.push_linear(move t)
+            }
+            let out: Vec<str> = []
+            for t in move tasks {
+                out.push(std.tasks.Task.join<str, std.tasks.NoError>(move t).ok() ?? "other")
+            }
+            out
+        }
+        let busy: u64 = 0u64
+        let ok: u64 = 0u64
+        let other: u64 = 0u64
+        for r in results {
+            if r == "busy" { busy += 1u64 }
+            else if r == "ok" { ok += 1u64 }
+            else { other += 1u64 }
+        }
+        assert other == 0u64
+        assert busy > 0u64
+        assert ok > 0u64
+        assert CryptoStats.in_flight() == 0u64
+        assert CryptoStats.waiting() == 0u64
+    }
+}
+
+test "key derivation has its own single permit even when sign-in limit is high" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Crypto.LiveWithLimit(32u64) } {
+        let ips: Vec<u64> = [1u64, 2u64, 3u64, 4u64]
+        let results: Vec<bool> = std.tasks.par_map<u64, bool>(ips.view_of(), { i => measure_argon("pw-$i") })
+        for ok in results { assert ok }
+        assert CryptoStats.max_in_flight() <= 1u64
+        assert CryptoStats.max_in_flight() == 1u64
+        assert CryptoStats.in_flight() == 0u64
+    }
+}
+
+test "PHC version is enforced with an otherwise valid tag" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let tag: Vec<u8> = Crypto.argon2(
+            b"password", b"12345678", b"", b"", Argon2Variant.Argon2id,
+            32u32, 1u32, 1u32, 32u64,
+        )?
+        let salt_b64: str = Crypto.base64_encode(b"12345678", Base64Alphabet.Standard, false)
+        let tag_b64: str = Crypto.base64_encode(tag.view_of(), Base64Alphabet.Standard, false)
+        let v19: str = std.text.with_capacity(96u64)
+        v19.push("$$argon2id$$v=19$$m=32,t=1,p=1$$")
+        v19.push(salt_b64)
+        v19.push("$$")
+        v19.push(tag_b64)
+        assert Crypto.verify_password_checked("password", v19)?
+        let v18: str = std.text.with_capacity(96u64)
+        v18.push("$$argon2id$$v=18$$m=32,t=1,p=1$$")
+        v18.push(salt_b64)
+        v18.push("$$")
+        v18.push(tag_b64)
+        assert !Crypto.verify_password_checked("password", v18)?
+    }
+}
+
+test "password verification releases its permit" {
+    provide { std.sys.Random.Fixed, Crypto.LiveWithLimit(1u64) } {
+        let phc: str = Crypto.hash_password("release")?
+        assert CryptoStats.in_flight() == 0u64
+        assert Crypto.verify_password_checked("release", phc)?
+        assert CryptoStats.in_flight() == 0u64
+        assert Crypto.verify_or_dummy(Option.Some(phc.clone()), "release")?
+        assert CryptoStats.in_flight() == 0u64
+        assert !Crypto.verify_or_dummy(Option.None, "release")?
+        assert CryptoStats.in_flight() == 0u64
+        assert CryptoStats.waiting() == 0u64
+    }
+}
+
+
+priv fn test_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10u64 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10u64 }
+    0u64
+}
+
+priv fn test_parse_hex(text: str) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..text.len {
+        let d: u64 = test_hex_nibble(text.byte(i))
+        v = v.wrapping_mul(16u64).wrapping_add(d)
+    }
+    v
+}
+
+priv fn test_readable_regions() -> Vec<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(u64, u64)> = []
+    let maps: str = std.sys.Fs.read_text("/proc/self/maps")?
+    for line in maps.lines() {
+        let fields: Vec<str> = std.text.split_whitespace(line)
+        if fields.len() < 2u64 { continue }
+        if fields[1u64].len == 0u64 || fields[1u64].byte(0u64) != 'r' { continue }
+        if line.contains("[stack") || line.contains("[vdso") || line.contains("[vvar")
+            || line.contains("[vsyscall") { continue }
+        if fields.len() >= 6u64 && !fields[5u64].starts_with("[heap") { continue }
+        let range: Vec<str> = fields[0u64].split("-")
+        if range.len() != 2u64 { continue }
+        let lo: u64 = test_parse_hex(range[0u64])
+        let hi: u64 = test_parse_hex(range[1u64])
+        if hi > lo { out.push((lo, hi - lo)) }
+    }
+    out
+}
+
+priv fn test_chunk_has_tag(data: [u8], pat: [u8; 16]) -> bool {
+    if data.len < 16u64 { return false }
+    let limit: u64 = data.len - 15u64
+    for i in 0..limit {
+        if (data[i] ^ 0xA5u8) == pat[0u64] {
+            let ok: bool = true
+            let k: u64 = 1u64
+            while k < 16u64 && ok {
+                if (data[i + k] ^ 0xA5u8) != pat[k] { ok = false } else { k += 1u64 }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn test_memory_has_tag(fd: std.os.Fd, regions: Vec<(u64, u64)>, pat: [u8; 16]) -> bool needs { std.sys.Fs } {
+    for r in regions {
+        let (start, total) = r
+        let off: u64 = 0u64
+        let stop: bool = false
+        while off < total && !stop {
+            let rem: u64 = total - off
+            let want: u64 = if rem > 262_144u64 { 262_144u64 } else { rem }
+            let chunk: Option<Vec<u8>> = try {
+                Option.Some(std.sys.Fs.read_exact_at(fd, start + off, want)?)
+            } catch { std.sys.IoError { .. } => Option.None }
+            if chunk is .Some(data0) {
+                let hit: bool = test_chunk_has_tag(data0.view_of(), pat)
+                std.crypto.Wipe.wipe_in_place(mut data0)
+                if hit { return true }
+                if want <= 16u64 { off = total } else { off += want - 15u64 }
+            } else {
+                off = total
+            }
+        }
+    }
+    false
+}
+
+test "password verification wipes the computed tag from memory" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, Crypto.Live } {
+        let phc: str = Crypto.hash_password("my-password-123456")?
+        let parts: Vec<str> = phc.split("$")
+        let last: str = parts[parts.len() - 1u64]
+        let raw: Vec<u8> = Crypto.base64_decode(last, Base64Alphabet.Standard, false)?
+        assert raw.len() == 32u64
+        let pat: [u8; 16] = [0u8; 16]
+        for k in 0..16u64 { pat[k] = raw[k + 16u64] ^ 0xA5u8 }
+        let regions: Vec<(u64, u64)> = test_readable_regions()?
+        let fd: std.os.Fd = std.sys.Fs.open("/proc/self/mem", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Positive control: an allocated copy of the raw tag is found.
+        let needle: Vec<u8> = raw.clone()
+        assert needle.len() == 32u64
+        assert test_memory_has_tag(fd, regions, pat)
+        std.crypto.Wipe.wipe_in_place(mut needle)
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        assert Crypto.verify_password_checked("my-password-123456", phc)?
+        assert !test_memory_has_tag(fd, regions, pat)
+    }
+}

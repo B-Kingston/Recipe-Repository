@@ -1,0 +1,65 @@
+/// Recovery routes in a build without mail sending: `/forgot` and the recovery email form
+/// answer 404, while `/reset/{token}` and `/email/verify/{token}` answer the expired page,
+/// exactly as the Rust app does when no Resend key is configured.
+namespace groups
+
+priv const RECOVERY: u32 = 11
+priv const N_EMAIL_GET: u32 = 1
+priv const N_EMAIL_POST: u32 = 2
+priv const N_VERIFY_GET: u32 = 3
+priv const N_VERIFY_POST: u32 = 4
+priv const N_FORGOT_GET: u32 = 5
+priv const N_FORGOT_POST: u32 = 6
+priv const N_RESET_GET: u32 = 7
+priv const N_RESET_POST: u32 = 8
+
+priv fn expired_page(call: web.Call, state: str) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    pages.Pages.recovery(call, views.RecoveryView { state: state.clone(), token: "", error: "" }, 200u16)?
+}
+
+/// The recovery routes of a server without mail.
+pub layer NoMailRecovery: web.Feature needs { web.Feature, pages.Pages } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Public routes first (outside the sign-in wall).
+        web.route(mut b, .Get, "/forgot", web.id(RECOVERY, N_FORGOT_GET, .Public))?
+        web.route(mut b, .Post, "/forgot", web.id(RECOVERY, N_FORGOT_POST, .Public))?
+        web.route(mut b, .Get, "/reset/{token}", web.id(RECOVERY, N_RESET_GET, .Public))?
+        web.route(mut b, .Post, "/reset/{token}", web.id(RECOVERY, N_RESET_POST, .Public))?
+        web.route(mut b, .Get, "/email/verify/{token}", web.id(RECOVERY, N_VERIFY_GET, .Public))?
+        web.route(mut b, .Post, "/email/verify/{token}", web.id(RECOVERY, N_VERIFY_POST, .Public))?
+        // Signed-in routes.
+        web.route(mut b, .Get, "/settings/email", web.id(RECOVERY, N_EMAIL_GET))?
+        web.route(mut b, .Post, "/settings/email", web.id(RECOVERY, N_EMAIL_POST))?
+        web.Feature.routes(mut b)?
+    }
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        if !call.is_for(RECOVERY) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            N_FORGOT_GET => fail web.Error.NotFound,
+            N_FORGOT_POST => {
+                let _form: web.Form = call.form()?
+                fail web.Error.NotFound
+            },
+            N_RESET_GET => expired_page(call, "no_mail")?,
+            N_RESET_POST => {
+                let _form: web.Form = call.form()?
+                expired_page(call, "no_mail")?
+            },
+            N_VERIFY_GET => expired_page(call, "no_mail")?,
+            N_VERIFY_POST => expired_page(call, "no_mail")?,
+            N_EMAIL_GET => fail web.Error.NotFound,
+            N_EMAIL_POST => {
+                let _form: web.Form = call.form()?
+                fail web.Error.NotFound
+            },
+            _ => fail web.Error.NotFound,
+        }
+    }
+}
+
+/// Deletes expired email links; answers how many rows were removed.
+pub fn prune_email_tokens() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let removed: i64 = sql.exec("DELETE FROM email_tokens WHERE expires_at <= ?1", [sql.text(base.stamp())])?
+    if removed < 0i64 { 0u64 } else { removed.to_u64() }
+}

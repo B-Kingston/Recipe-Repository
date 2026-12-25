@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Lemon Pancakes · Version 2 · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: alice">
+            <span class="account-avatar" aria-hidden="true">A</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: alice</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">A</span>
+                <p><span class="account-name">alice</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="u2">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">B</span>
+                      <span class="account-name">bob</span>
+                    </button>
+                  </form>
+                </li>
+                
+              </ul>
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of alice</button>
+                </form>
+                
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<a class="back-link" href="/recipes/r1"><span aria-hidden="true">←</span> Lemon Pancakes</a>
+
+<nav class="version-tabs" id="version-history" aria-label="Recipe versions">
+  <a class="version-tab" href="/recipes/r1">Current</a>
+  
+  <span class="version-tab is-current" aria-current="page" title="Less salt, 2 Jan 2026, 00:00"><span class="version-tab-label">v2 · Less salt</span></span>
+  
+  <a class="version-tab" href="/recipes/r1/versions/1" title="First try, 1 Jan 2026, 00:00"><span class="version-tab-label">v1 · First try</span></a>
+  
+</nav>
+
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Version 2 · Less salt</p>
+    <h1>Lemon Pancakes</h1>
+    <p class="deck">Fluffy &#38; sweet</p>
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Recorded</dt><dd class="fact-text"><time datetime="2026-01-02T00:00:00Z">2 Jan 2026, 00:00</time></dd></div>
+    <div><dt>Serves</dt><dd>4</dd></div>
+    <div><dt>Prep</dt><dd>10 min</dd></div>
+    <div><dt>Cook</dt><dd>25 min</dd></div>
+  </dl>
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    <a class="button" href="/recipes/r1">Back to current recipe</a>
+    
+  </div>
+</div>
+<form class="notice version-restore" method="post" action="/recipes/r1/versions/2/restore" data-confirm="Replace the current recipe with version 2? The current recipe stays in the history." data-busy-label="Replacing…">
+  <span>Saved copy from 2 Jan 2026, 00:00.</span>
+  <button class="primary" type="submit">Make this the current recipe</button>
+</form>
+
+<div class="card-body">
+<section class="recipe-section ingredients-section">
+  <h2 class="section-label">Ingredients</h2>
+  
+  <ul class="ingredient-list">
+    
+    
+<li class="ingredient-row"><span class="ingredient-qty">200 g</span><span class="block-text">Flour</span></li>
+    
+    
+<li class="ingredient-row"><span class="ingredient-qty">2</span><span class="block-text">Eggs <em>(optional)</em></span></li>
+    
+  </ul>
+  
+</section>
+
+<section class="recipe-section method-section">
+  <h2 class="section-label">Method</h2>
+  
+  <ol class="step-list">
+  
+  <li class="step-group">
+    <div class="block step-block">
+      <span class="block-index">1</span><span class="block-text">Mix well.</span>
+    </div>
+    
+
+<div class="step-ingredients" role="group" aria-label="Ingredients used in step 1">
+  <span class="step-ingredients-label">Add</span>
+  <span class="step-ingredient">200 g flour</span>
+</div>
+
+  </li>
+  
+  <li class="step-group">
+    <div class="block step-block">
+      <span class="block-index">2</span><span class="block-text">Cook.</span>
+    </div>
+    
+
+  </li>
+  
+  </ol>
+  
+</section>
+</div>
+
+
+<section class="recipe-notes" id="notes" aria-labelledby="notes-title">
+  <h2 class="section-label" id="notes-title">Notes about this version</h2>
+  <p class="muted block-note">What you noted when you made this version. Notes about the whole recipe are on the recipe card.</p>
+  <p class="notice" role="status">Saved.</p>
+  
+  <ul class="note-list">
+    
+    <li class="note" id="note-n1">
+      <p class="note-meta">2 Jan 2026, 00:00 · <a href="/recipes/r1/versions/2">About v2 · Less salt</a> · From the chat</p>
+      <p class="note-body">Too salty</p>
+      <a class="note-photo" href="/recipes/r1/notes/n1/photo" data-still-viewer hx-boost="false"><img src="/recipes/r1/notes/n1/photo" alt="Photo kept with this note, 2 Jan 2026, 00:00" loading="lazy"></a>
+      <details class="note-edit">
+        <summary>Edit</summary>
+        <form method="post" action="/recipes/r1/notes/n1" hx-swap="innerHTML show:none">
+          <input type="hidden" name="back" value="/recipes/r1/versions/2">
+          <label>Note<textarea class="compact-textarea" name="body" maxlength="4000">Too salty</textarea></label>
+          <label>About<select name="about"><option value="">The whole recipe</option><option value="current" selected>This version</option></select></label>
+          <p class="actions"><button class="primary">Save note</button><button class="danger" formaction="/recipes/r1/notes/n1/delete" data-confirm="Delete this note and its photo? This cannot be undone.">Delete note</button></p>
+        </form>
+      </details>
+    </li>
+    
+  </ul>
+  
+  <details class="add-block">
+    <summary>Add note</summary>
+    <form class="add-form" method="post" action="/recipes/r1/notes" enctype="multipart/form-data" hx-boost="false" data-busy-label="Saving…">
+      <input type="hidden" name="back" value="/recipes/r1/versions/2">
+      <label>Note<textarea class="compact-textarea" name="body" maxlength="4000" placeholder="e.g. Too salty with a whole stock cube. Use half next time."></textarea></label>
+      <div class="field-pair">
+        <label>Photo <span class="field-help">(optional)</span><input type="file" name="photo" accept="image/*"></label>
+        <input type="hidden" name="about" value="2">
+        
+      </div>
+      <p class="actions"><button class="primary">Add note</button></p>
+    </form>
+  </details>
+</section>
+</article>
+
+    </div>
+  </main>
+</body>
+</html>

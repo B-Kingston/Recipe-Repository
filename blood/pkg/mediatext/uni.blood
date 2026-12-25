@@ -1,0 +1,14 @@
+namespace mediatext;
+
+// Compatibility wrappers over `pkg/scale`'s Unicode implementation. The duplicate tables that
+// used to live here were removed; `scale.unicode.blood` is the single source of truth.
+
+pub fn uni_lower(s: str) -> str { scale.lower_unicode(s) }
+pub fn uni_trim_start_view(s: str) -> view str { scale.trim_start_unicode_view(s) }
+pub fn uni_trim_end_view(s: str) -> view str { scale.trim_end_unicode_view(s) }
+pub fn uni_trim_view(s: str) -> view str { scale.trim_unicode_view(s) }
+pub fn uni_trim(s: str) -> str { scale.trim_unicode(s) }
+pub fn uni_trim_start(s: str) -> str { scale.trim_start_unicode(s) }
+pub fn uni_trim_end(s: str) -> str { scale.trim_end_unicode(s) }
+pub fn uni_split_whitespace(s: str) -> Vec<str> { scale.split_whitespace(s) }
+pub fn uni_lines(s: str) -> Vec<str> { scale.lines_unicode(s) }

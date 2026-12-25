@@ -1,6 +1,8 @@
 services:
   recipes:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile.blood
     ports:
       - "3000:3000"
     env_file:
@@ -15,6 +17,11 @@ services:
       - embeddings
     volumes:
       - recipe-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 6g
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/kindle-recipes", "--healthcheck"]

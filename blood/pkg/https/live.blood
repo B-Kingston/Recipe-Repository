@@ -1,0 +1,291 @@
+namespace https;
+
+/// Live `Https` layer over `pkg/http`.
+///
+/// Wire it at a root with `std.sys.Host`, `std.tasks.PoolTasks`, `http.DnsLookup`, `http.tls.Live`,
+/// a pooled `http.Client` (`http.Client.Reactor(https.strict_client_config())`), and this layer:
+///
+///     provide {
+///         std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live,
+///         http.Client.Reactor(https.strict_client_config()), Https.Live,
+///     } { ... }
+///
+/// Requests that do not set `allow_private_ips` are refused by `pkg/http` after DNS resolution
+/// when any resolved address is non-global; there is no second lookup here, so slow DNS is
+/// charged once and the dialled address is always the one checked. Normal requests use the
+/// configured `http.Client` (strict configuration disables idle reuse so a server-closed
+/// connection can never swallow a POST/PUT/DELETE). Requests with `allow_private_ips` use a
+/// one-shot `http.ClientFetch` with private access enabled. Requests with an explicit
+/// cancellation token use `HttpStream` with that token (one-shot exchange, cancelled promptly
+/// from another thread). Certificate verification is never configurable and is always on.
+/// Prefer `Https.StrictLive` unless tests supply a custom client deliberately.
+pub layer Https.Live: Https
+    needs {
+        http.Client,
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+        std.tasks.Tasks,
+    } {
+    let roots_state: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn send(req: Request, cancel: Option<std.tasks.CancelToken>) -> Response fails { Error } {
+        let cur: Request = req
+        cur.url = canonical_url(cur.url)?
+        ensure_tls_roots(cur.url, roots_state)?
+        dispatch_live(cur, cancel)?
+    }
+}
+
+/// One self-contained safe layer: owns the strict `http.Client.Reactor` (no caller-supplied
+/// `http.Client` can weaken private-address checks or accidentally reuse stale connections).
+/// Wiring needs only host/network/poll/random/roots, `http.HostLookup`, and tasks:
+///
+///     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Https.StrictLive } { ... }
+pub layer Https.StrictLive: Https
+    needs {
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+        std.tasks.Tasks,
+    } {
+    let roots_state: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn send(req: Request, cancel: Option<std.tasks.CancelToken>) -> Response fails { Error } {
+        let cur: Request = req
+        cur.url = canonical_url(cur.url)?
+        ensure_tls_roots(cur.url, roots_state)?
+        provide { http.Client.Reactor(strict_client_config()) } {
+            dispatch_live(cur, cancel)?
+        }
+    }
+}
+
+priv fn dispatch_live(req: Request, cancel: Option<std.tasks.CancelToken>) -> Response
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { Error } {
+    match cancel {
+        .Some(tok) => provide { http.tls.Live } { send_stream(req, tok)? },
+        .None => {
+            if req.allow_private_ips {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    send_via_client(req)?
+                }
+            } else {
+                send_via_client(req)?
+            }
+        },
+    }
+}
+
+/// Checks at most once per layer that system roots are readable and non-empty, turning a
+/// missing CA store into `TlsFailure.NoRoots` instead of a confusing handshake/UnknownCa error.
+pub fn check_tls_roots() -> () needs { std.sys.TlsRoots } fails { Error } {
+    let src: std.sys.RootSource = try {
+        std.sys.TlsRoots.system_roots()?
+    } catch {
+        _ => fail Error.Tls { kind: TlsFailure.NoRoots },
+    }
+    let empty: bool = match src {
+        std.sys.RootSource.Pem { bytes } => bytes.len() == 0u64,
+        std.sys.RootSource.Der { certs, .. } => certs.len() == 0u64,
+    }
+    if empty { fail Error.Tls { kind: TlsFailure.NoRoots } }
+}
+
+priv fn ensure_tls_roots(url: str, state: std.sync.Atomic<u64>) -> () needs { std.sys.TlsRoots } fails { Error } {
+    if !is_https_url(url) { return }
+    let seen: u64 = std.sync.Atomic.load(state, std.sync.Ordering.Acquire)
+    if seen == 1u64 { return }
+    // Remember success only: a transient unreadable/missing CA file must be retried on the next
+    // HTTPS request rather than blocking HTTPS for the lifetime of the layer.
+    check_tls_roots()?
+    let _ = std.sync.Atomic.compare_exchange(state, 0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+}
+
+priv fn to_http_request(req: Request) -> http.ClientRequest fails { Error } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: req.connect_timeout_ms,
+        headers_ms: req.total_timeout_ms,
+        total_ms: req.total_timeout_ms,
+        idle_ms: req.total_timeout_ms,
+    }
+    let cur: http.ClientRequest = http.ClientRequest.new(to_http_method(req.method), req.url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(req.max_response_bytes)
+    let with_body: http.ClientRequest = if req.body.len() > 0u64 {
+        let bytes: Vec<u8> = Vec.with_capacity_u8(req.body.len())
+        bytes.push_bytes(req.body.view_of())
+        cur.with_bytes_body(move bytes)
+    } else {
+        cur
+    }
+    let out: http.ClientRequest = with_body
+    for i in 0..req.headers.len() {
+        let value: str = try {
+            std.text.from_utf8_slice(req.headers[i].value.view_of())?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidHeader,
+        }
+        out = try {
+            out.with_added_header(req.headers[i].name, value)?
+        } catch {
+            _ => fail Error.InvalidHeader,
+        }
+    }
+    if !has_header(req, "user-agent") {
+        out = try {
+            out.with_header("User-Agent", DEFAULT_USER_AGENT)?
+        } catch {
+            _ => fail Error.InvalidHeader,
+        }
+    }
+    out
+}
+
+priv fn has_header(req: Request, name: str) -> bool {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) { return true }
+    }
+    false
+}
+
+priv fn from_http_headers(h: http.ClientHeaders) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let entries: [http.ClientHeader] = h.entries()
+    for i in 0..entries.len() {
+        let value: Vec<u8> = Vec.with_capacity_u8(entries[i].value.len())
+        value.push_bytes(entries[i].value.view_of())
+        out.push(Header { name: entries[i].name.clone(), value })
+    }
+    out
+}
+
+priv fn map_timeout_phase(p: http.TimeoutPhase) -> TimeoutPhase {
+    match p {
+        http.TimeoutPhase.Connect => TimeoutPhase.Connect,
+        http.TimeoutPhase.Header => TimeoutPhase.Headers,
+        http.TimeoutPhase.Idle => TimeoutPhase.Idle,
+        http.TimeoutPhase.Total => TimeoutPhase.Total,
+    }
+}
+
+priv fn map_tls_failure(k: http.TlsErrorKind) -> TlsFailure {
+    match k {
+        http.TlsErrorKind.Disabled => TlsFailure.Disabled,
+        http.TlsErrorKind.Handshake => TlsFailure.Handshake,
+        http.TlsErrorKind.BadCert => TlsFailure.BadCert,
+        http.TlsErrorKind.UnknownCa => TlsFailure.UnknownCa,
+        http.TlsErrorKind.HostnameMismatch => TlsFailure.HostnameMismatch,
+        http.TlsErrorKind.Expired => TlsFailure.Expired,
+        http.TlsErrorKind.Protocol => TlsFailure.Protocol,
+        http.TlsErrorKind.Closed => TlsFailure.Closed,
+    }
+}
+
+priv fn map_request_error(kind: http.RequestError) -> Error {
+    match kind {
+        http.RequestError.InvalidUrl { .. } => Error.InvalidUrl,
+        http.RequestError.InvalidHeader { .. } => Error.InvalidHeader,
+        http.RequestError.Insecure => Error.InsecureHttp,
+        http.RequestError.Downgrade { .. } => Error.Downgrade,
+        http.RequestError.BadRedirect { .. } => Error.BadRedirect,
+        http.RequestError.TooManyRedirects { max } => Error.TooManyRedirects { max: max.to_u32() },
+        http.RequestError.Connect { detail } =>
+            if detail.starts_with("private address ") { Error.PrivateAddress } else { Error.Connect },
+        http.RequestError.Dns { .. } => Error.Dns,
+        http.RequestError.Tls { kind: tls_kind, .. } => Error.Tls { kind: map_tls_failure(tls_kind) },
+        http.RequestError.Timeout { phase } => Error.Timeout { phase: map_timeout_phase(phase) },
+        http.RequestError.Cancelled => Error.Cancelled,
+        http.RequestError.Transport { .. } => Error.Transport,
+        http.RequestError.BodyRead { .. } => Error.BodyRead,
+    }
+}
+
+priv fn map_response_error(status: u16, kind: http.ResponseError) -> Error {
+    match kind {
+        http.ResponseError.Status => Error.HttpStatus { status },
+        http.ResponseError.BodyTooLarge { seen, max } => Error.BodyTooLarge { seen, max },
+        http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } => Error.MalformedResponse,
+    }
+}
+
+priv fn map_client_error(move err: http.ClientError) -> Error {
+    match move err {
+        http.ClientError.Request { method: _, url: _, kind } => map_request_error(kind),
+        http.ClientError.Response { method: _, url: _, status, headers: _, body: _, kind } =>
+            map_response_error(status, kind),
+    }
+}
+
+priv fn send_via_client(req: Request) -> Response needs { http.Client } fails { Error } {
+    let hreq: http.ClientRequest = to_http_request(req)?
+    let opened: http.OpenedResponse = try {
+        http.Client.open(hreq)?
+    } catch {
+        err => fail map_client_error(move err),
+    }
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    let limit: u64 = req.max_response_bytes
+    let out: Vec<u8> = []
+    loop {
+        let have: u64 = out.len()
+        let rem: u64 = if have < limit { limit - have } else { 0u64 }
+        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+        let ask: u64 = if probe < http.CLIENT_READ_CHUNK_BYTES { probe } else { http.CLIENT_READ_CHUNK_BYTES }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, ask)?
+        } catch {
+            err => fail map_client_error(move err),
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n: u64 = data.len()
+        if n > rem {
+            let seen: u64 = if n > std.u64.MAX - have { std.u64.MAX } else { have + n }
+            fail Error.BodyTooLarge { seen, max: limit }
+        }
+        if n > 0u64 { out.push_bytes(data.view_of()) }
+        if done { break }
+    }
+    Response {
+        status,
+        headers: from_http_headers(headers),
+        body: out,
+        url: req.url.clone(),
+    }
+}
+
+priv fn send_stream(req: Request, tok: std.tasks.CancelToken) -> Response needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let hreq: http.ClientRequest = to_http_request(req)?
+    let config: http.StreamConfig = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: req.allow_private_ips,
+        max_body_bytes: Option.Some(req.max_response_bytes),
+    }
+    let stream: http.HttpStream = try {
+        http.HttpStream.open_with_cancel(hreq, config, tok)?
+    } catch {
+        err => fail map_client_error(move err),
+    }
+    defer http.HttpStream.close(move stream)
+    let status: u16 = http.HttpStream.status(stream)
+    let headers: http.ClientHeaders = http.HttpStream.headers(stream)
+    let body: Vec<u8> = try {
+        http.HttpStream.read_all_bytes_with_cancel(mut stream, tok)?
+    } catch {
+        err => fail map_client_error(move err),
+    }
+    Response {
+        status,
+        headers: from_http_headers(headers),
+        body,
+        url: req.url.clone(),
+    }
+}

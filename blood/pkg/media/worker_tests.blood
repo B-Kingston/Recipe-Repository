@@ -1,0 +1,441 @@
+/// Ports of the persistent worker tests in `src/media_worker.rs` against real /bin/sh
+/// fake programs (one JSON line each way, worker replacement, stderr tails and bounds).
+namespace media;
+
+priv fn req_ping() -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("command", std.json.Value.Str { value: "ping" })
+    ob.finish()
+}
+
+priv fn shell_spec(script: str, max_response: u64) -> WorkerSpec {
+    let args: Vec<str> = ["-c", script.clone()]
+    WorkerSpec { label: "test", program: "/bin/sh", args, max_response_bytes: max_response }
+}
+
+priv fn pid_of(v: std.json.Value) -> u64 { ju64(v, "pid") ?? 0u64 }
+
+priv fn process_exists(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv const ECHO_PID: str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+done
+"#;
+
+priv const ONE_SHOT: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+"#;
+
+// src/media_worker.rs: keeps_one_worker_across_requests
+test "media_worker keeps_one_worker_across_requests" {
+    let spec: WorkerSpec = shell_spec(ECHO_PID, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let first: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        let second: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        assert pid_of(first) == pid_of(second) && pid_of(first) > 0u64
+    }
+}
+
+// src/media_worker.rs: a_request_out_of_time_before_it_is_sent_keeps_the_warm_worker
+test "media_worker a_request_out_of_time_before_it_is_sent_keeps_the_warm_worker" {
+    let spec: WorkerSpec = shell_spec(ECHO_PID, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let first: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        let error: str = match Workers.transcribe(req_ping(), 0u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error.contains("ran out of time")
+        let second: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        assert pid_of(first) == pid_of(second)
+    }
+}
+
+// src/media_worker.rs: replaces_a_worker_that_exited_after_serving
+test "media_worker replaces_a_worker_that_exited_after_serving" {
+    let spec: WorkerSpec = shell_spec(ONE_SHOT, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let first: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        let second: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        let third: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        assert pid_of(first) != pid_of(second)
+        assert pid_of(second) != pid_of(third)
+    }
+}
+
+// src/media_worker.rs: a_worker_that_exits_on_its_own_is_reaped_without_another_request
+test "media_worker a_worker_that_exits_on_its_own_is_reaped_without_another_request" {
+    let spec: WorkerSpec = shell_spec(ONE_SHOT, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let reply: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        let pid: u64 = pid_of(reply)
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000u64)
+        while process_exists(pid) && std.sys.Clock.now() < deadline {
+        }
+        assert !process_exists(pid)
+    }
+}
+
+// src/media_worker.rs: a_worker_that_dies_on_its_first_request_is_an_error_with_its_stderr
+test "media_worker a_worker_that_dies_on_its_first_request_is_an_error_with_its_stderr" {
+    let spec: WorkerSpec = shell_spec("echo 'import exploded' >&2; exit 3", 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error.contains("exited before answering")
+        assert error.contains("import exploded")
+    }
+}
+
+// src/media_worker.rs: timeout_kills_the_worker_and_its_children_and_the_next_request_starts_fresh
+test "media_worker timeout_kills_the_worker_and_its_children_and_the_next_request_starts_fresh" {
+    let script: str = r#"
+echo $$ > /tmp/kr-worker-timeout-test-pid
+IFS= read -r line
+sleep 30 &
+wait
+"#
+    let spec: WorkerSpec = shell_spec(script, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let started: u64 = std.sys.Clock.now()
+        let error: str = match Workers.transcribe(req_ping(), 600_000_000u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error.contains("timed out")
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+        let pid_text: str = try {
+            std.sys.Fs.read_text("/tmp/kr-worker-timeout-test-pid")?
+        } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let pid_text: str = mediatext.uni_trim(pid_text)
+        let _ = try { std.sys.Fs.remove_tree("/tmp/kr-worker-timeout-test-pid")? } catch { std.sys.IoError { .. } => () }
+        let parsed_pid: u64 = std.num.parse_u64(pid_text) ?? 0u64
+        assert parsed_pid > 0u64 && !process_exists(parsed_pid)
+    }
+}
+
+
+// src/media_worker.rs: rejects_malformed_responses_and_drops_the_worker
+test "media_worker rejects_malformed_responses_and_drops_the_worker" {
+    let cases: [str; 4] = [
+        "IFS= read -r line; echo 'hello there'; sleep 5",
+        "IFS= read -r line; echo '[1,2]'; sleep 5",
+        "IFS= read -r line; echo '{\"id\":999999,\"ok\":true,\"result\":{}}'; sleep 5",
+        r#"IFS= read -r line; id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"ok":true}\n' "$id"; sleep 5"#,
+    ]
+    for script in cases {
+        let spec: WorkerSpec = shell_spec(script, 1024u64)
+        provide {
+            std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+            proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+        } {
+            let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+                std.Result.Ok { value: _ } => "",
+                std.Result.Err { error } => error,
+            }
+            assert error.contains("unreadable response")
+        }
+    }
+}
+
+// src/media_worker.rs: bounds_the_response_size
+test "media_worker bounds_the_response_size" {
+    let spec: WorkerSpec = shell_spec("IFS= read -r line; printf '%0300d\\n' 0; sleep 5", 128u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let started: u64 = std.sys.Clock.now()
+        let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error.contains("exceeded 128 bytes")
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+    }
+}
+
+// src/media_worker.rs: an_error_response_is_an_error_but_keeps_the_worker
+test "media_worker an_error_response_is_an_error_but_keeps_the_worker" {
+    let script: str = r#"
+n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  n=$((n+1))
+  if [ "$n" = 1 ]; then
+    printf '{"id":%s,"ok":false,"error":"frame missing"}\n' "$id"
+  else
+    printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+  fi
+done
+"#
+    let spec: WorkerSpec = shell_spec(script, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error == "frame missing"
+        let reply: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        assert pid_of(reply) > 0u64
+    }
+}
+
+// src/media_worker.rs: requests_of_one_kind_are_serialised_and_never_cross_talk
+test "media_worker requests_of_one_kind_are_serialised_and_never_cross_talk" {
+    let spec: WorkerSpec = shell_spec(ECHO_PID, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        scope {
+            let a = fork {
+                let ps: Vec<u64> = Vec.new()
+                for _ in 0..3u64 {
+                    match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+                        std.Result.Ok { value: v } => ps.push(pid_of(v)),
+                        std.Result.Err { error: _ } => assert false,
+                    }
+                }
+                ps
+            }
+            let b = fork {
+                let ps: Vec<u64> = Vec.new()
+                for _ in 0..3u64 {
+                    match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+                        std.Result.Ok { value: v } => ps.push(pid_of(v)),
+                        std.Result.Err { error: _ } => assert false,
+                    }
+                }
+                ps
+            }
+            let c = fork {
+                let ps: Vec<u64> = Vec.new()
+                for _ in 0..3u64 {
+                    match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+                        std.Result.Ok { value: v } => ps.push(pid_of(v)),
+                        std.Result.Err { error: _ } => assert false,
+                    }
+                }
+                ps
+            }
+            let pa: Vec<u64> = a.join_ok()
+            let pb: Vec<u64> = b.join_ok()
+            let pc: Vec<u64> = c.join_ok()
+            let first: u64 = if pa.len() > 0u64 { pa[0] } else { 0u64 }
+            for p in pa { assert p == first }
+            for p in pb { assert p == first }
+            for p in pc { assert p == first }
+        }
+    }
+}
+
+// src/media_worker.rs: two_kinds_can_run_a_request_at_the_same_time
+test "media_worker two_kinds_can_run_a_request_at_the_same_time" {
+    let stub: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+touch "$1"
+i=0
+while [ ! -e "$2" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+if [ -e "$2" ]; then
+  printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+else
+  printf '{"id":%s,"ok":false,"error":"peer never ran"}\n' "$id"
+fi
+"#
+    let a: str = "/tmp/kr-worker-kind-a"
+    let b: str = "/tmp/kr-worker-kind-b"
+    let spec_a: WorkerSpec = WorkerSpec { label: "transcription", program: "/bin/sh", args: ["-c", stub.clone(), "peer-a", a.clone(), b.clone()], max_response_bytes: 1024u64 }
+    let spec_b: WorkerSpec = WorkerSpec { label: "OCR", program: "/bin/sh", args: ["-c", stub.clone(), "peer-b", b.clone(), a.clone()], max_response_bytes: 1024u64 }
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec_a, spec_b),
+    } {
+        let _ = try { std.sys.Fs.remove_tree(a.clone())? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove_tree(b.clone())? } catch { std.sys.IoError { .. } => () }
+        scope {
+            let t1 = fork {
+                match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+                    std.Result.Ok { value: _ } => true,
+                    std.Result.Err { error: _ } => false,
+                }
+            }
+            let t2 = fork {
+                match Workers.ocr(req_ping(), 20_000_000_000u64) {
+                    std.Result.Ok { value: _ } => true,
+                    std.Result.Err { error: _ } => false,
+                }
+            }
+            let ok1: bool = t1.join_ok()
+            let ok2: bool = t2.join_ok()
+            let _ = try { std.sys.Fs.remove_tree(a.clone())? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove_tree(b.clone())? } catch { std.sys.IoError { .. } => () }
+            assert ok1 && ok2
+        }
+    }
+}
+
+// src/media_worker.rs: a_missing_interpreter_is_an_error
+test "media_worker a_missing_interpreter_is_an_error" {
+    let spec: WorkerSpec = WorkerSpec { label: "test", program: "/nonexistent/python", args: [], max_response_bytes: 1024u64 }
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error.contains("could not start")
+    }
+}
+
+// Worker requests run with PYTHONUNBUFFERED=1 in the child environment.
+test "media_worker sets PYTHONUNBUFFERED for its child" {
+    let script: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"unbuffered":"%s"}}\n' "$id" "$PYTHONUNBUFFERED"
+"#
+    let spec: WorkerSpec = shell_spec(script, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let reply: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        match jstr(reply, "unbuffered") {
+            Option.Some { value: v } => assert v == "1",
+            Option.None => assert false,
+        }
+    }
+}
+
+// A worker that answers and then exits late is reaped by its guardian, not left a zombie.
+test "media_worker reaps a worker that exits after the answer" {
+    let script: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+sleep 0.3
+"#
+    let spec: WorkerSpec = shell_spec(script, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+    } {
+        let reply: std.json.Value = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; .Null },
+        }
+        let pid: u64 = pid_of(reply)
+        assert pid > 0u64
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 3_000_000_000u64)
+        while process_exists(pid) && std.sys.Clock.now() < deadline {}
+        assert !process_exists(pid)
+    }
+}
+
+// Malformed responses report serde_json-style syntax errors and reject lone surrogates.
+test "media_worker syntax error wording matches serde_json" {
+    let cases: [str; 3] = [
+        "IFS= read -r line; printf '{\"a\":}\\n'",
+        "IFS= read -r line; printf '{\"a\":1,\\n'",
+        "IFS= read -r line; printf '{} {}\\n'",
+    ]
+    for script in cases {
+        let spec: WorkerSpec = shell_spec(script, 1024u64)
+        provide {
+            std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+            proc.Observer.Silent, Workers.TestSpec(spec.clone(), spec),
+        } {
+            let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+                std.Result.Ok { value: _ } => "",
+                std.Result.Err { error } => error,
+            }
+            assert error.contains("unreadable response")
+            assert error.contains("line 1 column")
+            let known: bool = error.contains("expected value") || error.contains("EOF while parsing") || error.contains("trailing characters")
+            assert known
+        }
+    }
+    let surrogate: str = r#"IFS= read -r line; id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"ok":true,"result":"\\ud800"}\n' "$id""#
+    let spec2: WorkerSpec = shell_spec(surrogate, 1024u64)
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
+        proc.Observer.Silent, Workers.TestSpec(spec2.clone(), spec2),
+    } {
+        let error: str = match Workers.transcribe(req_ping(), 20_000_000_000u64) {
+            std.Result.Ok { value: _ } => "",
+            std.Result.Err { error } => error,
+        }
+        assert error.contains("unreadable response")
+    }
+}

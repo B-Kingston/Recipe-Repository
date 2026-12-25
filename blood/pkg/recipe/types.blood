@@ -1,0 +1,372 @@
+namespace recipe;
+
+/// A saved recipe as the handlers read it.
+@derive(Eq)
+pub struct Recipe {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub servings: Option<i64>
+    pub serving_choices_json: str
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub chart_json: str
+    pub updated_at: str
+    pub plate_name: str
+    pub has_photo: bool
+    pub shared: bool
+}
+
+@derive(Eq)
+pub struct Block {
+    pub id: str
+    pub section: str
+    pub position: i64
+    pub text: str
+    pub quantity: str
+    pub unit: str
+    pub optional: i64
+}
+
+pub fn Block.optional(b: Block) -> bool {
+    b.optional != 0
+}
+
+/// A source link of a recipe; serialised as `{"title":..,"url":..}`.
+@derive(Eq)
+pub struct Source {
+    pub title: str
+    pub url: str
+}
+
+@derive(Eq)
+pub struct ViewBlock {
+    pub id: str
+    pub position: i64
+    pub text: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+    pub editing: bool
+    /// The quantity and unit as shown, scaled to the page's servings.
+    pub shown_quantity: str
+}
+
+@derive(Eq)
+pub struct ViewStep {
+    pub block: ViewBlock
+    pub ingredients: Vec<str>
+    pub ingredients_text: str
+    pub moment: Option<MomentView>
+}
+
+/// One step's matched moment in the source video.
+@derive(Eq)
+pub struct MomentView {
+    pub label: str
+    pub source: str
+    pub stills: Vec<str>
+}
+
+@derive(Eq)
+pub struct ChartCell {
+    pub step: u64
+    pub label: str
+    pub row: u64
+    pub span: u64
+    pub active: bool
+    pub dimmed: bool
+    pub href: str
+}
+
+@derive(Eq)
+pub struct ChartLeaf {
+    pub label: str
+    pub row: u64
+    pub active: bool
+    pub dimmed: bool
+}
+
+@derive(Eq)
+pub struct ChartDetail {
+    pub step: u64
+    pub text: str
+    pub additions: Vec<str>
+    pub timer_seconds: i64
+    pub previous_href: str
+    pub next_href: str
+    pub has_previous: bool
+    pub has_next: bool
+    pub moment: Option<MomentView>
+}
+
+@derive(Eq)
+pub struct ChartView {
+    pub cells: Vec<ChartCell>
+    pub leaves: Vec<ChartLeaf>
+    pub unlinked: Vec<str>
+    pub detail: Option<ChartDetail>
+    pub step_count: u64
+}
+
+@derive(Eq)
+priv struct FlowStep {
+    label: str
+    timer_seconds: i64
+    additions: Vec<str>
+    inputs: Vec<u64>
+}
+
+/// Editable recipe content captured in version history.
+@derive(Eq)
+pub struct Snapshot {
+    pub schema_version: u8
+    pub title: str
+    pub plate_name: Option<str>
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub ingredients: Vec<SnapshotIngredient>
+    pub steps: Vec<SnapshotStep>
+}
+
+@derive(Eq)
+pub struct SnapshotIngredient {
+    pub name: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+}
+
+@derive(Eq)
+pub struct SnapshotStep {
+    pub text: str
+    pub ingredients: Vec<str>
+}
+
+@derive(Eq)
+pub struct Proposal {
+    pub title: str
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub ingredients: Vec<ProposedIngredient>
+    pub steps: Vec<ProposedStep>
+}
+
+@derive(Eq)
+pub struct ProposedIngredient {
+    pub from: Option<u64>
+    pub name: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+}
+
+@derive(Eq)
+pub struct ProposedStep {
+    pub from: Option<u64>
+    pub text: str
+    pub ingredients: Vec<str>
+}
+
+@derive(Eq)
+pub struct ChatProposal {
+    pub before: Snapshot
+    pub after: Proposal
+}
+
+@derive(Eq)
+pub struct Ingredient {
+    pub name: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+}
+
+@derive(Eq)
+pub struct IngredientUse {
+    pub ingredient: u64
+    pub amount: str
+}
+
+@derive(Eq)
+pub struct GeneratedStep {
+    pub text: str
+    pub chart_label: str
+    pub timer_seconds: i64
+    pub ingredient_uses: Vec<IngredientUse>
+    pub input_steps: Vec<u64>
+    pub ingredients: Vec<str>
+}
+
+@derive(Eq)
+pub struct GeneratedRecipe {
+    pub title: str
+    pub plate_name: str
+    pub description: str
+    pub prep_minutes: i64
+    pub cook_minutes: i64
+    pub servings: i64
+    pub serving_choices: Vec<i64>
+    pub ingredients: Vec<Ingredient>
+    pub steps: Vec<GeneratedStep>
+}
+
+@derive(Eq)
+pub struct ChartStep {
+    pub chart_label: str
+    pub timer_seconds: i64
+    pub ingredient_uses: Vec<IngredientUse>
+    pub input_steps: Vec<u64>
+}
+
+@derive(Eq)
+pub struct ChartRecipe {
+    pub version: u8
+    pub steps: Vec<ChartStep>
+}
+
+pub fn ChartRecipe.from_generated(g: GeneratedRecipe) -> ChartRecipe {
+    let steps: Vec<ChartStep> = []
+    for s in g.steps {
+        steps.push(ChartStep {
+            chart_label: s.chart_label.clone(),
+            timer_seconds: s.timer_seconds,
+            ingredient_uses: s.ingredient_uses.clone(),
+            input_steps: s.input_steps.clone(),
+        })
+    }
+    ChartRecipe { version: 1u8, steps }
+}
+
+/// Whether the proposal changes anything of `before` the cook would see.
+pub fn Proposal.changes(p: Proposal, before: Snapshot) -> bool {
+    let base: Snapshot = Snapshot {
+        schema_version: before.schema_version,
+        title: before.title.clone(),
+        plate_name: .Some(""),
+        description: before.description.clone(),
+        servings: before.servings,
+        prep_minutes: before.prep_minutes,
+        cook_minutes: before.cook_minutes,
+        ingredients: before.ingredients.clone(),
+        steps: before.steps.clone(),
+    }
+    p.snapshot() != base
+}
+
+/// The proposed recipe as a snapshot, the way a saved version records it.
+pub fn Proposal.snapshot(p: Proposal) -> Snapshot {
+    let ingredients: Vec<SnapshotIngredient> = []
+    for i in p.ingredients {
+        ingredients.push(SnapshotIngredient {
+            name: i.name.clone(),
+            quantity: i.quantity.clone(),
+            unit: i.unit.clone(),
+            optional: i.optional,
+        })
+    }
+    let steps: Vec<SnapshotStep> = []
+    for s in p.steps {
+        steps.push(SnapshotStep { text: s.text.clone(), ingredients: s.ingredients.clone() })
+    }
+    Snapshot {
+        schema_version: 1u8,
+        title: p.title.clone(),
+        plate_name: .Some(""),
+        description: p.description.clone(),
+        servings: p.servings,
+        prep_minutes: p.prep_minutes,
+        cook_minutes: p.cook_minutes,
+        ingredients,
+        steps,
+    }
+}
+
+/// An all-empty recipe record for callers building one field at a time.
+pub fn Recipe.empty() -> Recipe {
+    Recipe {
+        id: "",
+        title: "",
+        description: "",
+        servings: .None,
+        serving_choices_json: "",
+        prep_minutes: .None,
+        cook_minutes: .None,
+        chart_json: "",
+        updated_at: "",
+        plate_name: "",
+        has_photo: false,
+        shared: false,
+    }
+}
+
+pub fn ViewBlock.empty() -> ViewBlock {
+    ViewBlock {
+        id: "",
+        position: 0i64,
+        text: "",
+        quantity: "",
+        unit: "",
+        optional: false,
+        editing: false,
+        shown_quantity: "",
+    }
+}
+
+pub fn ViewStep.empty() -> ViewStep {
+    ViewStep {
+        block: ViewBlock.empty(),
+        ingredients: [],
+        ingredients_text: "",
+        moment: .None,
+    }
+}
+
+/// An empty snapshot, at the current schema version, for callers filling it in.
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        schema_version: 1u8,
+        title: "",
+        plate_name: .None,
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+}
+
+pub fn Proposal.empty() -> Proposal {
+    Proposal {
+        title: "",
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+}
+
+pub fn ChatProposal.empty() -> ChatProposal {
+    ChatProposal { before: Snapshot.empty(), after: Proposal.empty() }
+}
+
+pub fn GeneratedRecipe.empty() -> GeneratedRecipe {
+    GeneratedRecipe {
+        title: "",
+        plate_name: "",
+        description: "",
+        prep_minutes: 0i64,
+        cook_minutes: 0i64,
+        servings: 0i64,
+        serving_choices: [],
+        ingredients: [],
+        steps: [],
+    }
+}

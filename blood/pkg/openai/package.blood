@@ -1,0 +1,22 @@
+/// `openai`: OpenAI-style Chat Completions at any base URL and the OpenAI Responses
+/// API with hosted web search at the native OpenAI address. Provider differences live
+/// in one data table (`providers.blood`).
+Package {
+    name: "openai"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "llm", caps: [] }
+        Dep { name: "https", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "aiwire", caps: [] }
+        Dep { name: "prompts", caps: [] }
+        Dep { name: "recipe", caps: [] }
+    ]
+    batches: [
+        Batch { name: "openai", include: ["pkg/openai/*.blood"], exclude: ["pkg/openai/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/openai/*_tests.blood"] }
+    ]
+}

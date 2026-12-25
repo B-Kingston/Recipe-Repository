@@ -1,0 +1,321 @@
+/// The recipe chat's read-only library tools and their definitions.
+namespace aiclient;
+
+priv fn chat_tools() -> Vec<llm.Tool> {
+    [
+        llm.Tool {
+            name: "recipe_notes",
+            description: "List the notes the cook has kept on this recipe, newest first: when each was written, whether it is about the whole recipe or one saved version, its text, and whether it has a photo.",
+            schema: object_schema([], []),
+        },
+        llm.Tool {
+            name: "note_photo",
+            description: "Look at the photo attached to one of the cook's notes.",
+            schema: object_schema([
+                ("note", integer_schema(1u64, "The note's number from recipe_notes.")),
+            ], ["note"]),
+        },
+        llm.Tool {
+            name: "recipe_version",
+            description: "Read one saved version of the recipe as JSON, to see exactly what the cook made when a note is about that version.",
+            schema: object_schema([
+                ("version", integer_schema(1u64, "The version number.")),
+            ], ["version"]),
+        },
+    ]
+}
+
+priv fn answer_tool() -> llm.Tool {
+    let source_schema: std.json.Value = object_schema([
+        ("title", string_schema("The page's title.")),
+        ("url", string_schema("The page's URL, exactly as a web search returned it.")),
+    ], ["title", "url"])
+    let sources_schema: std.json.Value = jobj([
+        ("type", jstr("array")),
+        ("items", source_schema),
+        ("description", jstr("The web pages from search_web that your answer relied on; empty or left out when you did not search.")),
+    ])
+    llm.Tool {
+        name: "answer",
+        description: "Give the cook your reply. Call it once, last, when you are done (after any lookups and edits).",
+        schema: object_schema([
+            ("reply", jobj([
+                ("type", jstr("string")),
+                ("minLength", juint(1u64)),
+                ("description", jstr("Your answer to the cook, in plain text.")),
+            ])),
+            ("label", string_schema("A one- or two-word name for the edits you made, or empty without edits.")),
+            ("offer", string_schema("A change you offer to make, worded as the cook's request in at most eight words; the app shows it as a button. Empty when you made edits or offer nothing.")),
+            ("sources", sources_schema),
+        ], ["reply"]),
+    }
+}
+
+priv fn web_search_tool() -> llm.Tool {
+    llm.Tool {
+        name: "search_web",
+        description: "Search the web. Returns what the pages say, with their URLs. Search only when it matters, at most a few times per answer.",
+        schema: object_schema([
+            ("query", jobj([
+                ("type", jstr("string")),
+                ("minLength", juint(1u64)),
+                ("description", jstr("What to search for.")),
+            ])),
+        ], ["query"]),
+    }
+}
+
+priv struct ChatNote {
+    pub version: Option<i64>
+    pub created_at: str
+    pub text: str
+    pub has_photo: bool
+    pub photo: Option<str>
+}
+
+priv struct ChatVersion {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub recipe: std.json.Value
+}
+
+priv struct ChatLibrary {
+    pub notes: Vec<ChatNote> = []
+    pub versions: Vec<ChatVersion> = []
+    pub current_version: Option<i64> = Option.None
+}
+
+priv fn finite_int(v: Option<std.json.Value>) -> Option<i64> {
+    json_integer(v)
+}
+
+priv fn trimmed(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(.Str { value: text }) => mediatext.uni_trim(text),
+        _ => "",
+    }
+}
+
+/// The library the host sent, with malformed entries left out.
+priv fn chat_library(value: std.json.Value) -> ChatLibrary {
+    let fields: std.json.Value = match value {
+        .Object { .. } => value,
+        _ => jobj([]),
+    }
+    let notes: Vec<ChatNote> = []
+    match field(fields, "notes") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let note: std.json.Value = items.get(i).clone()
+                match note {
+                    .Object { .. } => {
+                        let photo: Option<str> = match field(note, "photo") {
+                            .Some(.Str { value: text }) => if text.is_empty() { Option.None } else { Option.Some(text) },
+                            _ => Option.None,
+                        };
+                        let has_photo: bool = match field(note, "hasPhoto") { .Some(.Bool { value: b }) => b, _ => false }
+                            || photo is .Some
+                        notes.push(ChatNote {
+                            version: finite_int(field(note, "version")),
+                            created_at: trimmed(field(note, "createdAt")),
+                            text: match field(note, "text") { .Some(.Str { value: text }) => text, _ => "" },
+                            has_photo,
+                            photo,
+                        })
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    let versions: Vec<ChatVersion> = []
+    match field(fields, "versions") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let entry: std.json.Value = items.get(i).clone()
+                match entry {
+                    .Object { .. } => {
+                        match finite_int(field(entry, "version")) {
+                            .Some(version) => {
+                                let recipe: std.json.Value = match field(entry, "recipe") {
+                                    .Some(x) => match x { .Null => .Null, _ => x },
+                                    .None => .Null,
+                                }
+                                versions.push(ChatVersion {
+                                    version,
+                                    label: trimmed(field(entry, "label")),
+                                    created_at: trimmed(field(entry, "createdAt")),
+                                    recipe,
+                                })
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    ChatLibrary {
+        notes,
+        versions,
+        current_version: finite_int(field(fields, "currentVersion")),
+    }
+}
+
+priv fn note_subject(library: ChatLibrary, version: Option<i64>) -> str {
+    match version {
+        .None => "about the whole recipe",
+        .Some(v) => {
+            let label: str = ""
+            for i in 0..library.versions.len() {
+                if library.versions[i].version == v {
+                    if !library.versions[i].label.is_empty() {
+                        label.push(" (")
+                        label.push(library.versions[i].label)
+                        label.push(")")
+                    }
+                    break
+                }
+            }
+            let current: bool = match library.current_version { .Some(c) => c == v, .None => false }
+            if current {
+                "about version $v$label, which is the current recipe"
+            } else {
+                "about version $v$label"
+            }
+        },
+    }
+}
+
+/// The recipe_notes listing.
+priv fn format_chat_notes(library: ChatLibrary) -> str {
+    if library.notes.len() == 0u64 { return "The cook has not kept any notes on this recipe." }
+    let blocks: Vec<str> = []
+    for i in 0..library.notes.len() {
+        let note: ChatNote = library.notes[i].clone()
+        let header: str = "Note ${i + 1u64}"
+        if !note.created_at.is_empty() {
+            header.push(" · written ")
+            header.push(note.created_at)
+        }
+        header.push(" · ")
+        header.push(note_subject(library, note.version))
+        if note.has_photo {
+            header.push(" · has a photo (note_photo)")
+        }
+        let body: str = mediatext.uni_trim(note.text.clone())
+        if body.is_empty() {
+            blocks.push("$header\n(photo only)")
+        } else {
+            blocks.push("$header\n$body")
+        }
+    }
+    std.text.join(blocks, "\n\n")
+}
+
+/// Runs one read-only chat tool against the library.
+priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can_see_photos: bool) -> ToolOutput {
+    if name == "recipe_notes" {
+        return ToolOutput.ok(format_chat_notes(library))
+    }
+    if name == "note_photo" {
+        let number: Option<i64> = whole(field(args, "note"))
+        let found: Option<ChatNote> = Option.None
+        match number {
+            .Some(n) => if n >= 1i64 {
+                let idx: u64 = (n - 1i64).to_u64()
+                if idx < library.notes.len() {
+                    found = Option.Some(library.notes[idx].clone())
+                }
+            },
+            .None => (),
+        }
+        let note: ChatNote = match found {
+            .Some(x) => x,
+            .None => {
+                let bad: str = js_string(field(args, "note"))
+                return ToolOutput.err("There is no note $bad. Call recipe_notes for the list.")
+            },
+        }
+        let n: i64 = number ?? 0i64
+        if !note.has_photo {
+            return ToolOutput.err("Note $n has no photo.")
+        }
+        if !can_see_photos {
+            return ToolOutput.err("This model cannot view photos; work from the note's text.")
+        }
+        match note.photo {
+            .Some(data) => return ToolOutput { text: "The photo on note $n:", is_error: false, photo: Option.Some(data) },
+            .None => return ToolOutput.err("The photo on note $n was too many to send; work from the note's text."),
+        }
+    }
+    if name == "recipe_version" {
+        let version: Option<i64> = whole(field(args, "version"))
+        let saved: Option<ChatVersion> = Option.None
+        match version {
+            .Some(v) => {
+                for i in 0..library.versions.len() {
+                    if library.versions[i].version == v {
+                        saved = Option.Some(library.versions[i].clone())
+                        break
+                    }
+                }
+            },
+            .None => (),
+        }
+        match saved {
+            .Some(s) => {
+                let current: bool = match library.current_version { .Some(c) => c == s.version, .None => false }
+                let value: std.json.Value = jobj([
+                    ("version", jint(s.version)),
+                    ("label", jstr(s.label)),
+                    ("savedAt", jstr(s.created_at)),
+                    ("current", jbool(current)),
+                    ("recipe", s.recipe),
+                ])
+                ToolOutput.ok(std.json.encode(value))
+            },
+            .None => {
+                let known: Vec<str> = []
+                for i in 0..library.versions.len() {
+                    let s: str = ""
+                    s.push_i64(library.versions[i].version)
+                    known.push(s)
+                }
+                let list: str = if known.len() == 0u64 { "none" } else { std.text.join(known, ", ") }
+                let bad: str = js_string(field(args, "version"))
+                ToolOutput.err("Version $bad is not available. Saved versions: $list.")
+            },
+        }
+    } else {
+        ToolOutput.err("There is no tool $name. When you are done, call answer with your reply.")
+    }
+}
+
+/// Converts a local tool result to the shared content block.
+priv fn tool_result_block(call_id: str, out: ToolOutput) -> llm.Content {
+    tool_result_block_with(call_id, out, "")
+}
+
+priv fn tool_result_block_with(call_id: str, out: ToolOutput, extra: str) -> llm.Content {
+    let parts: Vec<llm.Content> = [llm.Content.text(out.text)]
+    match out.photo {
+        .Some(data) => parts.push(llm.Content.image("image/jpeg", data)),
+        .None => (),
+    }
+    if !extra.is_empty() { parts.push(llm.Content.text(extra)) }
+    llm.Content.tool_result_parts(call_id, parts, out.is_error)
+}
+
+/// Node's searchesUsed error text.
+priv fn searches_used_text(max_searches: u64) -> str {
+    "That is the most searches for one answer ($max_searches). Answer now with what you found."
+}
+
+priv fn answer_needs_reply_text() -> str {
+    "Give answer your reply to the cook as `reply`."
+}

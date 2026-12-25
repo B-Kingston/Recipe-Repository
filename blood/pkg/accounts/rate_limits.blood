@@ -1,0 +1,302 @@
+/// Brute-force limits, ported from `src/auth.rs::RateLimits`: sliding windows per key,
+/// exactly the same allowances, windows, key truncation and key cap.
+namespace accounts
+
+/// What a brute-force limit counts.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Limit {
+    LoginAddress,
+    LoginUsername,
+    Password,
+    NewAccount,
+    ForgotAddress,
+    AccountMail,
+    PairAddress,
+    PairGlobal,
+}
+
+/// Most hits a key may gather inside its window.
+pub fn allowance(limit: Limit) -> u64 {
+    match limit {
+        .LoginAddress => 30u64,
+        .ForgotAddress | .PairGlobal => 20u64,
+        .LoginUsername | .Password | .NewAccount => 10u64,
+        .AccountMail | .PairAddress => 5u64,
+    }
+}
+
+/// Sliding window length in nanoseconds.
+pub fn window_ns(limit: Limit) -> u64 {
+    let secs: u64 = match limit {
+        .LoginAddress | .LoginUsername | .Password => 15u64 * 60u64,
+        .PairAddress | .PairGlobal => 10u64 * 60u64,
+        .NewAccount | .ForgotAddress | .AccountMail => 60u64 * 60u64,
+    }
+    secs * 1_000_000_000u64
+}
+
+/// Most keys the limiter holds at once.
+pub const MAX_LIMIT_KEYS: u64 = 10_000u64
+/// Usernames are keyed by at most this many characters (Unicode scalar values).
+pub const MAX_LIMIT_KEY_CHARS: u64 = 64u64
+
+@derive(std.Eq, std.Hash, std.Show)
+pub struct LimitKey {
+    pub limit: Limit,
+    pub key: str,
+}
+
+pub fn key(limit: Limit, move key: str) -> LimitKey { LimitKey { limit, key } }
+
+impl std.SipHash for LimitKey {
+    fn sip_hash(x: Self, hash_key: std.crypto.SipKey) -> u64 {
+        let tag: u64 = match x.limit {
+            .LoginAddress => 1u64,
+            .LoginUsername => 2u64,
+            .Password => 3u64,
+            .NewAccount => 4u64,
+            .ForgotAddress => 5u64,
+            .AccountMail => 6u64,
+            .PairAddress => 7u64,
+            .PairGlobal => 8u64,
+        }
+        hash_key.hash13(std.bytes.of_str(x.key)) ^ hash_key.hash13_le(tag, 8u64)
+    }
+}
+
+/// The limiter's key for a username typed at sign-in: Unicode-trimmed, first 64 characters,
+/// lower-cased in ASCII (SQLite `NOCASE`).
+pub fn username_key(username: str) -> LimitKey {
+    let trimmed: str = scale.trim_unicode(username).clone()
+    let name: str = ""
+    let taken: u64 = 0u64
+    for cp in trimmed.chars() {
+        if taken >= MAX_LIMIT_KEY_CHARS { break }
+        if cp < 128u32 {
+            let c: u8 = cp.to_u8()
+            let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            name.push_byte(lower)
+        } else {
+            std.text.push_scalar(mut name, std.text.Char(cp))
+        }
+        taken += 1u64
+    }
+    LimitKey { limit: .LoginUsername, key: name }
+}
+
+/// "Try again in N minutes.", rounded up, for a limited request's message.
+pub fn try_again(wait_ns: u64) -> str {
+    let secs: u64 = wait_ns / 1_000_000_000u64
+    let minutes: u64 = if secs == 0u64 { 1u64 } else {
+        let m: u64 = secs / 60u64
+        if secs % 60u64 == 0u64 { if m == 0u64 { 1u64 } else { m } } else { m + 1u64 }
+    }
+    let unit: str = if minutes == 1u64 { "minute" } else { "minutes" }
+    "Try again in $minutes $unit."
+}
+
+/// In-memory sliding-window limiter shared by every request of the process.
+pub shareable service RateLimits default RateLimits.Memory {
+    /// Records one hit on every key, unless one is already at its allowance: then nothing is
+    /// recorded and the longest wait in nanoseconds comes back.
+    fn attempt(keys: Vec<LimitKey>) -> Result<(), u64>;
+    fn attempt_at(keys: Vec<LimitKey>, now_ns: u64) -> Result<(), u64>;
+    /// The wait before `key` may take another hit, or `None`.
+    fn blocked(key: LimitKey) -> Option<u64>;
+    fn record(key: LimitKey);
+    /// Records one hit and returns its recent hit count (capped at the allowance).
+    fn record_and_count(key: LimitKey) -> u64;
+    fn forgive(key: LimitKey);
+    fn clear(key: LimitKey);
+    fn key_count() -> u64;
+}
+
+priv fn expired(limit: Limit, times: Vec<u64>, now: u64) -> Vec<u64> {
+    let win: u64 = window_ns(limit)
+    let out: Vec<u64> = Vec.with_capacity(times.len())
+    for t in times {
+        let age: u64 = if now >= t { now - t } else { 0u64 }
+        if age < win { out.push(t) }
+    }
+    out
+}
+
+/// Whether `times` has at least one hit still inside its window (borrows the stored Vec).
+priv fn has_live(limit: Limit, times: Vec<u64>, now: u64) -> bool {
+    let win: u64 = window_ns(limit)
+    for t in times {
+        let age: u64 = if now >= t { now - t } else { 0u64 }
+        if age < win { return true }
+    }
+    false
+}
+
+priv fn wait_for(limit: Limit, times: Vec<u64>, now: u64) -> (Vec<u64>, Option<u64>) {
+    let live: Vec<u64> = expired(limit, times, now)
+    let allow: u64 = allowance(limit)
+    if live.len() < allow { return (move live, .None) }
+    if live.len() == 0u64 { return (move live, .None) }
+    let oldest: u64 = live[0u64]
+    let age: u64 = if now >= oldest { now - oldest } else { 0u64 }
+    let win: u64 = window_ns(limit)
+    let wait: u64 = if age < win { win - age } else { 0u64 }
+    (move live, .Some(wait))
+}
+
+/// Drops expired keys and, when the map is still at its cap, the oldest tenth by last hit.
+/// `PairGlobal` is never evicted: it is the one shared pairing limit, and dropping it would let
+/// a flood of other keys reset it. Values and keys are read by reference (no key clones); ties
+/// are capped so at most the oldest tenth of the other keys is removed. Runs once per
+/// ~MAX_LIMIT_KEYS/10 insertions, not on every attempt.
+priv fn evict_oldest_tenth(mut m: std.SecureMap<LimitKey, Vec<u64>>, now: u64) {
+    if m.len() == 0u64 { return }
+    // Expired keys go first. If that freed enough room for the new key, keep every live key.
+    m.retain(|k: LimitKey, v: Vec<u64>| -> bool { has_live(k.limit, v, now) })
+    if m.len() < MAX_LIMIT_KEYS { return }
+    let n: u64 = m.len()
+    let ks: [LimitKey] = m.keys_view()
+    let vals: [Vec<u64>] = m.values_view()
+    let eligible: u64 = 0u64
+    for i in 0u64..n {
+        if ks[i].limit != .PairGlobal { eligible += 1u64 }
+    }
+    let drop_n: u64 = if eligible == 0u64 { 0u64 } else if eligible >= 10u64 { eligible / 10u64 } else { 1u64 }
+    if drop_n == 0u64 { return }
+    let lasts: Vec<u64> = Vec.with_capacity(eligible)
+    for i in 0u64..n {
+        if ks[i].limit != .PairGlobal {
+            let times = vals[i]
+            let last: u64 = if times.len() == 0u64 { 0u64 } else { times[times.len() - 1u64] }
+            lasts.push(last)
+        }
+    }
+    lasts.sort()
+    let cutoff: u64 = lasts[drop_n - 1u64]
+    let removed: u64 = 0u64
+    m.retain(|k: LimitKey, v: Vec<u64>| -> bool {
+        if k.limit == .PairGlobal { return true }
+        let last: u64 = if v.len() == 0u64 { 0u64 } else { v[v.len() - 1u64] }
+        if removed < drop_n && last <= cutoff {
+            removed += 1u64
+            return false
+        }
+        true
+    })
+}
+
+priv fn hit(mut hits: std.SecureMap<LimitKey, Vec<u64>>, move key: LimitKey, now: u64) {
+    if !hits.contains(key) && hits.len() >= MAX_LIMIT_KEYS {
+        evict_oldest_tenth(mut hits, now)
+    }
+    let limit: Limit = key.limit
+    let existing: Vec<u64> = hits.get_cloned(key) ?? []
+    let live: Vec<u64> = expired(limit, existing, now)
+    let updated: Vec<u64> = live
+    updated.push(now)
+    while updated.len() > allowance(limit) {
+        if updated.len() > 0u64 { updated = updated.slice(1u64, updated.len()) }
+    }
+    hits.insert(key, move updated)
+}
+
+priv fn attempt_keys(hits: std.sync.Mutex<std.SecureMap<LimitKey, Vec<u64>>>, keys: Vec<LimitKey>, now_ns: u64) -> Result<(), u64> {
+    std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, Result<(), u64>>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| -> Result<(), u64> {
+        let longest: Option<u64> = .None
+        for k in keys {
+            let times: Option<Vec<u64>> = m.get_cloned(k)
+            if times is .Some(times_value) {
+                let (_, wait): (Vec<u64>, Option<u64>) = wait_for(k.limit, times_value, now_ns)
+                match wait {
+                    .Some(w) => match longest {
+                        .Some(had) => if w > had { longest = .Some(w) },
+                        .None => longest = .Some(w),
+                    },
+                    .None => (),
+                }
+            }
+        }
+        match longest {
+            .Some(w) => return .Err(w),
+            .None => (),
+        }
+        for k in keys { hit(mut m, k.clone(), now_ns) }
+        .Ok(())
+    })
+}
+
+priv fn rate_limit_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    match (try { std.crypto.SipKey.random()? }) {
+        .Ok(k) => k,
+        .Err(_) => std.crypto.SipKey.from_bytes([0u8; 16]),
+    }
+}
+
+priv fn rate_limit_hits() -> std.sync.Mutex<std.SecureMap<LimitKey, Vec<u64>>> needs { std.sys.Random } {
+    let key: std.crypto.SipKey = rate_limit_key()
+    let map: std.SecureMap<LimitKey, Vec<u64>> = std.SecureMap.with_key_and_capacity<LimitKey, Vec<u64>>(key, MAX_LIMIT_KEYS)
+    std.sync.Mutex.new<std.SecureMap<LimitKey, Vec<u64>>>(move map)
+}
+
+pub layer RateLimits.Memory: RateLimits needs { std.sys.Clock, std.sys.Random } {
+    let hits: std.sync.Mutex<std.SecureMap<LimitKey, Vec<u64>>> = rate_limit_hits()
+
+    fn attempt(keys: Vec<LimitKey>) -> Result<(), u64> { attempt_keys(hits, keys, std.sys.Clock.now()) }
+
+    fn attempt_at(keys: Vec<LimitKey>, now_ns: u64) -> Result<(), u64> {
+        attempt_keys(hits, keys, now_ns)
+    }
+
+    fn blocked(key: LimitKey) -> Option<u64> {
+        std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, Option<u64>>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| -> Option<u64> {
+            match m.get_cloned(key) {
+                .Some(times) => {
+                    let (live, wait): (Vec<u64>, Option<u64>) = wait_for(key.limit, times, std.sys.Clock.now())
+                    match wait {
+                        .Some(w) => .Some(w),
+                        .None => {
+                            if live.len() == 0u64 { let _ = m.remove(key) }
+                            else { m.insert(key.clone(), move live) }
+                            .None
+                        },
+                    }
+                },
+                .None => .None,
+            }
+        })
+    }
+
+    fn record(key: LimitKey) {
+        std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, ()>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| {
+            hit(mut m, key.clone(), std.sys.Clock.now())
+        })
+    }
+
+    fn record_and_count(key: LimitKey) -> u64 {
+        std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, u64>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| -> u64 {
+            hit(mut m, key.clone(), std.sys.Clock.now())
+            match m.get_cloned(key) { .Some(times) => times.len(), .None => 0u64 }
+        })
+    }
+
+    fn forgive(key: LimitKey) {
+        std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, ()>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| {
+            if m.get_cloned(key) is .Some(times) {
+                let live: Vec<u64> = times
+                if live.len() > 0u64 { live = live.slice(0u64, live.len() - 1u64) }
+                if live.len() == 0u64 {
+                    let _ = m.remove(key)
+                } else {
+                    m.insert(key.clone(), move live)
+                }
+            }
+        })
+    }
+
+    fn clear(key: LimitKey) {
+        std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, ()>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| { let _ = m.remove(key) })
+    }
+
+    fn key_count() -> u64 {
+        std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, u64>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| -> u64 { m.len() })
+    }
+}

@@ -1,0 +1,420 @@
+/// Folders, cuisines, filing and library view: the pure parts of `src/folders.rs`.
+namespace home
+
+@derive(Copy, Eq, Show)
+pub enum Shelf {
+    Dishes,
+    Cuisines,
+}
+
+pub const OTHER_CUISINE: Folder = Folder { slug: "other", name: "Other", topic: "Other" }
+pub const UNSORTED: Folder = Folder { slug: "unsorted", name: "Not sorted yet", topic: "Not sorted yet" }
+
+/// A cuisine needs at least this score (an iced latte topped out at 0.57).
+pub const CUISINE_MIN_SCORE: f32 = 0.60f32
+/// And must beat the runner-up by this much.
+pub const CUISINE_MARGIN: f32 = 0.010f32
+/// A dish folder scores the mean of a recipe's closest examples, this many.
+const CLOSEST_EXAMPLES: u64 = 2u64
+/// The top ticket of a folder stack lists this many dishes.
+pub const STACK_TITLES: u64 = 4u64
+
+const VIEW_SETTING: str = "library_view"
+const VIEW_AZ: str = "az"
+const VIEW_FOLDERS: str = "folders"
+const VIEW_CUISINES: str = "cuisines"
+/// The Group view: every recipe the members of the user's group share.
+pub const VIEW_GROUP: str = "group"
+
+priv const F32_MIN: f32 = -3.4028235e38f32
+
+pub fn Shelf.label(shelf: Shelf) -> str {
+    match shelf {
+        .Dishes => "Folders",
+        .Cuisines => "Cuisines",
+    }
+}
+
+pub fn Shelf.key(shelf: Shelf) -> str {
+    match shelf {
+        .Dishes => VIEW_FOLDERS,
+        .Cuisines => VIEW_CUISINES,
+    }
+}
+
+/// The folders a recipe can be filed in, Other included for cuisines.
+pub fn Shelf.folders(shelf: Shelf) -> Vec<Folder> {
+    let out: Vec<Folder> = []
+    match shelf {
+        .Dishes => {
+            for f in DISH_FOLDERS { out.push(f.clone()) }
+        },
+        .Cuisines => {
+            for f in CUISINES { out.push(f.clone()) }
+            out.push(OTHER_CUISINE.clone())
+        },
+    }
+    out
+}
+
+/// The folder with this slug that a recipe can be filed and pinned in, never Not sorted yet.
+pub fn Shelf.pinnable(shelf: Shelf, slug: str) -> Option<Folder> {
+    match shelf {
+        .Dishes => {
+            for f in DISH_FOLDERS { if f.slug == slug { return .Some(f.clone()) } }
+            .None
+        },
+        .Cuisines => {
+            for f in CUISINES { if f.slug == slug { return .Some(f.clone()) } }
+            if OTHER_CUISINE.slug == slug { return .Some(OTHER_CUISINE.clone()) }
+            .None
+        },
+    }
+}
+
+/// The folder with this slug, Not sorted yet included.
+pub fn Shelf.folder(shelf: Shelf, slug: str) -> Option<Folder> {
+    if slug == UNSORTED.slug { return .Some(UNSORTED.clone()) }
+    shelf.pinnable(slug)
+}
+
+/// The user's library view: None files A to Z.
+pub fn library_view(user_id: str) -> Option<Shelf> needs { sql.Db } fails { sql.Error } {
+    match settings.app_setting(user_id, VIEW_SETTING)? {
+        .Some(value) => {
+            if value == VIEW_FOLDERS { .Some(.Dishes) }
+            else if value == VIEW_CUISINES { .Some(.Cuisines) }
+            else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// Whether the user's saved library view is the Group view (applied only in a group).
+pub fn group_view_selected(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match settings.app_setting(user_id, VIEW_SETTING)? {
+        .Some(value) => value == VIEW_GROUP,
+        .None => false,
+    }
+}
+
+/// The folder an open-folder link (`/?folder=`) names: a dish folder or a cuisine
+/// (Other included), or Not sorted yet in the current view.
+pub fn resolve(slug: str, view: Option<Shelf>) -> Option<(Shelf, Folder)> {
+    if slug == UNSORTED.slug {
+        let shelf: Shelf = match view { .Some(s) => s, .None => .Dishes }
+        return .Some((shelf, UNSORTED.clone()))
+    }
+    match Shelf.Dishes.pinnable(slug) {
+        .Some(f) => return .Some((.Dishes, f)),
+        .None => (),
+    }
+    match Shelf.Cuisines.pinnable(slug) {
+        .Some(f) => return .Some((.Cuisines, f)),
+        .None => (),
+    }
+    .None
+}
+
+/// Rust `search::tokens`: split on non-alphanumeric, lower-case, drop stopwords, stem.
+pub fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for cp: u32 in text.chars() {
+        if scale.char_is_alphanumeric(cp) {
+            word.push(std.text.from_scalar(cp))
+        } else {
+            flush_word(word.clone(), mut out)
+            word = ""
+        }
+    }
+    flush_word(word.clone(), mut out)
+    out
+}
+
+priv fn flush_word(move word: str, mut out: Vec<str>) {
+    if word == "" { return }
+    let lower: str = scale.lower_unicode(word)
+    if stopword(lower) { return }
+    out.push(stem(lower))
+}
+
+priv fn stopword(word: str) -> bool {
+    for w in ["a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of", "on", "or", "the", "to", "with"] {
+        if word == w { return true }
+    }
+    false
+}
+
+fn stem(word: str) -> str {
+    let w: str = word.clone()
+    if std.text.char_count(w) > 3u64 && w.ends_with("s") && !w.ends_with("ss") && !w.ends_with("us") {
+        w = w[0u64..w.len() - 1u64].clone()
+    }
+    if std.text.char_count(w) > 3u64 && w.ends_with("e") {
+        w = w[0u64..w.len() - 1u64].clone()
+    }
+    if std.text.char_count(w) > 3u64 && w.ends_with("y") {
+        let head: str = w[0u64..w.len() - 1u64].clone()
+        let replaced: str = "$head"
+        replaced.push("i")
+        w = replaced
+    }
+    w
+}
+
+priv const QUERY_TAILS: [str; 5] = ["food", "cuisine", "recipe", "dish", "meal"]
+
+priv fn tail_word(word: str) -> bool {
+    for tail in QUERY_TAILS {
+        let ts: Vec<str> = tokens(tail)
+        if ts.len() == 1u64 && ts[0u64] == word { return true }
+    }
+    false
+}
+
+fn phrase(text: str) -> str {
+    std.text.join(tokens(text), " ")
+}
+
+priv fn slug_phrase(slug: str) -> str {
+    let replaced: str = slug.replace("-", " ")
+    phrase(replaced)
+}
+
+priv fn name_part_matches(name: str, wanted: str) -> bool {
+    let part: str = ""
+    for cp: u32 in name.chars() {
+        if cp == '&' || cp == ',' {
+            if phrase(part) == wanted { return true }
+            part = ""
+        } else {
+            part.push(std.text.from_scalar(cp))
+        }
+    }
+    phrase(part) == wanted
+}
+
+/// The folder a search names outright: "thai", "Thai food", "dessert", "soups and stews".
+pub fn match_query(query: str) -> Option<(Shelf, Folder)> {
+    let words: Vec<str> = tokens(query)
+    while words.len() > 1u64 {
+        let last: str = words[words.len() - 1u64].clone()
+        if !tail_word(last) { break }
+        words.truncate(words.len() - 1u64)
+    }
+    let wanted: str = std.text.join(words, " ")
+    if wanted == "" { return .None }
+    for shelf in [Shelf.Dishes, Shelf.Cuisines] {
+        for folder in shelf.folders() {
+            if folder.slug == OTHER_CUISINE.slug { continue }
+            if phrase(folder.name) == wanted
+                || phrase(folder.topic) == wanted
+                || slug_phrase(folder.slug) == wanted
+                || name_part_matches(folder.name, wanted)
+            {
+                return .Some((shelf, folder.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// The folder prototypes: per dish folder, its example vectors; per cuisine, one vector.
+pub struct Prototypes {
+    pub dishes: Vec<Vec<Vec<f32>>>,
+    pub cuisines: Vec<Vec<f32>>,
+}
+
+/// Index of the dish folder a recipe vector belongs in: the folder whose two closest
+/// examples score best on average.
+pub fn dish_folder(vector: [f32], dishes: [Vec<Vec<f32>>]) -> Option<u64> {
+    let scores: Vec<f32> = []
+    for examples in dishes {
+        let example_scores: Vec<f32> = []
+        for example in examples { example_scores.push(embed.dot(vector, example)) }
+        example_scores.sort_by { a, b => std.Ord.cmp(b, a) }
+        let take: u64 = if example_scores.len() < CLOSEST_EXAMPLES { example_scores.len() } else { CLOSEST_EXAMPLES }
+        if take == 0u64 {
+            scores.push(F32_MIN)
+        } else {
+            let sum: f32 = 0.0f32
+            for i in 0u64..take { sum += example_scores[i] }
+            scores.push(sum / take.to_f32())
+        }
+    }
+    match best(scores.view_of()) {
+        .Some((index, _, _)) => .Some(index),
+        .None => .None,
+    }
+}
+
+/// Index of the cuisine a recipe vector belongs in, or None (Other) when the best scores
+/// under `CUISINE_MIN_SCORE` or within `CUISINE_MARGIN` of the runner-up.
+pub fn cuisine_of(vector: [f32], cuisines: [Vec<f32>]) -> Option<u64> {
+    let scores: Vec<f32> = []
+    for prototype in cuisines { scores.push(embed.dot(vector, prototype)) }
+    match best(scores.view_of()) {
+        .Some((index, top, runner_up)) => if top >= CUISINE_MIN_SCORE && top - runner_up >= CUISINE_MARGIN { .Some(index) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The best index with its score and the runner-up's (or MIN when alone).
+fn best(scores: [f32]) -> Option<(u64, f32, f32)> {
+    if scores.len() == 0u64 { return .None }
+    let top_i: u64 = 0u64
+    for i in 1u64..scores.len() {
+        if std.Ord.cmp(scores[i], scores[top_i]) is .Greater { top_i = i }
+    }
+    let runner: f32 = F32_MIN
+    let has_runner: bool = false
+    for i in 0u64..scores.len() {
+        if i == top_i { continue }
+        if !has_runner || std.Ord.cmp(scores[i], runner) is .Greater {
+            runner = scores[i]
+            has_runner = true
+        }
+    }
+    .Some((top_i, scores[top_i], runner))
+}
+
+/// The folder the embedding picks, or None without a vector or prototypes.
+fn automatic(shelf: Shelf, vector: Option<Vec<f32>>, prototypes: Option<Prototypes>) -> Option<Folder> {
+    let .Some(v) = vector else { return .None }
+    let .Some(p) = prototypes else { return .None }
+    match shelf {
+        .Dishes => match dish_folder(v.view_of(), p.dishes.view_of()) {
+            .Some(index) => .Some(DISH_FOLDERS[index].clone()),
+            .None => .None,
+        },
+        .Cuisines => match cuisine_of(v.view_of(), p.cuisines.view_of()) {
+            .Some(index) => .Some(CUISINES[index].clone()),
+            .None => .Some(OTHER_CUISINE.clone()),
+        },
+    }
+}
+
+/// The folder slug the shelf files a recipe in: the cook's pin when it names a folder
+/// of the shelf, else the embedding's pick, else Not sorted.
+pub fn file_recipe(
+    shelf: Shelf,
+    pinned: str,
+    vector: Option<Vec<f32>>,
+    prototypes: Option<Prototypes>,
+) -> str {
+    match shelf.pinnable(pinned) {
+        .Some(folder) => return folder.slug.clone(),
+        .None => (),
+    }
+    match automatic(shelf, vector, prototypes) {
+        .Some(folder) => folder.slug.clone(),
+        .None => UNSORTED.slug.clone(),
+    }
+}
+
+/// The library page's card conversion and helpers live in `home.blood`; `shelve` is
+/// used by the page and by search that names a folder.
+pub fn shelve(user_id: str, shelf: Shelf) -> Map<str, str> needs { sql.Db, Search } fails { sql.Error } {
+    let pins = library.recipe_pins(user_id)?
+    let vectors: Map<str, Vec<f32>> = Search.vectors(user_id)
+    let prototypes: Option<Prototypes> = Search.prototypes()
+    let out: Map<str, str> = Map.new<str, str>()
+    for pin in pins {
+        let pinned: str = match shelf { .Dishes => pin.folder.clone(), .Cuisines => pin.cuisine.clone() }
+        let vector: Option<Vec<f32>> = match vectors.lookup(pin.id) {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+        let slug: str = file_recipe(shelf, pinned, vector, prototypes)
+        out.insert(move pin.id.clone(), move slug.clone())
+    }
+    out
+}
+
+/// The non-empty folders of a shelf, in the shelf's order with Not sorted yet last,
+/// each with its titles filed A to Z.
+pub fn stacks(
+    shelf: Shelf,
+    filed: Map<str, str>,
+    cards: [library.LibraryCard],
+) -> Vec<views.Stack> {
+    let sorted: Vec<library.LibraryCard> = []
+    for card in cards { sorted.push(card.clone()) }
+    sort_a_to_z(mut sorted)
+    let sorted_view: [library.LibraryCard] = sorted.view_of()
+    let out: Vec<views.Stack> = []
+    let folders: Vec<Folder> = shelf.folders()
+    folders.push(UNSORTED.clone())
+    for folder in folders {
+        let titles: Vec<str> = []
+        for card in sorted_view {
+            match filed.lookup(card.id.clone()) {
+                .Some(slug) => if slug == folder.slug { titles.push(card.title.clone()) },
+                .None => (),
+            }
+        }
+        if titles.len() == 0u64 { continue }
+        let top: Vec<str> = []
+        let limit: u64 = if titles.len() < STACK_TITLES { titles.len() } else { STACK_TITLES }
+        for i in 0u64..limit { top.push(titles[i].clone()) }
+        let more: u64 = if titles.len() > STACK_TITLES { titles.len() - STACK_TITLES } else { 0u64 }
+        out.push(views.Stack { slug: folder.slug.clone(), name: folder.name.clone(), count: titles.len(), titles: top, more })
+    }
+    out
+}
+
+/// Papers showing under a stack's top ticket: one per further recipe, up to two.
+pub fn stack_layers(count: u64) -> u64 {
+    if count <= 1u64 { 0u64 } else if count - 1u64 > 2u64 { 2u64 } else { count - 1u64 }
+}
+
+/// The folder the recipe page shows as current for a choice.
+pub fn filing_choice_shown(choice: views.FilingChoice) -> str {
+    for option in choice.options {
+        if option.slug == choice.pinned { return option.name.clone() }
+    }
+    choice.automatic.clone()
+}
+
+/// "Desserts & sweets · French", or empty when neither is known.
+pub fn filing_summary(f: views.Filing) -> str {
+    let folder: str = filing_choice_shown(f.folder.clone())
+    let cuisine: str = filing_choice_shown(f.cuisine.clone())
+    let out: str = ""
+    if folder != "" && folder != OTHER_CUISINE.name {
+        out.push(folder)
+    }
+    if cuisine != "" && cuisine != OTHER_CUISINE.name {
+        if out.len() > 0u64 { out.push(" · ") }
+        out.push(cuisine)
+    }
+    out
+}
+
+priv fn filing_choice(shelf: Shelf, pinned: str, automatic: Option<Folder>) -> views.FilingChoice {
+    let options: Vec<views.FilingOption> = []
+    for f in shelf.folders() { options.push(views.FilingOption { slug: f.slug.clone(), name: f.name.clone() }) }
+    views.FilingChoice {
+        pinned: match shelf.pinnable(pinned) { .Some(f) => f.slug.clone(), .None => "" },
+        automatic: match automatic { .Some(f) => f.name.clone(), .None => "" },
+        options,
+    }
+}
+
+/// The recipe page's filing. Never waits on the sidecar: the automatic picks show
+/// only once the prototypes are ready.
+pub fn filing(user_id: str, recipe_id: str) -> views.Filing needs { sql.Db, Search } fails { sql.Error } {
+    let pin = library.recipe_pin(user_id, recipe_id)?
+    let prototypes: Option<Prototypes> = Search.prototypes()
+    let vector: Option<Vec<f32>> = match prototypes {
+        .Some(_) => library.recipe_vector(recipe_id)?,
+        .None => .None,
+    }
+    let folder_auto: Option<Folder> = automatic(.Dishes, vector.clone(), prototypes.clone())
+    let cuisine_auto: Option<Folder> = automatic(.Cuisines, vector, prototypes)
+    views.Filing {
+        folder: filing_choice(.Dishes, pin.folder, folder_auto),
+        cuisine: filing_choice(.Cuisines, pin.cuisine, cuisine_auto),
+    }
+}

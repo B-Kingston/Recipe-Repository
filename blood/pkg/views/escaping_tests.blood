@@ -1,0 +1,67 @@
+/// Escaping security tests against the imported upstream engine (no loosened
+/// rules): HTML text, quoted/unquoted attributes, URL schemes, JavaScript
+/// strings/values and RCDATA, plus page-level escaping through the renderer.
+namespace views
+
+priv fn esc_render(src: str, data: html_template.Value) -> str fails { html_template.Error } {
+    let s = html_template.compile(src)?
+    s.render("main", data)?.into_str()
+}
+
+test "escaping: html text, attributes and Unquoted attribute rules" {
+    assert esc_render("{{.}}", html_template.Value.str("<b>Hi & \"bye\" 'ok'</b>"))? == "&lt;b&gt;Hi &amp; &quot;bye&quot; &#39;ok&#39;&lt;/b&gt;"
+    assert esc_render("<p title=\"{{.}}\">x</p>", html_template.Value.str("\" onmouseover=\"alert(1)"))? == "<p title=\"&quot; onmouseover=&quot;alert(1)\">x</p>"
+    assert esc_render("<input value={{.}}>", html_template.Value.str("a b\"'=<>`"))? == "<input value=a&#32;b&quot;&#39;&#61;&lt;&gt;&#96;>"
+    assert esc_render("<input value={{.}}>", html_template.Value.str(""))? == "<input value=ZbloodZ>"
+    // NUL is emitted as U+FFFD in text and quoted attributes.
+    assert esc_render("{{.}}", html_template.Value.str("a\u{0000}b"))? == "a\u{FFFD}b"
+    assert esc_render("<p title=\"{{.}}\">", html_template.Value.str("a\u{0000}b"))? == "<p title=\"a\u{FFFD}b\">"
+}
+
+test "escaping: javascript and data URLs are blocked" {
+    assert esc_render("<a href=\"{{.}}\">x</a>", html_template.Value.str("javascript:alert(1)"))? == "<a href=\"#ZbloodZ\">x</a>"
+    assert esc_render("<a href=\"{{.}}\">x</a>", html_template.Value.str(" \tJaVaScRiPt:alert(1)"))? == "<a href=\"#ZbloodZ\">x</a>"
+    assert esc_render("<a href=\"{{.}}\">x</a>", html_template.Value.str("data:text/html,<script>alert(1)</script>"))? == "<a href=\"#ZbloodZ\">x</a>"
+    assert esc_render("<a href=\"{{.}}\">x</a>", html_template.Value.str("https://example.com/a?b=1&c=2"))? == "<a href=\"https://example.com/a?b=1&amp;c=2\">x</a>"
+    assert esc_render("<img srcset=\"{{.}} 1x\">", html_template.Value.str("javascript:alert(1)"))? == "<img srcset=\"#ZbloodZ 1x\">"
+}
+
+test "escaping: script values, event handlers, CSS url and RCDATA" {
+    assert esc_render("<script>var x = {{.}};</script>", html_template.Value.str("</script><script>alert(1)</script>"))? == "<script>var x = \"\\u003c\\/script\\u003e\\u003cscript\\u003ealert(1)\\u003c\\/script\\u003e\";</script>"
+    assert esc_render("<script>var n = {{.}};</script>", html_template.Value.int(42i64))? == "<script>var n = 42;</script>"
+    assert esc_render("<button onclick=\"f('{{.}}')\">go</button>", html_template.Value.str("');alert(1)//"))? == "<button onclick=\"f('\\u0027);alert(1)\\/\\/')\">go</button>"
+    assert esc_render("<button onclick=\"f({{.}})\">go</button>", html_template.Value.str("x\"y"))? == "<button onclick=\"f(&quot;x\\u0022y&quot;)\">go</button>"
+    assert esc_render("<div style=\"background: url('{{.}}')\"></div>", html_template.Value.str("javascript:alert(1)"))? == "<div style=\"background: url('#ZbloodZ')\"></div>"
+    assert esc_render("<textarea>{{.}}</textarea>", html_template.Value.html(html_template.SafeHtml.raw_trusted("</textarea><script>x</script>"))) ? == "<textarea>&lt;/textarea&gt;&lt;script&gt;x&lt;/script&gt;</textarea>"
+}
+
+test "escaping: recipe page escapes text, attributes and unsafe links" {
+    provide { std.sys.SystemFs } {
+        let json: str = std.sys.Fs.read_text("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        view.recipe.id = "r1\" onmouseover=\"alert(1)"
+        view.recipe.title = "<script>alert(\"x\")</script> &"
+        view.recipe.description = "\"><img src=x onerror=alert(1)>"
+        if view.steps.len() > 0u64 {
+            view.steps[0u64].block.text = "<script>step()</script>"
+        }
+        let sources: Vec<Source> = [
+            Source { title: "bad \"link\" & <b>", url: "javascript:alert(1)" },
+            Source { title: "good", url: "https://example.com/a?x=1&y=\"<>\"" },
+        ]
+        view.sources = move sources
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(65_536u64)
+        r.render_recipe(view, mut out)?
+        let html: str = out.to_str()?
+        assert !html.contains("<script>alert")
+        assert !html.contains("<script>step")
+        assert !html.contains("\" onmouseover=\"alert(1)")
+        assert html.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp;")
+        assert html.contains("&quot; onmouseover=&quot;alert(1)")
+        assert html.contains("&lt;script&gt;step()&lt;/script&gt;")
+        assert html.contains("href=\"#ZbloodZ\"")
+        assert !html.contains("href=\"javascript:")
+        assert html.contains("href=\"https://example.com/a?x=1&amp;y=&quot;&lt;&gt;&quot;\"")
+    }
+}

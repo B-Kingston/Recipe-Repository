@@ -1,0 +1,820 @@
+/// Client of the EmbeddingGemma 2 sidecar: a llama.cpp `llama-server --embeddings`
+/// process serving OpenAI-style `/v1/embeddings`. Pure prompt, vector and reply
+/// helpers; live calls go through `pkg/https` with explicit private-address opt-in.
+namespace embed
+
+/// Native EmbeddingGemma 2 output size.
+pub const DIMENSIONS: u64 = 768u64
+/// Task prefix for retrieval queries.
+pub const QUERY_PREFIX: str = "task: search result | query: "
+/// Inputs per HTTP request.
+pub const REQUEST_BATCH: u64 = 16u64
+/// Per-request timeout for media and background work, in nanoseconds (300 s).
+pub const REQUEST_TIMEOUT_NS: u64 = 300_000_000_000u64
+/// Per-request timeout of a page, in nanoseconds (10 s).
+pub const INTERACTIVE_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Startup attempts while the sidecar starts or downloads its model.
+pub const STARTUP_ATTEMPTS: u32 = 60u32
+/// Wait between startup attempts, in nanoseconds (30 s).
+pub const STARTUP_RETRY_NS: u64 = 30_000_000_000u64
+
+/// One input to embed.
+@derive(Eq)
+pub enum Input {
+    Text(str),
+    /// JPEG bytes.
+    Image(Vec<u8>),
+    /// WAV bytes (16 kHz mono PCM).
+    Audio(Vec<u8>),
+}
+
+/// A failed embedding call, carrying the message Rust returns as `String`.
+@derive(Eq)
+pub struct Error {
+    pub message: str,
+}
+
+pub fn Error.text(e: Error) -> str { e.message.clone() }
+
+/// Formats a retrieval document the way EmbeddingGemma 2 was trained.
+pub fn document(title: str, body: str) -> str {
+    let title_text: str = scale.trim_unicode(title)
+    let shown: str = if title_text == "" { "none" } else { title_text }
+    "title: $shown | text: $body"
+}
+
+/// Formats a retrieval query.
+pub fn query(text: str) -> str {
+    let trimmed: str = scale.trim_unicode(text)
+    "$QUERY_PREFIX$trimmed"
+}
+
+/// A configured sidecar endpoint: base URL (no trailing slash needed) and request timeout.
+@derive(Eq)
+pub struct Embedder {
+    pub base_url: str
+    pub timeout_ns: u64
+}
+
+pub fn Embedder.new(base_url: str) -> Embedder {
+    Embedder { base_url: base_url.clone(), timeout_ns: REQUEST_TIMEOUT_NS }
+}
+
+pub fn Embedder.with_timeout(e: Embedder, timeout_ns: u64) -> Embedder {
+    Embedder { base_url: e.base_url.clone(), timeout_ns }
+}
+
+/// A handle for page requests, which give up after `INTERACTIVE_TIMEOUT_NS`.
+pub fn Embedder.interactive(e: Embedder) -> Embedder {
+    Embedder.with_timeout(e, INTERACTIVE_TIMEOUT_NS)
+}
+
+/// `EMBEDDING_URL` trimmed; `None` when unset or blank.
+pub fn from_url(raw: Option<str>) -> Option<Embedder> {
+    match raw {
+        .Some(value) => {
+            let trimmed: str = scale.trim_unicode(value)
+            if trimmed == "" { .None } else { .Some(Embedder.new(trimmed)) }
+        },
+        .None => .None,
+    }
+}
+
+/// One sidecar request layer. Live uses HTTP; Test answers synthetic vectors in memory.
+pub shareable service Embeddings {
+    /// Embeds one request's inputs in order, as unit-length vectors.
+    fn embed_batch(base_url: str, timeout_ns: u64, inputs: Vec<Input>) -> Vec<Vec<f32>> fails { Error };
+    /// As [[embed_batch]], but stops promptly when `cancel` is cancelled or `deadline_ns`
+    /// (0 for none) passes. Existing callers keep using [[embed_batch]].
+    fn embed_batch_cancelled(base_url: str, timeout_ns: u64, inputs: Vec<Input>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> Vec<Vec<f32>> fails { Error };
+}
+
+/// Embeds every input, in order, as unit-length vectors, batching by `REQUEST_BATCH`.
+pub fn Embedder.embed(e: Embedder, inputs: Vec<Input>) -> Vec<Vec<f32>> needs { Embeddings } fails { Error } {
+    let vectors: Vec<Vec<f32>> = []
+    let start: u64 = 0u64
+    while start < inputs.len() {
+        let end: u64 = std.num.min<u64>(start + REQUEST_BATCH, inputs.len())
+        let batch: Vec<Input> = Vec.with_capacity<Input>(end - start)
+        for i in start..end { batch.push(inputs[i].clone()) }
+        let expected: u64 = batch.len()
+        let got: Vec<Vec<f32>> = Embeddings.embed_batch(e.base_url, e.timeout_ns, batch)?
+        if got.len() != expected {
+            fail Error { message: "embedding service returned ${got.len()} vectors for $expected inputs" }
+        }
+        for v in move got { vectors.push(move v) }
+        start = end
+    }
+    vectors
+}
+
+/// Embeds every input like [[Embedder.embed]], stopping promptly on cancellation or when
+/// `deadline_ns` (0 for none) passes. Each batch gets the smaller of the configured timeout
+/// and the time left before the deadline.
+pub fn Embedder.embed_cancelled(e: Embedder, inputs: Vec<Input>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> Vec<Vec<f32>> needs { Embeddings, std.sys.Clock } fails { Error } {
+    let vectors: Vec<Vec<f32>> = []
+    let start: u64 = 0u64
+    while start < inputs.len() {
+        let now: u64 = std.sys.Clock.now()
+        if deadline_ns > 0u64 && now >= deadline_ns {
+            fail Error { message: "embedding service slow: operation timed out" }
+        }
+        let timeout_ns: u64 = if deadline_ns > 0u64 {
+            let remaining: u64 = deadline_ns - now
+            if e.timeout_ns == 0u64 || remaining < e.timeout_ns { remaining } else { e.timeout_ns }
+        } else { e.timeout_ns }
+        let end: u64 = std.num.min<u64>(start + REQUEST_BATCH, inputs.len())
+        let batch: Vec<Input> = Vec.with_capacity<Input>(end - start)
+        for i in start..end { batch.push(inputs[i].clone()) }
+        let expected: u64 = batch.len()
+        let got: Vec<Vec<f32>> = Embeddings.embed_batch_cancelled(e.base_url, timeout_ns, batch, cancel, deadline_ns)?
+        if got.len() != expected {
+            fail Error { message: "embedding service returned ${got.len()} vectors for $expected inputs" }
+        }
+        for v in move got { vectors.push(move v) }
+        start = end
+    }
+    vectors
+}
+
+/// Waits until the sidecar embeds a probe text, retrying every 30 s for up to half an hour.
+pub fn Embedder.wait_until_ready(e: Embedder) -> bool needs { Embeddings, std.sys.Clock, std.Log } {
+    let attempt: u32 = 1u32
+    while attempt <= STARTUP_ATTEMPTS {
+        let probe: Vec<Input> = [Input.Text(query("ready"))]
+        let failure: str = try {
+            let _ = e.embed(probe)?;
+            ""
+        } catch { Error { message } => message }
+        if failure == "" { return true }
+        std.Log.warn("Embedding service is not ready", [
+            std.log.Field.Uint("attempt", attempt.to_u64()),
+            std.log.Field.Str("error", failure),
+        ])
+        if attempt < STARTUP_ATTEMPTS {
+            std.sys.Clock.sleep(std.time.Duration { ns: STARTUP_RETRY_NS.to_i64() })
+        }
+        attempt = attempt + 1u32
+    }
+    false
+}
+
+priv fn quiet_nan(x: f32) -> f32 {
+    std.f32.from_bits(x.to_bits() | 0x0040_0000u32)
+}
+
+/// One rounded f32 multiply, with the NaN payload Rust's baseline x86 code returns
+/// (the right operand when both are NaN) and without FMA contraction.
+pub fn mul(a: f32, b: f32) -> f32 {
+    let a_nan: bool = std.f32.is_nan(a)
+    let b_nan: bool = std.f32.is_nan(b)
+    if a_nan { return quiet_nan(a) }
+    if b_nan { return quiet_nan(b) }
+    std.f32.black_box(a * b)
+}
+
+/// One rounded f32 add, keeping the left operand's NaN payload when both are NaN,
+/// without FMA contraction.
+pub fn add(a: f32, b: f32) -> f32 {
+    let a_nan: bool = std.f32.is_nan(a)
+    let b_nan: bool = std.f32.is_nan(b)
+    if a_nan {
+        if b_nan { return quiet_nan(b) }
+        return quiet_nan(a)
+    }
+    if b_nan { return quiet_nan(b) }
+    std.f32.black_box(a + b)
+}
+
+/// One rounded f32 subtract, without FMA contraction.
+pub fn sub(a: f32, b: f32) -> f32 {
+    let a_nan: bool = std.f32.is_nan(a)
+    let b_nan: bool = std.f32.is_nan(b)
+    if a_nan {
+        if b_nan { return quiet_nan(b) }
+        return quiet_nan(a)
+    }
+    if b_nan { return quiet_nan(b) }
+    std.f32.black_box(a - b)
+}
+
+/// Scales a vector to unit length (a zero vector stays zero). Rust's `sum::<f32>()` starts at -0.0.
+pub fn normalize(mut vector: Vec<f32>) {
+    let sum: f32 = -0.0f32
+    let finite: bool = true
+    for v in vector {
+        if !is_finite_f32(v) { finite = false; break }
+        sum = sum + std.f32.black_box(v * v)
+    }
+    if !finite {
+        sum = -0.0f32
+        for v in vector { sum = add(sum, mul(v, v)) }
+    }
+    let norm: f32 = sum.sqrt()
+    if norm > 0.0f32 {
+        for i in 0..vector.len() {
+            vector[i] = vector[i] / norm
+        }
+    }
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    (x.to_bits() & 0x7f80_0000u32) != 0x7f80_0000u32
+}
+
+/// Cosine similarity of two unit vectors: zip stops at the shorter vector.
+/// Finite inputs take a plain ordered loop; anything NaN or infinite (or an overflowing sum)
+/// falls back to the exact NaN/overflow path. A finite final sum proves every operand and
+/// intermediate was finite, because NaN and infinity propagate out of a sum.
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    let sum: f32 = -0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        sum = sum + a[i] * b[i]
+        i += 1u64
+    }
+    if !is_finite_f32(sum) { return dot_slow(a, b) }
+    sum
+}
+
+@cold
+priv fn dot_slow(a: [f32], b: [f32]) -> f32 {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    let sum: f32 = -0.0f32
+    for i in 0..n { sum = add(sum, mul(a[i], b[i])) }
+    sum
+}
+
+/// Four entries' dot products with one query in SIMD lanes. Each lane keeps the strict sequential
+/// addition order of `dot`; SIMD runs across the four entries, never within one sum. A lane whose
+/// result is not finite reruns the scalar slow path.
+pub fn dot4(query: [f32], a: [f32], b: [f32], c: [f32], d: [f32]) -> (f32, f32, f32, f32) {
+    let n: u64 = std.num.min<u64>(std.num.min<u64>(query.len(), a.len()), std.num.min<u64>(std.num.min<u64>(b.len(), c.len()), d.len()))
+    let acc: simd<f32, 4> = std.simd.f32x4.splat(-0.0f32)
+    let i: u64 = 0u64
+    while i < n {
+        let q: simd<f32, 4> = std.simd.f32x4.splat(query[i])
+        let row: simd<f32, 4> = std.simd.f32x4.from_array([a[i], b[i], c[i], d[i]])
+        let product: simd<f32, 4> = std.simd.f32x4.mul(q, row)
+        acc = std.simd.f32x4.add(acc, product)
+        i += 1u64
+    }
+    let out: [f32; 4] = std.simd.f32x4.to_array(acc)
+    let r0: f32 = if is_finite_f32(out[0u64]) { out[0u64] } else { dot_slow(query, a) }
+    let r1: f32 = if is_finite_f32(out[1u64]) { out[1u64] } else { dot_slow(query, b) }
+    let r2: f32 = if is_finite_f32(out[2u64]) { out[2u64] } else { dot_slow(query, c) }
+    let r3: f32 = if is_finite_f32(out[3u64]) { out[3u64] } else { dot_slow(query, d) }
+    (r0, r1, r2, r3)
+}
+
+/// Little-endian f32 bytes for a BLOB column.
+pub fn to_blob(vector: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(vector.len() * 4u64)
+    for v in vector {
+        let bits: u32 = v.to_bits()
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+    }
+    out
+}
+
+/// Reads a stored vector; `None` when the BLOB is not a full vector.
+pub fn from_blob(bytes: [u8]) -> Option<Vec<f32>> {
+    if bytes.len() != DIMENSIONS * 4u64 { return .None }
+    let out: Vec<f32> = Vec.with_capacity<f32>(DIMENSIONS)
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let bits: u32 = std.bytes.load_u32_le(bytes, at)
+        out.push(std.f32.from_bits(bits))
+        at += 4u64
+    }
+    .Some(out)
+}
+
+/// First `limit` characters of `text`.
+pub fn take_chars(text: str, limit: u64) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < text.len() && count < limit {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        out.push(text[at..at + d.len])
+        at += d.len
+        count += 1u64
+    }
+    out
+}
+
+/// Appends `s` as a JSON string exactly as serde_json writes one.
+pub fn push_json_string(mut out: str, s: str) {
+    out.push("\"")
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let at: u64 = 0u64
+    while at < s.len() {
+        let b: u8 = s.byte(at)
+        if b == '"' {
+            out.push("\\\"")
+            at += 1u64
+        } else if b == '\\' {
+            out.push("\\\\")
+            at += 1u64
+        } else if b == '\n' {
+            out.push("\\n")
+            at += 1u64
+        } else if b == '\r' {
+            out.push("\\r")
+            at += 1u64
+        } else if b == '\t' {
+            out.push("\\t")
+            at += 1u64
+        } else if b == 8u8 {
+            out.push("\\b")
+            at += 1u64
+        } else if b == 12u8 {
+            out.push("\\f")
+            at += 1u64
+        } else if b < 0x20u8 {
+            out.push("\\u00")
+            out.push_byte(hex[(b >> 4u8).to_u64()] & 127u8)
+            out.push_byte(hex[(b & 15u8).to_u64()] & 127u8)
+            at += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            out.push(s[at..at + d.len])
+            at += d.len
+        }
+    }
+    out.push("\"")
+}
+
+/// The exact request JSON bytes for one batch: serde_json's sorted-key compact JSON.
+pub fn request_json(inputs: [Input]) -> str {
+    let out: str = ""
+    out.push("{\"encoding_format\":\"float\",\"input\":[")
+    for i in 0..inputs.len() {
+        if i > 0u64 { out.push(",") }
+        match inputs[i] {
+            .Text(text) => push_json_string(mut out, text),
+            .Image(jpeg) => {
+                out.push("{\"content\":[{\"image_url\":{\"url\":\"data:image/jpeg;base64,")
+                out.push(std.enc.base64_str(jpeg, std.enc.Base64.Standard))
+                out.push("\"},\"type\":\"image_url\"}]}")
+            },
+            .Audio(wav) => {
+                out.push("{\"content\":[{\"input_audio\":{\"data\":\"")
+                out.push(std.enc.base64_str(wav, std.enc.Base64.Standard))
+                out.push("\",\"format\":\"wav\"},\"type\":\"input_audio\"}]}")
+            },
+        }
+    }
+    out.push("]}")
+    out
+}
+
+/// One response row before ordering: index and raw vector values.
+@derive(Eq)
+pub struct RawRow {
+    pub index: u64
+    pub vector: Vec<f32>,
+}
+
+/// Checks row count and dimensions and normalises every vector (shared by live and test layers).
+pub fn validate_vectors(rows: Vec<RawRow>, expected: u64) -> Vec<Vec<f32>> fails { Error } {
+    if rows.len() != expected {
+        fail Error { message: "embedding service returned ${rows.len()} vectors for $expected inputs" }
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(rows.len())
+    for row in rows {
+        if row.vector.len() != DIMENSIONS {
+            fail Error { message: "embedding service returned ${row.vector.len()}-dimensional vectors, expected ${DIMENSIONS}" }
+        }
+        let v: Vec<f32> = row.vector.clone()
+        normalize(mut v)
+        out.push(move v)
+    }
+    out
+}
+
+/// Parses an OpenAI `/v1/embeddings` reply and normalises its rows, as Rust's `parse_response`.
+pub fn parse_response(bytes: [u8], expected: u64) -> Vec<Vec<f32>> fails { Error } {
+    let text: str = match (try { std.text.from_utf8_slice(bytes)? }) {
+        .Ok(v) => v,
+        .Err(_) => fail Error { message: "embedding service sent invalid JSON: invalid unicode code point" },
+    }
+    match mediatext.serde_json_syntax_error(text.clone()) {
+        .Some(problem) => fail Error { message: "embedding service sent invalid JSON: $problem" },
+        .None => (),
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject })?
+    } catch {
+        e => fail Error { message: "embedding service sent invalid JSON: ${json_error_text(e)}" },
+    }
+    let root: std.json.DocNode = doc.root()
+    let data: std.json.DocNode = match root.get("data") {
+        .Some(node) => if node.is_array() { node } else { fail Error { message: "embedding service response has no data" } },
+        .None => fail Error { message: "embedding service response has no data" },
+    }
+    let rows: Vec<RawRow> = Vec.with_capacity<RawRow>(data.len())
+    let iter: std.json.DocElems = data.elems()
+    while iter.next(data) is .Some(item) {
+        let index: u64 = match item.get("index") {
+            .Some(node) => node.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let vector: Vec<f32> = match item.get("embedding") {
+            .Some(node) => if node.is_array() {
+                let values: Vec<f32> = Vec.with_capacity<f32>(node.len())
+                let list: std.json.DocElems = node.elems()
+                while list.next(node) is .Some(value) {
+                    let number: Option<f64> = value.as_f64()
+                    if number is .Some(v) { values.push(v.to_f32()) }
+                }
+                values
+            } else {
+                []
+            },
+            .None => [],
+        }
+        rows.push(RawRow { index, vector: move vector })
+    }
+    // Rust's sort_by_key is stable, so rows with equal indexes keep reply order.
+    rows.sort_by_key(|row: RawRow| -> u64 { row.index })
+    validate_vectors(rows, expected)?
+}
+
+/// Converts a request timeout in nanoseconds to `pkg/https` milliseconds.
+pub fn timeout_ms(timeout_ns: u64) -> u64 {
+    let ms: u64 = timeout_ns / 1_000_000u64
+    if ms == 0u64 && timeout_ns > 0u64 { 1u64 } else { ms }
+}
+
+/// The endpoint URL for a sidecar base URL, dropping trailing slashes.
+pub fn endpoint_url(base_url: str) -> str {
+    let trimmed: str = scale.trim_unicode(base_url)
+    let end: u64 = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == '/' { end -= 1u64 }
+    let base: str = if end == 0u64 { "" } else { trimmed[0..end].clone() }
+    "$base/v1/embeddings"
+}
+
+priv fn json_error_text(e: std.json.Bad) -> str {
+    "invalid data"
+}
+
+/// Rust `reqwest::StatusCode` Display: "500 Internal Server Error", "599 <unknown status code>".
+pub fn status_display(code: u16) -> str {
+    let reason: str = match code {
+        100u16 => "Continue", 101u16 => "Switching Protocols", 102u16 => "Processing", 103u16 => "Early Hints",
+        200u16 => "OK", 201u16 => "Created", 202u16 => "Accepted", 203u16 => "Non Authoritative Information",
+        204u16 => "No Content", 205u16 => "Reset Content", 206u16 => "Partial Content", 207u16 => "Multi-Status",
+        208u16 => "Already Reported", 226u16 => "IM Used",
+        300u16 => "Multiple Choices", 301u16 => "Moved Permanently", 302u16 => "Found", 303u16 => "See Other",
+        304u16 => "Not Modified", 305u16 => "Use Proxy", 307u16 => "Temporary Redirect", 308u16 => "Permanent Redirect",
+        400u16 => "Bad Request", 401u16 => "Unauthorized", 402u16 => "Payment Required", 403u16 => "Forbidden",
+        404u16 => "Not Found", 405u16 => "Method Not Allowed", 406u16 => "Not Acceptable",
+        407u16 => "Proxy Authentication Required", 408u16 => "Request Timeout", 409u16 => "Conflict",
+        410u16 => "Gone", 411u16 => "Length Required", 412u16 => "Precondition Failed",
+        413u16 => "Payload Too Large", 414u16 => "URI Too Long", 415u16 => "Unsupported Media Type",
+        416u16 => "Range Not Satisfiable", 417u16 => "Expectation Failed", 418u16 => "I'm a teapot",
+        421u16 => "Misdirected Request", 422u16 => "Unprocessable Entity", 423u16 => "Locked",
+        424u16 => "Failed Dependency", 425u16 => "Too Early", 426u16 => "Upgrade Required",
+        428u16 => "Precondition Required", 429u16 => "Too Many Requests",
+        431u16 => "Request Header Fields Too Large", 451u16 => "Unavailable For Legal Reasons",
+        500u16 => "Internal Server Error", 501u16 => "Not Implemented", 502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable", 504u16 => "Gateway Timeout", 505u16 => "HTTP Version Not Supported",
+        506u16 => "Variant Also Negotiates", 507u16 => "Insufficient Storage", 508u16 => "Loop Detected",
+        510u16 => "Not Extended", 511u16 => "Network Authentication Required",
+        _ => "<unknown status code>",
+    }
+    "$code $reason"
+}
+
+priv fn http_failure_text(e: https.Error, url: str) -> str {
+    match e {
+        https.Error.BodyRead => "embedding service response failed: error decoding response body",
+        https.Error.MalformedResponse => "embedding service response failed: error decoding response body",
+        https.Error.BodyTooLarge { .. } => "embedding service response failed: response body too large",
+        https.Error.HttpStatus { .. } => "embedding service response failed: error decoding response body",
+        https.Error.Timeout { .. } => "embedding service slow: request timed out for url ($url)",
+        _ => "embedding service unreachable: error sending request for url ($url)",
+    }
+}
+
+priv fn embed_http(
+    base_url: str,
+    timeout_ns: u64,
+    inputs: Vec<Input>,
+    cancel: Option<std.tasks.CancelToken>,
+    deadline_ns: u64,
+) -> Vec<Vec<f32>> needs { https.Https, std.sys.Clock } fails { Error } {
+    let expected: u64 = inputs.len()
+    let json: str = request_json(inputs)
+    let body_bytes: Vec<u8> = []
+    body_bytes.push_str(json)
+    let ms: u64 = timeout_ms(timeout_ns)
+    let url: str = endpoint_url(base_url)
+    if deadline_ns > 0u64 {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail Error { message: "embedding service slow: operation timed out" }
+        }
+        let rem_ns: u64 = deadline_ns - now
+        let rem_ms: u64 = if rem_ns > std.u64.MAX - 999_999u64 { std.u64.MAX / 1_000_000u64 } else { (rem_ns + 999_999u64) / 1_000_000u64 }
+        let rem_ms: u64 = if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        if ms == 0u64 || rem_ms < ms { ms = rem_ms }
+    }
+    let req: https.Request = https.Request.post(url.clone(), move body_bytes)
+        .with_header("Content-Type", "application/json")
+        .allow_private()
+        .with_timeouts(ms, ms)
+        .with_max_response_bytes(std.u64.MAX)
+    let resp: https.Response = try {
+        match cancel {
+            .Some(token) => https.Https.send(req, Option.Some(token))?,
+            .None => https.send(req)?,
+        }
+    } catch {
+        e => fail Error { message: http_failure_text(e, url) },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let detail: str = take_chars(std.text.from_utf8_lossy(resp.body.view_of()), 300u64)
+        fail Error { message: "embedding service returned ${status_display(resp.status)}: $detail" }
+    }
+    parse_response(resp.body.view_of(), expected)?
+}
+
+/// Live sidecar layer over `pkg/https`. Sidecars live on a private address, so each
+/// request opts in explicitly with `allow_private`.
+pub layer Embeddings.Https: Embeddings needs { https.Https, std.sys.Clock } {
+    fn embed_batch(base_url: str, timeout_ns: u64, inputs: Vec<Input>) -> Vec<Vec<f32>> fails { Error } {
+        embed_http(base_url, timeout_ns, inputs, Option.None, 0u64)?
+    }
+    fn embed_batch_cancelled(base_url: str, timeout_ns: u64, inputs: Vec<Input>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> Vec<Vec<f32>> fails { Error } {
+        embed_http(base_url, timeout_ns, inputs, Option.Some(cancel), deadline_ns)?
+    }
+}
+
+/// Test control for the deterministic sidecar layer. Every test starts with model 1.
+pub shareable service TestCtrl {
+    fn reset();
+    fn set_model(model: u64);
+    fn set_delay_ns(delay_ns: u64);
+    fn set_slow(needle: str, delay_ns: u64);
+    fn set_dimensions(dim: u64);
+    fn set_fail(status: u16, body: str);
+    fn set_raw_reply(body: str);
+    fn set_rule(needle: str, vector: Vec<f32>);
+    fn texts() -> Vec<str>;
+    fn batch_count() -> u64;
+    fn vector_for(text: str) -> Vec<f32>;
+}
+
+priv struct Rule {
+    needle: str,
+    vector: Vec<f32>,
+}
+
+priv struct TestState {
+    model: u64,
+    delay_ns: u64,
+    slow_needle: str,
+    slow_delay_ns: u64,
+    dimensions: u64,
+    failing: bool,
+    fail_status: u16,
+    fail_body: str,
+    raw: Option<str>,
+    rules: Vec<Rule>,
+    texts: Vec<str>,
+    batches: u64,
+}
+
+priv fn test_state_new() -> std.sync.Shared<std.sync.Mutex<TestState>> {
+    std.sync.Shared.new_mutex<TestState>(TestState {
+        model: 1u64,
+        delay_ns: 0u64,
+        slow_needle: "",
+        slow_delay_ns: 0u64,
+        dimensions: 0u64,
+        failing: false,
+        fail_status: 200u16,
+        fail_body: "",
+        raw: .None,
+        rules: [],
+        texts: [],
+        batches: 0u64,
+    })
+}
+
+/// Deterministic synthetic unit vector for `text` under `model`.
+pub fn synthetic_vector(text: str, model: u64) -> Vec<f32> {
+    let seed: u64 = 1_234_567_891u64 ^ model.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    let s: u64 = seed
+    for i in 0..text.len() {
+        s = s.wrapping_mul(1_315_423_911u64).wrapping_add(text.byte(i).to_u64()) ^ (s >> 29u64)
+    }
+    if s == 0u64 { s = 1u64 }
+    let out: Vec<f32> = Vec.with_capacity<f32>(DIMENSIONS)
+    while out.len() < DIMENSIONS {
+        s ^= s << 13u64
+        s ^= s >> 7u64
+        s ^= s << 17u64
+        let n: u64 = s % 2001u64
+        out.push((n.to_f32() / 1000.0f32) - 1.0f32)
+    }
+    let v: Vec<f32> = move out
+    normalize(mut v)
+    v
+}
+
+priv fn number_u64(text: str) -> u64 {
+    try { std.json.decode<u64>(text.clone())? } catch { std.json.Bad { .. } => 0u64 }
+}
+
+priv fn number_f64(text: str) -> Option<f64> {
+    try { Option.Some(std.json.decode<f64>(text.clone())?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn input_key(input: Input) -> str {
+    match input {
+        .Text(text) => text.clone(),
+        .Image(bytes) => "image:${bytes.len()}",
+        .Audio(bytes) => "audio:${bytes.len()}",
+    }
+}
+
+priv fn test_wait(wait_ns: u64, timeout_ns: u64, cancel: Option<std.tasks.CancelToken>, deadline_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let start: u64 = std.sys.Clock.now()
+    let timed_after: Option<u64> = if timeout_ns > 0u64 && wait_ns > timeout_ns { Option.Some { value: start + timeout_ns } } else { Option.None }
+    let end: u64 = std.u64.saturating_add(start, wait_ns)
+    let hit_timeout: bool = false
+    match timed_after {
+        Option.Some { value: t } => { end = t; hit_timeout = true },
+        Option.None => (),
+    }
+    if deadline_ns > 0u64 {
+        if deadline_ns <= start { fail Error { message: "embedding service slow: operation timed out" } }
+        if deadline_ns < end { end = deadline_ns; hit_timeout = true }
+    }
+    loop {
+        match cancel {
+            Option.Some { value: tok } => if std.tasks.CancelToken.is_cancelled(tok) {
+                fail Error { message: "embedding service unreachable: operation cancelled" }
+            },
+            Option.None => (),
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= end { break }
+        let rem: u64 = end - now
+        let slice: u64 = if rem < 20_000_000u64 { rem } else { 20_000_000u64 }
+        std.sys.Clock.sleep(std.time.Duration { ns: slice.to_i64() })
+    }
+    if hit_timeout {
+        fail Error { message: "embedding service slow: operation timed out" }
+    }
+}
+
+priv fn embed_test_batch(
+    state: std.sync.Shared<std.sync.Mutex<TestState>>,
+    timeout_ns: u64,
+    inputs: Vec<Input>,
+    cancel: Option<std.tasks.CancelToken>,
+    deadline_ns: u64,
+) -> Vec<Vec<f32>> needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let expected: u64 = inputs.len()
+    let keys: Vec<str> = Vec.with_capacity<str>(expected)
+    for input in inputs { keys.push(input_key(input)) }
+    let (delay, slow, delay_slow, failing, status, body, raw, model, dim, rules): (u64, str, u64, bool, u16, str, Option<str>, u64, u64, Vec<Rule>) =
+        std.sync.Shared.with_mutex<TestState, (u64, str, u64, bool, u16, str, Option<str>, u64, u64, Vec<Rule>)>(state, |mut st: TestState| -> (u64, str, u64, bool, u16, str, Option<str>, u64, u64, Vec<Rule>) {
+            st.batches += 1u64
+            for k in move keys.clone() { st.texts.push(k) }
+            (st.delay_ns, st.slow_needle.clone(), st.slow_delay_ns, st.failing, st.fail_status, st.fail_body.clone(), st.raw.clone(), st.model, st.dimensions, st.rules.clone())
+        })
+    let wait_ns: u64 = delay
+    if slow != "" {
+        for k in keys {
+            let found: bool = k.contains(slow)
+            if found { wait_ns = delay_slow }
+        }
+    }
+    if wait_ns > 0u64 || deadline_ns > 0u64 {
+        test_wait(wait_ns, timeout_ns, cancel, deadline_ns)?
+    }
+    if failing {
+        fail Error { message: "embedding service returned ${status_display(status)}: ${take_chars(body, 300u64)}" }
+    }
+    if raw is .Some(raw_json) {
+        let raw_bytes: Vec<u8> = []
+        raw_bytes.push_str(raw_json)
+        let parsed = parse_response(raw_bytes, expected)?
+        return parsed
+    }
+    let rows: Vec<RawRow> = Vec.with_capacity<RawRow>(expected)
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        let vector: Vec<f32> = rules_vector(rules, key, model)
+        let sized: Vec<f32> = vector
+        if dim > 0u64 && dim != DIMENSIONS {
+            let next: Vec<f32> = Vec.with_capacity<f32>(dim)
+            let n: u64 = std.num.min<u64>(dim, sized.len())
+            for j in 0..n { next.push(sized[j]) }
+            for _ in next.len()..dim { next.push(0.0f32) }
+            sized = move next
+        }
+        rows.push(RawRow { index: i, vector: move sized })
+    }
+    validate_vectors(rows, expected)?
+}
+
+pub layer Embeddings.Test: Embeddings, TestCtrl needs { std.sys.Clock, std.tasks.Tasks } {
+    let state: std.sync.Shared<std.sync.Mutex<TestState>> = test_state_new()
+
+    fn embed_batch(_base_url: str, timeout_ns: u64, inputs: Vec<Input>) -> Vec<Vec<f32>> fails { Error } {
+        embed_test_batch(state, timeout_ns, inputs, Option.None, 0u64)?
+    }
+
+    fn embed_batch_cancelled(_base_url: str, timeout_ns: u64, inputs: Vec<Input>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> Vec<Vec<f32>> fails { Error } {
+        embed_test_batch(state, timeout_ns, inputs, Option.Some(cancel), deadline_ns)?
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| {
+            let m: u64 = st.model
+            st.delay_ns = 0u64
+            st.slow_needle = ""
+            st.slow_delay_ns = 0u64
+            st.dimensions = 0u64
+            st.failing = false
+            st.fail_status = 200u16
+            st.fail_body = ""
+            st.raw = .None
+            st.rules.clear()
+            st.texts.clear()
+            st.batches = 0u64
+            let _ = m
+        })
+    }
+
+    fn set_model(model: u64) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| { st.model = model })
+    }
+
+    fn set_delay_ns(delay_ns: u64) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| { st.delay_ns = delay_ns })
+    }
+
+    fn set_slow(needle: str, delay_ns: u64) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| {
+            st.slow_needle = needle.clone()
+            st.slow_delay_ns = delay_ns
+        })
+    }
+
+    fn set_dimensions(dim: u64) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| { st.dimensions = dim })
+    }
+
+    fn set_fail(status: u16, body: str) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| {
+            st.failing = true
+            st.fail_status = status
+            st.fail_body = body.clone()
+        })
+    }
+
+    fn set_raw_reply(body: str) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| { st.raw = .Some(body.clone()) })
+    }
+
+    fn set_rule(needle: str, vector: Vec<f32>) {
+        std.sync.Shared.with_mutex<TestState, ()>(state, |mut st: TestState| {
+            st.rules.push(Rule { needle: needle.clone(), vector: vector.clone() })
+        })
+    }
+
+    fn texts() -> Vec<str> {
+        std.sync.Shared.with_mutex<TestState, Vec<str>>(state, |mut st: TestState| -> Vec<str> { st.texts.clone() })
+    }
+
+    fn batch_count() -> u64 {
+        std.sync.Shared.with_mutex<TestState, u64>(state, |mut st: TestState| -> u64 { st.batches })
+    }
+
+    fn vector_for(text: str) -> Vec<f32> {
+        let (model, rules): (u64, Vec<Rule>) =
+            std.sync.Shared.with_mutex<TestState, (u64, Vec<Rule>)>(state, |mut st: TestState| -> (u64, Vec<Rule>) { (st.model, st.rules.clone()) })
+        rules_vector(rules, text, model)
+    }
+}
+
+priv fn rules_vector(rules: Vec<Rule>, text: str, model: u64) -> Vec<f32> {
+    for rule in rules {
+        let found: bool = text.contains(rule.needle.clone())
+        if found { return rule.vector.clone() }
+    }
+    synthetic_vector(text, model)
+}

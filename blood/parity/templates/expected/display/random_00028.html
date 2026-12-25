@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Display · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings" aria-current="page">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: &#60;/textarea&#62;&#60;b&#62;">
+            <span class="account-avatar" aria-hidden="true">&#60;script&#62;alert(1)&#60;/script&#62;</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: &#60;/textarea&#62;&#60;b&#62;</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">&#60;script&#62;alert(1)&#60;/script&#62;</span>
+                <p><span class="account-name">&#60;/textarea&#62;&#60;b&#62;</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of &#60;/textarea&#62;&#60;b&#62;</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="form-intro compact-panel">
+  <p class="breadcrumb"><a href="/settings">Settings</a> / Display</p>
+  <h1>Display</h1>
+  <p class="deck">Saved in this browser only, so the Kindle in the kitchen and the laptop at the desk can each keep their own.</p>
+</div>
+<div class="compact-panel">
+  <p class="notice" role="status">Display saved.</p>
+  
+  <form class="block" method="post" action="/settings/display" hx-boost="false">
+    <fieldset>
+      <legend class="section-label">Show recipes in</legend>
+      <label class="toggle-row"><input type="radio" name="mode" value="auto"><span class="choice-text"><span>Automatic</span><span class="field-help">E-ink on Kindle browsers, colour everywhere else.</span></span></label>
+      <label class="toggle-row"><input type="radio" name="mode" value="colour"><span class="choice-text"><span>Colour</span><span class="field-help">Photos, soft shadows and the red card rule.</span></span></label>
+      <label class="toggle-row"><input type="radio" name="mode" value="eink" checked><span class="choice-text"><span>E-ink</span><span class="field-help">Black on white, larger type, grey photos, no shadows or animation.</span></span></label>
+    </fieldset>
+    <p class="actions form-actions"><a class="button quiet" href="/settings">Back to settings</a><button class="primary" type="submit">Save display</button></p>
+  </form>
+  <p class="muted">If an e-reader isn't recognised, choose E-ink on it here.</p>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

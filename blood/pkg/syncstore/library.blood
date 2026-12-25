@@ -1,0 +1,438 @@
+/// Small wrappers that turn `sql.Error` into the sync package's `web.Error` and execute
+/// a built query against the current database or `sql.InTx` transaction.
+namespace syncstore
+
+priv fn sql_fail(e: sql.Error) -> web.Error {
+    web.Error.Internal("sync database: $e")
+}
+
+priv fn q_exec(q: sql.Query) -> i64 needs { sql.Db } fails { web.Error } {
+    let r: Result<i64, sql.Error> = try { q.exec()? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+priv fn q_all<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { web.Error } {
+    let r: Result<Vec<T>, sql.Error> = try { q.query_as<T>()? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+priv fn q_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { web.Error } {
+    let r: Result<Option<T>, sql.Error> = try { q.query_opt<T>()? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+priv fn q_returning_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { web.Error } {
+    let r: Result<Option<T>, sql.Error> = try { q.returning_opt<T>()? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+
+priv fn q_scalar<T: sql.FromVal>(q: sql.Query) -> T needs { sql.Db } fails { web.Error } {
+    let r: Result<T, sql.Error> = try { q.scalar<T>()? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+priv fn q_scalar_opt<T: sql.FromVal>(q: sql.Query) -> Option<T> needs { sql.Db } fails { web.Error } {
+    let r: Result<Option<T>, sql.Error> = try { q.scalar_opt<T>()? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+/// The SQL of `src/chat.rs::sources_json`: up to 8 distinct http(s) links with
+/// clipped titles (falling back to the URL), as stored in `sources_json`.
+pub fn sources_json(sources: Vec<syncmerge.TransferSource>) -> str {
+    let kept: Vec<syncmerge.TransferSource> = []
+    for i in 0..sources.len() {
+        let source: syncmerge.TransferSource = sources[i]
+        let url: str = scale.trim_unicode(source.url)
+        let web: bool = url.starts_with("https://") || url.starts_with("http://")
+        if !web || url.len() > MAX_SOURCE_URL_CHARS { continue }
+        let dup: bool = false
+        for j in 0..kept.len() {
+            if kept[j].url == url { dup = true }
+        }
+        if dup { continue }
+        let title: str = clip_chars(scale.trim_unicode(source.title), MAX_SOURCE_TITLE_CHARS)
+        kept.push(syncmerge.TransferSource {
+            title: if title == "" { url.clone() } else { title },
+            url,
+        })
+        if kept.len() == MAX_SOURCES { break }
+    }
+    if kept.is_empty() { return "" }
+    let items: Vec<syncmerge.Value> = []
+    for i in 0..kept.len() {
+        let pairs: Vec<(str, syncmerge.Value)> = [
+            ("title", syncmerge.Value.from_str(kept[i].title.clone())),
+            ("url", syncmerge.Value.from_str(kept[i].url.clone())),
+        ]
+        items.push(syncmerge.Value.object(pairs))
+    }
+    syncmerge.Value.from_list(items).encode()
+}
+
+priv fn clip_chars(text: str, max: u64) -> str {
+    if std.text.char_count(text) <= max { return text.clone() }
+    let out: str = ""
+    let at: u64 = 0u64
+    let want: u64 = max - 1u64
+    let taken: u64 = 0u64
+    while taken < want && at < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        std.text.push_scalar(mut out, d.c)
+        at += d.len
+        taken += 1u64
+    }
+    out.push("…")
+    out
+}
+
+@derive(sql.Row)
+priv struct RecipeOwnerRow {
+    priv user_id: str,
+}
+
+@derive(sql.Row)
+priv struct RecipeIdRow {
+    priv recipe_id: str,
+}
+
+@derive(sql.Row)
+priv struct VersionExistingRow {
+    priv recipe_id: str,
+    priv user_id: str,
+}
+
+@derive(sql.Row)
+priv struct VersionClashRow {
+    priv id: str,
+}
+
+@derive(sql.Row)
+priv struct NoteExistingRow {
+    priv user_id: str,
+    priv recipe_id: str,
+}
+
+@derive(sql.Row)
+priv struct ChatExistingRow {
+    priv user_id: str,
+    priv recipe_id: str,
+}
+
+@derive(sql.Row)
+priv struct ExistsRow {
+    priv found: i64,
+}
+
+/// `Library` implementation with the exact SQL of `apply_synced_*` and `delete_synced_*`
+/// in `src/recipes.rs`. The real `library` package provides the production layer.
+pub layer Library.Test: Library needs { sqlite.Db, std.sys.Random } {
+    fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: SyncedRecipe) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let owner: Option<RecipeOwnerRow> = q_opt(sql"SELECT user_id FROM recipes WHERE id = ${synced.id}" )?
+        match owner {
+            .Some(row) => {
+                if row.user_id != user_id {
+                    fail web.Error.SyncInvalidRequest("That recipe belongs to another account.")
+                }
+            },
+            .None => (),
+        }
+        for i in 0..synced.ingredient_ids.len() {
+            let block_id: str = synced.ingredient_ids[i]
+            let other: Option<RecipeIdRow> = q_opt(sql"SELECT recipe_id FROM recipe_blocks WHERE id = $block_id")?
+            match other {
+                .Some(row) => {
+                    if row.recipe_id != synced.id {
+                        fail web.Error.SyncInvalidRequest("A block id belongs to another recipe.")
+                    }
+                },
+                .None => (),
+            }
+        }
+        for i in 0..synced.step_ids.len() {
+            let block_id: str = synced.step_ids[i]
+            let other: Option<RecipeIdRow> = q_opt(sql"SELECT recipe_id FROM recipe_blocks WHERE id = $block_id")?
+            match other {
+                .Some(row) => {
+                    if row.recipe_id != synced.id {
+                        fail web.Error.SyncInvalidRequest("A block id belongs to another recipe.")
+                    }
+                },
+                .None => (),
+            }
+        }
+        let choices: str = scale.encode_choices(synced.content.serving_choices.view_of())
+        let photo: Option<Vec<u8>> = synced.photo.clone()
+        let _ = q_exec(sql"
+            INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,
+                                prep_minutes,cook_minutes,chart_json,folder,cuisine,user_id,created_at,
+                                updated_at,thumbnail_jpeg)
+            VALUES(${synced.id},${synced.content.title},${synced.content.plate_name},${synced.content.description},${synced.content.servings},$choices,${synced.content.prep_minutes},${synced.content.cook_minutes},${synced.chart_json},${synced.content.folder},${synced.content.cuisine},$user_id,${synced.created_at},${synced.updated_at},$photo)
+            ON CONFLICT(id) DO UPDATE SET
+              title=excluded.title,
+              plate_name=excluded.plate_name,
+              description=excluded.description,
+              servings=excluded.servings,
+              serving_choices_json=excluded.serving_choices_json,
+              prep_minutes=excluded.prep_minutes,
+              cook_minutes=excluded.cook_minutes,
+              chart_json=excluded.chart_json,
+              folder=excluded.folder,
+              cuisine=excluded.cuisine,
+              created_at=excluded.created_at,
+              updated_at=excluded.updated_at,
+              thumbnail_jpeg=excluded.thumbnail_jpeg
+        ")?
+        if synced.chart_json.is_empty() {
+            let rid: Option<i64> = q_scalar_opt(sql"SELECT rowid FROM recipes WHERE id = ${synced.id}")?
+            match rid {
+                .Some(rowid) => {
+                    let _ = q_exec(sql"UPDATE recipes SET chart_json='' WHERE rowid = $rowid")?
+                },
+                .None => (),
+            }
+        }
+        let _ = q_exec(sql"DELETE FROM recipe_blocks WHERE recipe_id = ${synced.id}")?
+        for position in 0..synced.content.ingredients.len() {
+            let ingredient: recipe.SnapshotIngredient = synced.content.ingredients[position]
+            let block_id: str = synced.ingredient_ids[position]
+            let _ = q_exec(sql"
+                INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional)
+                VALUES($block_id,${synced.id},'ingredient',${position.to_i64()},${ingredient.name},${ingredient.quantity},${ingredient.unit},${ingredient.optional})
+            ")?
+        }
+        for position in 0..synced.content.steps.len() {
+            let step: recipe.SnapshotStep = synced.content.steps[position]
+            let block_id: str = synced.step_ids[position]
+            let _ = q_exec(sql"
+                INSERT INTO recipe_blocks(id,recipe_id,section,position,text)
+                VALUES($block_id,${synced.id},'step',${position.to_i64()},${step.text})
+            ")?
+            for line_pos in 0..step.ingredients.len() {
+                let line: str = step.ingredients[line_pos]
+                let new_id: str = fresh_id()?
+                let _ = q_exec(sql"
+                    INSERT INTO recipe_step_ingredients(id,step_id,position,text)
+                    VALUES($new_id,$block_id,${line_pos.to_i64()},$line)
+                ")?
+            }
+        }
+        for position in 0..synced.content.sources.len() {
+            let source: syncmerge.TransferSource = synced.content.sources[position]
+            let new_id: str = fresh_id()?
+            let _ = q_exec(sql"
+                INSERT INTO recipe_sources(id,recipe_id,position,title,url)
+                VALUES($new_id,${synced.id},${position.to_i64()},${source.title},${source.url})
+            ")?
+        }
+            }
+
+        }}
+
+    fn delete_synced_recipe(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let owner: Option<RecipeOwnerRow> = q_opt(sql"SELECT user_id FROM recipes WHERE id = $id")?
+        if owner is .Some(row) && row.user_id == user_id {
+            let _ = q_exec(sql"DELETE FROM recipe_thumbnail_candidates WHERE recipe_id = $id")?
+        }
+        let removed: i64 = q_exec(sql"DELETE FROM recipes WHERE id = $id AND user_id = $user_id")?
+        removed > 0i64
+            }
+
+        }}
+
+    fn apply_synced_version(tx: sql.Tx, user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let owner: Option<RecipeOwnerRow> = q_opt(sql"SELECT user_id FROM recipes WHERE id = $recipe_id")?
+        let owns: bool = match owner {
+            .Some(row) => row.user_id == user_id,
+            .None => false,
+        }
+        if !owns {
+            fail web.Error.SyncInvalidRequest("A version must belong to one of your recipes.")
+        }
+        let existing: Option<VersionExistingRow> = q_opt(sql"
+            SELECT v.recipe_id, r.user_id FROM recipe_versions v
+            JOIN recipes r ON r.id = v.recipe_id WHERE v.id = $id
+        ")?
+        match existing {
+            .Some(row) => {
+                if row.user_id != user_id || row.recipe_id != recipe_id {
+                    fail web.Error.SyncInvalidRequest("That version belongs to another recipe.")
+                }
+            },
+            .None => (),
+        }
+        let clash: Option<VersionClashRow> = q_opt(sql"
+            SELECT id FROM recipe_versions WHERE recipe_id = $recipe_id AND version = $number AND id <> $id
+        ")?
+        if clash is .Some { fail web.Error.SyncInvalidRequest("Version ${number} is already used by another version of this recipe.") }
+        let _ = q_exec(sql"
+            INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at)
+            VALUES($id,$recipe_id,$number,$label,$snapshot_json,$created_at)
+            ON CONFLICT(id) DO UPDATE SET
+              recipe_id=excluded.recipe_id,
+              version=excluded.version,
+              label=excluded.label,
+              snapshot=excluded.snapshot,
+              created_at=excluded.created_at
+        ")?
+        let _ = q_exec(sql"
+            INSERT INTO recipe_version_counters(recipe_id,last_version) VALUES($recipe_id,$number)
+            ON CONFLICT(recipe_id) DO UPDATE SET last_version=MAX(last_version,excluded.last_version)
+        ")?
+            }
+
+        }}
+
+    fn delete_synced_version(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let owner: Option<RecipeOwnerRow> = q_opt(sql"
+            SELECT r.user_id AS user_id FROM recipe_versions v
+            JOIN recipes r ON r.id = v.recipe_id WHERE v.id = $id
+        ")?
+        if owner is .Some(row) && row.user_id == user_id {
+            let removed: i64 = q_exec(sql"DELETE FROM recipe_versions WHERE id = $id")?
+            if removed > 0i64 { return true }
+        }
+        false
+            }
+
+        }}
+
+    fn apply_synced_note(tx: sql.Tx, user_id: str, synced: SyncedNote) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let owner: Option<RecipeOwnerRow> = q_opt(sql"SELECT user_id FROM recipes WHERE id = ${synced.recipe_id}")?
+        let owns: bool = match owner {
+            .Some(row) => row.user_id == user_id,
+            .None => false,
+        }
+        if !owns {
+            fail web.Error.SyncInvalidRequest("A note must belong to one of your recipes.")
+        }
+        let existing: Option<NoteExistingRow> = q_opt(sql"SELECT user_id, recipe_id FROM recipe_notes WHERE id = ${synced.id}")?
+        match existing {
+            .Some(row) => {
+                if row.user_id != user_id || row.recipe_id != synced.recipe_id {
+                    fail web.Error.SyncInvalidRequest("That note belongs to another recipe.")
+                }
+            },
+            .None => (),
+        }
+        match synced.chat_message_id {
+            .Some(chat_id) => {
+                let found: Option<ExistsRow> = q_opt(sql"
+                    SELECT EXISTS(SELECT 1 FROM recipe_chat_messages
+                                  WHERE id = $chat_id AND user_id = $user_id AND recipe_id = ${synced.recipe_id}) AS found
+                ")?
+                let exists: bool = match found {
+                    .Some(row) => row.found != 0i64,
+                    .None => false,
+                }
+                if !exists {
+                    fail web.Error.SyncInvalidRequest("A note points at a chat message that is not there.")
+                }
+            },
+            .None => (),
+        }
+        let photo: Option<Vec<u8>> = synced.photo.clone()
+        let _ = q_exec(sql"
+            INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at)
+            VALUES(${synced.id},$user_id,${synced.recipe_id},${synced.version},${synced.body},$photo,${synced.chat_message_id},${synced.created_at},${synced.updated_at})
+            ON CONFLICT(id) DO UPDATE SET
+              recipe_id=excluded.recipe_id,
+              version=excluded.version,
+              body=excluded.body,
+              photo_jpeg=excluded.photo_jpeg,
+              chat_message_id=excluded.chat_message_id,
+              created_at=excluded.created_at,
+              updated_at=excluded.updated_at
+        ")?
+            }
+
+        }}
+
+    fn delete_synced_note(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let removed: i64 = q_exec(sql"DELETE FROM recipe_notes WHERE id = $id AND user_id = $user_id")?
+        removed > 0i64
+            }
+
+        }}
+
+    fn apply_synced_chat(tx: sql.Tx, user_id: str, synced: SyncedChat) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let owner: Option<RecipeOwnerRow> = q_opt(sql"SELECT user_id FROM recipes WHERE id = ${synced.recipe_id}")?
+        let owns: bool = match owner {
+            .Some(row) => row.user_id == user_id,
+            .None => false,
+        }
+        if !owns {
+            fail web.Error.SyncInvalidRequest("A chat message must belong to one of your recipes.")
+        }
+        let existing: Option<ChatExistingRow> = q_opt(sql"SELECT user_id, recipe_id FROM recipe_chat_messages WHERE id = ${synced.id}")?
+        match existing {
+            .Some(row) => {
+                if row.user_id != user_id || row.recipe_id != synced.recipe_id {
+                    fail web.Error.SyncInvalidRequest("That chat message belongs to another recipe.")
+                }
+            },
+            .None => (),
+        }
+        let sources: str = sources_json(synced.sources)
+        let _ = q_exec(sql"
+            INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,
+                                              change_label,change_state,proposal_json,proposal_base,
+                                              sources_json,created_at)
+            VALUES(${synced.id},$user_id,${synced.recipe_id},${synced.role},${synced.content},${synced.status},${synced.change_label},${synced.change_state},${synced.proposal_json},${synced.proposal_base},$sources,${synced.created_at})
+            ON CONFLICT(id) DO UPDATE SET
+              recipe_id=excluded.recipe_id,
+              role=excluded.role,
+              content=excluded.content,
+              status=excluded.status,
+              change_label=excluded.change_label,
+              change_state=excluded.change_state,
+              proposal_json=excluded.proposal_json,
+              proposal_base=excluded.proposal_base,
+              sources_json=excluded.sources_json,
+              created_at=excluded.created_at
+        ")?
+            }
+
+        }}
+
+    fn delete_synced_chat(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+        let removed: i64 = q_exec(sql"DELETE FROM recipe_chat_messages WHERE id = $id AND user_id = $user_id")?
+        removed > 0i64
+            }
+
+        }}
+}

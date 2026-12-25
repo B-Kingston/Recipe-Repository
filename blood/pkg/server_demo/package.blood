@@ -1,0 +1,17 @@
+/// `server_demo`: a small app on `pkg/web`. `notes.blood` is the example feature its README quotes;
+/// `probe.blood` and `proof.py` measure the server.
+Package {
+    name: "server_demo"
+    src: "."
+    entry: "server_demo.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi { symbols: ["getpeername"] }
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "multipart" }
+        Dep { name: "log", caps: [.Clock, .Env, .Fs, .Stdio], source: .Blood }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

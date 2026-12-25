@@ -1,0 +1,240 @@
+namespace library
+
+
+/// Deterministic clock that advances one second per wall reading, so edits made in sequence
+/// always get distinct stamps (matching Rust's real clock in the source tests).
+priv layer SeqClock: std.sys.Clock {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn now() -> u64 {
+        let v: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut c: u64| -> u64 {
+            let v: u64 = c
+            c = c + 1u64
+            v
+        })
+        v * 1_000_000_000u64
+    }
+    fn wall() -> std.time.Timestamp {
+        let v: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut c: u64| -> u64 {
+            let v: u64 = c
+            c = c + 1u64
+            v
+        })
+        std.time.Timestamp { ns: (v * 1_000_000_000u64).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// Deterministic per-call advancing randomness for tests: each bytes() call draws a fresh
+/// SplitMix stream so generated ids do not collide.
+priv layer SeqRandom: std.sys.Random {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let idx: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut c: u64| -> u64 {
+            let v: u64 = c
+            c = c + 1u64
+            v
+        })
+        std.rand.stream_bytes(idx + 1u64, n)
+    }
+}
+
+fn seed_user(id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)",
+        [sql.text(id), sql.text(id), sql.text("x"), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+    ()
+}
+
+fn seed_recipe(id: str, user_id: str, title: str) -> () needs { sql.Db } fails { sql.Error } {
+    let now: str = "2026-01-01T00:00:00+00:00"
+    let _ = sql.exec(
+        "INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES(?,?,?,?,?)",
+        [sql.text(id), sql.text(title), sql.text(user_id), sql.text(now), sql.text(now)],
+    )?
+    ()
+}
+
+fn seed_group(group_id: str, users: [str]) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO account_groups(id,created_at) VALUES(?,?)",
+        [sql.text(group_id), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+    for user_id in users {
+        let _ = sql.exec(
+            "INSERT INTO group_members(user_id,group_id,joined_at) VALUES(?,?,?)",
+            [sql.text(user_id), sql.text(group_id), sql.text("2026-01-01T00:00:00+00:00")],
+        )?
+    }
+    ()
+}
+
+fn card(title: str) -> LibraryCard {
+    LibraryCard {
+        id: title.clone(),
+        title: title.clone(),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        has_thumbnail: false,
+        created_at: "",
+        owner: "",
+        ingredients: [],
+        added: "",
+    }
+}
+
+fn details(title: str, plate_name: str) -> RecipeDetails {
+    RecipeDetails {
+        title: title.clone(),
+        plate_name: plate_name.clone(),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+    }
+}
+
+fn details_servings(title: str, plate_name: str, description: str, servings: Option<i64>) -> RecipeDetails {
+    RecipeDetails {
+        title: title.clone(),
+        plate_name: plate_name.clone(),
+        description: description.clone(),
+        servings: servings,
+        prep_minutes: .None,
+        cook_minutes: .None,
+    }
+}
+
+fn edit_text(text: str) -> BlockEdit {
+    BlockEdit { text: text.clone(), quantity: .None, unit: .None, optional: false, step_ingredients: .None }
+}
+
+fn edit_step(text: str, uses: Option<str>) -> BlockEdit {
+    BlockEdit { text: text.clone(), quantity: .None, unit: .None, optional: false, step_ingredients: uses.clone() }
+}
+
+fn edit_ingredient(text: str, quantity: Option<str>, unit: Option<str>) -> BlockEdit {
+    BlockEdit { text: text.clone(), quantity: quantity.clone(), unit: unit.clone(), optional: false, step_ingredients: .None }
+}
+
+fn version_labels(user_id: str, recipe_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = recipe_versions(user_id, recipe_id)?
+    let out: Vec<str> = []
+    for row in move rows { out.push(row.label) }
+    out
+}
+
+fn block_positions(recipe_id: str) -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    let rows = blocks(recipe_id)?
+    let out: Vec<(str, i64)> = []
+    for row in move rows { out.push((row.id, row.position)) }
+    out
+}
+
+fn sample_generated(title: str) -> recipe.GeneratedRecipe {
+    recipe.GeneratedRecipe {
+        title: title.clone(),
+        plate_name: "",
+        description: "d",
+        prep_minutes: 5i64,
+        cook_minutes: 10i64,
+        servings: 4i64,
+        serving_choices: [2i64, 4i64, 6i64],
+        ingredients: [recipe.Ingredient { name: "eggs", quantity: "4", unit: "", optional: false }],
+        steps: [
+            recipe.GeneratedStep { text: "Beat eggs.", chart_label: "beat", timer_seconds: 0i64, ingredient_uses: [], input_steps: [], ingredients: ["4 eggs"] },
+            recipe.GeneratedStep { text: "Cook.", chart_label: "cook", timer_seconds: 60i64, ingredient_uses: [], input_steps: [], ingredients: [] },
+        ],
+    }
+}
+
+fn vector_blob(value: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(768u64)
+    for _ in 0u64..768u64 { v.push(value) }
+    v
+}
+
+fn chat_snapshot() -> recipe.Snapshot {
+    recipe.Snapshot {
+        schema_version: 1u8,
+        title: "Shakshuka",
+        plate_name: Option.Some(""),
+        description: "Eggs in sauce",
+        servings: .Some(4i64),
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(25i64),
+        ingredients: [recipe.SnapshotIngredient { name: "eggs", quantity: "6", unit: "", optional: false }],
+        steps: [recipe.SnapshotStep { text: "Crack in the eggs.", ingredients: ["6 eggs"] }],
+    }
+}
+
+fn proposal_over(before: recipe.Snapshot) -> recipe.Proposal {
+    let ings: Vec<recipe.ProposedIngredient> = []
+    for i in 0u64..before.ingredients.len() {
+        let it = before.ingredients[i].clone()
+        ings.push(recipe.ProposedIngredient { from: Option.Some(i), name: it.name, quantity: it.quantity, unit: it.unit, optional: it.optional })
+    }
+    let sts: Vec<recipe.ProposedStep> = []
+    for i in 0u64..before.steps.len() {
+        let st = before.steps[i].clone()
+        sts.push(recipe.ProposedStep { from: Option.Some(i), text: st.text, ingredients: st.ingredients })
+    }
+    recipe.Proposal {
+        title: before.title.clone(),
+        description: before.description.clone(),
+        servings: before.servings,
+        prep_minutes: before.prep_minutes,
+        cook_minutes: before.cook_minutes,
+        ingredients: ings,
+        steps: sts,
+    }
+}
+
+fn vegan_proposal(before: recipe.Snapshot) -> recipe.Proposal {
+    recipe.Proposal {
+        title: before.title.clone(),
+        description: before.description.clone(),
+        servings: .Some(6i64),
+        prep_minutes: before.prep_minutes,
+        cook_minutes: before.cook_minutes,
+        ingredients: [
+            recipe.ProposedIngredient { from: Option.Some(0u64), name: "firm tofu", quantity: "400", unit: "g", optional: false },
+            recipe.ProposedIngredient { from: .None, name: "salt", quantity: "1", unit: "tsp", optional: false },
+        ],
+        steps: [
+            recipe.ProposedStep { from: Option.Some(0u64), text: before.steps[0].text.clone(), ingredients: before.steps[0].ingredients.clone() },
+            recipe.ProposedStep { from: Option.Some(1u64), text: "Crumble in the tofu and cover.", ingredients: ["400 g firm tofu", "1 tsp salt"] },
+            recipe.ProposedStep { from: .None, text: "Serve with bread.", ingredients: [] },
+        ],
+    }
+}
+
+fn seed_chat_blocks(recipe_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i-eggs',?,'ingredient',0,'eggs','6','',0),('i-onion',?,'ingredient',1,'onion','1','',0),('s-sauce',?,'step',0,'Simmer the onion in the sauce.','','',0),('s-eggs',?,'step',1,'Crack in the eggs and cover.','','',0)",
+        [sql.text(recipe_id), sql.text(recipe_id), sql.text(recipe_id), sql.text(recipe_id)],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s-sauce',0,'1 onion'),('u2','s-eggs',0,'6 eggs')",
+        [],
+    )?
+    let _ = sql.exec("UPDATE recipes SET servings=4,chart_json='{\"chart\":1}' WHERE id=?", [sql.text(recipe_id)])?
+    ()
+}
+
+fn seed_proposal(user_id: str, recipe_id: str, label: str, after: recipe.Proposal) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let before: recipe.Snapshot = recipe_snapshot(user_id, recipe_id)?
+    let base: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id=?", [sql.text(recipe_id)])?
+    let answer: Option<str> = start_chat_turn(user_id, recipe_id, "Make it vegan")?
+    let answer_id: str = match answer { .Some(v) => v, .None => fail sql.Error.Constraint }
+    let json: str = std.json.encode(recipe.ChatProposal { before: before.clone(), after: after.clone() })
+    finish_chat_answer(user_id, recipe_id, answer_id, "Swapped the eggs for tofu.", "", AnswerProposal.Ready(ProposalRow { label: label.clone(), json: json, base: base }))?
+    answer_id
+}
+
+fn change_state_of(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT change_state FROM recipe_chat_messages WHERE id=?", [sql.text(id)])?
+}

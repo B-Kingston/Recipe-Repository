@@ -599,7 +599,7 @@ fn crypto_round_trips_with_fixed_vectors() {
     );
     assert!(crypto::open_document_body(&key, id, "note", &encoded).is_err());
 
-    let jpeg = b"\xff\xd8\xff\xe0fixed-jpeg-bytes\xff\xd9";
+    let jpeg = b"\xff\xd8\xff\xe0fixed-jpeg-bytes";
     let blob_id = crypto::blob_id(&key, jpeg);
     assert_eq!(blob_id.len(), 64);
     assert!(
@@ -1185,7 +1185,7 @@ async fn push_uploads_encrypted_blobs_and_documents() {
     let hub = Arc::new(Mutex::new(FakeHub::new()));
     let url = start_hub(hub.clone()).await;
     insert_link(&db, &url, &key).await;
-    let jpeg = b"\xff\xd8\xff\xe0push-photo-bytes\xff\xd9".to_vec();
+    let jpeg = b"\xff\xd8\xff\xe0push-photo-bytes".to_vec();
     let doc_id = "11111111-1111-4111-8111-111111111111";
     insert_local_recipe(
         &db,
@@ -1392,7 +1392,7 @@ async fn seed_wipe_targets(db: &SqlitePool) {
         "44444444-4444-4444-8444-444444444444",
         "Wipe me",
         "2026-02-01T10:00:00+00:00",
-        Some(b"\xff\xd8\xff\xe0photo\xff\xd9"),
+        Some(b"\xff\xd8\xff\xe0photo"),
     )
     .await;
     let recipe_id = "44444444-4444-4444-8444-444444444444";

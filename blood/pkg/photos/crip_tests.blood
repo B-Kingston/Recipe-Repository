@@ -1,0 +1,88 @@
+namespace photos
+
+@derive(crip.FsRival, crip.ProcessRival)
+priv struct Foe {}
+
+priv layer CripRandom: std.sys.Random {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let idx: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut c: u64| -> u64 {
+            let v: u64 = c
+            c = c + 1u64
+            v
+        })
+        std.rand.stream_bytes(idx + 1u64, n)
+    }
+}
+
+priv fn fake_png() -> Vec<u8> {
+    let out: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    for _ in 0..16u64 { out.push(0u8) }
+    out
+}
+
+priv fn leftover_uploads() -> u64 needs { std.sys.Fs } {
+    let out: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = match (try {
+        std.sys.Fs.list("/tmp")?
+    }) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    for e in entries {
+        if e.name.starts_with("kindle-recipes-upload-") { out += 1u64 }
+    }
+    out
+}
+
+test "crip photo conversion leaves no temp files and stays usable" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("photo convert", .{ depth: 1 }) {
+            provide { std.sys.Host, proc.Observer.Silent, base.Settings.Fixed(base.Config {}) } {
+                provide { std.sys.MemFs, CripRandom } {
+                    let made: bool = match (try { std.sys.Fs.make_dir_all("/tmp")?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    if !made { return .Some("make /tmp failed") }
+                    provide { Foe.Fs, Foe.Process } {
+                    provide { proc.Runner.Live, Images.Live } {
+                    let raw: Vec<u8> = fake_png()
+                    let converted: Option<Vec<u8>> = match (try {
+                        let out: Vec<u8> = Images.normalize(raw.view_of(), NOTE_PHOTO_FILTER, false)?
+                        Option.Some(out)
+                    }) {
+                        .Ok(v) => v,
+                        .Err(_) => .None,
+                    }
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    // Every start sweeps leftover scratch dirs, after a crash or a failed cleanup.
+                    let _ = proc.remove_leftover_temp_files("/tmp")
+                    let left: u64 = leftover_uploads()
+                    if left != 0u64 {
+                        return .Some("$left upload temp dir(s) left behind")
+                    }
+                    // Retry under no attack: must not be stuck, and the rules hold.
+                    let retry: Option<Vec<u8>> = match (try {
+                        let out: Vec<u8> = Images.normalize(raw.view_of(), NOTE_PHOTO_FILTER, false)?
+                        Option.Some(out)
+                    }) {
+                        .Ok(v) => v,
+                        .Err(_) => .None,
+                    }
+                    if converted is .Some(_) && retry is .None {
+                        return .Some("conversion worked once, then stopped working")
+                    }
+                    let left2: u64 = leftover_uploads()
+                    if left2 != 0u64 { return .Some("retry left $left2 upload temp dir(s)") }
+                    .None
+                    }
+                    }
+                }
+            }
+        }
+        dbg(report.render())
+        report.assert_survived()
+    }
+}

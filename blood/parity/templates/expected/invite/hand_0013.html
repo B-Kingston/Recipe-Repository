@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>Group invite · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        
+        <h1>Join alice’s group</h1>
+        <p class="deck">Members of a group can open the recipes each other shares, read-only, and save copies to their own library. A member can also let others generate recipes with their AI logins.</p>
+        
+      </div>
+      <div class="compact-panel">
+        
+        <p><a class="button primary" href="/login?next=/invites/t">Sign in to join</a></p>
+        <h2>New here? Create an account</h2>
+        <form method="post" action="/invites/t/signup">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="new" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="40" required>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="new-password" required aria-describedby="password-hint">
+          <p class="muted" id="password-hint">At least 8 characters.</p>
+          <label for="confirm_password">Confirm password</label>
+          <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
+          
+          <p class="error" role="alert">Bad &#60;x&#62;</p>
+          <p class="actions"><button class="button primary" type="submit">Create account and join</button></p>
+        </form>
+        
+        
+        <form method="post" action="/invites/t/decline">
+          <p class="actions"><button class="button quiet" type="submit">Decline the invite</button></p>
+        </form>
+        
+      </div>
+    </div>
+  </main>
+</body>
+</html>

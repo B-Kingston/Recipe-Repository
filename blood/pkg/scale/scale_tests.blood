@@ -1,0 +1,218 @@
+/// Tests ported from the Rust suite in `src/tests/scale.rs`.
+namespace scale
+
+test "src/tests/scale.rs metric_amounts_round_to_round_figures" {
+    assert scale_text("200", "g", 1.5) == "300"
+    assert scale_text("250", "g", 0.75) == "190"
+    assert scale_text("15", "ml", 0.5) == "7.5"
+    assert scale_text("200g flour", "", 0.25) == "50g flour"
+    assert scale_text("1.5 kg potatoes", "", 2.0 / 3.0) == "1 kg potatoes"
+}
+
+test "src/tests/scale.rs other_amounts_round_to_kitchen_fractions" {
+    assert scale_text("1 1/2", "cup", 2.0) == "3"
+    assert scale_text("1/2", "tsp", 0.5) == "¼"
+    assert scale_text("1½ tbsp olive oil", "", 1.0 / 3.0) == "½ tbsp olive oil"
+    assert scale_text("3", "", 0.5) == "1½"
+    assert scale_text("1", "", 1.0 / 3.0) == "⅓"
+    assert scale_text("2 eggs", "", 3.0) == "6 eggs"
+    assert scale_text("8", "", 1.5) == "12"
+    // A tiny amount never rounds away.
+    assert scale_text("1/8", "tsp", 0.25) == "⅛"
+}
+
+test "src/tests/scale.rs ranges_scale_at_both_ends" {
+    assert scale_text("2-3", "", 2.0) == "4-6"
+    assert scale_text("2 – 3 cloves garlic", "", 2.0) == "4 – 6 cloves garlic"
+    assert scale_text("1 to 2", "tbsp", 2.0) == "2 to 4"
+}
+
+test "src/tests/scale.rs mixed_numbers_read_in_every_common_spelling" {
+    // The American hyphenated style is one amount, not a range.
+    assert scale_text("1-1/2 cups", "", 2.0) == "3 cups"
+    assert scale_text("1-1/2 cups", "", 0.5) == "¾ cups"
+    assert scale_text("3-1/2", "cup", 2.0) == "7"
+    assert scale_text("1-½ tsp", "", 2.0) == "3 tsp"
+    // The fraction slash, every vulgar fraction, and odd spacing.
+    assert scale_text("1⁄2 cup", "", 2.0) == "1 cup"
+    assert scale_text("1 1⁄2 cups", "", 2.0) == "3 cups"
+    assert scale_text("1⅚ cups", "", 2.0) == "3⅔ cups"
+    assert scale_text("1  1/2 cups", "", 2.0) == "3 cups"
+    assert scale_text("1\u{a0}½ cups", "", 2.0) == "3 cups"
+    // A count before a size is not a fraction.
+    assert scale_text("2 3-inch pieces ginger", "", 2.0) == "4 3-inch pieces ginger"
+}
+
+test "src/tests/scale.rs a_second_measure_after_a_slash_scales_too" {
+    assert scale_text("400g/14oz can tomatoes", "", 2.0) == "800g/28oz can tomatoes"
+    assert scale_text("200 g / 7 oz", "", 0.5) == "100 g / 3½ oz"
+    assert scale_text("2 tbsp/serving", "", 2.0) == "4 tbsp/serving"
+}
+
+test "src/tests/scale.rs amounts_that_cannot_be_read_whole_are_kept" {
+    // A decimal comma, or a thousands separator: the number goes on.
+    assert scale_text("1,5 kg", "", 2.0) == "1,5 kg"
+    assert scale_text("0,5", "l", 2.0) == "0,5"
+    assert scale_text("1,000 g", "", 2.0) == "1,000 g"
+    // A fraction after a decimal, or one that is not a proper fraction.
+    assert scale_text("1.5 1/2 cup", "", 2.0) == "1.5 1/2 cup"
+    assert scale_text("2 4/3 cups", "", 2.0) == "2 4/3 cups"
+    // A glyph the reader does not know.
+    assert scale_text("1⅟ cup", "", 2.0) == "1⅟ cup"
+    // A dash before a smaller number is neither a range nor a mixed number.
+    assert scale_text("3-2 eggs", "", 2.0) == "3-2 eggs"
+    assert scale_text("2 - 1/2 cup", "", 2.0) == "2 - 1/2 cup"
+}
+
+test "src/tests/scale.rs text_without_an_amount_is_kept" {
+    assert scale_text("to taste", "", 2.0) == "to taste"
+    assert scale_text("a pinch of salt", "", 2.0) == "a pinch of salt"
+    assert scale_text("", "g", 2.0) == ""
+    // Unscaled text is left exactly as written.
+    assert scale_text("0.5 cup", "", 1.0) == "0.5 cup"
+}
+
+test "src/tests/scale.rs scale_follows_the_requested_servings" {
+    let scale = Scale.for_recipe(.Some(4), .Some(2), [])
+    assert scale.is_scaled()
+    assert scale.factor == 0.5
+    assert scale.query == "&serves=2"
+    assert scale.page_query() == "?serves=2"
+    assert scale.choices() == [1, 2, 4, 6, 8]
+
+    let as_written = Scale.for_recipe(.Some(8), .None, [])
+    assert !as_written.is_scaled()
+    assert as_written.query == ""
+    assert as_written.page_query() == ""
+    assert as_written.choices() == [2, 4, 8, 12, 16]
+
+    // No servings: nothing to scale from. Out of range: as written.
+    assert Scale.for_recipe(.None, .Some(3), []).serves == .None
+    assert Scale.for_recipe(.Some(4), .Some(0), []).serves == .Some(4)
+    assert Scale.for_recipe(.Some(4), .Some(1000), []).serves == .Some(4)
+}
+
+test "src/tests/scale.rs serving_choices_center_the_default_between_the_models_picks" {
+    // The model's five picks are kept when they are already centered.
+    let picks: Vec<i64> = [4, 8, 16, 24, 32]
+    let scale = Scale.for_recipe(.Some(16), .None, picks)
+    let choices = scale.choices()
+    assert choices == picks
+    let position: Option<u64> = .None
+    for i in 0..choices.len() {
+        if choices[i] == 16 { position = .Some(i) }
+    }
+    assert position == .Some(2)
+
+    // Extra picks on either side are trimmed to the nearest two each way.
+    assert serving_choices(.Some(16), [1, 2, 4, 8, 16, 20, 24, 32, 48]) == [4, 8, 16, 20, 24]
+    // Unbalanced picks are balanced around the default.
+    assert serving_choices(.Some(16), [4, 8, 16, 24]) == [8, 16, 24]
+    // A missing side falls back to realistic amounts around the default.
+    assert serving_choices(.Some(16), [4, 8]) == [4, 8, 16, 24, 32]
+    assert serving_choices(.Some(2), []) == [1, 2, 3]
+    assert serving_choices(.Some(1), []) == [1, 2, 4]
+    assert serving_choices(.Some(6), []) == [2, 3, 6, 9, 12]
+    assert serving_choices(.None, [1, 2, 3]).is_empty()
+    assert serving_choices(.Some(0), [1, 2, 3]).is_empty()
+
+    // Stored choices round-trip through the recipe column.
+    assert parse_choices(encode_choices(picks)) == picks
+    assert parse_choices("").is_empty()
+    assert parse_choices("not json").is_empty()
+
+    // A hand-edited requested count outside the saved picks stays visible.
+    let requested = Scale.for_recipe(.Some(16), .Some(7), picks)
+    assert requested.choices() == [4, 7, 8, 16, 24, 32]
+}
+
+test "links report active and as-written choices and quantity uses unit" {
+    let picked = Scale.for_recipe(.Some(4i64), .Some(2i64), [2i64, 4i64, 6i64])
+    let links = picked.links()
+    assert links.len() == 3u64
+    assert links[0].serves == 2 && links[0].active && !links[0].as_written
+    assert links[1].serves == 4 && !links[1].active && links[1].as_written
+    assert links[2].serves == 6 && !links[2].active && !links[2].as_written
+
+    assert picked.quantity("3", "g") == "1.5"
+    assert picked.quantity("3", "") == "1½"
+    assert picked.line("200 g flour") == "100 g flour"
+    assert Scale.none().line("200 g flour") == "200 g flour"
+}
+
+test "serving choice boundaries, wrapping fallbacks and duplicate proposals" {
+    let max_ok = Scale.for_recipe(.Some(4i64), .Some(48i64), [])
+    assert max_ok.serves == .Some(48i64)
+    assert max_ok.factor == 12.0
+    assert Scale.for_recipe(.Some(0i64), .None, []).serves == .None
+    assert Scale.for_recipe(.Some(-1i64), .None, []).serves == .None
+
+    // orig=100 fallback_below is [25,50], but only 25 is <= MAX_SERVINGS;
+    // fallback_above is [150,200], both past MAX_SERVINGS.
+    assert serving_choices(.Some(100i64), []) == [25i64, 100i64]
+    assert serving_choices(.Some(16i64), [4i64, 4i64, 8i64, 8i64, 24i64, 32i64]) == [4i64, 8i64, 16i64, 24i64, 32i64]
+}
+
+test "parse_choices follows serde_json integer array rules" {
+    assert parse_choices("[1,-2,3]") == [1, -2, 3]
+    assert parse_choices("[9223372036854775807,-9223372036854775808]") == [std.i64.MAX, std.i64.MIN]
+    assert parse_choices("[1]x").is_empty()
+    assert parse_choices("[1] ").is_empty() == false
+    assert parse_choices("\r[1]\t") == [1]
+    assert parse_choices("[-0]").is_empty()
+    assert parse_choices("[-01]").is_empty()
+    assert parse_choices("[01]").is_empty()
+    assert parse_choices(" [ 1 , 2 ] \n").len() == 2u64
+    assert encode_choices([1, -2, std.i64.MIN]) == "[1,-2,-9223372036854775808]"
+}
+
+test "ranges, fractions and denominator guards" {
+    assert scale_text("2 — 3 cloves", "", 2.0) == "4 — 6 cloves"
+    assert scale_text("1.5 ⅓ cup", "", 2.0) == "1.5 ⅓ cup"
+    assert scale_text("1 1/1 cup", "", 2.0) == "1 1/1 cup"
+    assert scale_text("1/0 cup", "", 2.0) == "1/0 cup"
+    assert scale_text("3-2 eggs", "", 2.0) == "3-2 eggs"
+}
+
+test "vulgar fraction values and metric unit rules" {
+    assert scale_text("⅓", "", 0.6) == "¼"
+    assert scale_text("2 dl", "", 0.6) == "1.2 dl"
+    assert scale_text("2 g.", "", 0.6) == "1.2 g."
+    assert scale_text("2 Kg", "", 0.6) == "1.2 Kg"
+    assert scale_text("103 g", "g", 1.0) == "103 g"
+    assert scale_text("206 g", "g", 0.5) == "105 g"
+    assert scale_text("0.008 kg", "kg", 0.5) == "0.01 kg"
+}
+
+test "kitchen fraction rounding, small nonzero floor and trailing dots" {
+    assert scale_text("21.8", "", 0.5) == "11"
+    assert scale_text("1/8", "", 1.5) == "⅛"
+    assert scale_text("0.975", "", 2.0) == "2"
+    assert scale_text("1. cup", "", 2.0) == "2. cup"
+    assert scale_text("0.008 g", "g", 0.5) == "0.01 g"
+}
+
+test "src/tests/recipes.rs recipe_page_scales_amounts_to_the_chosen_servings pure part" {
+    let s = Scale.for_recipe(.Some(4i64), .Some(2i64), [2i64, 4i64, 6i64])
+    assert s.quantity("200", "g") == "100"
+    assert s.line("200 g plain flour") == "100 g plain flour"
+    assert s.links().len() == 3u64
+    assert s.links()[0].serves == 2 && s.links()[0].active
+    assert s.links()[1].serves == 4 && s.links()[1].as_written
+    assert s.query == "&serves=2"
+    assert s.page_query() == "?serves=2"
+    let written = Scale.for_recipe(.Some(4i64), .None, [2i64, 4i64, 6i64])
+    assert written.quantity("200", "g") == "200"
+    assert written.query == ""
+    assert written.page_query() == ""
+    assert written.links()[1].active && written.links()[1].as_written
+}
+
+test "src/tests/recipes.rs the_page_keeps_the_servings_on_its_forms_and_links pure part" {
+    let scaled = Scale.for_recipe(.Some(4i64), .Some(2i64), [])
+    assert scaled.query == "&serves=2"
+    assert scaled.page_query() == "?serves=2"
+    let written = Scale.for_recipe(.Some(4i64), .None, [])
+    assert written.query == ""
+    assert written.page_query() == ""
+}

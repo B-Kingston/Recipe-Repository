@@ -1,0 +1,615 @@
+/// Boundary/name/mime parity, limits, lazy cursor, text decoding, handler table
+/// and mutation-guard tests for pkg/multipart.
+namespace multipart
+
+priv fn vec_bytes(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for b in d { v.push(b) }
+    v
+}
+
+priv fn collect(body: [u8], boundary: view str, limits: Limits) -> Vec<(Option<str>, Vec<u8>)> fails { Error } {
+    let c = Cursor.new(body, boundary, limits)
+    let out: Vec<(Option<str>, Vec<u8>)> = []
+    let done: bool = false
+    while !done {
+        match c.next_part()? {
+            .Some(part) => {
+                let name: Option<str> = part.name
+                let data: [u8] = c.data()?
+                out.push((name, vec_bytes(data)))
+            },
+            .None => done = true,
+        }
+    }
+    out
+}
+
+priv fn first_name(body: [u8], boundary: view str) -> Option<str> {
+    let c = Cursor.new(body, boundary, Limits.defaults())
+    match (try c.next_part()) {
+        .Ok(.Some(part)) => part.name,
+        .Ok(.None) => Option.None,
+        .Err(_) => Option.None,
+    }
+}
+
+test "multipart defaults and limits" {
+    let d = Limits.defaults()
+    assert d.max_body == 8_388_608
+    assert d.max_parts == 64
+    assert d.max_header_bytes == 16_384
+    assert d.max_headers == 32
+    let im = Limits.import()
+    assert im.max_body == 67_108_864
+}
+
+test "boundary_of matches mime 0.3.17 acceptance and value" {
+    assert boundary_of("multipart/form-data; boundary=B")? == "B"
+    assert boundary_of("Multipart/Form-Data; BOUNDARY=\"ABC\"")? == "ABC"
+    assert boundary_of("multipart/form-data; charset=utf-8; boundary=X")? == "X"
+    assert boundary_of("multipart/form-data; boundary=first; boundary=second")? == "first"
+    assert boundary_of("multipart/form-data; boundary=")? == ""
+    assert boundary_of("multipart/form-data; boundary=\"abc \"")? == "abc "
+    assert boundary_of("multipart/form-data; boundary=\"a@b\"")? == "a@b"
+    assert boundary_of("multipart/form-data; boundary=\"a b;c\"")? == "a b;c"
+    assert boundary_of("multipart/form-data; boundary=\"-_.+()'/:?=,\"")? == "-_.+()'/:?=,"
+    assert boundary_of("multipart/form-data; boundary=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")? == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert boundary_of("multipart/form-data+foo; boundary=X")? == "X"
+    // Refusals: exact mime parse failures, including quoted-empty and OWS around '='.
+    assert (try boundary_of("multipart/form-data; boundary=\"\"")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=a b")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=a@b")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=abc ")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary = B")) is .Err(_)
+    assert (try boundary_of("multipart/form-data;;boundary=X")) is .Err(_)
+    assert (try boundary_of(" multipart/form-data; boundary=X")) is .Err(_)
+    assert (try boundary_of("multipart/form-data ; boundary=X")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=\tX\t")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=\"w\"x")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=w/=\"x\"")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; x@y=1; boundary=X")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary@=X")) is .Err(_)
+    assert (try boundary_of("multipart/mixed; boundary=X")) is .Err(_)
+    assert (try boundary_of("text/plain; boundary=X")) is .Err(_)
+    assert (try boundary_of("boundary=X")) is .Err(_)
+    assert (try boundary_of("multipart/form-data")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=\"a\\\"b\"")) is .Err(_)
+    assert (try boundary_of("multi@part/form-data; boundary=X")) is .Err(_)
+    assert (try boundary_of("multipart/form?data; boundary=X")) is .Err(_)
+    assert (try boundary_of("multipart/form-data; boundary=\"a\x01b\"")) is .Err(_)
+    assert INVALID_BOUNDARY_MESSAGE == "Invalid `boundary` for `multipart/form-data` request"
+}
+
+test "curated multer name selection table: 28 cases" {
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    // No space after the separator: predecessor ';' is accepted.
+    assert first_name(b"--B\r\nContent-Disposition: form-data;name=\"image\"\r\n\r\nJ\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; NAME=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; Name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; filename=\"x name=image ;\"; name=\"photo\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; filename=\"x name=image ;\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; filename=\"x name=photo ;\"; name=\"image\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("photo")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x name=photo ;\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=image\t; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image\t")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=image\t\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name\t=\t\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; (name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; @name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name ; name=\"image\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"image\"; name=\"photo\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; xname=\"z\"; name=\"image\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; filename=\"name=image\"; name=\"photo\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("photo")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; filename=\"x\\\" name=image ;\"; name=\"photo\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"na%22me\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("na%22me")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"a\\\"b\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("a\"b")
+    let inv1 = std.bytes.Bytes.new()
+    inv1.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"image\xff\"; name=\"photo\"\r\n\r\nJ\r\n--B--\r\n")
+    assert first_name(inv1.view_of(), "B") == Option.None
+    let inv2 = std.bytes.Bytes.new()
+    inv2.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"\xffimage\"; filename=\"p.jpg\"\r\n\r\nJ\r\n--B--\r\n")
+    assert first_name(inv2.view_of(), "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename*=UTF-8''caf%C3%A9.txt\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("file")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fallback.txt\"; filename*=UTF-8''%E2%9C%93.txt\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("file")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=; name=\"image\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("")
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"image\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.None
+    assert first_name(b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n", "B") == Option.Some("image")
+    let longf = std.bytes.Bytes.new()
+    longf.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"")
+    for _ in 0..257u64 { longf.push_byte('f') }
+    longf.push_str("\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n")
+    assert first_name(longf.view_of(), "B") == Option.Some("image")
+    // 257-byte field names are also accepted (no name-length limit).
+    let longn = std.bytes.Bytes.new()
+    longn.push_str("--B\r\nContent-Disposition: form-data; name=\"")
+    for _ in 0..257u64 { longn.push_byte('n') }
+    longn.push_str("\"\r\n\r\nx\r\n--B--\r\n")
+    let c = Cursor.new(longn.view_of(), "B", Limits.defaults())
+    match (try c.next_part()) {
+        .Ok(.Some(p)) => assert p.name is .Some(n) && n.len() == 257,
+        _ => assert false,
+    }
+    let _ = c.data()?
+}
+
+priv fn collect_err(body: [u8], boundary: view str, limits: Limits) -> Option<Error> {
+    match (try collect(body, boundary, limits)) {
+        .Ok(_) => Option.None,
+        .Err(e) => Option.Some(e),
+    }
+}
+
+priv fn first_text(body: [u8], boundary: view str, limits: Limits) -> Result<str, Error> {
+    let c = Cursor.new(body, boundary, limits)
+    let p = match (try c.next_part()) {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err(e),
+    };
+    match p {
+        .None => Result.Ok(""),
+        .Some(_) => match (try c.text()) {
+            .Ok(s) => Result.Ok(s),
+            .Err(e) => Result.Err(e),
+        },
+    }
+}
+
+test "lazy cursor: early break leaves trailing bytes unparsed; cuts carry place and name" {
+    let img = std.bytes.Bytes.new()
+    img.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--BXYZ junk")
+    let c = Cursor.new(img.view_of(), "B", Limits.defaults())
+    let part = match (try c.next_part()) { .Ok(.Some(p)) => p, _ => { assert false; Part { name: .None } } }
+    assert part.name == Option.Some("image")
+    assert c.data()? == b"JPEG"
+    // Handler may stop here: trailing junk boundary is never read.
+    let c2 = Cursor.new(img.view_of(), "B", Limits.defaults())
+    let _ = (try c2.next_part())?
+    let _ = c2.data()?
+    assert collect_err(img.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .BetweenParts, kind: .BadBoundaryLine })
+    let _ = c2
+    // The next call reports the malformed delimiter between parts.
+    let c3 = Cursor.new(img.view_of(), "B", Limits.defaults())
+    let _ = c3.next_part()?
+    let _ = c3.data()?
+    let next = try c3.next_part()
+    assert next is .Err(Error { place: .BetweenParts, kind: .BadBoundaryLine })
+
+    let cut_delim = std.bytes.Bytes.new()
+    cut_delim.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B")
+    let c4 = Cursor.new(cut_delim.view_of(), "B", Limits.defaults())
+    let _ = c4.next_part()?
+    assert c4.data()? == b"JPEG"
+    assert (try c4.next_part()) is .Err(Error { place: .BetweenParts, kind: .Incomplete })
+
+    let cut_data = std.bytes.Bytes.new()
+    cut_data.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG")
+    let c5 = Cursor.new(cut_data.view_of(), "B", Limits.defaults())
+    let _ = c5.next_part()?
+    assert (try c5.data()) is .Err(Error { place: .Data { part: 0, name: Option.Some("image") }, kind: .Incomplete })
+
+    let cut_hdr = std.bytes.Bytes.new()
+    cut_hdr.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"")
+    assert collect_err(cut_hdr.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .Headers { part: 0 }, kind: .Incomplete })
+
+    let empty: [u8; 0] = []
+    assert collect_err(empty, "B", Limits.defaults()) == Option.Some(Error { place: .BetweenParts, kind: .Incomplete })
+}
+
+test "preamble, padding, bare LF, CRLF rules and look-alikes inside data" {
+    let ok = std.bytes.Bytes.new()
+    ok.push_str("preamble\r\n--B \t \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n")
+    ok.push_str("a--B no CRLF\r\n--\r\n--Q stays data\r\n")
+    ok.push_str("--B\t\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n--B--\r\nepilogue")
+    let got = collect(ok.view_of(), "B", Limits.defaults())?
+    assert got.len() == 2
+    assert got[0].0 == Option.Some("a")
+    assert got[0].1.len() == 32
+    assert got[1].0 == Option.Some("b") && got[1].1[0] == '2'
+
+    // Bare LF after a boundary and non-padding garbage are boundary-line errors.
+    let bare = std.bytes.Bytes.new()
+    bare.push_str("--B\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--B--\r\n")
+    assert collect_err(bare.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .BetweenParts, kind: .BadBoundaryLine })
+    let junk = std.bytes.Bytes.new()
+    junk.push_str("--Bzz\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--B--\r\n")
+    assert collect_err(junk.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .BetweenParts, kind: .BadBoundaryLine })
+    // Missing final boundary after completed data is only seen when draining/next_part.
+    let nofinal = std.bytes.Bytes.new()
+    nofinal.push_str("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--B")
+    let c = Cursor.new(nofinal.view_of(), "B", Limits.defaults())
+    let _ = c.next_part()?
+    assert c.data()? == b"x"
+    assert (try c.next_part()) is .Err(Error { place: .BetweenParts, kind: .Incomplete })
+}
+
+test "header syntax: empty name, CTL/DEL, LF lines, duplicate headers and 32-header cap" {
+    let empty_name = std.bytes.Bytes.new()
+    empty_name.push_str("--B\r\n: value\r\n\r\nx\r\n--B--\r\n")
+    assert collect_err(empty_name.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .Headers { part: 0 }, kind: .BadHeader })
+    let ctl = std.bytes.Bytes.new()
+    ctl.push_str("--B\r\nX: a\x01b\r\n\r\nx\r\n--B--\r\n")
+    assert collect_err(ctl.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .Headers { part: 0 }, kind: .BadHeader })
+    let del = std.bytes.Bytes.new()
+    del.push_str("--B\r\nX: a\x7fb\r\n\r\nx\r\n--B--\r\n")
+    assert collect_err(del.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .Headers { part: 0 }, kind: .BadHeader })
+    let lf = std.bytes.Bytes.new()
+    lf.push_str("--B\r\nContent-Disposition: form-data; name=\"a\"\nX: y\r\n\r\nx\r\n--B--\r\n")
+    assert collect(lf.view_of(), "B", Limits.defaults())?.len() == 1
+    let dup = std.bytes.Bytes.new()
+    dup.push_str("--B\r\nContent-Disposition: form-data; name=\"first\"\r\nContent-Disposition: form-data; name=\"second\"\r\n\r\nx\r\n--B--\r\n")
+    let dp = collect(dup.view_of(), "B", Limits.defaults())?
+    assert dp[0].0 == Option.Some("second")
+
+    let h32 = std.bytes.Bytes.new()
+    h32.push_str("--B\r\n")
+    for i in 0..32u64 { h32.push_str("X-H: v\r\n") }
+    h32.push_str("\r\nx\r\n--B--\r\n")
+    assert collect(h32.view_of(), "B", Limits.defaults())?.len() == 1
+    let h33 = std.bytes.Bytes.new()
+    h33.push_str("--B\r\n")
+    for i in 0..33u64 { h33.push_str("X-H: v\r\n") }
+    h33.push_str("\r\nx\r\n--B--\r\n")
+    assert collect_err(h33.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .Headers { part: 0 }, kind: .TooManyHeaders { limit: 32 } })
+}
+
+test "limits: body, parts, header bytes and header count each fail with a typed place" {
+    let one = std.bytes.Bytes.new()
+    one.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B--\r\n")
+    assert collect(one.view_of(), "B", Limits { max_body: one.len(), ..Limits.defaults() })?.len() == 1
+    assert collect_err(one.view_of(), "B", Limits { max_body: one.len() - 1u64, ..Limits.defaults() }) == Option.Some(Error { place: .Data { part: 0, name: Option.Some("image") }, kind: .BodyTooLarge { limit: one.len() - 1u64 } })
+
+    let parts = std.bytes.Bytes.new()
+    for i in 0..64u64 {
+        parts.push_str("--B\r\nX: y\r\n\r\nx\r\n")
+    }
+    parts.push_str("--B--\r\n")
+    assert collect(parts.view_of(), "B", Limits.defaults())?.len() == 64
+    let mut_body = std.bytes.Bytes.new()
+    for i in 0..65u64 { mut_body.push_str("--B\r\nX: y\r\n\r\nx\r\n") }
+    mut_body.push_str("--B--\r\n")
+    assert collect_err(mut_body.view_of(), "B", Limits.defaults()) == Option.Some(Error { place: .BetweenParts, kind: .TooManyParts { limit: 64 } })
+    assert collect_err(mut_body.view_of(), "B", Limits { max_parts: 64, ..Limits.defaults() }) == Option.Some(Error { place: .BetweenParts, kind: .TooManyParts { limit: 64 } })
+
+    // Exact header-byte cap includes the final CRLFCRLF (4 bytes).
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("Content-Disposition: form-data; name=\"x\"\r\nX-Long: ")
+    for _ in 0..100u64 { hdr.push_byte('a') }
+    let header_len: u64 = hdr.len() + 4u64
+    let body = std.bytes.Bytes.new()
+    body.push_str("--B\r\n")
+    body.push_bytes(hdr.view_of())
+    body.push_str("\r\n\r\nbody\r\n--B--\r\n")
+    assert collect(body.view_of(), "B", Limits { max_header_bytes: header_len, ..Limits.defaults() })?.len() == 1
+    assert collect_err(body.view_of(), "B", Limits { max_header_bytes: header_len - 1u64, ..Limits.defaults() }) == Option.Some(Error { place: .Headers { part: 0 }, kind: .HeadersTooLarge { limit: header_len - 1u64 } })
+    // Cut headers with more bytes than the header cap still report HeadersTooLarge.
+    let cut = std.bytes.Bytes.new()
+    cut.push_str("--B\r\nAAAAA")
+    assert collect_err(cut.view_of(), "B", Limits { max_header_bytes: 4, ..Limits.defaults() }) == Option.Some(Error { place: .Headers { part: 0 }, kind: .HeadersTooLarge { limit: 4 } })
+}
+
+test "field.text: encoding_rs default UTF-8, BOM sniffing, invalid bytes and Windows-1252 labels" {
+    let b1 = std.bytes.Bytes.new()
+    b1.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xffX\r\n--B--\r\n")
+    assert first_text(b1.view_of(), "B", Limits.defaults())? == "\u{FFFD}X"
+    let b2 = std.bytes.Bytes.new()
+    b2.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xc0\xaf\r\n--B--\r\n")
+    assert first_text(b2.view_of(), "B", Limits.defaults())? == "\u{FFFD}\u{FFFD}"
+    let b3 = std.bytes.Bytes.new()
+    b3.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xe2\x82\r\n--B--\r\n")
+    assert first_text(b3.view_of(), "B", Limits.defaults())? == "\u{FFFD}"
+    let b4 = std.bytes.Bytes.new()
+    b4.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9\x80\r\n--B--\r\n")
+    assert first_text(b4.view_of(), "B", Limits.defaults())? == "café€"
+    let b5 = std.bytes.Bytes.new()
+    b5.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: text/plain; Charset=US-ASCII\r\n\r\n\xff\r\n--B--\r\n")
+    assert first_text(b5.view_of(), "B", Limits.defaults())? == "ÿ"
+    let b6 = std.bytes.Bytes.new()
+    b6.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xff\xfeA\x00B\x00\r\n--B--\r\n")
+    assert first_text(b6.view_of(), "B", Limits.defaults())? == "AB"
+    let b7 = std.bytes.Bytes.new()
+    b7.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xfe\xff\x00A\x00B\r\n--B--\r\n")
+    assert first_text(b7.view_of(), "B", Limits.defaults())? == "AB"
+    let b8 = std.bytes.Bytes.new()
+    b8.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xff\xfe\r\n--B--\r\n")
+    assert first_text(b8.view_of(), "B", Limits.defaults())? == ""
+    let b9 = std.bytes.Bytes.new()
+    b9.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xef\xbb\xbfhi\r\n--B--\r\n")
+    assert first_text(b9.view_of(), "B", Limits.defaults())? == "hi"
+    let b10 = std.bytes.Bytes.new()
+    b10.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: text/plain; charset=bogus\r\n\r\n\xffX\r\n--B--\r\n")
+    assert first_text(b10.view_of(), "B", Limits.defaults())? == "\u{FFFD}X"
+    let b11 = std.bytes.Bytes.new()
+    b11.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: text/plain; charset=utf-16le\r\n\r\nA\x00B\x00\r\n--B--\r\n")
+    assert first_text(b11.view_of(), "B", Limits.defaults())? == "AB"
+    let b12 = std.bytes.Bytes.new()
+    b12.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xff\xfe\x00\xd8A\r\n--B--\r\n")
+    assert first_text(b12.view_of(), "B", Limits.defaults())? == "\u{FFFD}"
+    let b13 = std.bytes.Bytes.new()
+    b13.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xff\xfe\x00\xd8\x00\xdc\r\n--B--\r\n")
+    assert first_text(b13.view_of(), "B", Limits.defaults())? == "\u{10000}"
+    let b14 = std.bytes.Bytes.new()
+    b14.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xfe\xff\x00A\x00\r\n--B--\r\n")
+    assert first_text(b14.view_of(), "B", Limits.defaults())? == "A\u{FFFD}"
+}
+
+// ---------------------------------------------------------------------------
+// The three Rust handlers as small functions, reproducing report section 3.
+// Rust's DefaultBodyLimit streams chunks; pkg/http here gives complete bodies,
+// so where splitting changes Rust's answer we use the whole-body (Body::from)
+// answer: an over-limit complete body errors before parsing in all handlers.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct Reply {
+    status: u16
+    message: str
+}
+
+priv fn reply(status: u16, message: str) -> Reply {
+    Reply { status: status, message: message.clone() }
+}
+
+const CT: str = "multipart/form-data; boundary=B"
+const UNREADABLE_IMPORT: str = "The import could not be read. Files are limited to 64 MiB."
+
+priv fn ct_or_invalid(content_type: Option<str>) -> Result<str, InvalidBoundary> {
+    match content_type {
+        .Some(ct) => match (try boundary_of(ct)) {
+            .Ok(b) => Result.Ok(b),
+            .Err(e) => Result.Err(e),
+        },
+        .None => Result.Err(InvalidBoundary {}),
+    }
+}
+
+priv fn bytes_vec(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for b in d { v.push(b) }
+    v
+}
+
+priv fn debug_str(s: view str) -> str {
+    let out: str = "\""
+    for c: u32 in s.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn handle_image(content_type: Option<str>, body: [u8], limits: Limits) -> Reply {
+    let boundary: str = match ct_or_invalid(content_type) {
+        .Ok(b) => b,
+        .Err(_) => return reply(400u16, INVALID_BOUNDARY_MESSAGE),
+    }
+    let c = Cursor.new(body, boundary, limits)
+    let uploaded: Option<Vec<u8>> = Option.None
+    let done: bool = false
+    while !done {
+        match (try c.next_part()) {
+            .Ok(.Some(part)) => {
+                if part.name == Option.Some("image") {
+                    match (try c.data()) {
+                        .Ok(data) => {
+                            uploaded = Option.Some(bytes_vec(data))
+                            done = true
+                        },
+                        .Err(_) => return reply(400u16, "Images are limited to 8 MiB."),
+                    }
+                }
+            },
+            .Ok(.None) => done = true,
+            .Err(_) => return reply(400u16, "The uploaded image could not be read."),
+        }
+    }
+    match uploaded {
+        .Some(v) => if v.len() == 0u64 {
+            reply(400u16, "Choose an image file to upload.")
+        } else {
+            reply(303u16, "OK")
+        },
+        .None => reply(400u16, "Choose an image file to upload."),
+    }
+}
+
+priv fn handle_notes(content_type: Option<str>, body: [u8], limits: Limits) -> Reply {
+    let boundary: str = match ct_or_invalid(content_type) {
+        .Ok(b) => b,
+        .Err(_) => return reply(400u16, INVALID_BOUNDARY_MESSAGE),
+    }
+    let c = Cursor.new(body, boundary, limits)
+    let body_text: str = ""
+    let about: str = ""
+    let back: str = ""
+    let photo: Option<Vec<u8>> = Option.None
+    let done: bool = false
+    while !done {
+        match (try c.next_part()) {
+            .Ok(.Some(part)) => {
+                let name: str = part.name ?? ""
+                if name == "photo" {
+                    match (try c.data()) {
+                        .Ok(data) => {
+                            let v: Vec<u8> = bytes_vec(data)
+                            photo = if v.len() == 0u64 { Option.None } else { Option.Some(move v) }
+                        },
+                        .Err(_) => return reply(400u16, "Photos are limited to 8 MiB."),
+                    }
+                } else {
+                    match (try c.text()) {
+                        .Ok(text) => {
+                            if name == "body" { body_text = text }
+                            else if name == "about" { about = text }
+                            else if name == "back" { back = text }
+                        },
+                        .Err(_) => return reply(400u16, "The note could not be read."),
+                    }
+                }
+            },
+            .Ok(.None) => done = true,
+            .Err(_) => return reply(400u16, "The note could not be read."),
+        }
+    }
+    let trimmed: str = body_text.trim()
+    if trimmed.is_empty() && photo is .None {
+        return reply(400u16, "Write a note or choose a photo.")
+    }
+    let plen: str = match photo {
+        .Some(v) => "Some(${v.len()})",
+        .None => "None",
+    }
+    let msg: str = "OK body=${debug_str(trimmed)} about=${debug_str(about)} back=${debug_str(back)} photo_len=$plen"
+    reply(303u16, msg)
+}
+
+priv fn handle_import(content_type: Option<str>, body: [u8], limits: Limits) -> Reply {
+    let boundary: str = match ct_or_invalid(content_type) {
+        .Ok(b) => b,
+        .Err(_) => return reply(400u16, INVALID_BOUNDARY_MESSAGE),
+    }
+    let c = Cursor.new(body, boundary, limits)
+    let upload: Vec<u8> = []
+    let done: bool = false
+    while !done {
+        match (try c.next_part()) {
+            .Ok(.Some(part)) => {
+                if part.name == Option.Some("file") {
+                    match (try c.data()) {
+                        .Ok(data) => upload = bytes_vec(data),
+                        .Err(_) => return reply(200u16, UNREADABLE_IMPORT),
+                    }
+                }
+            },
+            .Ok(.None) => done = true,
+            .Err(_) => return reply(200u16, UNREADABLE_IMPORT),
+        }
+    }
+    match (try std.bytes.to_str(upload.view_of())) {
+        .Ok(text) => if text.trim().is_empty() {
+            reply(200u16, "Choose a JSON file to import.")
+        } else {
+            reply(200u16, "OK")
+        },
+        .Err(_) => reply(200u16, "The file is not UTF-8 text."),
+    }
+}
+
+test "handler table: upload_thumbnail rows (whole-body answers)" {
+    let def = Limits.defaults()
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nzz\r\n--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJ\r\n--B--\r\n"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nzz\r\n--B--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"\"\r\n\r\n\r\n--B--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nA\r\n--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nB\r\n--B--\r\n"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nA\r\n--B--\r\n"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\""), def) == reply(400, "The uploaded image could not be read.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG"), def) == reply(400, "Images are limited to 8 MiB.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nJPEG"), def) == reply(400, "The uploaded image could not be read.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--BXYZ junk"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B\r\nContent-Disposition: bad"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B--"), def) == reply(303, "OK")
+    assert handle_image(Option.Some(CT), std.bytes.of_str(""), def) == reply(400, "The uploaded image could not be read.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    assert handle_image(Option.Some("text/plain; boundary=B"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_image(Option<str>.None, std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_image(Option.Some("multipart/form-data"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_image(Option.Some("multipart/form-data; boundary = B"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_image(Option.Some("multipart/form-data; boundary=\"a@b\""), std.bytes.of_str("--a@b--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    assert handle_image(Option.Some("multipart/form-data; boundary="), std.bytes.of_str("--\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJ\r\n----\r\n"), def) == reply(303, "OK")
+    assert handle_image(Option.Some("multipart/form-data; boundary=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), std.bytes.of_str("--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    // Whole-body over-limit answer (one frame): next_field sees BodyTooLarge.
+    let small = Limits { max_body: 20, ..def }
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B--\r\n"), small) == reply(400, "The uploaded image could not be read.")
+    // Long filename is accepted (no filename limit).
+    let longf = std.bytes.Bytes.new()
+    longf.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"")
+    for _ in 0..257u64 { longf.push_byte('f') }
+    longf.push_str("\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n")
+    assert handle_image(Option.Some(CT), longf.view_of(), def) == reply(303, "OK")
+    // Uppercase NAME and filename-fake select like multer.
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; NAME=\"image\"; filename=\"p.jpg\"\r\n\r\nJPEG\r\n--B--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; filename=\"x name=image ;\"; name=\"photo\"\r\n\r\nJPEG\r\n--B--\r\n"), def) == reply(303, "OK")
+}
+
+test "handler table: add_note rows (whole-body answers)" {
+    let def = Limits.defaults()
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n  hi  \r\n--B--\r\n"), def) == reply(303, "OK body=\"hi\" about=\"\" back=\"\" photo_len=None")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\none\r\n--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\ntwo\r\n--B--\r\n"), def) == reply(303, "OK body=\"two\" about=\"\" back=\"\" photo_len=None")
+    let unknown_bin = std.bytes.Bytes.new()
+    unknown_bin.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nok\r\n--B\r\nContent-Disposition: form-data; name=\"x\"\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n\xe9\xff\r\n--B--\r\n")
+    assert handle_notes(Option.Some(CT), unknown_bin.view_of(), def) == reply(303, "OK body=\"ok\" about=\"\" back=\"\" photo_len=None")
+    let bad = std.bytes.Bytes.new(); bad.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xff\xfe\r\n--B--\r\n")
+    assert handle_notes(Option.Some(CT), bad.view_of(), def) == reply(400, "Write a note or choose a photo.")
+    let latin = std.bytes.Bytes.new(); latin.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9\r\n--B--\r\n")
+    assert handle_notes(Option.Some(CT), latin.view_of(), def) == reply(303, "OK body=\"café\" about=\"\" back=\"\" photo_len=None")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny\r\n--B--\r\n"), def) == reply(400, "Write a note or choose a photo.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\"\r\n\r\n\r\n--B--\r\n"), def) == reply(400, "Write a note or choose a photo.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nx\r\n--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"\r\n\r\nAA\r\n--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\"\r\n\r\n\r\n--B--\r\n"), def) == reply(303, "OK body=\"x\" about=\"\" back=\"\" photo_len=None")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"photo\"\r\n\r\nJPEG"), def) == reply(400, "Photos are limited to 8 MiB.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nJPEG"), def) == reply(400, "The note could not be read.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nx\r\n--B"), def) == reply(400, "The note could not be read.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nx\r\n--B\r\nBad\r\n\r\ny\r\n--B--\r\n"), def) == reply(400, "The note could not be read.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"z\"\r\n\r\nignored\r\n--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nkept\r\n--B--\r\n"), def) == reply(303, "OK body=\"kept\" about=\"\" back=\"\" photo_len=None")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"about\"\r\n\r\n\r\n--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nnote\r\n--B--\r\n"), def) == reply(303, "OK body=\"note\" about=\"\" back=\"\" photo_len=None")
+    let longf = std.bytes.Bytes.new()
+    longf.push_str("--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"")
+    for _ in 0..257u64 { longf.push_byte('f') }
+    longf.push_str("\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n")
+    assert handle_notes(Option.Some(CT), longf.view_of(), def) == reply(303, "OK body=\"\" about=\"\" back=\"\" photo_len=Some(4)")
+    let inv = std.bytes.Bytes.new(); inv.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xffX\r\n--B--\r\n")
+    assert handle_notes(Option.Some(CT), inv.view_of(), def) == reply(303, "OK body=\"\u{FFFD}X\" about=\"\" back=\"\" photo_len=None")
+    let u16 = std.bytes.Bytes.new(); u16.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n\xff\xfeA\x00B\x00\r\n--B--\r\n")
+    assert handle_notes(Option.Some(CT), u16.view_of(), def) == reply(303, "OK body=\"AB\" about=\"\" back=\"\" photo_len=None")
+    let small = Limits { max_body: 20, ..def }
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nx\r\n--B--\r\n"), small) == reply(400, "The note could not be read.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nJPEG\r\n--B--\r\n"), small) == reply(400, "The note could not be read.")
+    assert handle_notes(Option.Some("text/plain; boundary=B"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_notes(Option<str>.None, std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+}
+
+test "handler table: transfer::import rows (whole-body answers)" {
+    let def = Limits.defaults()
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.json\"\r\n\r\n{}\r\n--B--\r\n"), def) == reply(200, "OK")
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n{}\r\n--B--\r\n"), def) == reply(200, "Choose a JSON file to import.")
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\n\r\n--B--\r\n"), def) == reply(200, "Choose a JSON file to import.")
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{1}\r\n--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{2}\r\n--B--\r\n"), def) == reply(200, "OK")
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}"), def) == reply(200, UNREADABLE_IMPORT)
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}"), Limits { max_body: 20, ..def }) == reply(200, UNREADABLE_IMPORT)
+    let inv = std.bytes.Bytes.new(); inv.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n\xff\r\n--B--\r\n")
+    assert handle_import(Option.Some(CT), inv.view_of(), def) == reply(200, "The file is not UTF-8 text.")
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nJPEG"), def) == reply(200, UNREADABLE_IMPORT)
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}"), Limits { max_body: 64 * 1024 * 1024, ..def }) == reply(200, UNREADABLE_IMPORT)
+    assert handle_import(Option.Some("text/plain; boundary=B"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_import(Option<str>.None, std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+}
+
+test "handler table: cuts, repeats and order details from section 3" {
+    let def = Limits.defaults()
+    // repeated image: first wins, even when empty and followed by a non-empty image.
+    assert handle_image(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"\"\r\n\r\n\r\n--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG\r\n--B--\r\n"), def) == reply(400, "Choose an image file to upload.")
+    // notes cut before header end and empty body.
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"body\""), def) == reply(400, "The note could not be read.")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str(""), def) == reply(400, "The note could not be read.")
+    // import cut before header end / empty / cut after delimiter / trailing malformed.
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\""), def) == reply(200, UNREADABLE_IMPORT)
+    assert handle_import(Option.Some(CT), std.bytes.of_str(""), def) == reply(200, UNREADABLE_IMPORT)
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--B"), def) == reply(200, UNREADABLE_IMPORT)
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--BXYZ"), def) == reply(200, UNREADABLE_IMPORT)
+    // import repeated file: last wins (second is invalid UTF-8).
+    let rep = std.bytes.Bytes.new()
+    rep.push_bytes(b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n\xff\r\n--B--\r\n")
+    assert handle_import(Option.Some(CT), rep.view_of(), def) == reply(200, "The file is not UTF-8 text.")
+    // import unknown before file still works; notes last about wins.
+    assert handle_import(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nignored\r\n--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--B--\r\n"), def) == reply(200, "OK")
+    assert handle_notes(Option.Some(CT), std.bytes.of_str("--B\r\nContent-Disposition: form-data; name=\"about\"\r\n\r\none\r\n--B\r\nContent-Disposition: form-data; name=\"about\"\r\n\r\ntwo\r\n--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nn\r\n--B--\r\n"), def) == reply(303, "OK body=\"n\" about=\"two\" back=\"\" photo_len=None")
+    // missing boundary header on all three.
+    assert handle_notes(Option.Some("multipart/form-data"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+    assert handle_import(Option.Some("multipart/form-data"), std.bytes.of_str("--B--\r\n"), def) == reply(400, INVALID_BOUNDARY_MESSAGE)
+}

@@ -1,0 +1,252 @@
+/// Ported pairing/device/prune/delete tests from `src/tests/sync.rs`.
+namespace syncstore
+
+priv layer DeviceQr: Qr {
+    fn svg(text: str) -> (u64, str) fails { QrError } {
+        (text.len() + 8u64, "M4 4h1v1h-1z")
+    }
+}
+
+/// Deterministic varying random stream for tests that need different codes.
+priv layer SeqRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let c: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(c + 0x1234u64, n)
+    }
+}
+
+priv fn device_err_text(r: Result<(), web.Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => match e {
+            .SyncInvalidRequest(m) => m.clone(),
+            other => "$other",
+        }
+    }
+}
+
+test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_devices" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, DeviceQr, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let created: CreatedPairCode = create_pair_code("u1")?
+        let code: str = created.code.clone()
+        assert created.taken_empty
+        assert code.len() == 4u64 && is_pair_code(code.clone())
+        let view: PairingView = pairing_view("http://recipes.local:8080", code.clone())?
+        assert view.url == "rrhub:1:http://recipes.local:8080#${code}"
+        assert view.base_url == "http://recipes.local:8080"
+        assert view.svg_path == "M4 4h1v1h-1z"
+        assert view.svg_size == view.url.len() + 8u64
+
+        let paired: Option<DeviceToken> = pair_with_code(code.clone(), "Phone")?
+        let device: DeviceToken = paired ?? fail web.Error.Internal("not paired")
+        assert device.token.len() == 43u64
+        let name: str = sql.scalar<str>("SELECT name FROM sync_devices WHERE user_id='u1'", [])?
+        let stored_hash: str = sql.scalar<str>("SELECT token_hash FROM sync_devices WHERE user_id='u1'", [])?
+        assert name == "Phone"
+        assert stored_hash == token_hash(device.token.clone())
+        assert stored_hash != device.token
+        assert pair_with_code(code.clone(), "Phone")? is .None
+
+        // Expired code is refused.
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES(?,?,?)", [
+            sql.text(token_hash("0000")), sql.text("u1"), sql.text("1970-01-01T00:00:00+00:00"),
+        ])?
+        assert pair_with_code("0000", "Phone")? is .None
+
+        let devices: Vec<DeviceRow> = list_devices("u1")?
+        assert devices.len() == 1u64 && devices[0].name == "Phone"
+        assert count_devices("u1")? == 1i64
+        assert lookup_device(device.token.clone())? is .Some
+        assert lookup_device("not-a-token")? is .None
+        let _ = sql.exec("UPDATE sync_devices SET last_seen_at='2000-01-01T00:00:00+00:00' WHERE id=?", [sql.text(device.id.clone())])?
+        assert authenticate_device(device.token.clone())? is .Some
+        let touched: str = sql.scalar<str>("SELECT last_seen_at FROM sync_devices WHERE id=?", [sql.text(device.id.clone())])?
+        assert touched == "1970-01-01T00:00:00+00:00"
+
+        // Cross-account removal is refused; own removal revokes the token.
+        add_device_row("u2", "d-bob", "Bob Phone", "bob-token")?
+        assert !remove_device("u1", "d-bob")?
+        assert lookup_device("bob-token")? is .Some
+        assert remove_device("u1", device.id.clone())?
+        assert lookup_device(device.token.clone())? is .None
+
+        // Sign out everywhere / password change revokes devices, codes and notices.
+        add_device_row("u1", "d-extra", "Tablet", "tablet-token")?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('p1','u1','2099-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES('u1','2026-01-01T00:00:00+00:00')", [])?
+        revoke_devices("u1")?
+        assert count_devices("u1")? == 0i64
+        let codes: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])?
+        assert codes == 0i64
+        assert !has_pair_invalidation("u1")?
+        assert lookup_device("bob-token")? is .Some
+    }
+}
+
+test "src/tests/sync.rs pairing_codes_are_four_uniform_digits_and_regenerate_on_a_clash" {
+    provide { std.sys.Random.Fixed } {
+        for _ in 0..500u64 {
+            let code: str = new_pair_code()?
+            assert code.len() == 4u64 && is_pair_code(code)
+        }
+        let taken: Set<str> = Set.new<str>()
+        let _ = taken.insert(token_hash("1234"))
+        assert !pair_code_available(taken.clone(), "1234")
+        assert pair_code_available(taken.clone(), "0007")
+        let cands: [str; 4] = ["1234", "0007", "1234", "9876"]
+        let idx: u64 = 0u64
+        let chosen: str = choose_pair_code(taken, || -> str {
+            let c: str = cands[idx].clone()
+            idx += 1u64
+            c
+        })
+        assert chosen == "0007"
+    }
+}
+
+test "src/tests/sync.rs a_new_pairing_code_replaces_the_accounts_old_code" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let first: str = create_pair_code("u1")?.code
+        let bob_code: str = create_pair_code("u2")?.code
+        assert first != bob_code
+        let second: str = create_pair_code("u1")?.code
+        let tries: u64 = 0u64
+        let c3: str = second
+        loop {
+            // Random.Fixed can repeat after a reset, so a replaced code is regenerated until different.
+            let candidate: str = create_pair_code("u1")?.code
+            if candidate != first {
+                c3 = candidate
+                break
+            }
+            tries += 1u64
+            if tries > 100u64 { break }
+        }
+        assert c3 != first
+        let rows: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])?
+        assert rows == 2i64
+        let now: str = "1970-01-01T00:00:00+00:00"
+        assert pair_code_user_at(first.clone(), now.clone())? is .None
+        assert pair_code_user_at(c3.clone(), now.clone())? == .Some("u1")
+        assert pair_code_user_at(bob_code, now)? == .Some("u2")
+    }
+}
+
+test "src/tests/sync.rs twenty_wrong_codes_server_wide_invalidate_every_live_code" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let alice_code: str = create_pair_code("u1")?.code
+        let bob_code: str = create_pair_code("u2")?.code
+        let now: str = "1970-01-01T00:00:00+00:00"
+        assert has_live_pair_codes(now.clone())?
+        assert pair_code_user_at(alice_code.clone(), now.clone())? == .Some("u1")
+        let live_users: Vec<str> = live_pair_code_users(now.clone())?
+        assert live_users.contains("u1") && live_users.contains("u2")
+        let marked: Vec<str> = invalidate_live_pair_codes(now.clone())?
+        assert marked.len() == 2u64
+        let live: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])?
+        assert live == 0i64
+        assert !has_live_pair_codes(now.clone())?
+        assert has_pair_invalidation("u1")? && has_pair_invalidation("u2")?
+        assert pair_code_user_at(alice_code, now.clone())? is .None
+        assert pair_code_user_at(bob_code, now.clone())? is .None
+        let fresh: str = create_pair_code("u1")?.code
+        assert !has_pair_invalidation("u1")?
+        assert has_pair_invalidation("u2")?
+        assert pair_code_user_at(fresh, now)? == .Some("u1")
+    }
+}
+
+test "device names are validated with Rust's exact texts" {
+    assert device_name("  Phone  ")? == "Phone"
+    let empty: Result<(), web.Error> = try { let _ = device_name("   ")?; () }
+    assert device_err_text(empty) == "Enter a name for this device."
+    let line: Result<(), web.Error> = try { let _ = device_name("Ph\none")?; () }
+    assert device_err_text(line) == "The device name must be on one line."
+    let long_name: str = std.text.repeat("x", 81u64)
+    let long: Result<(), web.Error> = try { let _ = device_name(long_name)?; () }
+    assert device_err_text(long) == "Keep the device name under 80 characters."
+    assert device_name(std.text.repeat("x", 80u64))? == std.text.repeat("x", 80u64)
+}
+
+test "src/tests/sync.rs pruning_old_tombstones_sets_the_horizon_and_reset_flag" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let id: str = "11111111-1111-4111-8111-111111111111"
+        let _ = push("u1", [recipe_doc(id.clone(), 0i64, "Soup", "2026-01-01T00:00:00+00:00")])?
+        let list: ChangesPage = changes("u1", .Some("0"), .None)?
+        let rev: i64 = list.docs[0].rev
+        let tomb: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: id.clone(),
+            kind: "recipe",
+            base_rev: rev,
+            deleted: true,
+            blobs: Vec.new<str>(),
+            body: .None,
+        }
+        let deleted: PushOutcome = push("u1", [tomb])?
+        let tombstone_seq: i64 = deleted.revs.get(id.clone())?
+        let _ = sql.exec("UPDATE sync_docs SET deleted_at='2020-01-01T00:00:00+00:00' WHERE doc_id=?", [sql.text(id.clone())])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('old','u1','2020-01-01T00:00:00+00:00')", [])?
+        let blob_old: Vec<u8> = [0xffu8, 0xd8u8]
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?,?,?,?)", [
+            sql.text("u1"), sql.text("old-upload"), sql.bytes(blob_old.view_of()), sql.text("2020-01-01T00:00:00+00:00"),
+        ])?
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?,?,?,?)", [
+            sql.text("u1"), sql.text("fresh-upload"), sql.bytes(blob_old.view_of()), sql.text("2026-06-01T11:00:00+00:00"),
+        ])?
+        let removed: u64 = prune("2026-06-01T12:00:00+00:00")?
+        assert removed == 1u64
+        assert sync_doc(id.clone())? is .None
+        let horizon: i64 = sql.scalar_opt<i64>("SELECT seq FROM sync_tombstone_horizon WHERE user_id=?", [sql.text("u1")])? ?? 0i64
+        assert horizon == tombstone_seq
+        let old_codes: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])?
+        assert old_codes == 0i64
+        let uploads: Vec<UploadIdRow> = sql.query_as<UploadIdRow>("SELECT id FROM sync_blobs WHERE user_id='u1'", [])?
+        assert uploads.len() == 1u64 && uploads[0].id == "fresh-upload"
+        let reset: ChangesPage = changes("u1", .Some("0"), .None)?
+        assert reset.reset
+        let not_reset: ChangesPage = changes("u1", .Some("${horizon}"), .None)?
+        assert !not_reset.reset
+    }
+}
+
+@derive(sql.Row)
+priv struct UploadIdRow {
+    priv id: str,
+}
+
+test "src/tests/sync.rs deleting_an_account_empties_all_sync_tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_device_row("u1", "d1", "Phone", "tok")?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('h','u1','2099-01-01T00:00:00+00:00')", [])?
+        let blob: Vec<u8> = [0xffu8, 0xd8u8]
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1',?,?,?)", [
+            sql.text(std.text.repeat("b", 64u64)), sql.bytes(blob.view_of()), sql.text("2026-01-01T00:00:00+00:00"),
+        ])?
+        let _ = sql.exec("INSERT INTO sync_tombstone_horizon(user_id,seq) VALUES('u1',7)", [])?
+        let _ = sql.exec("INSERT INTO sync_photo_index(user_id,blob_id,kind,doc_id) VALUES('u1',?,'recipe','r-delete')", [
+            sql.text(std.text.repeat("c", 64u64)),
+        ])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES('u1','2026-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO recipes(id,title,created_at,updated_at,user_id) VALUES('r-delete','Soup','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','u1')", [])?
+        assert sync_doc("r-delete")? is .Some
+        let _ = sql.exec("DELETE FROM users WHERE id='u1'", [])?
+        for table in ["sync_docs", "sync_devices", "sync_pair_codes", "sync_pair_invalidations", "sync_blobs", "sync_photo_index", "sync_tombstone_horizon"] {
+            let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM ${table} WHERE user_id='u1'", [])?
+            assert count == 0i64
+        }
+    }
+}

@@ -1,0 +1,182 @@
+/// Library home page (templates/home.html): library tickets, folder stacks
+/// open folder and the computed ticket/stack method fields.
+namespace views
+
+@derive(std.Json)
+pub struct Block {
+    pub id: str
+    pub section: str
+    pub position: i64
+    pub text: str
+    pub quantity: str
+    pub unit: str
+    pub optional: i64
+}
+
+@derive(std.Json)
+pub struct LibraryCard {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub has_thumbnail: bool
+    pub created_at: str
+    pub owner: str
+    pub ingredients: Vec<Block>
+    pub added: str
+}
+
+@derive(std.Json)
+pub struct Stack {
+    pub slug: str
+    pub name: str
+    pub count: u64
+    pub titles: Vec<str>
+    pub more: u64
+}
+
+@derive(std.Json)
+pub struct OpenFolder {
+    pub shelf: str
+    pub name: str
+    pub slug: str
+}
+
+@derive(std.Json)
+pub struct ModelUpdate {
+    pub current: str
+    pub newer: str
+    pub rebuild: bool
+}
+
+@derive(std.Json)
+pub struct HomeView {
+    pub account_menu: Option<AccountMenu>
+    pub recipes: Vec<LibraryCard>
+    pub query: str
+    pub results: bool
+    pub notice: str
+    pub view: str
+    pub in_group: bool
+    pub total: u64
+    pub stacks: Vec<Stack>
+    pub open_folder: Option<OpenFolder>
+    pub can_sort: bool
+    pub update: Option<ModelUpdate>
+}
+
+pub fn Block.to_value(move b: Block) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_str(b.id))
+        ("section", v_str(b.section))
+        ("position", v_int(b.position))
+        ("text", v_str(b.text))
+        ("quantity", v_str(b.quantity))
+        ("unit", v_str(b.unit))
+        ("optional", v_int(b.optional))
+    ])
+}
+
+fn card_serves(servings: Option<i64>) -> str {
+    match servings {
+        .Some(n) => if n > 0 { "Serves $n" } else { "" }
+        .None => ""
+    }
+}
+fn card_phone_hidden(count: u64) -> u64 {
+    if count > 6u64 { count - 6u64 } else { 0u64 }
+}
+pub fn LibraryCard.to_value(move card: LibraryCard) -> html_template.Value {
+    let count: u64 = card.ingredients.len()
+    let packed: bool = count > 8u64
+    let phone_hidden: u64 = card_phone_hidden(count)
+    let serves: str = card_serves(card.servings)
+    let ready_in: str = total_time(card.prep_minutes, card.cook_minutes)
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(count)
+    for item in move card.ingredients { ingredients.push(item.to_value()) }
+    html_template.Value.map([
+        ("id", v_url_trusted(card.id))
+        ("title", v_str(card.title))
+        ("description", v_str(card.description))
+        ("servings", opt_i64(card.servings))
+        ("prep_minutes", opt_i64(card.prep_minutes))
+        ("cook_minutes", opt_i64(card.cook_minutes))
+        ("has_thumbnail", v_bool(card.has_thumbnail))
+        ("created_at", v_str(card.created_at))
+        ("owner", v_str(card.owner))
+        ("ingredients", v_list(move ingredients))
+        ("added", v_str(card.added))
+        ("packed", v_bool(packed))
+        ("phone_hidden", v_uint(phone_hidden))
+        ("serves", v_str(serves))
+        ("total_time", v_str(ready_in))
+    ])
+}
+
+fn stack_layers(count: u64) -> u64 {
+    if count < 1u64 { return 0u64 }
+    let extra: u64 = count - 1u64
+    if extra > 2u64 { 2u64 } else { extra }
+}
+pub fn Stack.to_value(move s: Stack) -> html_template.Value {
+    let layers: u64 = stack_layers(s.count)
+    let titles: Vec<html_template.Value> = Vec.with_capacity(s.titles.len())
+    for t in move s.titles { titles.push(v_str(t)) }
+    html_template.Value.map([
+        ("slug", v_url_trusted(s.slug))
+        ("name", v_str(s.name))
+        ("count", v_uint(s.count))
+        ("titles", v_list(move titles))
+        ("more", v_uint(s.more))
+        ("layers", v_uint(layers))
+    ])
+}
+pub fn OpenFolder.to_value(move o: OpenFolder) -> html_template.Value {
+    html_template.Value.map([
+        ("shelf", v_str(o.shelf))
+        ("name", v_str(o.name))
+        ("slug", v_str(o.slug))
+    ])
+}
+fn opt_open_folder(move o: Option<OpenFolder>) -> html_template.Value {
+    match move o {
+        .Some(f) => f.to_value()
+        .None => html_template.Value.null()
+    }
+}
+pub fn ModelUpdate.to_value(move u: ModelUpdate) -> html_template.Value {
+    html_template.Value.map([
+        ("current", v_str(u.current))
+        ("newer", v_str(u.newer))
+        ("rebuild", v_bool(u.rebuild))
+    ])
+}
+fn opt_model_update(move o: Option<ModelUpdate>) -> html_template.Value {
+    match move o {
+        .Some(u) => u.to_value()
+        .None => html_template.Value.null()
+    }
+}
+
+pub fn HomeView.to_value(move view: HomeView) -> html_template.Value {
+    let recipes: Vec<html_template.Value> = Vec.with_capacity(view.recipes.len())
+    for r in move view.recipes { recipes.push(r.to_value()) }
+    let stacks: Vec<html_template.Value> = Vec.with_capacity(view.stacks.len())
+    for s in move view.stacks { stacks.push(s.to_value()) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu))
+        ("recipes", v_list(move recipes))
+        ("query", v_str(view.query))
+        ("results", v_bool(view.results))
+        ("notice", v_str(view.notice))
+        ("view", v_str(view.view))
+        ("in_group", v_bool(view.in_group))
+        ("total", v_uint(view.total))
+        ("stacks", v_list(move stacks))
+        ("open_folder", opt_open_folder(view.open_folder))
+        ("can_sort", v_bool(view.can_sort))
+        ("update", opt_model_update(view.update))
+    ])
+}

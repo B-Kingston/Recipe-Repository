@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Importing video · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: alice">
+            <span class="account-avatar" aria-hidden="true">A</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: alice</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">A</span>
+                <p><span class="account-name">alice</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="u2">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">B</span>
+                      <span class="account-name">bob</span>
+                    </button>
+                  </form>
+                </li>
+                
+              </ul>
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of alice</button>
+                </form>
+                
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="media-import-progress" data-import-root data-import-finished="0" data-import-progress-state="running" data-import-progress-complete="0" data-events-url="/ai/import/run-99-zz/events" data-frames-base="/ai/import/run-99-zz/frames">
+  <div class="form-intro">
+    <p class="eyebrow">Cookbook / Video import</p>
+    <h1 data-import-heading>Importing the recipe</h1>
+    <p class="deck import-source-url"><a href="https://www.instagram.com/reel/abc/" target="_blank" rel="noopener noreferrer">https://www.instagram.com/reel/abc/</a></p>
+  </div>
+
+  <section class="panel import-progress" aria-labelledby="import-progress-heading">
+    <div class="import-progress-heading">
+      <strong id="import-progress-heading">Progress</strong>
+      <span class="muted" data-import-progress-copy aria-live="polite">Starting…</span>
+    </div>
+    <div class="import-progress-track" data-import-progressbar role="progressbar" aria-label="Video recipe import" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Starting">
+      <div class="import-progress-segment" data-progress-segment="extract"><span class="import-progress-fill" data-progress-fill="extract"></span></div>
+      <div class="import-progress-segment" data-progress-segment="clean"><span class="import-progress-fill" data-progress-fill="clean"></span></div>
+      <div class="import-progress-segment" data-progress-segment="generate"><span class="import-progress-fill" data-progress-fill="generate"></span></div>
+    </div>
+    <div class="import-progress-labels" aria-hidden="true">
+      <div class="import-progress-label"><span>1</span><strong>Watch the video</strong><em data-progress-status="extract">waiting</em></div>
+      <div class="import-progress-label"><span>2</span><strong>Pick out the recipe</strong><em data-progress-status="clean">waiting</em></div>
+      <div class="import-progress-label"><span>3</span><strong>Write the draft</strong><em data-progress-status="generate">waiting</em></div>
+    </div>
+    <ul class="import-found" aria-label="What the video gave">
+      <li class="is-found" data-found="description"><strong>Caption</strong><span data-found-detail>Post title</span></li><li class="is-waiting" data-found="audio"><strong>Speech</strong><span data-found-detail>Waiting…</span></li>
+    </ul>
+    <p class="error" role="alert" data-import-error hidden></p>
+    <p class="actions import-retry" data-import-retry hidden><a class="button primary" href="/recipes/new?url=https%3A%2F%2Fexample.com">Try again</a><a class="button" href="/settings" data-import-settings hidden>Open Settings</a><a class="button" href="/recipes/new">Import another video</a></p>
+    <p class="actions import-ready" data-import-ready hidden>
+      <a class="button primary" data-import-draft href="#">Review recipe</a>
+      <span class="muted" data-import-ready-copy></span>
+    </p>
+  </section>
+
+  <details class="import-details" data-import-details>
+    <summary>Technical details <span class="muted" data-import-notes-count></span></summary>
+    <p class="muted">Raw evidence from each stage, as the recipe cleaner and the draft model saw it. Stays here until the run expires.</p>
+    <p><strong>Status:</strong> <span class="codex-status import-overall-status" data-import-status>running</span></p>
+    <ul class="debug-warnings" data-import-warnings></ul>
+    <div class="import-stage-grid">
+      <details class="panel import-stage" data-import-stage="description" data-stage-enabled="1">
+        <summary><span>1</span> Caption / description <em data-stage-status>waiting</em></summary>
+        <div data-import-description>
+          
+          
+          <p class="muted">Waiting for the post metadata…</p>
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="audio" data-stage-enabled="1">
+        <summary><span>2</span> Spoken audio <em data-stage-status>waiting</em></summary>
+        <div data-import-audio><p class="muted">Waiting for the audio transcript…</p></div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="ocr" data-stage-enabled="1">
+        <summary><span>3</span> On-screen text <em data-stage-status>waiting</em></summary>
+        <div data-import-ocr>
+          <p class="muted">Waiting for sampled frames and their on-screen text…</p>
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="cleaner">
+        <summary><span>4</span> Video cleaner <em data-stage-status>waiting</em></summary>
+        <div data-import-cleaner><p class="muted">Starts after the selected raw sources finish.</p></div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="draft">
+        <summary><span>5</span> Recipe draft <em data-stage-status>waiting</em></summary>
+        <p class="muted" data-import-draft-copy>Starts after the cleaner has reduced the raw evidence to recipe facts.</p>
+      </details>
+    </div>
+  </details>
+  <p class="muted import-leave"><noscript><a href="/ai/import/run-99-zz">Refresh</a> · </noscript><a href="/recipes/new">Import another video</a></p>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

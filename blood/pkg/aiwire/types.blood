@@ -1,0 +1,341 @@
+/// Pure AI worker protocol types, backend resolution, model helpers and errors.
+namespace aiwire;
+
+pub const PROVIDER_CODEX: str = "pi";
+pub const PROVIDER_CLAUDE: str = "claude";
+pub const CODEX_PI_PROVIDER: str = "openai-codex";
+pub const CLAUDE_PI_PROVIDER: str = "anthropic";
+pub const OPENAI_SPEC: str = "openai";
+pub const ANTHROPIC_SPEC: str = "anthropic";
+pub const OPENAI_COMPATIBLE_SPEC: str = "openai-compatible";
+
+pub const DEFAULT_CLAUDE_MODEL: str = "claude-sonnet-5-5";
+pub const REASONING_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const MODEL_OPTIONS: [str; 9] = [
+    "gpt-6.1-sol",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-6-astra",
+    "gpt-5.6-terra",
+    "gpt-5.6-sol",
+    "gpt-5.6-luna",
+    "gpt-5.5",
+    "gpt-5.3-codex-spark",
+];
+pub const CLAUDE_MODEL_OPTIONS: [str; 6] = [
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-1",
+    "claude-sonnet-5",
+    "claude-opus-5",
+];
+
+/// Errors the pure worker layer reports; the feature handlers map them to page errors.
+@derive(Eq)
+pub enum AiError {
+    Ai
+    NotConfigured
+    LoginRefused {
+        message: str
+    }
+}
+
+pub fn AiError.message(e: AiError) -> str {
+    match e {
+        .Ai => "The AI service could not prepare the recipe. Please try again.",
+        .NotConfigured => "The AI service is not configured. Authorise Codex, connect your Claude subscription, or add an API endpoint from the Settings page.",
+        .LoginRefused { message } => message.clone(),
+    }
+}
+
+/// A web search API key as the wire layer needs it (from settings.WebSearchKey).
+@derive(Eq)
+pub struct SearchKey {
+    pub provider: str
+    pub api_key: str
+}
+
+/// An endpoint as the wire layer needs it (from settings.Endpoint).
+@derive(Eq)
+pub struct EndpointInfo {
+    pub id: str
+    pub name: str
+    pub spec: str
+    pub base_url: str
+    pub api_key: str
+    pub model: str
+}
+
+/// Where one worker call runs: a subscription login or a registered API endpoint.
+@derive(Eq)
+pub enum RecipeBackend {
+    Subscription {
+        user_id: str
+        pi_provider: str
+    }
+    Endpoint(EndpointInfo)
+}
+
+pub fn RecipeBackend.label(b: RecipeBackend) -> str {
+    match b {
+        .Subscription { pi_provider, .. } => pi_provider.clone(),
+        .Endpoint(ep) => ep.spec.clone(),
+    }
+}
+
+/// Whether the backend searches the web itself: a subscription, or an endpoint at its provider's
+/// own API.
+pub fn RecipeBackend.has_web_search(b: RecipeBackend) -> bool {
+    match b {
+        .Subscription { .. } => true,
+        .Endpoint(ep) => has_native_web_search(ep.spec, ep.base_url),
+    }
+}
+
+pub struct ResolvedBackend {
+    pub backend: RecipeBackend
+    pub model: str
+}
+
+/// Pure replacement for ai.rs resolve_backend: the caller supplies the already-selected Codex and
+/// Claude models and the endpoint row (None when `provider` is not an endpoint id).
+pub fn resolve_backend(
+    user_id: str,
+    provider: str,
+    codex_model: str,
+    claude_model: str,
+    endpoint: Option<EndpointInfo>,
+) -> Result<ResolvedBackend, AiError> {
+    if provider == PROVIDER_CODEX {
+        return .Ok(ResolvedBackend {
+            backend: .Subscription { user_id: user_id.clone(), pi_provider: CODEX_PI_PROVIDER.clone() },
+            model: codex_model.clone(),
+        })
+    }
+    if provider == PROVIDER_CLAUDE {
+        return .Ok(ResolvedBackend {
+            backend: .Subscription { user_id: user_id.clone(), pi_provider: CLAUDE_PI_PROVIDER.clone() },
+            model: claude_model.clone(),
+        })
+    }
+    match endpoint {
+        .Some(ep) => {
+            let model: str = endpoint_model(ep)
+            .Ok(ResolvedBackend { backend: .Endpoint(ep.clone()), model })
+        }
+        .None => .Err(AiError.NotConfigured),
+    }
+}
+
+/// The model an endpoint runs: its stored model, or the spec default when none is stored.
+pub fn endpoint_model(ep: EndpointInfo) -> str {
+    let trimmed: str = mediatext.uni_trim(ep.model)
+    if trimmed == "" { spec_default_model(ep.spec) } else { trimmed }
+}
+
+priv fn spec_default_model(spec: str) -> str {
+    if spec == "openai" { "gpt-5.6-luna" }
+    else if spec == "anthropic" { "claude-sonnet-5-5" }
+    else if spec == "google" { "gemini-3.8-flash" }
+    else if spec == "mistral" { "mistral-large-latest" }
+    else if spec == "xai" { "grok-4.7" }
+    else if spec == "deepseek" { "deepseek-v4-pro" }
+    else if spec == "openrouter" { "anthropic/claude-sonnet-5.5" }
+    else if spec == "groq" { "openai/gpt-oss-120b" }
+    else if spec == "together" { "deepseek-ai/DeepSeek-V4-Pro-0813" }
+    else if spec == "fireworks" { "accounts/fireworks/models/kimi-k3" }
+    else if spec == "cerebras" { "gpt-oss-120b" }
+    else { "" }
+}
+
+priv fn has_native_web_search(spec: str, base_url: str) -> bool {
+    let end: u64 = base_url.len()
+    while end > 0u64 && base_url.byte(end - 1u64) == '/' { end -= 1u64 }
+    let trimmed: str = base_url[0..end].clone()
+    if spec == OPENAI_SPEC { return trimmed == "https://api.openai.com/v1" }
+    if spec == ANTHROPIC_SPEC { return trimmed == "https://api.anthropic.com" }
+    false
+}
+
+/// The search posture a backend can honour: an endpoint without web search generates without
+/// searching.
+pub fn endpoint_search_mode(spec: str, base_url: str, search_mode: prompts.SearchMode) -> prompts.SearchMode {
+    if has_native_web_search(spec, base_url) { search_mode } else { prompts.SearchMode.Off }
+}
+
+pub fn backend_search_mode(backend: RecipeBackend, search_mode: prompts.SearchMode) -> prompts.SearchMode {
+    match backend {
+        .Endpoint(ep) => endpoint_search_mode(ep.spec, ep.base_url, search_mode),
+        .Subscription { .. } => search_mode,
+    }
+}
+
+/// One option of a Settings select.
+@derive(Eq)
+pub struct SelectOption {
+    pub value: str
+    pub selected: bool
+}
+
+/// Model options for a select: `values` with the saved model kept first when it is missing.
+pub fn select_options(values: Vec<str>, current: str) -> Vec<SelectOption> {
+    let vals: Vec<str> = values.clone()
+    if !current.is_empty() && !vals.contains(current) {
+        let _ = vals.insert(0u64, current.clone()) ?? ()
+    }
+    let out: Vec<SelectOption> = Vec.with_capacity(vals.len())
+    for v in vals {
+        out.push(SelectOption { value: v.clone(), selected: v == current })
+    }
+    out
+}
+
+/// The discovered catalogue when available, otherwise the provider's fallback list; the current
+/// selection is always included.
+pub fn model_options(fresh: Vec<str>, current: str, fallback: [str]) -> Vec<SelectOption> {
+    let values: Vec<str> = if fresh.is_empty() {
+        let out: Vec<str> = Vec.with_capacity(fallback.len())
+        for m in fallback { out.push(m.clone()) }
+        out
+    } else { fresh }
+    select_options(values, current)
+}
+
+/// Effort options for the Settings select, with the current choice selected.
+pub fn effort_options(current: str) -> Vec<SelectOption> {
+    let out: Vec<SelectOption> = Vec.with_capacity(REASONING_EFFORTS.len())
+    for value in REASONING_EFFORTS {
+        out.push(SelectOption { value: value.clone(), selected: value == current })
+    }
+    out
+}
+
+/// Models for one subscription provider when discovery is unavailable.
+pub fn provider_fallback_models(pi_provider: str) -> Vec<str> {
+    let src: [str] = if pi_provider == CLAUDE_PI_PROVIDER { CLAUDE_MODEL_OPTIONS } else { MODEL_OPTIONS }
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for m in src { out.push(m.clone()) }
+    out
+}
+
+/// The live catalogue when discovery yields one, otherwise the provider's fallback list.
+pub fn provider_models(discovered: Vec<str>, pi_provider: str) -> Vec<str> {
+    if !discovered.is_empty() { return discovered.clone() }
+    provider_fallback_models(pi_provider)
+}
+
+/// Merging for the model catalogue cache: an empty discovery keeps the cached list.
+pub fn merge_model_catalogue(cached: Vec<str>, discovered: Vec<str>) -> Vec<str> {
+    if discovered.is_empty() { cached.clone() } else { discovered.clone() }
+}
+
+/// The JSON response of GET /settings/models: {"models":[...],"selected":"..."}.
+pub fn settings_models_json(models: Vec<str>, selected: str) -> str {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for m in models { arr.push(j_str(m)) }
+    let v: std.json.Value = json_obj([
+        ("models", .List { items: move arr }),
+        ("selected", j_str(selected)),
+    ])
+    canonical_json(v)
+}
+
+/// Numeric-aware descending dedupe of model ids, matching pi/recipe-worker.ts catalogModelIds.
+pub fn catalog_model_ids(models: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let ids: Vec<str> = []
+    for m in models {
+        if !seen.contains(m) {
+            let _ = seen.insert(m.clone())
+            ids.push(m.clone())
+        }
+    }
+    ids.sort_by { a, b => compare_model_ids(a, b) }
+    ids
+}
+
+priv fn compare_model_ids(a: str, b: str) -> std.Ordering {
+    // Descending order: compare b before a (equivalent to sorting ascending then reversing).
+    let c: std.Ordering = compare_model_ids_asc(a, b)
+    match c {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn compare_model_ids_asc(a: str, b: str) -> std.Ordering {
+    let ai: u64 = 0
+    let bi: u64 = 0
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    loop {
+        if ai >= an && bi >= bn { break .Equal }
+        if ai >= an { break .Less }
+        if bi >= bn { break .Greater }
+        let ac: u8 = a.byte(ai)
+        let bc: u8 = b.byte(bi)
+        let ad: bool = ac >= '0' && ac <= '9'
+        let bd: bool = bc >= '0' && bc <= '9'
+        if ad && bd {
+            // Compare numeric runs by value, then by length (leading zeros).
+            let astart: u64 = ai
+            while ai < an && a.byte(ai) >= '0' && a.byte(ai) <= '9' { ai += 1u64 }
+            let bstart: u64 = bi
+            while bi < bn && b.byte(bi) >= '0' && b.byte(bi) <= '9' { bi += 1u64 }
+            let alen: u64 = ai - astart
+            let blen: u64 = bi - bstart
+            let az: u64 = astart
+            let bz: u64 = bstart
+            while az < ai && a.byte(az) == '0' { az += 1u64 }
+            while bz < bi && b.byte(bz) == '0' { bz += 1u64 }
+            let amag: u64 = ai - az
+            let bmag: u64 = bi - bz
+            if amag != bmag {
+                if amag < bmag { break .Less } else { break .Greater }
+            }
+            let k: u64 = 0
+            let ord: std.Ordering = .Equal
+            while k < amag {
+                let ax: u8 = a.byte(az + k)
+                let bx: u8 = b.byte(bz + k)
+                if ax != bx {
+                    ord = if ax < bx { .Less } else { .Greater }
+                    break
+                }
+                k += 1u64
+            }
+            if ord is .Less || ord is .Greater { break ord }
+            if alen != blen {
+                if alen < blen { break .Less } else { break .Greater }
+            }
+        } else {
+            let al: u8 = ascii_lower(ac)
+            let bl: u8 = ascii_lower(bc)
+            if al != bl {
+                if al < bl { break .Less } else { break .Greater }
+            }
+            if ac != bc {
+                if ac < bc { break .Less } else { break .Greater }
+            }
+            ai += 1u64
+            bi += 1u64
+        }
+    }
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+/// The recipe JSON schema as serde_json writes it (sorted keys, compact).
+pub const RECIPE_SCHEMA: str = r#"{"additionalProperties":false,"properties":{"cookMinutes":{"type":"integer"},"description":{"type":"string"},"ingredients":{"items":{"additionalProperties":false,"properties":{"name":{"type":"string"},"optional":{"type":"boolean"},"quantity":{"type":"string"},"unit":{"type":"string"}},"required":["name","quantity","unit","optional"],"type":"object"},"type":"array"},"plateName":{"type":"string"},"prepMinutes":{"type":"integer"},"servingChoices":{"items":{"maximum":48,"minimum":1,"type":"integer"},"maxItems":5,"minItems":3,"type":"array"},"servings":{"type":"integer"},"steps":{"items":{"additionalProperties":false,"properties":{"chartLabel":{"type":"string"},"ingredientUses":{"items":{"additionalProperties":false,"properties":{"amount":{"type":"string"},"ingredient":{"minimum":0,"type":"integer"}},"required":["ingredient","amount"],"type":"object"},"type":"array"},"inputSteps":{"items":{"minimum":0,"type":"integer"},"type":"array"},"text":{"type":"string"},"timerSeconds":{"minimum":0,"type":"integer"}},"required":["text","chartLabel","timerSeconds","ingredientUses","inputSteps"],"type":"object"},"type":"array"},"title":{"type":"string"}},"required":["title","plateName","description","prepMinutes","cookMinutes","servings","servingChoices","ingredients","steps"],"type":"object"}"#;
+
+pub fn recipe_schema() -> str {
+    RECIPE_SCHEMA.clone()
+}
+
+pub fn recipe_schema_value() -> std.json.Value {
+    parse_json(RECIPE_SCHEMA) ?? .Null
+}

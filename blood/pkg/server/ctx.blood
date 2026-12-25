@@ -1,0 +1,313 @@
+/// Request context passed to app handlers: path parameters, query fields, headers (first and all
+/// occurrences), cookies, request body, and the client peer address.
+namespace server
+
+/// Owned per-request context handed to [[Backend.authorize]] and [[Backend.handle]].
+///
+/// `Ctx` owns the `http.Request` so a handler may read any part of it; methods borrow that
+/// request and return owned decoded text for path/query/header/cookie values (matching axum's
+/// `Path`, `Query`, `HeaderMap`, `CookieJar` decoded semantics, including repeated headers and
+/// percent-decoded path segments).
+pub struct Ctx {
+    priv meta: http.RequestMeta,
+    priv req: http.Request,
+    priv peer: Option<Peer>,
+    priv trust_proxy: bool,
+    /// Set only on a [[Ctx.probe]]: the feature numbers it was asked about, in chain order.
+    priv asked: Option<Vec<u32>> = Option.None,
+}
+
+/// A request that belongs to no feature. `web` sends one down the chain at start to learn which
+/// feature numbers the chain answers.
+pub fn Ctx.probe() -> Ctx {
+    let none: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let head: http.RequestHead = http.RequestHead {
+        method: .Get, target: none, path_len: 0u32, minor: 1u8, headers: none, header_count: 0u32,
+        content_length: 0u64, chunked: false, keep_alive: false,
+    }
+    let req: http.Request = http.Request { head, body_span: none, rx: std.bytes.Bytes.new() }
+    Ctx { meta: http.RequestMeta {}, req, peer: .None, trust_proxy: false, asked: .Some([]) }
+}
+
+/// Whether the matched route belongs to `feature`. A probe answers no and remembers the number.
+pub fn Ctx.is_for(mut ctx: Ctx, feature: u32) -> bool {
+    if ctx.asked is .Some(earlier) {
+        let seen: Vec<u32> = earlier.clone()
+        seen.push(feature)
+        ctx.asked = .Some(seen)
+        return false
+    }
+    ((ctx.meta.route_id >> 12u32) & 4095u32) == feature
+}
+
+/// The feature numbers a probe was asked about.
+pub fn Ctx.asked(ctx: Ctx) -> Vec<u32> { ctx.asked.clone() ?? [] }
+
+/// Builds a context from the routed request, its metadata, the captured peer, and whether
+/// `X-Forwarded-For` is trusted. Used by `pkg/server`'s runtime layers and tests.
+pub fn Ctx.new(meta: http.RequestMeta, move req: http.Request, peer: Option<Peer>, trust_proxy: bool) -> Ctx {
+    Ctx { meta, req, peer, trust_proxy }
+}
+
+/// Request metadata (route id, match status, connection id, trace context, cancellation flag).
+@inline
+pub fn Ctx.meta(ctx: Ctx) -> http.RequestMeta { ctx.meta }
+
+/// Matched route id (`http.NO_ROUTE` when unmatched).
+@inline
+pub fn Ctx.route_id(ctx: Ctx) -> u32 { ctx.meta.route_id }
+
+/// Request method.
+@inline
+pub fn Ctx.method(ctx: Ctx) -> http.Method { ctx.req.head.method }
+
+/// Raw request path (no query), decoded lossily only if the target is not UTF-8.
+pub fn Ctx.path(ctx: Ctx) -> str {
+    http.path(ctx.req.rx.view_of(), ctx.req.head)
+}
+
+/// Raw query bytes as text (empty when there is no `?query`).
+pub fn Ctx.raw_query(ctx: Ctx) -> str {
+    http.query_text(ctx.req.rx.view_of(), ctx.req.head)
+}
+
+/// Matched route template (for example `"/recipes/{id}"`), or `None` when unmatched.
+pub fn Ctx.pattern(ctx: Ctx) -> Option<str> {
+    match ctx.req.route_pattern() {
+        .Some(p) => .Some(p.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Decoded path parameter by position in the matched route pattern (`0` is the first `{name}`).
+pub fn Ctx.param_at(ctx: Ctx, idx: u64) -> Option<str> {
+    let .Some(raw) = ctx.req.param(idx) else { return .None }
+    let out: str = ""
+    try {
+        std.url.decode_segment(raw, mut out)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(out)
+}
+
+/// Decoded path parameter by name (`ctx.param("id")`); `None` when the route has no such
+/// parameter or the value is not a valid percent-encoded UTF-8 segment.
+pub fn Ctx.param(ctx: Ctx, name: str) -> Option<str> {
+    let pat: str = ctx.req.pattern
+    if pat.len() == 0u64 { return .None }
+    let segs: Vec<str> = pat.split("/")
+    let idx: u64 = 0
+    for seg in segs {
+        if seg.len() >= 2u64 && seg.byte(0u64) == '{' && seg.byte(seg.len() - 1u64) == '}' {
+            let inner: str = seg[1u64..seg.len() - 1u64]
+            if inner == name { return ctx.param_at(idx) }
+            idx += 1u64
+        }
+    }
+    .None
+}
+
+/// The first query field `name`, decoded as Rust's form decoder does; `None` when absent.
+pub fn Ctx.query(ctx: Ctx, name: str) -> Option<str> { ctx.query_fields().get(name) }
+
+/// First value of request header `name` (ASCII case-insensitive), without the spaces around it. As
+/// with Rust's `HeaderValue::to_str`, a value that is not ASCII is `None`; see [[Ctx.has_header]].
+pub fn Ctx.header(ctx: Ctx, name: str) -> Option<str> {
+    let value: str = ctx.req.header(name)?
+    if value.is_ascii() { .Some(value) } else { .None }
+}
+
+/// Every value of request header `name` in wire order, without the spaces around it. Repeated
+/// headers stay separate (`HeaderMap::get_all`); a value that is not ASCII is skipped, as by
+/// Rust's `HeaderValue::to_str`.
+pub fn request_header_all(req: http.Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rx: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let end: u64 = start + req.head.headers.len.to_u64()
+    if end > rx.len { return out }
+    let at: u64 = start
+    while at < end {
+        let cr: u64 = http.line_end_of(rx, at, end)
+        if cr >= end { break }
+        let colon: u64 = http.token_end(rx, at, cr)
+        if colon > at && colon < cr && rx[colon] == ':' && std.bytes.eq_ignore_ascii_case(rx, at, colon, name) {
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(rx, colon + 1u64, cr, mut v0, mut v1)
+            let value: Option<str> = try {
+                .Some(http.text(rx, v0, v1)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match value {
+                .Some(text) => if text.is_ascii() { out.push(text) },
+                .None => (),
+            }
+        }
+        at = cr + 2u64
+    }
+    out
+}
+
+/// Every ASCII value of request header `name`, in wire order.
+pub fn Ctx.header_all(ctx: Ctx, name: str) -> Vec<str> {
+    request_header_all(ctx.req, name)
+}
+
+priv fn trim_ows(rx: [u8], from: u64, to: u64, mut v0: u64, mut v1: u64) {
+    let lo: u64 = from
+    let hi: u64 = to
+    while lo < hi && (rx[lo] == ' ' || rx[lo] == '\t') { lo += 1u64 }
+    while hi > lo && (rx[hi - 1u64] == ' ' || rx[hi - 1u64] == '\t') { hi -= 1u64 }
+    v0 = lo
+    v1 = hi
+}
+
+/// Every value of cookie `name` from a request's `Cookie` headers, in header and pair order.
+/// The pair is trimmed and split at the first `=`; matching is exact (case-sensitive), matching
+/// Rust `htmx::cookie_values`. Malformed pairs without `=` are ignored.
+pub fn request_cookie_all(req: http.Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let headers: Vec<str> = request_header_all(req, "Cookie")
+    for hdr in headers {
+        let pairs: Vec<str> = hdr.split(";")
+        for raw_pair in pairs {
+            let pair: str = raw_pair.trim()
+            let eq: u64 = std.text.find_byte_in(pair, 0u64, pair.len, '=')
+            if eq < pair.len {
+                let key: str = pair[0u64..eq]
+                if key == name {
+                    let value: str = pair[eq + 1u64..pair.len()].clone()
+                    out.push(move value)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every value of cookie `name` from this request's `Cookie` headers (see
+/// [[request_cookie_all]]).
+pub fn Ctx.cookie_all(ctx: Ctx, name: str) -> Vec<str> {
+    request_cookie_all(ctx.req, name)
+}
+
+/// First value of cookie `name` (see [[Ctx.cookie_all]]).
+pub fn Ctx.cookie(ctx: Ctx, name: str) -> Option<str> {
+    let all: Vec<str> = ctx.cookie_all(name)
+    if all.len() == 0u64 { .None } else { .Some(all[0].clone()) }
+}
+
+/// Raw request body bytes, borrowed from the request's receive buffer.
+pub fn Ctx.body(ctx: Ctx) -> [u8] {
+    ctx.req.body_bytes()
+}
+
+/// Request body length in bytes.
+pub fn Ctx.body_len(ctx: Ctx) -> u64 {
+    ctx.req.body_bytes().len
+}
+
+/// Request body as UTF-8 text, or `None` when the bytes are not valid UTF-8.
+pub fn Ctx.body_text(ctx: Ctx) -> Option<str> {
+    let bytes: [u8] = ctx.req.body_bytes()
+    try {
+        .Some(std.bytes.to_str(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Decodes the complete request body as JSON `T` (strict RFC 8259), failing on invalid UTF-8 or
+/// invalid JSON. Matches the `422` decode path of `http.route`, but the handler chooses the
+/// response status itself.
+pub fn Ctx.json<T: std.Json>(ctx: Ctx) -> T fails { std.Malformed, std.json.Bad } {
+    let bytes: [u8] = ctx.req.body_bytes()
+    let text: str = std.bytes.to_str(bytes)?
+    std.json.decode<T>(text)?
+}
+
+/// The `404` (or `405` with `Allow`) response for an unmatched request, or `None` when the
+/// router matched a route. Call before dispatching to [[Backend.handle]] so unmatched requests
+/// never reach the application handler with `route_id == http.NO_ROUTE`.
+///
+/// The bodies and `Allow` formatting match axum 0.8's default rejections (empty body, no
+/// `Content-Type`, `Allow: GET,HEAD` without spaces) rather than `pkg/http`'s plain-text status
+/// bodies and comma-space `Allow` list.
+pub fn Ctx.unmatched(ctx: Ctx) -> Option<http.Response> {
+    if ctx.req.match_status == 405u16 {
+        let allow: str = compact_allow(ctx.req.allow)
+        let res: http.Response = http.Response.empty(405u16).with_header("Allow", allow)
+        return .Some(move res)
+    }
+    if ctx.is_unknown_path() { .Some(http.Response.empty(404u16)) } else { .None }
+}
+
+/// Whether no route has this path at all. A wrong method on a known path is not this: its
+/// `route_id` is a route of that path.
+pub fn Ctx.is_unknown_path(ctx: Ctx) -> bool { ctx.req.match_status == 404u16 || ctx.req.route_id == http.NO_ROUTE }
+
+priv fn compact_allow(allow: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = allow
+    for b in bytes {
+        if b < 128u8 && b != ' ' && b != '\t' {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// The TCP peer address recorded for this connection, or `None` when no socket peer is available
+/// (in-memory tests, `Peers.None`, IPv6, or an unknown connection slot).
+pub fn Ctx.peer(ctx: Ctx) -> Option<Peer> {
+    ctx.peer
+}
+
+/// The key per-address rate limits count under: an IPv4 address, or an IPv6 address's /64. With
+/// `trust_proxy` the left-most `X-Forwarded-For` entry wins when it is an address. A client whose
+/// address is not known shares the one key [[UNKNOWN_ADDRESS]], so no limit is ever skipped.
+pub fn Ctx.client_address(ctx: Ctx) -> str {
+    if ctx.trust_proxy {
+        if ctx.header("X-Forwarded-For") is .Some(value) {
+            if forwarded_for(value) is .Some(ip) { return address_bucket(ip) }
+        }
+    }
+    match ctx.peer {
+        .Some(p) => address_bucket(Ip.V4(p.addr)),
+        .None => UNKNOWN_ADDRESS,
+    }
+}
+
+/// Whether header `name` was sent at all, also when its value is not UTF-8.
+pub fn Ctx.has_header(ctx: Ctx, name: str) -> bool { request_has_header(ctx.req, name) }
+
+/// [[Ctx.has_header]] for a request that has no context yet.
+pub fn request_has_header(req: http.Request, name: str) -> bool {
+    let rx: [u8] = req.rx.view_of()
+    let at: u64 = req.head.headers.off.to_u64()
+    let end: u64 = at + req.head.headers.len.to_u64()
+    if end > rx.len { return false }
+    while at < end {
+        let cr: u64 = http.line_end_of(rx, at, end)
+        if cr >= end { break }
+        let colon: u64 = http.token_end(rx, at, cr)
+        if colon > at && colon < cr && rx[colon] == ':' && std.bytes.eq_ignore_ascii_case(rx, at, colon, name) { return true }
+        at = cr + 2u64
+    }
+    false
+}
+
+/// Whether htmx sent the request.
+pub fn Ctx.is_htmx(ctx: Ctx) -> bool { ctx.has_header("HX-Request") }
+
+/// The one-time notice key the browser brought (`""` when none).
+pub fn Ctx.flash(ctx: Ctx) -> str { flash_key(ctx.cookie_all("recipe_flash")) }
+
+/// The query as form fields, decoded like [[Ctx.form_fields]].
+pub fn Ctx.query_fields(ctx: Ctx) -> Fields { Fields.parse(ctx.raw_query()) }
+
+/// The body as form fields. The caller checks the content type (`web.Call.form` does).
+pub fn Ctx.form_fields(ctx: Ctx) -> Fields { Fields.parse(ctx.body()) }

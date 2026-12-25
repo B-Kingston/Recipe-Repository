@@ -1,0 +1,244 @@
+/// Response values and helpers matching the Rust app's headers, cookies, flashes, ETag/304 and
+/// JPEG responses.
+namespace server
+
+/// One handler result: a complete buffered response, or a live Server-Sent Events stream fed
+/// through [[http.SseHub]] on `topic`.
+pub enum Reply {
+    /// A complete HTTP response.
+    Response(http.Response),
+    /// A live SSE response (`text/event-stream`) subscribed to `topic` before the stream opens;
+    /// return it from a `BodyPlan.Worker` route so idle streams hold no worker.
+    Sse {
+        pub head: http.ResponseHead,
+        pub config: http.SseConfig,
+        pub topic: str,
+        /// Sent as the first event, right after the subscription. One line of text.
+        pub first: Option<str>,
+    },
+}
+
+/// Wraps a complete `http.Response`.
+pub fn Reply.of(move res: http.Response) -> Reply {
+    Reply.Response(move res)
+}
+
+/// `text/plain` response with `status` and `text`.
+pub fn Reply.text(status: u16, move text: str) -> Reply {
+    Reply.Response(http.Response.text(status, move text).with_content_type("text/plain; charset=utf-8"))
+}
+
+/// `text/html` response with `status` and `html`.
+pub fn Reply.html(status: u16, move html: str) -> Reply {
+    Reply.Response(http.Response.text(status, move html).with_content_type("text/html; charset=utf-8"))
+}
+
+/// `application/json` response with `status` and a `std.Json` value.
+pub fn Reply.json<T: std.Json>(status: u16, value: T) -> Reply {
+    Reply.Response(http.Response.json<T>(status, value))
+}
+
+/// `application/octet-stream` response with `status` and owned `bytes`.
+pub fn Reply.bytes(status: u16, move bytes: Vec<u8>) -> Reply {
+    Reply.Response(http.Response.bytes(status, move bytes))
+}
+
+/// Empty response with `status` (for example `204` or `304`).
+pub fn Reply.empty(status: u16) -> Reply {
+    Reply.Response(http.Response.empty(status))
+}
+
+/// `303 See Other` redirect to `location`. A location that is not a valid header value (it holds
+/// a line break, say) leaves no `Location`, which `web.answer` turns into a logged error page.
+pub fn Reply.redirect(move location: str) -> Reply {
+    Reply.Response(http.Response.empty(303u16).with_header("Location", location))
+}
+
+/// `307 Temporary Redirect` preserving method and body; `308` for permanent.
+pub fn Reply.redirect_status(status: u16, move location: str) -> Reply {
+    Reply.Response(http.Response.empty(status).with_header("Location", location))
+}
+
+/// A live event stream on `topic` (`text/event-stream`, `Cache-Control: no-cache`), beginning with
+/// the event `first` when given.
+pub fn Reply.sse(topic: str, first: Option<str> = Option.None, config: http.SseConfig = http.SseConfig {}) -> Reply {
+    Reply.Sse { head: http.ResponseHead.sse(), config, topic: topic.clone(), first: first.clone() }
+}
+
+/// `Set-Cookie` value matching the Rust app's `htmx::set_cookie`:
+/// `name=value; Path=/; Max-Age=max_age; HttpOnly; SameSite=Lax` (no `Secure`, plain HTTP LAN).
+/// A value that could add an attribute or a header line is dropped, leaving an empty cookie.
+pub fn set_cookie(name: str, value: str, max_age: i64) -> str {
+    let out: str = ""
+    out.push(name)
+    out.push("=")
+    if cookie_safe(value) { out.push(value) }
+    out.push("; Path=/; Max-Age=")
+    out.push_i64(max_age)
+    out.push("; HttpOnly; SameSite=Lax")
+    out
+}
+
+priv fn cookie_safe(value: str) -> bool {
+    for b in std.bytes.of_str(value) { if b <= ' ' || b >= 127u8 || b == ';' || b == ',' || b == '"' || b == '\\' { return false } }
+    true
+}
+
+/// Cookie carrying one flash key (`recipe_flash`), matching `htmx::flash_cookie`.
+pub fn flash_cookie(key: str) -> str {
+    set_cookie("recipe_flash", key, 60i64)
+}
+
+/// Clears the flash cookie (`Max-Age=0`), matching `htmx::clear_flash_cookie`.
+pub fn clear_flash_cookie() -> str {
+    set_cookie("recipe_flash", "", 0i64)
+}
+
+/// Whether `valid` is a short lowercase flash key (`[a-z_]{1,40}`), matching `htmx::valid_key`.
+pub fn valid_flash_key(key: str) -> bool {
+    if key.len() == 0u64 || key.len() > 40u64 { return false }
+    for b in std.bytes.of_str(key) {
+        if !((b >= 'a' && b <= 'z') || b == '_') { return false }
+    }
+    true
+}
+
+/// The flash key the browser sent (first valid value of `recipe_flash`), or `""`. Forged values
+/// that do not look like a key are ignored.
+pub fn flash_key(headers: Vec<str>) -> str {
+    for value in headers {
+        if valid_flash_key(value) { return value.clone() }
+    }
+    ""
+}
+
+/// One-time flash `303 See Other` to `to` carrying `Set-Cookie: recipe_flash=key; ...`, matching
+/// `htmx::flash_redirect`.
+pub fn flash_redirect(to: str, key: str) -> Reply {
+    let res: http.Response = http.Response.empty(303u16)
+    if valid_flash_key(key) { res = res.with_header("Location", to).with_added_header("Set-Cookie", flash_cookie(key)) }
+    Reply.Response(move res)
+}
+
+/// A redirect htmx can follow to a page with another shell (sign-in, setup): 303, or for an htmx
+/// request 200 with `HX-Redirect`, matching `htmx::full_page_redirect`.
+pub fn full_page_redirect(ctx: Ctx, to: str) -> Reply {
+    if ctx.is_htmx() { Reply.Response(http.Response.empty(200u16).with_header("hx-redirect", to)) } else { Reply.redirect(to.clone()) }
+}
+
+/// [[full_page_redirect]] that also shows the `key` notice once.
+pub fn full_page_flash_redirect(ctx: Ctx, to: str, key: str) -> Reply {
+    if !ctx.is_htmx() { return flash_redirect(to, key) }
+    let res: http.Response = http.Response.empty(200u16).with_header("hx-redirect", to)
+    if valid_flash_key(key) { res = res.with_added_header("Set-Cookie", flash_cookie(key)) }
+    Reply.Response(move res)
+}
+
+/// Ends a step that may run inside the Settings sign-in popup, matching `htmx::finish_popup`.
+pub fn finish_popup(ctx: Ctx, to: str, key: str) -> Reply {
+    if !ctx.is_htmx() { return flash_redirect(to, key) }
+    let res: http.Response = http.Response.empty(204u16)
+    if valid_flash_key(key) { res = res.with_added_header("Set-Cookie", flash_cookie(key)) }
+    Reply.Response(res.with_header("hx-trigger", "popup-finished"))
+}
+
+/// Every value of response header `name` in wire order, including repeated lines such as
+/// multiple `Set-Cookie`.
+pub fn response_header_all(r: http.Response, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.eq_ignore_ascii_case("content-type") && r.content_type.len() > 0u64 {
+        out.push(r.content_type.clone())
+    }
+    let rx: [u8] = r.headers
+    let end: u64 = rx.len
+    let at: u64 = 0u64
+    while at < end {
+        let cr: u64 = http.line_end_of(rx, at, end)
+        if cr >= end { break }
+        let colon: u64 = http.token_end(rx, at, cr)
+        if colon > at && colon < cr && rx[colon] == ':' && std.bytes.eq_ignore_ascii_case(rx, at, colon, name) {
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(rx, colon + 1u64, cr, mut v0, mut v1)
+            let value: Option<str> = try {
+                .Some(http.text(rx, v0, v1)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match value {
+                .Some(text) => out.push(text),
+                .None => (),
+            }
+        }
+        at = cr + 2u64
+    }
+    out
+}
+
+/// Whether response `r` already sets cookie `name` (a `Set-Cookie` line starting `name=`).
+pub fn sets_cookie(r: http.Response, name: str) -> bool {
+    let all: Vec<str> = response_header_all(r, "Set-Cookie")
+    for value in all {
+        if value.starts_with(name) {
+            let rest: str = value[name.len()..value.len()]
+            if rest.starts_with("=") { return true }
+        }
+    }
+    false
+}
+
+/// Appends `Set-Cookie` to a response unless it already sets `name` (the Rust auth middleware
+/// only adds its session/account cookies when the handler did not).
+pub fn append_cookie_unless_set(move res: http.Response, name: str, cookie: str) -> http.Response {
+    if sets_cookie(res, name) { res } else { res.with_added_header("Set-Cookie", cookie) }
+}
+
+/// Whether an `If-None-Match` list names `etag` (weak `W/` forms compare equal, `*` matches
+/// any, as RFC 9110 §13.1.2 asks).
+pub fn etag_matches(wanted: str, etag: str) -> bool {
+    let opaque_etag: str = strip_weak(etag.trim())
+    for candidate in wanted.split(",") {
+        let tag: str = candidate.trim()
+        if tag == "*" || strip_weak(tag) == opaque_etag { return true }
+    }
+    false
+}
+
+priv fn strip_weak(tag: str) -> str {
+    // Rust strips it as often as it is there.
+    let from: u64 = 0u64
+    while tag[from..tag.len()].starts_with("W/") { from += 2u64 }
+    tag[from..tag.len()]
+}
+
+/// Turns a successful `200` response carrying `ETag` into `304 Not Modified` when `If-None-Match`
+/// matches, preserving `ETag`, `Cache-Control` and every `Set-Cookie` (matching
+/// `main.rs::not_modified`). Other responses pass through unchanged.
+pub fn not_modified(if_none_match: Option<str>, move res: http.Response) -> http.Response {
+    let .Some(wanted) = if_none_match else { return res }
+    let etags: Vec<str> = response_header_all(res, "ETag")
+    if res.status != 200u16 || etags.len() == 0u64 { return res }
+    if !etag_matches(wanted, etags[0]) { return res }
+    let etag_values: Vec<str> = response_header_all(res, "ETag")
+    let cc_values: Vec<str> = response_header_all(res, "Cache-Control")
+    let cookies: Vec<str> = response_header_all(res, "Set-Cookie")
+    let out: http.Response = http.Response.empty(304u16)
+    for v in etag_values { out = out.with_added_header("ETag", v) }
+    for v in cc_values { out = out.with_added_header("Cache-Control", v) }
+    for v in cookies { out = out.with_added_header("Set-Cookie", v) }
+    out
+}
+
+/// JPEG response matching `main.rs::image_response`: `image/jpeg`, `Cache-Control: private,
+/// no-cache` and `ETag: "\"<etag_hex>\""`. `etag_hex` is the first 16 SHA-256 bytes as 32 hex
+/// characters, computed by the caller's crypto layer (S3) so this package stays free of crypto.
+pub fn image_response(etag_hex: str, move jpeg: Vec<u8>) -> http.Response {
+    let quoted: str = ""
+    quoted.push("\"")
+    quoted.push(etag_hex)
+    quoted.push("\"")
+    http.Response.bytes(200u16, move jpeg)
+        .with_content_type("image/jpeg")
+        .with_header("Cache-Control", "private, no-cache")
+        .with_header("ETag", quoted)
+}

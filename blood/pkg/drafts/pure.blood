@@ -1,0 +1,367 @@
+/// Pure draft helpers: prompt checks, page conversions, moment stills and job payloads.
+namespace drafts;
+
+pub const MAX_PROMPT_CHARS: u64 = 4_000u64;
+pub const MAX_IMPORT_NOTES_CHARS: u64 = 4_000u64;
+pub const DRAFT_HOURS: i64 = 24i64;
+
+priv fn invalid_path_url(message: str) -> web.Error {
+    web.Error.Rejected { status: 400u16, message: "Invalid URL: $message" }
+}
+
+/// Rust `usize::from_str` and axum's Path rejection text for `{idx}`.
+pub fn parse_path_u64(raw: str) -> Result<u64, web.Error> {
+    if raw == "" {
+        return Result.Err { error: invalid_path_url("cannot parse integer from empty string") }
+    }
+    let negative: bool = raw.starts_with("-")
+    let start: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1u64 } else { 0u64 }
+    if start == raw.len() || negative {
+        return Result.Err { error: invalid_path_url("invalid digit found in string") }
+    }
+    let value: u64 = 0u64
+    for i in start..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return Result.Err { error: invalid_path_url("invalid digit found in string") }
+        }
+        let digit: u64 = (c - 48u8).to_u64()
+        let room: u64 = std.u64.MAX - digit
+        if value > room / 10u64 {
+            return Result.Err { error: invalid_path_url("number too large to fit in target type") }
+        }
+        value = value * 10u64 + digit
+    }
+    Result.Ok { value }
+}
+
+/// Rust `i64::from_str` and axum's Path rejection text for `{seconds}`.
+pub fn parse_path_i64(raw: str) -> Result<i64, web.Error> {
+    if raw == "" {
+        return Result.Err { error: invalid_path_url("cannot parse integer from empty string") }
+    }
+    let negative: bool = raw.starts_with("-")
+    let start: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1u64 } else { 0u64 }
+    if start == raw.len() {
+        return Result.Err { error: invalid_path_url("invalid digit found in string") }
+    }
+    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let value: u64 = 0u64
+    for i in start..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return Result.Err { error: invalid_path_url("invalid digit found in string") }
+        }
+        let digit: u64 = (c - 48u8).to_u64()
+        if value > (limit - digit) / 10u64 {
+            let message: str = if negative { "number too small to fit in target type" } else { "number too large to fit in target type" }
+            return Result.Err { error: invalid_path_url(message) }
+        }
+        value = value * 10u64 + digit
+    }
+    if negative {
+        if value == 9223372036854775808u64 {
+            Result.Ok { value: std.i64.MIN }
+        } else {
+            Result.Ok { value: 0i64.wrapping_sub(value.to_i64()) }
+        }
+    } else {
+        Result.Ok { value: value.to_i64() }
+    }
+}
+
+/// Whether `prompt` is longer than the card's textarea allows, not counting carriage returns.
+pub fn check_prompt_length(prompt: str) -> Result<(), web.Error> {
+    let count: u64 = 0u64
+    for _c: u32 in prompt.chars() {
+        if _c != 13u32 { count += 1u64 }
+    }
+    if count > MAX_PROMPT_CHARS {
+        Result.Err { error: web.Error.BadRequest("Keep the request under 4000 characters.") }
+    } else {
+        Result.Ok { value: () }
+    }
+}
+
+/// The card's deck text, chosen by whether web search grounding is on.
+pub fn generate_guidance(search_grounding: bool) -> str {
+    if search_grounding {
+        "An idea, a recipe to recreate, recipe links, or an Instagram or Facebook reel. Links are researched, a reel is read from the video, and you review the draft before it is saved."
+    } else {
+        "An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved."
+    }
+}
+
+/// Logs a failure shown on a page that renders its own notice, once, and answers the
+/// reader-facing text.
+pub fn shown_error(error: web.Error) -> str needs { std.Log } {
+    std.Log.error("request failed", [std.log.Field.Str("error", web.Error.detail(error))])
+    web.Error.user_message(error)
+}
+
+/// Whether video imports can run their cleaning pass for this account.
+pub fn cleaner_configured(user_id: str) -> bool needs { sql.Db, std.Log } {
+    let ai_user: str = try {
+        settings.ai_account(user_id)?
+    } catch {
+        e => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            return false
+        },
+    }
+    let provider: str = try {
+        match settings.media_cleaner_setting(ai_user)? {
+            .Some(p) => p,
+            .None => settings.ai_provider(ai_user)?,
+        }
+    } catch {
+        e => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            return false
+        },
+    }
+    let configured: Result<bool, sql.Error> = try {
+        Result.Ok { value: settings.provider_configured(ai_user, provider)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match configured {
+        .Ok(ok) => ok,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        }
+    }
+}
+
+/// First source URL that is a supported social-video post.
+pub fn social_source_url(sources: Vec<recipe.Source>) -> Option<str> {
+    for source in sources {
+        let ok: Option<str> = try {
+            Option.Some(mediatext.canonical_social_url(source.url.clone())?)
+        } catch {
+            mediatext.UrlError.TooLong => Option.None,
+            mediatext.UrlError.Invalid => Option.None,
+            mediatext.UrlError.NotHttps => Option.None,
+            mediatext.UrlError.Credentials => Option.None,
+            mediatext.UrlError.Unsupported => Option.None,
+        }
+        match ok {
+            .Some(url) => return Option.Some { value: url },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+/// Rust `u64 as i64`: reinterpret the low 64 bits as signed.
+priv fn u64_as_i64(v: u64) -> i64 {
+    if v <= 9223372036854775807u64 {
+        v.to_i64()
+    } else {
+        let low: u64 = v - 9223372036854775808u64
+        low.to_i64().wrapping_add(std.i64.MIN)
+    }
+}
+
+/// `(a - b).abs()` as Rust's release build computes it: wrapping subtraction and wrapping
+/// negation, so the minimum i64 stays negative and still wins `min_by_key`.
+priv fn abs_distance(a: i64, b: i64) -> i64 {
+    let d: i64 = a.wrapping_sub(b)
+    if d < 0 { d.wrapping_neg() } else { d }
+}
+
+/// Seconds of stored stills to show beside a moment: nearest still to each offset, no repeats.
+pub fn stills_around(available: Vec<u64>, moment: library.StepMoment) -> Vec<u64> {
+    let offsets: [i64; 3] = if moment.source is library.MomentKind.Audio {
+        [2i64, 6i64, 10i64]
+    } else {
+        [-2i64, 0i64, 2i64]
+    }
+    let picked: Vec<u64> = []
+    let base: i64 = u64_as_i64(moment.seconds)
+    for offset in offsets {
+        let target: i64 = base.wrapping_add(offset)
+        let best: bool = false
+        let chosen: u64 = 0u64
+        let best_dist: i64 = 0i64
+        for seconds in available {
+            let dist: i64 = abs_distance(u64_as_i64(seconds), target)
+            if !best || dist < best_dist {
+                best = true
+                chosen = seconds
+                best_dist = dist
+            }
+        }
+        if best && !picked.contains(chosen) {
+            picked.push(chosen)
+        }
+    }
+    picked
+}
+
+/// "m:ss" for a moment label.
+pub fn clock(seconds: u64) -> str {
+    let minutes: u64 = seconds / 60u64
+    let rem: u64 = seconds % 60u64
+    if rem < 10u64 { "$minutes:0$rem" } else { "$minutes:$rem" }
+}
+
+/// The page view of one matched moment.
+pub fn moment_view(moment: library.StepMoment, still_seconds: Vec<u64>, still_base: str) -> views.MomentView {
+    let label: str = clock(moment.seconds)
+    let source: str = if moment.source is library.MomentKind.Audio {
+        "Matched to the narration"
+    } else {
+        "Matched to the video frames"
+    }
+    let stills: Vec<str> = []
+    for seconds in stills_around(still_seconds, moment) {
+        stills.push("$still_base/$seconds")
+    }
+    views.MomentView { label, source, stills }
+}
+
+pub fn convert_ingredient(i: recipe.Ingredient) -> views.Ingredient {
+    views.Ingredient { name: i.name.clone(), quantity: i.quantity.clone(), unit: i.unit.clone(), optional: i.optional }
+}
+
+pub fn convert_use(u: recipe.IngredientUse) -> views.IngredientUse {
+    views.IngredientUse { ingredient: u.ingredient, amount: u.amount.clone() }
+}
+
+pub fn convert_step(s: recipe.GeneratedStep) -> views.GeneratedStep {
+    let uses: Vec<views.IngredientUse> = []
+    for u in s.ingredient_uses.clone() { uses.push(convert_use(u)) }
+    views.GeneratedStep {
+        text: s.text.clone(),
+        chart_label: s.chart_label.clone(),
+        timer_seconds: s.timer_seconds,
+        ingredient_uses: uses,
+        input_steps: s.input_steps.clone(),
+        ingredients: s.ingredients.clone(),
+    }
+}
+
+pub fn convert_generated(g: recipe.GeneratedRecipe) -> views.GeneratedRecipe {
+    let ingredients: Vec<views.Ingredient> = []
+    for i in g.ingredients.clone() { ingredients.push(convert_ingredient(i)) }
+    let steps: Vec<views.GeneratedStep> = []
+    for s in g.steps.clone() { steps.push(convert_step(s)) }
+    views.GeneratedRecipe {
+        title: g.title.clone(),
+        plate_name: g.plate_name.clone(),
+        description: g.description.clone(),
+        prep_minutes: g.prep_minutes,
+        cook_minutes: g.cook_minutes,
+        servings: g.servings,
+        serving_choices: g.serving_choices.clone(),
+        ingredients,
+        steps,
+    }
+}
+
+pub fn convert_source(s: recipe.Source) -> views.Source {
+    views.Source { title: s.title.clone(), url: s.url.clone() }
+}
+
+pub fn convert_evidence(e: mediatext.MediaEvidence) -> views.MediaEvidence {
+    let segments: Vec<views.TranscriptSegment> = []
+    for s in e.audio_segments.clone() {
+        segments.push(views.TranscriptSegment { start_seconds: s.start_seconds, end_seconds: s.end_seconds, text: s.text.clone() })
+    }
+    let ocr: Vec<views.OcrSnippet> = []
+    for o in e.ocr.clone() {
+        ocr.push(views.OcrSnippet { timestamp_seconds: o.timestamp_seconds, text: o.text.clone() })
+    }
+    views.MediaEvidence {
+        source_url: e.source_url.clone(),
+        title: e.title.clone(),
+        description: e.description.clone(),
+        duration_seconds: e.duration_seconds,
+        audio_transcript: e.audio_transcript.clone(),
+        audio_segments: segments,
+        ocr,
+        warnings: e.warnings.clone(),
+        cleaned_recipe_text: e.cleaned_recipe_text.clone(),
+    }
+}
+
+/// First 16 SHA-256 bytes of a JPEG as lower-case hex, for [[server.image_response]].
+pub fn etag_hex(jpeg: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(jpeg)
+    let out: str = ""
+    for i in 0u64..16u64 {
+        let b: u8 = digest[i]
+        let hi: u32 = (b >> 4u8).to_u32()
+        let lo: u32 = (b & 15u8).to_u32()
+        if hi < 10u32 { out.push_scalar(48u32 + hi) } else { out.push_scalar(87u32 + hi) }
+        if lo < 10u32 { out.push_scalar(48u32 + lo) } else { out.push_scalar(87u32 + lo) }
+    }
+    out
+}
+
+pub fn decode_generated(text: str) -> recipe.GeneratedRecipe fails { web.Error } {
+    try {
+        std.json.decode<recipe.GeneratedRecipe>(text)?
+    } catch {
+        _ => fail web.Error.Ai,
+    }
+}
+
+pub fn decode_sources(text: str) -> Vec<recipe.Source> fails { web.Error } {
+    try {
+        std.json.decode<Vec<recipe.Source>>(text)?
+    } catch {
+        _ => fail web.Error.Ai,
+    }
+}
+
+pub fn parse_evidence(evidence_json: str) -> Option<mediatext.MediaEvidence> fails { web.Error } {
+    if scale.trim_unicode(evidence_json).is_empty() { return Option.None }
+    try {
+        Option.Some(std.json.decode<mediatext.MediaEvidence>(evidence_json)?)
+    } catch {
+        _ => fail web.Error.Ai,
+    }
+}
+
+/// Flat JSON for the job result: success carries `id`, failure carries `kind` and `message`.
+pub fn encode_ok(id: str) -> str {
+    aiwire.canonical_json(aiwire.json_obj([
+        ("ok", aiwire.j_bool(true)),
+        ("id", aiwire.j_str(id)),
+    ]))
+}
+
+pub fn encode_error(move error: web.Error) -> str {
+    let (kind, message): (str, str) = match error {
+        .AiNotConfigured => ("not_configured", ""),
+        .AiAddressNotAllowed => ("address_not_allowed", ""),
+        .MediaCleanerNotConfigured => ("cleaner_not_configured", ""),
+        .AiLoginRefused(m) => ("login_refused", m.clone()),
+        .Ai => ("ai", ""),
+        .NotFound => ("not_found", ""),
+        .BadRequest(m) => ("bad_request", m.clone()),
+        .Internal(m) => ("internal", m.clone()),
+        .Rejected { status, message } => ("rejected", "$status:${message.clone()}"),
+        other => ("other", std.text.show(other)),
+    }
+    aiwire.canonical_json(aiwire.json_obj([
+        ("ok", aiwire.j_bool(false)),
+        ("kind", aiwire.j_str(kind)),
+        ("message", aiwire.j_str(message)),
+    ]))
+}
+
+pub fn decode_error(kind: str, message: str) -> web.Error {
+    if kind == "not_configured" { return web.Error.AiNotConfigured }
+    if kind == "address_not_allowed" { return web.Error.AiAddressNotAllowed }
+    if kind == "cleaner_not_configured" { return web.Error.MediaCleanerNotConfigured }
+    if kind == "login_refused" { return web.Error.AiLoginRefused(message.clone()) }
+    if kind == "ai" { return web.Error.Ai }
+    if kind == "not_found" { return web.Error.NotFound }
+    if kind == "bad_request" { return web.Error.BadRequest(message.clone()) }
+    if kind == "internal" { return web.Error.Internal(message.clone()) }
+    web.Error.Ai
+}

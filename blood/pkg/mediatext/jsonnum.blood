@@ -1,0 +1,267 @@
+namespace mediatext;
+
+// serde_json 1.0.151 without the `float_roundtrip` feature parses JSON floats through a
+// f64 significand times a 10^k table. These helpers reproduce that exact result so numbers
+// read from JSON (transcript timings, frame scores, ffprobe fields) match the Rust app.
+
+priv const SERDE_POW10: [f64; 309] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39, 1e40, 1e41, 1e42, 1e43, 1e44, 1e45, 1e46, 1e47, 1e48, 1e49, 1e50, 1e51, 1e52, 1e53, 1e54, 1e55, 1e56, 1e57, 1e58, 1e59, 1e60, 1e61, 1e62, 1e63, 1e64, 1e65, 1e66, 1e67, 1e68, 1e69, 1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76, 1e77, 1e78, 1e79, 1e80, 1e81, 1e82, 1e83, 1e84, 1e85, 1e86, 1e87, 1e88, 1e89, 1e90, 1e91, 1e92, 1e93, 1e94, 1e95, 1e96, 1e97, 1e98, 1e99, 1e100, 1e101, 1e102, 1e103, 1e104, 1e105, 1e106, 1e107, 1e108, 1e109, 1e110, 1e111, 1e112, 1e113, 1e114, 1e115, 1e116, 1e117, 1e118, 1e119, 1e120, 1e121, 1e122, 1e123, 1e124, 1e125, 1e126, 1e127, 1e128, 1e129, 1e130, 1e131, 1e132, 1e133, 1e134, 1e135, 1e136, 1e137, 1e138, 1e139, 1e140, 1e141, 1e142, 1e143, 1e144, 1e145, 1e146, 1e147, 1e148, 1e149, 1e150, 1e151, 1e152, 1e153, 1e154, 1e155, 1e156, 1e157, 1e158, 1e159, 1e160, 1e161, 1e162, 1e163, 1e164, 1e165, 1e166, 1e167, 1e168, 1e169, 1e170, 1e171, 1e172, 1e173, 1e174, 1e175, 1e176, 1e177, 1e178, 1e179, 1e180, 1e181, 1e182, 1e183, 1e184, 1e185, 1e186, 1e187, 1e188, 1e189, 1e190, 1e191, 1e192, 1e193, 1e194, 1e195, 1e196, 1e197, 1e198, 1e199, 1e200, 1e201, 1e202, 1e203, 1e204, 1e205, 1e206, 1e207, 1e208, 1e209, 1e210, 1e211, 1e212, 1e213, 1e214, 1e215, 1e216, 1e217, 1e218, 1e219, 1e220, 1e221, 1e222, 1e223, 1e224, 1e225, 1e226, 1e227, 1e228, 1e229, 1e230, 1e231, 1e232, 1e233, 1e234, 1e235, 1e236, 1e237, 1e238, 1e239, 1e240, 1e241, 1e242, 1e243, 1e244, 1e245, 1e246, 1e247, 1e248, 1e249, 1e250, 1e251, 1e252, 1e253, 1e254, 1e255, 1e256, 1e257, 1e258, 1e259, 1e260, 1e261, 1e262, 1e263, 1e264, 1e265, 1e266, 1e267, 1e268, 1e269, 1e270, 1e271, 1e272, 1e273, 1e274, 1e275, 1e276, 1e277, 1e278, 1e279, 1e280, 1e281, 1e282, 1e283, 1e284, 1e285, 1e286, 1e287, 1e288, 1e289, 1e290, 1e291, 1e292, 1e293, 1e294, 1e295, 1e296, 1e297, 1e298, 1e299, 1e300, 1e301, 1e302, 1e303, 1e304, 1e305, 1e306, 1e307, 1e308
+];
+
+@inline
+priv fn serde_sat_add_i32(a: i32, b: i32) -> i32 {
+    let s: i64 = a.to_i64() + b.to_i64()
+    if s > 2147483647 { 2147483647 } else if s < -2147483648 { -2147483648 } else { s.to_i32() }
+}
+
+@inline
+priv fn serde_sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s: i64 = a.to_i64() - b.to_i64()
+    if s > 2147483647 { 2147483647 } else if s < -2147483648 { -2147483648 } else { s.to_i32() }
+}
+
+@inline
+priv fn serde_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn serde_f64_from_parts(positive: bool, significand: u64, exponent: i32) -> Option<f64> {
+    let f: f64 = significand.to_f64()
+    let e: i32 = exponent
+    loop {
+        let abs_i: i32 = if e == std.i32.MIN { std.i32.MIN } else if e < 0 { -e } else { e }
+        if abs_i >= 0 && abs_i <= 308 {
+            let pow: f64 = SERDE_POW10[abs_i.to_u64()]
+            if e >= 0 {
+                f = f * pow
+                if std.f64.is_infinite(f) { return Option.None }
+            } else {
+                f = f / pow
+            }
+            break
+        }
+        if f == 0.0 { break }
+        if e >= 0 { return Option.None }
+        f = f / 1e308
+        e += 308
+    }
+    if positive { Option.Some(f) } else { Option.Some(-f) }
+}
+
+priv fn serde_integer_value(positive: bool, significand: u64) -> Option<f64> {
+    let f: f64 = significand.to_f64()
+    if positive { Option.Some(f) } else { Option.Some(-f) }
+}
+
+/// One shared serde_json 1.0.151 number scanner: syntax validation (jsonerr) and f64 value
+/// (jsonnum) both call this, so the grammar, error kinds, error offsets and values cannot drift.
+@derive(Copy)
+priv struct NumErr {
+    kind: u8
+    at: u64
+}
+
+@derive(Copy)
+priv struct NumScan {
+    end: u64
+    value: f64
+}
+
+priv fn jn_exp_end(positive: bool, sig: u64, exponent: i32, b: [u8], pos: u64) -> NumScan fails { NumErr } {
+    match serde_f64_from_parts(positive, sig, exponent) {
+        .Some(v) => NumScan { end: pos, value: v },
+        .None => fail NumErr { kind: 13, at: pos },
+    }
+}
+
+priv fn jn_exponent(positive: bool, sig: u64, starting_exp: i32, b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    let positive_exp: bool = true
+    if p < n {
+        let s: u8 = b[p]
+        if s == 43 {
+            p += 1
+        } else if s == 45 {
+            positive_exp = false
+            p += 1
+        }
+    }
+    if p >= n { fail NumErr { kind: 4, at: p } }
+    let ch: u8 = b[p]
+    p += 1
+    if !serde_is_digit(ch) { fail NumErr { kind: 12, at: p } }
+    let exp: i32 = (ch - 48).to_i32()
+    while p < n && serde_is_digit(b[p]) {
+        let d: i32 = (b[p] - 48).to_i32()
+        p += 1
+        if exp > (2147483647 - d) / 10 {
+            if sig != 0 && positive_exp { fail NumErr { kind: 13, at: p } }
+            while p < n && serde_is_digit(b[p]) { p += 1 }
+            let v: f64 = if positive { 0.0 } else { -0.0 }
+            return NumScan { end: p, value: v }
+        }
+        exp = exp * 10 + d
+    }
+    let final_exp: i32 = if positive_exp {
+        serde_sat_add_i32(starting_exp, exp)
+    } else {
+        serde_sat_sub_i32(starting_exp, exp)
+    }
+    jn_exp_end(positive, sig, final_exp, b, p)?
+}
+
+priv fn jn_decimal_overflow(positive: bool, sig: u64, exponent: i32, b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    while p < n && serde_is_digit(b[p]) { p += 1 }
+    if p < n {
+        let c: u8 = b[p]
+        if c == 101 || c == 69 { return jn_exponent(positive, sig, exponent, b, p + 1)? }
+    }
+    jn_exp_end(positive, sig, exponent, b, p)?
+}
+
+priv fn jn_decimal(positive: bool, sig0: u64, exp_before: i32, b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    let sig: u64 = sig0
+    let exp_after: i32 = 0
+    while p < n && serde_is_digit(b[p]) {
+        let d: u64 = (b[p] - 48).to_u64()
+        if sig > (std.u64.MAX - d) / 10 {
+            let exponent: i32 = serde_sat_add_i32(exp_before, exp_after)
+            return jn_decimal_overflow(positive, sig, exponent, b, p)?
+        }
+        sig = sig * 10 + d
+        p += 1
+        exp_after -= 1
+    }
+    if exp_after == 0 {
+        if p >= n { fail NumErr { kind: 4, at: p } }
+        fail NumErr { kind: 12, at: p + 1 }
+    }
+    let exponent: i32 = serde_sat_add_i32(exp_before, exp_after)
+    if p < n {
+        let c: u8 = b[p]
+        if c == 101 || c == 69 { return jn_exponent(positive, sig, exponent, b, p + 1)? }
+    }
+    jn_exp_end(positive, sig, exponent, b, p)?
+}
+
+priv fn jn_long_integer(positive: bool, sig: u64, b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    let exponent: i32 = 0
+    loop {
+        if p >= n { return jn_exp_end(positive, sig, exponent, b, p)? }
+        let c: u8 = b[p]
+        if serde_is_digit(c) {
+            p += 1
+            exponent = std.i32.wrapping_add(exponent, 1)
+        } else if c == 46 {
+            return jn_decimal(positive, sig, exponent, b, p + 1)?
+        } else if c == 101 || c == 69 {
+            return jn_exponent(positive, sig, exponent, b, p + 1)?
+        } else {
+            return jn_exp_end(positive, sig, exponent, b, p)?
+        }
+    }
+}
+
+priv fn jn_after_int(positive: bool, sig0: u64, b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    let sig: u64 = sig0
+    loop {
+        if p >= n { return NumScan { end: p, value: (serde_integer_value(positive, sig) ?? 0.0) } }
+        let c: u8 = b[p]
+        if serde_is_digit(c) {
+            let d: u64 = (c - 48).to_u64()
+            if sig > (std.u64.MAX - d) / 10 {
+                return jn_long_integer(positive, sig, b, p)?
+            }
+            sig = sig * 10 + d
+            p += 1
+            continue
+        }
+        if c == 46 { return jn_decimal(positive, sig, 0, b, p + 1)? }
+        if c == 101 || c == 69 { return jn_exponent(positive, sig, 0, b, p + 1)? }
+        return NumScan { end: p, value: (serde_integer_value(positive, sig) ?? 0.0) }
+    }
+}
+
+priv fn jn_number_start(positive: bool, b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    if p >= n { fail NumErr { kind: 4, at: p } }
+    let c: u8 = b[p]
+    p += 1
+    if c == 48 {
+        if p < n && serde_is_digit(b[p]) { fail NumErr { kind: 12, at: p + 1 } }
+        return jn_after_int(positive, 0, b, p)?
+    }
+    if c < 49 || c > 57 { fail NumErr { kind: 12, at: p } }
+    jn_after_int(positive, (c - 48).to_u64(), b, p)?
+}
+
+priv fn scan_serde_number(b: [u8], pos0: u64) -> NumScan fails { NumErr } {
+    let n: u64 = b.len
+    let p: u64 = pos0
+    let positive: bool = true
+    if p < n && b[p] == 45 {
+        positive = false
+        p += 1
+    }
+    jn_number_start(positive, b, p)?
+}
+
+priv fn trim_ascii_ws(s: view str) -> view str {
+    let n: u64 = s.len()
+    let a: u64 = 0
+    while a < n {
+        let c: u8 = s.byte(a)
+        if c == 32 || c == 9 || c == 10 || c == 13 { a += 1 } else { break }
+    }
+    let b: u64 = n
+    while b > a {
+        let c: u8 = s.byte(b - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { b -= 1 } else { break }
+    }
+    s[a..b]
+}
+
+priv fn serde_number_f64_view(text: view str) -> Option<f64> {
+    let t: view str = trim_ascii_ws(text)
+    let n: u64 = t.len()
+    if n == 0 { return Option.None }
+    let b: [u8] = t
+    try {
+        let scan: NumScan = scan_serde_number(b, 0)?
+        if scan.end == n { Option.Some(scan.value) } else { Option.None }
+    } catch {
+        NumErr { .. } => Option.None,
+    }
+}
+
+/// Parses one JSON number token as serde_json 1.0.151 (without `float_roundtrip`) sees it.
+/// JSON whitespace around the token is accepted and ignored; anything else outside it is not.
+pub fn serde_json_number_f64(text: str) -> Option<f64> {
+    serde_number_f64_view(text)
+}
+
+/// A JSON value's number as f64 using serde_json's exact parser.
+pub fn json_f64(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: n } => serde_number_f64_view(n.text),
+        _ => Option.None,
+    }
+}
+
+/// Internal borrowed-Value form used by the media parsers to avoid copying JSON values.
+priv fn json_f64_view(value: view std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: n } => serde_number_f64_view(n.text),
+        _ => Option.None,
+    }
+}

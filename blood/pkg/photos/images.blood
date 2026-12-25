@@ -1,0 +1,117 @@
+/// Local image conversion behind a service: the Rust `normalize_upload_jpeg` /
+/// `convert_upload` / `looks_like_jpeg` behaviour, run through `pkg/proc`.
+namespace photos
+
+/// The dish photo: a square 600 px crop.
+pub const DISH_PHOTO_FILTER: str = "scale=600:600:force_original_aspect_ratio=increase,crop=600:600"
+/// A note photo keeps its shape, at most 1280 px on the longer side (even dimensions).
+pub const NOTE_PHOTO_FILTER: str = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+/// Upload conversion deadline and per-stream output cap, as in Rust's `run_ffmpeg`.
+pub const UPLOAD_TIMEOUT_NS: u64 = 60_000_000_000u64
+pub const UPLOAD_OUTPUT_CAP: u64 = 65_536u64
+/// Prefix of scratch upload directories (swept by `proc.remove_leftover_temp_files`).
+pub const UPLOAD_DIR_PREFIX: str = "kindle-recipes-upload-"
+
+/// Why an uploaded image could not be normalised.
+@derive(Eq, Show)
+pub enum ImageError {
+    /// Staging failed: Rust's `AppError::Internal("Could not stage the upload: ...")`.
+    Internal(str),
+    /// Not an image this server can process: Rust's `AppError::BadRequest(...)`.
+    BadImage,
+}
+
+/// Rust's `looks_like_jpeg`.
+pub fn looks_like_jpeg(bytes: [u8]) -> bool {
+    bytes.len() > 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8
+}
+
+fn bytes_vec(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(d.len)
+    for b in d { v.push(b) }
+    v
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+/// Rust's `image_response`: JPEG bytes with `image/jpeg`, private no-cache and
+/// the ETag `"<first 16 SHA-256 bytes as lowercase hex>"`.
+pub fn image_reply(move jpeg: Vec<u8>) -> server.Reply {
+    let digest: [u8; 32] = std.crypto.sha256(jpeg.view_of())
+    let etag: str = ""
+    for i in 0u64..16u64 {
+        let b: u8 = digest[i]
+        etag.push(std.text.from_scalar(hex_digit(b >> 4u8).to_u32()))
+        etag.push(std.text.from_scalar(hex_digit(b & 15u8).to_u32()))
+    }
+    server.Reply.Response(server.image_response(etag, move jpeg))
+}
+
+/// Image conversion service (`normalize_upload_jpeg`): ffmpeg first, then the raw
+/// JPEG fallback when allowed.
+pub shareable service Images default Images.Live {
+    fn normalize(raw: [u8], filter: str, keep_raw_jpeg: bool) -> Vec<u8> fails { ImageError };
+}
+
+pub layer Images.Live: Images needs { proc.Runner, proc.Observer, std.sys.Fs, std.sys.Random, base.Settings } {
+    fn normalize(raw: [u8], filter: str, keep_raw_jpeg: bool) -> Vec<u8> fails { ImageError } {
+        let format: Option<str> = library.image_demuxer(raw)
+        let .Some(demuxer) = format else { fail ImageError.BadImage }
+        let normalized: Option<Vec<u8>> = convert_upload(raw, filter, demuxer.clone())?
+        if normalized is .Some(jpeg) { return jpeg }
+        if keep_raw_jpeg && demuxer == "jpeg_pipe" { return bytes_vec(raw) }
+        fail ImageError.BadImage
+    }
+}
+
+/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it. `None`
+/// when ffmpeg is missing or could not read the file.
+priv fn convert_upload(raw: [u8], filter: str, demuxer: str) -> Option<Vec<u8>> needs { proc.Runner, proc.Observer, std.sys.Fs, std.sys.Random, base.Settings } fails { ImageError } {
+    let temp: str = base.Settings.config().temp_dir.clone()
+    let dir: proc.TempDir = try {
+        proc.TempDir.create_in(temp, UPLOAD_DIR_PREFIX)?
+    } catch {
+        e => fail ImageError.Internal("Could not stage the upload: $e"),
+    }
+    defer proc.TempDir.close_quiet(move dir)
+    let dir_path: str = proc.TempDir.path(dir)
+    let source: str = std.path.join(dir_path, "in.img")
+    let output: str = std.path.join(dir_path, "out.jpg")
+    try {
+        std.sys.Fs.write(source, bytes_vec(raw))?
+    } catch {
+        e => fail ImageError.Internal("Could not stage the upload: $e"),
+    }
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-protocol_whitelist", "file", "-f", demuxer.clone(),
+        "-i", source.clone(), "-frames:v", "1", "-vf", filter.clone(), "-q:v", "3", output.clone(),
+    ]
+    let outcome: Option<proc.RunOutcome> = try {
+        .Some(proc.run(proc.RunRequest {
+            program: "ffmpeg",
+            args,
+            timeout_ns: UPLOAD_TIMEOUT_NS,
+            max_output_bytes: UPLOAD_OUTPUT_CAP,
+            safe_label: "ffmpeg",
+        })?)
+    } catch {
+        proc.RunError { .. } => .None,
+    }
+    let converted: proc.RunOutcome = match outcome {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    if !(converted.status is std.sys.Exit.Code { code: 0 }) { return .None }
+    let bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(output)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match bytes {
+        .Some(data) => if data.len() > 2u64 { .Some(data) } else { .None },
+        .None => .None,
+    }
+}

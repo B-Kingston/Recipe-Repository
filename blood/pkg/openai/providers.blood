@@ -1,0 +1,513 @@
+/// One record per OpenAI-style provider, verified against the provider's own docs on
+/// 2026-12-24. The client looks every difference up here instead of branching on names.
+namespace openai;
+
+/// Which field names the output token limit.
+@derive(Copy, Eq)
+pub enum TokenField {
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
+/// Strongest structured-output mechanism the provider documents. A request with a
+/// schema starts at this level and steps down on a schema-specific rejection.
+@derive(Copy, Eq)
+pub enum Structured {
+    Schema,
+    JsonObject,
+    PromptOnly,
+}
+
+/// How reasoning effort is carried in Chat Completions.
+@derive(Copy, Eq)
+pub enum ReasoningStyle {
+    OpenAi,
+    DeepSeek,
+    Together,
+    OpenRouter,
+    None,
+}
+
+/// How `list_models` is obtained.
+@derive(Copy, Eq)
+pub enum ModelListStyle {
+    /// Use the provider record (documented path and fallback path).
+    Provider,
+    /// Always use `{base}/models` and its OpenAI `data` list.
+    OpenAi,
+}
+
+/// The provider-specific flags a record holds; callers may replace them in Options.
+@derive(Copy, Eq)
+pub struct Compat {
+    /// Send the system prompt as a `developer` message.
+    pub developer_role: bool = false
+    /// Send `reasoning_effort` (or the provider's reasoning style) when effort is set.
+    pub reasoning: ReasoningStyle = ReasoningStyle.OpenAi
+    /// Send `store: false` by default (Node pi-ai does for providers that support it).
+    pub store: bool = false
+    /// Send `strict: false` on function tools (providers with strict tool mode).
+    pub strict_tools: bool = false
+    /// Send tools as function definitions.
+    pub tools: bool = true
+    /// Accept image parts as `image_url` data URLs.
+    pub images: bool = true
+    /// Strongest structured-output mode documented for the provider.
+    pub structured: Structured = Structured.Schema
+    /// Output token limit field.
+    pub token_field: TokenField = TokenField.MaxCompletionTokens
+    /// Some models expect `reasoning_content` on every assistant message replayed.
+    pub requires_reasoning_content: bool = false
+}
+
+/// One provider record.
+pub struct Provider {
+    pub spec: str
+    pub label: str
+    /// Official documentation page the base URL and differences were checked on.
+    pub docs_url: str
+    /// Documented API base URL (without trailing slash). Empty for openai-compatible.
+    pub base_url: str
+    pub compat: Compat
+    /// Output tokens sent when the request carries none. 0 means omit because the
+    /// provider documents a default large enough for a full recipe with reasoning.
+    pub default_max_tokens: u64
+    /// Official source for `default_max_tokens` (or for the documented omitted default).
+    pub token_source: str
+    /// Second documented models-list path tried when the first returns 404 (relative to
+    /// the URL origin). `{account}` expands to the Fireworks account id.
+    pub models_fallback: str = ""
+    /// Whether an API key is required.
+    pub key_required: bool = true
+}
+
+/// The documented providers, in Settings order.
+pub const PROVIDERS: [Provider; 11] = [
+    Provider {
+        spec: "openai",
+        label: "OpenAI",
+        docs_url: "https://platform.openai.com/docs/api-reference/chat",
+        base_url: "https://api.openai.com/v1",
+        compat: Compat {
+            developer_role: true
+            reasoning: ReasoningStyle.OpenAi
+            store: true
+            strict_tools: true
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+        },
+        // No default documented; send a recipe-safe cap (65,536 covers the live
+        // recipe with reasoning; gpt-5.6-luna's catalogue cap is 128,000).
+        default_max_tokens: 65536u64,
+        token_source: "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+    },
+    Provider {
+        spec: "openrouter",
+        label: "OpenRouter",
+        docs_url: "https://openrouter.ai/docs/quickstart",
+        base_url: "https://openrouter.ai/api/v1",
+        compat: Compat {
+            reasoning: ReasoningStyle.OpenRouter
+            store: true
+            strict_tools: true
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+        },
+        // OpenRouter forwards an omitted limit to the upstream provider, so its
+        // documented 65,536-token default output budget is sent explicitly.
+        default_max_tokens: 65536u64,
+        token_source: "https://openrouter.ai/docs/cookbook/evaluate-and-optimize/model-migrations/gemini-4",
+    },
+    Provider {
+        spec: "xai",
+        label: "xAI (Grok)",
+        docs_url: "https://docs.x.ai/docs/api-reference",
+        base_url: "https://api.grok.com/v1",
+        compat: Compat {
+            reasoning: ReasoningStyle.None
+            strict_tools: false
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+        },
+        // Documented: max_completion_tokens defaults to 128,000 when unset.
+        default_max_tokens: 0u64,
+        token_source: "https://docs.grok.com/developers/rest-api-reference/inference/chat-completions",
+    },
+    Provider {
+        spec: "deepseek",
+        label: "DeepSeek",
+        docs_url: "https://api-docs.deepseek.com/",
+        base_url: "https://api.deepseek.com",
+        compat: Compat {
+            reasoning: ReasoningStyle.DeepSeek
+            strict_tools: true
+            images: false
+            structured: Structured.JsonObject
+            token_field: TokenField.MaxTokens
+            requires_reasoning_content: true
+        },
+        // Documented default is 8K non-thinking / 64K thinking; 8K is too small
+        // for a recipe, so send 64K (within the documented 384K maximum).
+        default_max_tokens: 65536u64,
+        token_source: "https://api-docs.deepseek.com/api/create-chat-completion/",
+    },
+    Provider {
+        spec: "groq",
+        label: "Groq",
+        docs_url: "https://console.groq.com/docs/api-reference",
+        base_url: "https://api.groq.com/openai/v1",
+        compat: Compat {
+            developer_role: true
+            reasoning: ReasoningStyle.OpenAi
+            store: true
+            strict_tools: true
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+        },
+        // Documented reasoning default is 1,024; send 32,768 for a full recipe.
+        default_max_tokens: 32768u64,
+        token_source: "https://console.groq.com/docs/reasoning",
+    },
+    Provider {
+        spec: "together",
+        label: "Together AI",
+        docs_url: "https://docs.together.ai/docs/openai-api-compatibility",
+        base_url: "https://api.together.ai/v1",
+        compat: Compat {
+            reasoning: ReasoningStyle.Together
+            structured: Structured.Schema
+            token_field: TokenField.MaxTokens
+        },
+        // Documented: max_tokens is typically unset and generation runs to the
+        // stop condition or the model's context limit, which is large enough.
+        default_max_tokens: 0u64,
+        token_source: "https://docs.together.ai/docs/inference/chat/parameters",
+    },
+    Provider {
+        spec: "fireworks",
+        label: "Fireworks",
+        docs_url: "https://docs.fireworks.ai/api-reference/chat-completions",
+        base_url: "https://api.fireworks.ai/inference/v1",
+        compat: Compat {
+            reasoning: ReasoningStyle.OpenAi
+            strict_tools: true
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+            requires_reasoning_content: true
+        },
+        // Documented default is 2,048; Fireworks lowers an oversized max_tokens to
+        // the context window, so 65,536 is safe and covers recipes with reasoning.
+        default_max_tokens: 65536u64,
+        token_source: "https://docs.fireworks.ai/faq/models/inference/limitations-controls",
+        models_fallback: "/v1/accounts/{account}/models",
+    },
+    Provider {
+        spec: "cerebras",
+        label: "Cerebras",
+        docs_url: "https://inference-docs.cerebras.ai/api-reference/chat-completions",
+        base_url: "https://api.cerebras.ai/v1",
+        compat: Compat {
+            reasoning: ReasoningStyle.OpenAi
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+        },
+        // Documented default is approximately 16K; 32,768 gives recipe + reasoning room.
+        default_max_tokens: 32768u64,
+        token_source: "https://inference-docs.cerebras.ai/api-reference/chat-completions",
+    },
+    Provider {
+        spec: "google",
+        label: "Google Gemini",
+        docs_url: "https://ai.google.dev/gemini-api/docs/openai",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai/",
+        compat: Compat {
+            reasoning: ReasoningStyle.OpenAi
+            structured: Structured.Schema
+            token_field: TokenField.MaxCompletionTokens
+        },
+        // OpenAI-compatibility docs document max_completion_tokens as the
+        // max_tokens alias but state no default; send 32,768 explicitly.
+        default_max_tokens: 32768u64,
+        token_source: "https://docs.cloud.google.com/gemini/platform/models/start/openai",
+    },
+    Provider {
+        spec: "mistral",
+        label: "Mistral",
+        docs_url: "https://docs.mistral.ai/api/endpoint/chat",
+        base_url: "https://api.mistral.ai/v1",
+        compat: Compat {
+            reasoning: ReasoningStyle.OpenAi
+            structured: Structured.Schema
+            token_field: TokenField.MaxTokens
+        },
+        // Docs document no default max_tokens; send 32,768 explicitly.
+        default_max_tokens: 32768u64,
+        token_source: "https://docs.mistral.ai/api/endpoint/chat/",
+    },
+    Provider {
+        spec: "openai-compatible",
+        label: "OpenAI-compatible server",
+        docs_url: "https://platform.openai.com/docs/api-reference/chat",
+        base_url: "",
+        compat: Compat {
+            reasoning: ReasoningStyle.None
+            structured: Structured.PromptOnly
+            token_field: TokenField.MaxCompletionTokens
+            // Node's piAiModel for a custom server: no developer role, no
+            // reasoning_effort, no store; the old worker sends text only.
+            images: false
+        },
+        // No server docs; 16,384 matches Node pi-ai 1.3.0's custom-server model.
+        default_max_tokens: 16384u64,
+        token_source: "https://github.com/earendil-works/pi-ai",
+        key_required: false,
+    },
+];
+
+/// The record for a spec, if it is known.
+pub fn provider(spec: str) -> Option<Provider> {
+    for p in PROVIDERS {
+        if p.spec == spec { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The documented base URL of a spec, or empty for unknown/custom.
+pub fn default_base_url(spec: str) -> str {
+    match provider(spec) {
+        .Some(p) => p.base_url.clone(),
+        .None => "",
+    }
+}
+
+/// The native OpenAI address that serves the Responses API with hosted web search.
+pub const NATIVE_OPENAI_BASE: str = "https://api.openai.com/v1";
+
+/// Whether a base URL is the native OpenAI address (trailing slashes ignored).
+pub fn is_native_openai(base_url: str) -> bool {
+    trim_slashes(base_url) == NATIVE_OPENAI_BASE
+}
+
+pub fn trim_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0..end].clone()
+}
+
+/// The resolved base URL for a spec and configured base: the configured one when
+/// non-empty, otherwise the documented one. Trailing slashes are removed.
+pub fn resolve_base_url(spec: str, configured: str) -> str {
+    let base: str = trim_slashes(configured)
+    if !base.is_empty() { return base }
+    trim_slashes(default_base_url(spec))
+}
+
+/// Whether a host is a private or loopback address (plain HTTP is allowed for these,
+/// as the Rust app allows a local/LAN server such as `http://ollama:11434/v1`).
+pub fn private_host(host: str) -> bool {
+    let h: str = std.text.ascii_lower_str(host)
+    let n: u64 = h.len()
+    let trimmed: str = if n > 1u64 && h.byte(n - 1u64) == '.' { h[0..n - 1u64].clone() } else { h }
+    if trimmed.is_empty() { return false }
+    if trimmed == "localhost" { return true }
+    if trimmed.ends_with(".localhost") || trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal") || trimmed.ends_with(".lan")
+        || trimmed.ends_with(".home.arpa") {
+        return true
+    }
+    // Bracketed IPv6 literals are never single-label LAN names.
+    let unbracketed: str = if trimmed.len() > 2u64 && trimmed.byte(0) == '[' && trimmed.byte(trimmed.len() - 1u64) == ']' {
+        trimmed[1..trimmed.len() - 1u64].clone()
+    } else { trimmed.clone() }
+    if unbracketed.contains(":") {
+        match parse_ipv6(unbracketed) {
+            .Some(groups) => return private_ipv6(groups),
+            .None => return false,
+        }
+    }
+    // IPv4 literals: loopback, RFC 1918 private, link-local, CGNAT, unspecified.
+    let parts: Vec<str> = trimmed.split(".")
+    if parts.len() == 4u64 {
+        let a: Option<u8> = parse_octet(parts[0])
+        let b: Option<u8> = parse_octet(parts[1])
+        let c: Option<u8> = parse_octet(parts[2])
+        let d: Option<u8> = parse_octet(parts[3])
+        match (a, b, c, d) {
+            (.Some(a), .Some(b), .Some(c), .Some(d)) => return private_ipv4(a, b, c, d),
+            _ => (),
+        }
+    }
+    // A single-label hostname is a LAN machine name (ollama, minibuntu, ...).
+    if !trimmed.contains(".") { return true }
+    false
+}
+
+priv fn private_ipv4(a: u8, b: u8, _c: u8, _d: u8) -> bool {
+    if a == 127u8 || a == 10u8 || a == 0u8 { return true }
+    if a == 192u8 && b == 168u8 { return true }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    if a == 169u8 && b == 254u8 { return true }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }
+    false
+}
+
+priv fn private_ipv6(groups: Vec<u16>) -> bool {
+    if groups.len() != 8u64 { return false }
+    // Only ::1, fc00::/7, fe80::/10, or an IPv4-mapped private address.
+    let mapped: bool = groups[0] == 0u16 && groups[1] == 0u16 && groups[2] == 0u16
+        && groups[3] == 0u16 && groups[4] == 0u16 && groups[5] == 0xffffu16
+    if mapped {
+        let hi: u16 = groups[6]
+        let lo: u16 = groups[7]
+        return private_ipv4((hi >> 8).to_u8(), (hi & 255u16).to_u8(), (lo >> 8).to_u8(), (lo & 255u16).to_u8())
+    }
+    if groups[0] == 0u16 && groups[1] == 0u16 && groups[2] == 0u16 && groups[3] == 0u16
+        && groups[4] == 0u16 && groups[5] == 0u16 && groups[6] == 0u16 && groups[7] == 1u16 {
+        return true
+    }
+    if (groups[0] & 0xfe00u16) == 0xfc00u16 { return true }
+    if (groups[0] & 0xffc0u16) == 0xfe80u16 { return true }
+    false
+}
+
+priv fn parse_hex4(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 { return .None }
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10u8).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10u8).to_u64() }
+            else { return .None }
+        n = n * 16u64 + d
+    }
+    .Some(n.to_u16())
+}
+
+priv fn append_ipv6_side(mut out: Vec<u16>, side: str) -> bool {
+    if side.is_empty() { return true }
+    let parts: Vec<str> = side.split(":")
+    for i in 0..parts.len() {
+        let part: str = parts[i]
+        if part.is_empty() { return false }
+        if part.contains(".") {
+            if i + 1u64 != parts.len() { return false }
+            let octets: Vec<str> = part.split(".")
+            if octets.len() != 4u64 { return false }
+            let a = parse_octet(octets[0]); let b = parse_octet(octets[1])
+            let c = parse_octet(octets[2]); let d = parse_octet(octets[3])
+            match (a, b, c, d) {
+                (.Some(a), .Some(b), .Some(c), .Some(d)) => {
+                    out.push(((a.to_u16() << 8) | b.to_u16()))
+                    out.push(((c.to_u16() << 8) | d.to_u16()))
+                },
+                _ => return false,
+            }
+        } else {
+            match parse_hex4(part) {
+                .Some(h) => out.push(h),
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_ipv6(raw: str) -> Option<Vec<u16>> {
+    let s: str = std.text.ascii_lower_str(raw)
+    if s.contains("%") { return .None }
+    let n: u64 = s.len()
+    let dpos: u64 = s.find("::") ?? n
+    if dpos >= n {
+        let out: Vec<u16> = []
+        if !append_ipv6_side(mut out, s) || out.len() != 8u64 { return .None }
+        return .Some(out)
+    }
+    let rest_start: u64 = dpos + 2u64
+    if (s.find_from("::", rest_start) ?? n) < n { return .None }
+    let left: Vec<u16> = []
+    let right: Vec<u16> = []
+    if !append_ipv6_side(mut left, s[0..dpos]) { return .None }
+    if !append_ipv6_side(mut right, s[rest_start..n]) { return .None }
+    if left.len() + right.len() >= 8u64 { return .None }
+    let out: Vec<u16> = []
+    for v in left { out.push(v) }
+    let zeros: u64 = 8u64 - left.len() - right.len()
+    for _ in 0..zeros { out.push(0u16) }
+    for v in right { out.push(v) }
+    .Some(out)
+}
+
+priv fn parse_octet(s: str) -> Option<u8> {
+    if s.is_empty() || s.len() > 3u64 { return .None }
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10u64 + (c - '0').to_u64()
+    }
+    if n > 255u64 { .None } else { .Some(n.to_u8()) }
+}
+
+/// Result of checking a base URL.
+pub enum UrlCheck {
+    Ok {
+        /// The base URL with trailing slashes removed.
+        base: str
+        /// The request must allow private/loopback addresses (http or a private host).
+        allow_private: bool
+    }
+    Bad {
+        message: str
+    }
+}
+
+/// Validates a configured base URL for a spec. HTTPS is required except for private
+/// and loopback hosts; a documented provider's base URL cannot be replaced by another
+/// host, so a provider key is never sent to a wrong address.
+pub fn check_base_url(spec: str, configured: str) -> UrlCheck {
+    let record: Provider = match provider(spec) {
+        .Some(p) => p,
+        .None => return .Bad { message: "Unsupported AI provider: $spec" },
+    }
+    let base: str = resolve_base_url(spec, configured)
+    if base.is_empty() {
+        return .Bad { message: "Missing base URL for the OpenAI-compatible server." }
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(base)?
+    } catch {
+        std.Malformed { .. } => return .Bad { message: "The server URL must be a web address starting with http:// or https://." },
+    }
+    if parsed.host.is_empty() {
+        return .Bad { message: "The server URL must be a web address starting with http:// or https://." }
+    }
+    if parsed.query is .Some(_) || parsed.fragment is .Some(_) {
+        return .Bad { message: "The server URL must not contain a query or fragment." }
+    }
+    if !parsed.userinfo.is_empty() {
+        return .Bad { message: "The server URL must not contain a user name or password." }
+    }
+    let https: bool = std.text.eq_ignore_ascii_case(parsed.scheme, "https")
+    let http: bool = std.text.eq_ignore_ascii_case(parsed.scheme, "http")
+    if !https && !http {
+        return .Bad { message: "The server URL must be a web address starting with http:// or https://." }
+    }
+    let private: bool = private_host(parsed.host)
+    if http && !private {
+        return .Bad { message: "The server URL must use https (plain http is only allowed for private or loopback addresses)." }
+    }
+    if !record.base_url.is_empty() && trim_slashes(record.base_url) != base {
+        return .Bad { message: "The server URL for ${record.label} must be ${record.base_url}." }
+    }
+    .Ok { base, allow_private: private }
+}
+
+/// Whether an endpoint spec/base pair is allowed to use hosted web search (Rust
+/// `endpoint_has_web_search`): only `openai` at the native address, or `anthropic`
+/// (handled by pkg/claude). Kept as data lookup here for callers.
+pub fn endpoint_has_web_search(spec: str, base_url: str) -> bool {
+    if spec == "openai" { return is_native_openai(base_url) }
+    if spec == "anthropic" { return trim_slashes(base_url) == "https://api.anthropic.com" }
+    false
+}

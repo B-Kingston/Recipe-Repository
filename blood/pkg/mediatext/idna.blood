@@ -1,0 +1,244 @@
+namespace mediatext;
+
+@inline
+priv fn in_ranges(cp: u32, lo: [u32], hi: [u32]) -> bool {
+    let n: u64 = lo.len
+    let a: u64 = 0
+    let b: u64 = n
+    loop {
+        if a >= b { break false }
+        let mid: u64 = a + (b - a) / 2
+        let l: u32 = lo[mid]
+        if cp < l { b = mid } else {
+            let h: u32 = hi[mid]
+            if cp > h { a = mid + 1 } else { break true }
+        }
+    }
+}
+
+// IDNA acceptance checks matching Rust's url 2.5.8 / idna 1.1.0 (ICU 78, Unicode 17).
+// The standard library's URL parser does UTS #46 mapping and Punycode round-trip for
+// A-labels but omits Bidi and ContextJ checks and uses newer Unicode tables. These helpers
+// reproduce the Rust parser's acceptance test for special-scheme hosts.
+
+@inline
+priv fn idna_mark(cp: u32) -> bool {
+    in_ranges(cp, IDNA_MARK_LO, IDNA_MARK_HI)
+}
+
+@inline
+priv fn idna_virama(cp: u32) -> bool {
+    in_ranges(cp, IDNA_VIRAMA_LO, IDNA_VIRAMA_HI)
+}
+
+@inline
+priv fn idna_disallowed(cp: u32) -> bool {
+    in_ranges(cp, IDNA_DISALLOWED_LO, IDNA_DISALLOWED_HI)
+}
+
+priv fn idna_bidi_tag(cp: u32) -> u8 {
+    let n: u64 = IDNA_BIDI_LO.len()
+    let a: u64 = 0
+    let b: u64 = n
+    let tag: u8 = 0
+    loop {
+        if a >= b { break tag }
+        let mid: u64 = a + (b - a) / 2
+        let l: u32 = IDNA_BIDI_LO[mid]
+        if cp < l { b = mid }
+        else if cp > IDNA_BIDI_HI[mid] { a = mid + 1 }
+        else { break IDNA_BIDI_TAG[mid] }
+    }
+}
+
+priv fn idna_join_tag(cp: u32) -> u8 {
+    let n: u64 = IDNA_JOIN_LO.len()
+    let a: u64 = 0
+    let b: u64 = n
+    let tag: u8 = 0
+    loop {
+        if a >= b { break tag }
+        let mid: u64 = a + (b - a) / 2
+        let l: u32 = IDNA_JOIN_LO[mid]
+        if cp < l { b = mid }
+        else if cp > IDNA_JOIN_HI[mid] { a = mid + 1 }
+        else { break IDNA_JOIN_TAG[mid] }
+    }
+}
+
+@inline
+priv fn is_special_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss"
+        || scheme == "ftp" || scheme == "file"
+}
+
+/// ContextJ checker for one decoded U-label (RFC 5892 Appendix A.1/A.2 as implemented by idna).
+priv fn contextj_ok(scalars: Vec<u32>) -> bool {
+    let i: u64 = 0
+    while i < scalars.len() {
+        let c: u32 = scalars[i]
+        if c != 0x200c && c != 0x200d { i += 1; continue }
+        if i == 0 { return false }
+        let previous: u32 = scalars[i - 1]
+        if idna_virama(previous) { i += 1; continue }
+        if c == 0x200d { return false }
+        // ZWNJ needs a left/dual joining char before (skipping transparent) ...
+        let left_ok: bool = false
+        let j: u64 = i
+        while j > 0 {
+            j -= 1
+            let t: u8 = idna_join_tag(scalars[j])
+            if t == 1 || t == 3 { left_ok = true; break }
+            if t == 4 { continue }
+            break
+        }
+        if !left_ok { return false }
+        // ... and a right/dual joining char after (skipping transparent).
+        let right_ok: bool = false
+        let k: u64 = i + 1
+        while k < scalars.len() {
+            let t: u8 = idna_join_tag(scalars[k])
+            if t == 2 || t == 3 { right_ok = true; break }
+            if t == 4 { k += 1; continue }
+            break
+        }
+        if !right_ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Bidi rule (RFC 5893) as idna applies it to every label once any char in the domain is RTL.
+priv fn bidi_label_ok(label: Vec<u32>) -> bool {
+    if label.is_empty() { return true }
+    let first_tag: u8 = idna_bidi_tag(label[0])
+    if first_tag != 1 && first_tag != 2 { return false }
+    let is_ltr: bool = first_tag == 1
+    // Trim trailing NSM from the tail (after the first character).
+    let last_idx: u64 = label.len()
+    let k: u64 = label.len()
+    while k > 1 {
+        k -= 1
+        let tag: u8 = idna_bidi_tag(label[k])
+        if tag == 5 { continue }
+        last_idx = k
+        break
+    }
+    if last_idx == label.len() {
+        // One-character label or only trailing NSM after the first.
+        return true
+    }
+    let last_tag: u8 = idna_bidi_tag(label[last_idx])
+    if is_ltr {
+        if last_tag != 1 && last_tag != 3 { return false }
+    } else {
+        if last_tag != 2 && last_tag != 3 && last_tag != 4 { return false }
+    }
+    let saw_en: bool = last_tag == 3
+    let saw_an: bool = last_tag == 4
+    let i: u64 = 1
+    while i < last_idx {
+        let tag: u8 = idna_bidi_tag(label[i])
+        if is_ltr {
+            if tag != 1 && tag != 3 && tag != 5 && tag != 6 { return false }
+        } else {
+            if tag != 2 && tag != 3 && tag != 4 && tag != 5 && tag != 6 { return false }
+            if tag == 3 { saw_en = true }
+            if tag == 4 { saw_an = true }
+        }
+        i += 1
+    }
+    if !is_ltr && saw_en && saw_an { return false }
+    true
+}
+
+/// The IDNA acceptance check Rust's `url` crate applies while parsing a special-scheme host.
+priv fn host_parse_ok(host: str, scheme: str) -> bool {
+    if host.is_empty() || host.byte(0) == 91 { return true }
+    if !is_special_scheme(scheme) { return true }
+    let n: u64 = host.len()
+    let labels: Vec<Vec<u32>> = Vec.new()
+    let start: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end: u64 = n
+        if at < n {
+            while at < n && host.byte(at) != 46 { at += 1 }
+            end = at
+        }
+        let raw_label: str = host[start..end].clone()
+        let label: str = std.text.ascii_lower_str(raw_label)
+        let scalars: Vec<u32> = Vec.new()
+        let is_alabel: bool = label.len() >= 4
+            && label.byte(0) == 120 && label.byte(1) == 110
+            && label.byte(2) == 45 && label.byte(3) == 45
+        if is_alabel {
+            let opts = std.url.IdnaOptions {
+                verify_dns_length: false,
+                use_std3_ascii_rules: false,
+                check_hyphens: false,
+            }
+            let validated: bool = try {
+                let _ = std.url.domain_to_ascii_with(label, opts)?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            if !validated { return false }
+            let payload: str = label[4..label.len()].clone()
+            let decoded_opt: Option<str> = try {
+                Option.Some(std.url.punycode_decode(payload)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            let Some(decoded) = decoded_opt else { return false }
+            if decoded.is_empty() { return false }
+            let sa: u64 = 0
+            while sa < decoded.len() {
+                let (cp, len) = decode_at(decoded, sa)
+                if sa == 0 && idna_mark(cp) { return false }
+                if idna_disallowed(cp) { return false }
+                scalars.push(cp)
+                sa += len
+            }
+            if !contextj_ok(scalars) { return false }
+        } else {
+            // ASCII labels: only the URL/UTS46 validity matters; Bidi still applies if the
+            // domain has an RTL label elsewhere.
+            let sb: [u8] = label
+            let sb_i: u64 = 0
+            while sb_i < sb.len {
+                let cp: u32 = sb[sb_i].to_u32()
+                if idna_disallowed(cp) { return false }
+                scalars.push(cp)
+                sb_i += 1
+            }
+        }
+        labels.push(scalars)
+        if end >= n { break }
+        start = end + 1
+        at = start
+    }
+    // If any scalar in the domain is RTL (R/AL/AN), every label must satisfy the Bidi rule.
+    let is_bidi: bool = false
+    let li: u64 = 0
+    while li < labels.len() {
+        let lab: Vec<u32> = labels[li].clone()
+        let si: u64 = 0
+        while si < lab.len() {
+            let tag: u8 = idna_bidi_tag(lab[si])
+            if tag == 2 || tag == 4 { is_bidi = true; break }
+            si += 1
+        }
+        if is_bidi { break }
+        li += 1
+    }
+    if is_bidi {
+        let bi: u64 = 0
+        while bi < labels.len() {
+            if !bidi_label_ok(labels[bi].clone()) { return false }
+            bi += 1
+        }
+    }
+    true
+}

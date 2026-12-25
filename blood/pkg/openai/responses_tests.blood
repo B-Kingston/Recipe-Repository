@@ -1,0 +1,274 @@
+namespace openai;
+
+priv fn simple_responses_options(base: str, key: str) -> Options {
+    Options {
+        spec: "openai",
+        base_url: base.clone(),
+        api_key: key.clone(),
+        retry: llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
+    }
+}
+
+priv fn responses_text(text: str) -> str {
+    std.json.encode(j_obj([
+        ("model", j_str("gpt-5.6-luna")),
+        ("status", j_str("completed")),
+        ("output", j_arr([j_obj([
+            ("type", j_str("message")),
+            ("id", j_str("msg_1")),
+            ("role", j_str("assistant")),
+            ("status", j_str("completed")),
+            ("content", j_arr([j_obj([
+                ("type", j_str("output_text")),
+                ("text", j_str(text)),
+                ("annotations", j_arr([])),
+            ])])),
+        ])])),
+    ]))
+}
+
+/// pi/recipe-worker.test.ts "openaiResponse posts to /responses with web_search when search is enabled"
+test "openaiResponse posts to /responses with web_search when search is enabled" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test")) } {
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            system: "sys",
+            messages: [llm.Message.user("prompt")],
+            search: llm.Search.forced(),
+            effort: .Low,
+        })?
+        assert reply.text() == "ok"
+        assert reply.stop is .EndTurn
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "https://api.openai.com/v1/responses"
+        assert seen[0].method is https.Method.Post
+        assert fake_header(seen[0], "content-type") == "application/json"
+        assert fake_header(seen[0], "authorization") == "Bearer sk-test"
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        assert field_str(sent, "model") == .Some("gpt-5.6-luna")
+        let input: Vec<std.json.Value> = get_items(sent, "input") ?? []
+        assert input.len() == 2u64
+        assert field_str(input[0].clone(), "role") == .Some("system")
+        assert field_str(input[0].clone(), "content") == .Some("sys")
+        assert field_str(input[1].clone(), "role") == .Some("user")
+        assert field_str(input[1].clone(), "content") == .Some("prompt")
+        let tools: Vec<std.json.Value> = get_items(sent, "tools") ?? []
+        assert tools.len() == 1u64
+        assert field_str(tools[0].clone(), "type") == .Some("web_search")
+        assert field_str(sent, "tool_choice") == .Some("required")
+        let reasoning: std.json.Value = field(sent, "reasoning") ?? .Null
+        assert field_str(reasoning, "effort") == .Some("low")
+        let text_obj: std.json.Value = field(sent, "text") ?? .Null
+        assert field_str(text_obj, "verbosity") == .Some("low")
+    }
+}
+
+/// pi/recipe-worker.test.ts "openaiResponse omits tools and tool_choice when search is disabled"
+test "openaiResponse omits tools and tool_choice when search is disabled" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test")) } {
+        let _ = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            system: "sys",
+            messages: [llm.Message.user("prompt")],
+            effort: .Low,
+        })?
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        assert field(sent, "tools") is .None
+        assert field(sent, "tool_choice") is .None
+    }
+}
+
+/// pi/recipe-worker.test.ts "openaiResponse strips a trailing slash from the base URL"
+test "openaiResponse strips a trailing slash from the base URL" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("https://api.openai.com/v1/", "sk-test")) } {
+        let _ = llm.send(llm.Request { model: "gpt-5.6-luna", messages: [llm.Message.user("p")] })?
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen[0].url == "https://api.openai.com/v1/responses"
+    }
+}
+
+/// pi/recipe-worker.test.ts "openaiResponse offers web_search without forcing it in gap-fill mode"
+test "openaiResponse offers web_search without forcing it in gap-fill mode" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test")) } {
+        let _ = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            messages: [llm.Message.user("p")],
+            search: llm.Search.hosted(),
+            effort: .Low,
+        })?
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        let tools: Vec<std.json.Value> = get_items(sent, "tools") ?? []
+        assert tools.len() == 1u64
+        assert field_str(tools[0].clone(), "type") == .Some("web_search")
+        assert field_str(sent, "tool_choice") == .Some("auto")
+    }
+}
+
+/// pi/recipe-worker.test.ts "parseResponsesOutput extracts text, search flag, and citations"
+test "parseResponsesOutput extracts text, search flag, and citations" {
+    let body: str = r#"{"status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"x","sources":[{"title":"Search result","url":"https://example.com/result/#section"}]}},{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[{"type":"url_citation","url":"https://example.com/x","title":"X"}]}]}]}"#
+    let reply: llm.Reply = parse_responses_reply(body, "k", "m")?
+    assert reply.text() == "hello"
+    assert reply.served_search
+    assert !reply.is_refusal()
+    assert reply.citations.len() == 2u64
+    assert reply.citations[0].url == "https://example.com/result"
+    assert reply.citations[0].title == "Search result"
+    assert reply.citations[1].url == "https://example.com/x"
+    assert reply.citations[1].title == "X"
+}
+
+/// pi/recipe-worker.test.ts "parseResponsesOutput flags refusal parts"
+test "parseResponsesOutput flags refusal parts" {
+    let reply: llm.Reply = parse_responses_reply(r#"{"output":[{"type":"message","content":[{"type":"refusal"}]}]}"#, "k", "m")?
+    assert reply.is_refusal()
+    assert reply.stop is .Refusal
+}
+
+/// pi/recipe-worker.test.ts "parseResponsesOutput accepts a string-form web_search_call action"
+test "parseResponsesOutput accepts a string-form web_search_call action" {
+    let reply: llm.Reply = parse_responses_reply(r#"{"output":[{"type":"web_search_call","action":"search"}]}"#, "k", "m")?
+    assert reply.served_search
+    let running: llm.Reply = parse_responses_reply(r#"{"output":[{"type":"web_search_call","status":"in_progress","action":"search"}]}"#, "k", "m")?
+    assert !running.served_search
+}
+
+/// pi/recipe-worker.test.ts "parseResponsesOutput concatenates multiple output_text parts"
+test "parseResponsesOutput concatenates multiple output_text parts" {
+    let reply: llm.Reply = parse_responses_reply(r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"part one "},{"type":"output_text","text":"part two"}]}]}"#, "k", "m")?
+    assert reply.text() == "part one part two"
+}
+
+test "Responses reasoning items and function calls round-trip between turns" {
+    let first: str = r#"{"status":"completed","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"enc","summary":[{"type":"summary_text","text":"thinking"}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"first","annotations":[]}]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"look","arguments":"{\"q\":\"x\"}"}]}"#
+    let replies: Vec<FakeOutcome> = [fake_json_reply(first), fake_json_reply(responses_text("second"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test")) } {
+        let one: llm.Reply = llm.send(llm.Request { model: "gpt-5.6-luna", messages: [llm.Message.user("one")] })?
+        assert one.text() == "first"
+        assert one.stop is .ToolUse
+        assert one.tool_calls().len() == 1u64
+        assert one.tool_calls()[0].id == "call_1"
+        let has_thinking: bool = false
+        for block in one.content {
+            if block is .Thinking { has_thinking = true }
+        }
+        assert has_thinking
+        let two: llm.Reply = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            messages: [
+                llm.Message.user("one"),
+                llm.Message.assistant(one.content.clone()),
+                llm.Message.with_tool_results([
+                    llm.Content.tool_result("call_1", "result text", false),
+                ]),
+            ],
+        })?
+        assert two.text() == "second"
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 2u64
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[1])) ?? .Null
+        let input: Vec<std.json.Value> = get_items(sent, "input") ?? []
+        let has_reasoning: bool = false
+        let has_call_output: bool = false
+        let has_function_call: bool = false
+        for item in input {
+            let t: str = field_str(item, "type") ?? ""
+            if t == "reasoning" { has_reasoning = true; assert field_str(item, "id") == .Some("rs_1"); assert field_str(item, "encrypted_content") == .Some("enc") }
+            if t == "function_call" { has_function_call = true; assert field_str(item, "call_id") == .Some("call_1") }
+            if t == "function_call_output" {
+                has_call_output = true
+                assert field_str(item, "call_id") == .Some("call_1")
+                assert field_str(item, "output") == .Some("result text")
+            }
+        }
+        assert has_reasoning
+        assert has_function_call
+        assert has_call_output
+    }
+}
+
+test "Responses is only available at the native OpenAI address" {
+    let replies: Vec<FakeOutcome> = []
+    let opts: Options = Options { spec: "openai-compatible", base_url: "https://api.openai.com/v1", api_key: "" }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(opts) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Config
+        assert err.message.contains("only available for the openai provider at https://api.openai.com/v1")
+        let err2: llm.Error = try { let _ = llm.list_models()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
+        assert err2.kind is .Config
+    }
+    let replies2: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Responses(simple_responses_options("https://proxy.example/v1", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Config
+    }
+}
+
+test "Responses structured schema, max_output_tokens, fallbacks, usage, refusal and incomplete" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("done"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk")) } {
+        let schema: std.json.Value = j_obj([("type", j_str("object"))])
+        let _ = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            messages: [llm.Message.user("p")],
+            output: llm.Output.Json { schema, name: "recipe" },
+            effort: .High,
+            max_tokens: 50u64,
+        })?
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        assert field_u64(sent, "max_output_tokens") == .Some(50u64)
+        let reasoning: std.json.Value = field(sent, "reasoning") ?? .Null
+        assert field_str(reasoning, "effort") == .Some("high")
+        let text_obj: std.json.Value = field(sent, "text") ?? .Null
+        let fmt: std.json.Value = field(text_obj, "format") ?? .Null
+        assert field_str(fmt, "type") == .Some("json_schema")
+        assert field_str(fmt, "name") == .Some("recipe")
+        assert field_bool(fmt, "strict") == .Some(true)
+        assert field(sent, "store") is .Some { .. }
+    }
+    let fallback_replies: Vec<FakeOutcome> = [
+        fake_reply(400u16, r#"{"error":{"message":"json_schema response_format unsupported"}}"#),
+        fake_reply(400u16, r#"{"error":{"message":"json_object not supported"}}"#),
+        fake_json_reply(responses_text("fallback")),
+    ]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(fallback_replies), Responses(simple_responses_options("", "sk")) } {
+        let schema: std.json.Value = j_obj([("type", j_str("object"))])
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            messages: [llm.Message.user("p")],
+            output: llm.Output.Json { schema, name: "x" },
+        })?
+        assert reply.text() == "fallback"
+        assert FakeCtrl.requests().len() == 3u64
+    }
+    let incomplete: str = r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"cut"}]}],"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":2},"output_tokens_details":{"reasoning_tokens":5}}}"#
+    let reply: llm.Reply = parse_responses_reply(incomplete, "k", "m")?
+    assert reply.stop is .MaxTokens
+    assert reply.raw_stop == "incomplete.max_output_tokens"
+    assert reply.usage.input_tokens == 88u64
+    assert reply.usage.output_tokens == 20u64
+    assert reply.usage.cache_read_tokens == 10u64
+    assert reply.usage.cache_write_tokens == 2u64
+    assert reply.usage.reasoning_tokens == 5u64
+    let failed: bool = try {
+        let _ = parse_responses_reply(r#"{"status":"failed","error":{"message":"boom"}}"#, "k", "m")?
+        false
+    } catch { e => { assert e.message.contains("boom"); true } }
+    assert failed
+    let wrong: bool = try {
+        let _ = parse_responses_reply(r#"{"output":"nope"}"#, "k", "m")?
+        false
+    } catch { e => { assert e.kind is .BadReply; true } }
+    assert wrong
+}

@@ -1,0 +1,840 @@
+namespace proc;
+
+priv const LONG_NS: u64 = 20_000_000_000u64;
+
+priv fn shell_spec(label: str, script: str, max: u64) -> WorkerSpec {
+    let args: Vec<str> = ["-c", script.clone()]
+    WorkerSpec { label: label.clone(), program: "/bin/sh", args, max_response_bytes: max }
+}
+
+priv fn request_json(command: str) -> std.json.Value {
+    let obj: std.json.ObjectBuilder = std.json.object()
+    obj.push("command", std.json.Value.Str { value: command.clone() })
+    obj.finish()
+}
+
+priv fn nap_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn pid_of(v: std.json.Value) -> u64 {
+    value_u64(v, "pid") ?? 0u64
+}
+
+priv fn process_exists(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv const ECHO_PID: str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+done
+"#;
+
+priv const ONE_SHOT: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+"#;
+
+test "line worker keeps one worker across requests" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let pids: (u64, u64) = LineClient.with_worker(shell_spec("test", ECHO_PID, 1024u64)) { client =>
+            let first = client.request_result(request_json("ping"), LONG_NS)?
+            let second = client.request_result(request_json("ping"), LONG_NS)?
+            std.Result.Ok { value: (pid_of(first), pid_of(second)) }
+        }?
+        assert pids.0 == pids.1 && pids.0 > 0u64
+    }
+}
+
+test "line worker request out of time before sent keeps the warm worker" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let result: (str, u64, u64) = LineClient.with_worker(shell_spec("test", ECHO_PID, 1024u64)) { client =>
+            let first = client.request_result(request_json("ping"), LONG_NS)?
+            let error: str = match client.request_result(request_json("ping"), 0u64) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            let second = client.request_result(request_json("ping"), LONG_NS)?
+            std.Result.Ok { value: (error, pid_of(first), pid_of(second)) }
+        }?
+        assert result.0.contains("ran out of time")
+        assert result.1 == result.2
+    }
+}
+
+test "line worker replaces a worker that exited after serving" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let pids: (u64, u64, u64) = LineClient.with_worker(shell_spec("test", ONE_SHOT, 1024u64)) { client =>
+            let first = client.request_result(request_json("ping"), LONG_NS)?
+            let second = client.request_result(request_json("ping"), LONG_NS)?
+            let third = client.request_result(request_json("ping"), LONG_NS)?
+            std.Result.Ok { value: (pid_of(first), pid_of(second), pid_of(third)) }
+        }?
+        assert pids.0 != pids.1
+        assert pids.1 != pids.2
+    }
+}
+
+test "line worker exits on its own and is reaped without another request" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let pid: u64 = LineClient.with_worker(shell_spec("test", ONE_SHOT, 1024u64)) { client =>
+            let reply = client.request_result(request_json("ping"), LONG_NS)?
+            std.Result.Ok { value: pid_of(reply) }
+        }?
+        assert pid > 0u64
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        while process_exists(pid) && std.sys.Clock.now() < deadline {
+            nap_ms(50i64)
+        }
+        assert !process_exists(pid)
+    }
+}
+
+test "line worker first request death is an error with its stderr" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let script: str = "echo 'import exploded' >&2; exit 3"
+        let error: str = LineClient.with_worker(shell_spec("test", script, 1024u64)) { client =>
+            let error: str = match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            std.Result.Ok { value: error }
+        }?
+        assert error.contains("exited before answering")
+        assert error.contains("import exploded")
+    }
+}
+
+test "line worker timeout kills the worker and its children and the next starts fresh" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-worker-")?
+        defer TempDir.close_quiet(move dir)
+        let marker: str = std.path.join(TempDir.path(dir), "pid")
+        let child_marker: str = std.path.join(TempDir.path(dir), "child-pid")
+        let script: str = "echo $$$$ > '$marker'\nIFS= read -r line\nsleep 30 & echo $! > '$child_marker'\nwait\n"
+        let started: u64 = std.sys.Clock.now()
+        let error: str = LineClient.with_worker(shell_spec("test", script, 1024u64)) { client =>
+            let error: str = match client.request_result(request_json("ping"), 600_000_000u64) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            std.Result.Ok { value: error }
+        }?
+        assert error.contains("timed out")
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+        let text: str = std.sys.Fs.read_text(marker)?
+        let pid: u64 = std.num.parse_u64(text.trim()) ?? 0u64
+        let ctext: str = std.sys.Fs.read_text(child_marker)?
+        let child_pid: u64 = std.num.parse_u64(ctext.trim()) ?? 0u64
+        assert pid > 0u64 && child_pid > 0u64
+        assert !process_exists(pid)
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        while process_exists(child_pid) && std.sys.Clock.now() < deadline {
+            nap_ms(20i64)
+        }
+        assert !process_exists(child_pid)
+    }
+}
+
+test "line worker rejects malformed responses and drops the worker" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let cases: Vec<(str, str)> = [
+            ("not json", "IFS= read -r line; echo 'hello there'; sleep 5"),
+            ("not an object", "IFS= read -r line; echo '[1,2]'; sleep 5"),
+            ("wrong id", "IFS= read -r line; echo '{\"id\":999999,\"ok\":true,\"result\":{}}'; sleep 5"),
+            ("no result", r#"IFS= read -r line; id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"id":%s,"ok":true}\n' "$id"; sleep 5"#),
+        ]
+        for index in 0..cases.len() {
+            let (name, script) = cases[index]
+            let error: str = LineClient.with_worker(shell_spec("test", script, 1024u64)) { client =>
+                let error: str = match client.request_result(request_json("ping"), LONG_NS) {
+                    std.Result.Ok { .. } => "",
+                    std.Result.Err { error: e } => e.message,
+                }
+                std.Result.Ok { value: error }
+            }?
+            assert error.contains("unreadable response")
+        }
+    }
+}
+
+test "line worker bounds the response size" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let script: str = "IFS= read -r line; printf '%0300d\\n' 0; sleep 5"
+        let started: u64 = std.sys.Clock.now()
+        let error: str = LineClient.with_worker(shell_spec("test", script, 128u64)) { client =>
+            let error: str = match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            std.Result.Ok { value: error }
+        }?
+        assert error.contains("exceeded 128 bytes")
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+    }
+}
+
+test "line worker error response is an error but keeps the worker" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let script: str = r#"
+n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  n=$((n+1))
+  if [ "$n" = 1 ]; then
+    printf '{"id":%s,"ok":false,"error":"frame missing"}\n' "$id"
+  else
+    printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+  fi
+done
+"#;
+        let result: (str, u64) = LineClient.with_worker(shell_spec("test", script, 1024u64)) { client =>
+            let error: str = match client.request_result(request_json("ocr"), LONG_NS) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            let reply = client.request_result(request_json("ocr"), LONG_NS)?
+            std.Result.Ok { value: (error, pid_of(reply)) }
+        }?
+        assert result.0 == "frame missing"
+        assert result.1 > 0u64
+    }
+}
+
+test "line worker requests of one kind are serialised and never cross-talk" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let outcome: (u32, u64) = LineClient.with_worker(shell_spec("test", ECHO_PID, 1024u64)) { client =>
+            let first_pid: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+            let bad: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+            scope {
+                let t0 = fork { worker_calls(client, 3u64, first_pid, bad); }
+                let t1 = fork { worker_calls(client, 3u64, first_pid, bad); }
+                let t2 = fork { worker_calls(client, 3u64, first_pid, bad); }
+                let t3 = fork { worker_calls(client, 3u64, first_pid, bad); }
+                let _ = std.tasks.Task.join_ok(move t0);
+                let _ = std.tasks.Task.join_ok(move t1);
+                let _ = std.tasks.Task.join_ok(move t2);
+                let _ = std.tasks.Task.join_ok(move t3);
+            }
+            let bad_count: u32 = bad.load(std.sync.Ordering.Acquire)
+            let pid: u64 = first_pid.load(std.sync.Ordering.Acquire)
+            let _ = std.sync.Atomic.into_inner<u64>(move first_pid)
+            let _ = std.sync.Atomic.into_inner<u32>(move bad)
+            std.Result.Ok { value: (bad_count, pid) }
+        }?
+        assert outcome.0 == 0u32
+        assert outcome.1 > 0u64
+    }
+}
+
+priv fn worker_calls(
+    client: LineClient,
+    count: u64,
+    first_pid: std.sync.Atomic<u64>,
+    bad: std.sync.Atomic<u32>,
+) needs { std.sys.Clock } {
+    for _ in 0..count {
+        let reply: std.json.Value = match client.request_result(request_json("ping"), LONG_NS) {
+            std.Result.Ok { value: reply } => reply,
+            std.Result.Err { error: e } => {
+                let _ = e
+                let _ = bad.fetch_add(1u32, std.sync.Ordering.AcqRel)
+                continue
+            },
+        }
+        let pid: u64 = pid_of(reply)
+        let prev: u64 = first_pid.compare_exchange(0u64, pid, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).0
+        if prev != 0u64 && prev != pid {
+            let _ = bad.fetch_add(1u32, std.sync.Ordering.AcqRel)
+        }
+    }
+}
+
+test "line worker two kinds run a request at the same time" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-kinds-")?
+        defer TempDir.close_quiet(move dir)
+        let a: str = std.path.join(TempDir.path(dir), "a")
+        let b: str = std.path.join(TempDir.path(dir), "b")
+        let script_a_tpl: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+touch '@A@'
+i=0
+while [ ! -e '@B@' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+if [ -e '@B@' ]; then printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"; else printf '{"id":%s,"ok":false,"error":"peer never ran"}\n' "$id"; fi
+"#;
+        let script_b_tpl: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+touch '@B@'
+i=0
+while [ ! -e '@A@' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+if [ -e '@A@' ]; then printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"; else printf '{"id":%s,"ok":false,"error":"peer never ran"}\n' "$id"; fi
+"#;
+        let script_a: str = std.text.replace(script_a_tpl, "@A@", a)
+        let script_a: str = std.text.replace(script_a, "@B@", b)
+        let script_b: str = std.text.replace(script_b_tpl, "@B@", b)
+        let script_b: str = std.text.replace(script_b, "@A@", a)
+        let ok: u32 = LineClient.with_worker(shell_spec("test", script_a, 1024u64)) { client_a =>
+            try {
+                let ok_b: u32 = LineClient.with_worker(shell_spec("test", script_b, 1024u64)) { client_b =>
+                    let good: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+                    scope {
+                        let t0 = fork { if kind_call(client_a) { let _ = good.fetch_add(1u32, std.sync.Ordering.AcqRel); } }
+                        let t1 = fork { if kind_call(client_b) { let _ = good.fetch_add(1u32, std.sync.Ordering.AcqRel); } }
+                        let _ = std.tasks.Task.join_ok(move t0);
+                        let _ = std.tasks.Task.join_ok(move t1);
+                    }
+                    std.Result.Ok { value: std.sync.Atomic.into_inner<u32>(move good) }
+                }?
+                std.Result.Ok { value: ok_b }
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+        }?
+        assert ok == 2u32
+    }
+}
+
+priv fn kind_call(client: LineClient) -> bool needs { std.sys.Clock } {
+    match client.request_result(request_json("ping"), LONG_NS) {
+        std.Result.Ok { .. } => true,
+        std.Result.Err { .. } => false,
+    }
+}
+
+test "line worker missing interpreter is an error" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let spec = WorkerSpec { label: "test", program: "/nonexistent/python", max_response_bytes: 1024u64 }
+        let error: str = LineClient.with_worker(spec) { client =>
+            let error: str = match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            std.Result.Ok { value: error }
+        }?
+        assert error.contains("could not start")
+    }
+}
+
+test "line worker shuts down cleanly at the end of with_worker" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let pid: u64 = LineClient.with_worker(shell_spec("test", ECHO_PID, 1024u64)) { client =>
+            let reply = client.request_result(request_json("ping"), LONG_NS)?
+            std.Result.Ok { value: pid_of(reply) }
+        }?
+        assert pid > 0u64
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        while process_exists(pid) && std.sys.Clock.now() < deadline {
+            nap_ms(50i64)
+        }
+        assert !process_exists(pid)
+    }
+}
+
+test "line worker truncates a long stderr tail" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let long_line: str = ""
+        for _ in 0..600u64 { long_line.push("a") }
+        let script: str = "printf '%s\\n' '"
+        script.push(long_line)
+        script.push("' >&2; exit 2")
+        let error: str = LineClient.with_worker(shell_spec("test", script, 1024u64)) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: "" },
+                std.Result.Err { error: e } => std.Result.Ok { value: e.message },
+            }
+        }?
+        assert error.contains("exited before answering")
+        assert error.contains("…")
+        assert !error.contains(long_line)
+    }
+}
+
+test "line worker stops when the body returns an error" {
+    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks , proc.Observer.Silent } {
+        let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let failed: bool = try {
+            let _ = LineClient.with_worker<u64>(shell_spec("test", ECHO_PID, 1024u64)) { client =>
+                let reply = client.request_result(request_json("ping"), LONG_NS)?
+                seen.store(pid_of(reply), std.sync.Ordering.Release)
+                std.Result.Err { error: WorkerError { message: "body stopped" } }
+            }?
+            false
+        } catch {
+            e => e.message == "body stopped",
+        }
+        assert failed
+        let pid: u64 = std.sync.Atomic.into_inner<u64>(move seen)
+        assert pid > 0u64
+        assert !process_exists(pid)
+    }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> str {
+    match std.json.Value.get_view(v, key) {
+        Option.Some { value: field } => match field {
+            std.json.Value.Str { value } => value.clone(),
+            _ => "",
+        },
+        Option.None => "",
+    }
+}
+
+priv fn wait_for_file(path: str, tries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..tries {
+        if std.sys.Fs.exists(path)? { return true }
+        nap_ms(10i64)
+    }
+    std.sys.Fs.exists(path)?
+}
+
+test "line worker response cap is inclusive at the exact byte boundary" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let exact_json: str = "{\"id\":1,\"ok\":true,\"result\":{\"p\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}"
+        assert exact_json.len() == 128u64
+        let exact_script: str = "IFS= read -r line; printf '%s\\n' '${exact_json}'; sleep 5"
+        let exact: str = LineClient.with_worker<str>(shell_spec("test", exact_script, 128u64)) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: "ok" },
+                std.Result.Err { error: e } => std.Result.Ok { value: e.message },
+            }
+        }?
+        assert exact == "ok"
+        let over: str = LineClient.with_worker<str>(shell_spec("test", exact_script, 127u64)) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: "ok" },
+                std.Result.Err { error: e } => std.Result.Ok { value: e.message },
+            }
+        }?
+        assert over.contains("exceeded 127 bytes")
+    }
+}
+
+test "line worker stderr tail keeps exactly 500 characters and an ellipsis" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let six_hundred: str = ""
+        let five_hundred: str = ""
+        for i in 0..600u64 {
+            six_hundred.push("a")
+            if i < 500u64 { five_hundred.push("a") }
+        }
+        let script: str = "printf '%s\\n' '${six_hundred}' >&2; exit 2"
+        let error: str = LineClient.with_worker<str>(shell_spec("test", script, 1024u64)) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: "" },
+                std.Result.Err { error: e } => std.Result.Ok { value: e.message },
+            }
+        }?
+        let expected: str = "${five_hundred}…"
+        assert error.contains(expected)
+        assert !error.contains(six_hundred)
+    }
+}
+
+test "line worker sets PYTHONUNBUFFERED=1 and uses WorkerSpec.env without profile leaks" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let script: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+u=${PYTHONUNBUFFERED-unset}
+p=${BLOOD_PROFILE_STATS_FD-unset}
+a=${BLOOD_PROFILE_ALLOC_SITES-unset}
+q=${BLOOD_PROFILE_STATS_PPID-unset}
+k=${KEEP-me}
+printf '{"id":%s,"ok":true,"result":{"u":"%s","p":"%s","a":"%s","q":"%s","k":"%s"}}\n' "$id" "$u" "$p" "$a" "$q" "$k"
+"#;
+        let env: Vec<str> = ["PYTHONUNBUFFERED=", "BLOOD_PROFILE_STATS_FD=9", "BLOOD_PROFILE_ALLOC_SITES=x", "BLOOD_PROFILE_STATS_PPID=1", "KEEP=ok"]
+        let args: Vec<str> = ["-c", script]
+        let spec_no_env = WorkerSpec { label: "test", program: "/bin/sh", args: args.clone(), max_response_bytes: 1024u64 }
+        let answer_no_env: std.json.Value = LineClient.with_worker<std.json.Value>(spec_no_env) { client =>
+            client.request_result(request_json("ping"), LONG_NS)
+        }?
+        assert str_field(answer_no_env, "u") == "1"
+        let spec_env = WorkerSpec { label: "test", program: "/bin/sh", args, env: Option.Some { value: env }, max_response_bytes: 1024u64 }
+        let answer_env: std.json.Value = LineClient.with_worker<std.json.Value>(spec_env) { client =>
+            client.request_result(request_json("ping"), LONG_NS)
+        }?
+        assert str_field(answer_env, "u") == "1"
+        assert str_field(answer_env, "p") == "unset"
+        assert str_field(answer_env, "a") == "unset"
+        assert str_field(answer_env, "q") == "unset"
+        assert str_field(answer_env, "k") == "ok"
+    }
+}
+
+test "line worker start error names only the label, not the program path" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let spec = WorkerSpec { label: "test", program: "/nonexistent/secret-worker", max_response_bytes: 1024u64 }
+        let error: str = LineClient.with_worker<str>(spec) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: "" },
+                std.Result.Err { error: e } => std.Result.Ok { value: e.message },
+            }
+        }?
+        assert error.contains("could not start the test worker")
+        assert !error.contains("secret-worker") && !error.contains("/nonexistent")
+    }
+}
+
+test "line worker timeout stops the worker and the next request starts a fresh one" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-timeout-fresh-")?
+        defer TempDir.close_quiet(move dir)
+        let pidfile: str = std.path.join(TempDir.path(dir), "pid")
+        let once: str = std.path.join(TempDir.path(dir), "once")
+        let script_tpl: str = r#"if [ ! -e '@ONCE@' ]; then echo $$ > '@PID@'; touch '@ONCE@'; sleep 30; fi
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+"#;
+        let script_1: str = std.text.replace(script_tpl, "@PID@", pidfile)
+        let script: str = std.text.replace(script_1, "@ONCE@", once)
+        let result: (str, u64) = LineClient.with_worker<(str, u64)>(shell_spec("test", script, 1024u64)) { client =>
+            let error: str = match client.request_result(request_json("ping"), 700_000_000u64) {
+                std.Result.Ok { .. } => "",
+                std.Result.Err { error: e } => e.message,
+            }
+            let second = client.request_result(request_json("ping"), 1_500_000_000u64)?;
+            std.Result.Ok { value: (error, pid_of(second)) }
+        }?
+        let pid_text: str = std.sys.Fs.read_text(pidfile)?
+        let first_pid: u64 = std.num.parse_u64(pid_text.trim()) ?? 0u64
+        assert result.0.contains("timed out")
+        assert first_pid > 0u64 && result.1 > 0u64 && first_pid != result.1
+        assert !process_exists(first_pid)
+    }
+}
+
+test "line worker retries once when a warm worker dies during the next exchange" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-warm-retry-")?
+        defer TempDir.close_quiet(move dir)
+        let state: str = std.path.join(TempDir.path(dir), "n")
+        let script_tpl: str = r#"while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+n=0; [ -f '@STATE@' ] && n=$(cat '@STATE@')
+if [ "$n" = "1" ]; then echo 2 > '@STATE@'; exit 3; fi
+n=$((n + 1)); echo "$n" > '@STATE@'
+printf '{"id":%s,"ok":true,"result":{"pid":%s,"n":%s}}\n' "$id" "$$" "$n"
+done
+"#;
+        let script: str = std.text.replace(script_tpl, "@STATE@", state)
+        let result: (u64, u64, str) = LineClient.with_worker<(u64, u64, str)>(shell_spec("test", script, 1024u64)) { client =>
+            let first = client.request_result(request_json("ping"), LONG_NS)?
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { value: second } => std.Result.Ok { value: (pid_of(first), pid_of(second), "") },
+                std.Result.Err { error: e } => std.Result.Ok { value: (pid_of(first), 0u64, e.message) },
+            }
+        }?
+        assert result.2 == ""
+        assert result.0 > 0u64 && result.1 > 0u64 && result.0 != result.1
+        assert !process_exists(result.0)
+    }
+}
+
+test "line worker treats a failed stdin write as died and retries once" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-stdin-died-")?
+        defer TempDir.close_quiet(move dir)
+        let state: str = std.path.join(TempDir.path(dir), "n")
+        let closed_marker: str = std.path.join(TempDir.path(dir), "closed")
+        let script_tpl: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+n=0; [ -f '@STATE@' ] && n=$(cat '@STATE@')
+if [ "$n" = "0" ]; then
+  echo 1 > '@STATE@'
+  printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+  exec 0<&-
+  touch '@CLOSED@'
+  sleep 30
+fi
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+"#;
+        let script_1: str = std.text.replace(script_tpl, "@STATE@", state)
+        let script: str = std.text.replace(script_1, "@CLOSED@", closed_marker)
+        let result: (u64, u64, str) = LineClient.with_worker<(u64, u64, str)>(shell_spec("test", script, 1024u64)) { client =>
+            let first = client.request_result(request_json("ping"), LONG_NS)?;
+            let _ready: bool = try {
+                wait_for_file(closed_marker, 200u64)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            match client.request_result(request_json("ping"), 3_000_000_000u64) {
+                std.Result.Ok { value: second } => std.Result.Ok { value: (pid_of(first), pid_of(second), "") },
+                std.Result.Err { error: e } => std.Result.Ok { value: (pid_of(first), 0u64, e.message) },
+            }
+        }?
+        assert result.2 == ""
+        assert result.0 > 0u64 && result.1 > 0u64 && result.0 != result.1
+        assert !process_exists(result.0)
+    }
+}
+
+test "line worker returns a multi-chunk response still buffered when the worker exits" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let script: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+pad=$(head -c 60000 /dev/zero | tr '\0' a)
+printf '{"id":%s,"ok":true,"result":{"data":"%s"}}\n' "$id" "$pad"
+exit 0
+"#;
+        for _ in 0..3u64 {
+            let data: str = LineClient.with_worker<str>(shell_spec("test", script, 128_000u64)) { client =>
+                let answer = client.request_result(request_json("ping"), LONG_NS)?;
+                std.Result.Ok { value: str_field(answer, "data") }
+            }?
+            assert data.len() == 60_000u64
+            assert data.byte(0u64) == 97u8 && data.byte(59_999u64) == 97u8
+        }
+    }
+}
+
+test "line worker accepts the first line and keeps extra output for the next request" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let script: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+next=$((id + 1))
+line1=$(printf '{"id":%s,"ok":true,"result":{"pid":%s}}' "$id" "$$")
+line2=$(printf '{"id":%s,"ok":true,"result":{"pid":999}}' "$next")
+python3 -c 'import sys; sys.stdout.write(sys.argv[1] + "\n" + sys.argv[2] + "\n")' "$line1" "$line2"
+sleep 30
+"#;
+        let result: (bool, u64, bool, u64, str) = LineClient.with_worker<(bool, u64, bool, u64, str)>(shell_spec("test", script, 1024u64)) { client =>
+            let first_ok: bool = false
+            let first_pid: u64 = 0u64
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { value: reply } => {
+                    first_ok = true
+                    first_pid = pid_of(reply)
+                },
+                std.Result.Err { error: e } => {
+                    return std.Result.Ok { value: (false, 0u64, false, 0u64, e.message) }
+                },
+            }
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { value: second } => std.Result.Ok { value: (first_ok, first_pid, true, pid_of(second), "") },
+                std.Result.Err { error: e } => std.Result.Ok { value: (first_ok, first_pid, false, 0u64, e.message) },
+            }
+        }?
+        assert result.0 && result.1 > 0u64 && result.1 != 999u64
+        assert result.2 && result.3 == 999u64 && result.4 == ""
+    }
+}
+
+test "line worker writes a request before consuming a queued stdout line" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-write-first-")?
+        defer TempDir.close_quiet(move dir)
+        let queued: str = std.path.join(TempDir.path(dir), "queued")
+        let read2: str = std.path.join(TempDir.path(dir), "read2")
+        let script_tpl: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+sleep 0.2
+next=$((id + 1))
+printf '{"id":%s,"ok":true,"result":{"pid":999}}\n' "$next"
+touch '@QUEUED@'
+IFS= read -r line2
+touch '@READ2@'
+sleep 30
+"#;
+        let script_1: str = std.text.replace(script_tpl, "@QUEUED@", queued)
+        let script: str = std.text.replace(script_1, "@READ2@", read2)
+        let result: (u64, u64, bool, bool) = LineClient.with_worker<(u64, u64, bool, bool)>(shell_spec("test", script, 1024u64)) { client =>
+            let first = client.request_result(request_json("ping"), LONG_NS)?;
+            let was_queued: bool = try {
+                wait_for_file(queued, 200u64)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            let second = client.request_result(request_json("ping"), LONG_NS)?;
+            let saw_read: bool = try {
+                wait_for_file(read2, 200u64)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            };
+            std.Result.Ok { value: (pid_of(first), pid_of(second), was_queued, saw_read) }
+        }?
+        assert result.2 && result.3
+        assert result.0 > 0u64 && result.1 == 999u64
+    }
+}
+
+test "line worker cancellation reaches an in-flight request and exits promptly" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-inflight-")?
+        defer TempDir.close_quiet(move dir)
+        let pidfile: str = std.path.join(TempDir.path(dir), "pid")
+        let script_tpl: str = r#"echo $$ > '@PID@'
+IFS= read -r line
+sleep 30
+"#;
+        let script: str = std.text.replace(script_tpl, "@PID@", pidfile)
+        let started: u64 = std.sys.Clock.now()
+        let seen: bool = scope {
+            let caller = fork {
+                let _res: std.Result<std.json.Value, WorkerError> = try {
+                    std.Result.Ok { value: LineClient.with_worker<std.json.Value>(shell_spec("test", script, 1024u64)) { client =>
+                        client.request_result(request_json("ping"), 4_000_000_000u64)
+                    }? }
+                } catch {
+                    e => std.Result.Err { error: e },
+                };
+                ()
+            };
+            let seen: bool = false
+            for _ in 0..200u64 {
+                if std.sys.Fs.exists(pidfile) ?? false {
+                    seen = true
+                    break
+                }
+                nap_ms(10i64)
+            }
+            nap_ms(50i64)
+            std.tasks.Task.cancel(move caller);
+            seen
+        }
+        let elapsed: u64 = std.sys.Clock.now() - started
+        assert seen
+        assert elapsed < 2_000_000_000u64
+        let text: str = std.sys.Fs.read_text(pidfile)?
+        let pid: u64 = std.num.parse_u64(text.trim()) ?? 0u64
+        assert pid > 0u64
+        let deadline: u64 = std.sys.Clock.now() + 1_000_000_000u64
+        while process_exists(pid) && std.sys.Clock.now() < deadline {
+            nap_ms(10i64)
+        }
+        assert !process_exists(pid)
+    }
+}
+
+test "line worker forwards stderr lines to Observer with warn classification" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Record } {
+        let script: str = r#"printf 'plain line\nrequest failed: nope\n{"level":"error","msg":"bad"}\n' >&2
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"pid":%s}}\n' "$id" "$$"
+sleep 5
+"#;
+        let answered: bool = LineClient.with_worker<bool>(shell_spec("worker-hook", script, 1024u64)) { client =>
+            match client.request_result(request_json("SECRET-command"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: true },
+                std.Result.Err { .. } => std.Result.Ok { value: false },
+            }
+        }?
+        assert answered
+        let lines: Vec<proc.ObserverLine> = proc.ObserverControl.lines()
+        assert lines.len() == 3u64
+        assert lines[0].label == "worker-hook" && lines[0].line == "plain line" && !lines[0].warn
+        assert lines[1].line == "request failed: nope" && lines[1].warn
+        assert lines[2].line == "{\"level\":\"error\",\"msg\":\"bad\"}" && lines[2].warn
+        for item in lines {
+            assert !item.line.contains("SECRET-command") && !item.label.contains("SECRET-command")
+        }
+    }
+}
+
+test "line worker kills a stderr-flooding worker before draining its tail" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-stderr-flood-")?
+        defer TempDir.close_quiet(move dir)
+        let pidfile: str = std.path.join(TempDir.path(dir), "pid")
+        let script_tpl: str = r#"echo $$ > '@PID@'
+(while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done) >&2 &
+sleep 30
+"#;
+        let script: str = std.text.replace(script_tpl, "@PID@", pidfile)
+        let started: u64 = std.sys.Clock.now()
+        let error: str = LineClient.with_worker<str>(shell_spec("test", script, 1024u64)) { client =>
+            match client.request_result(request_json("ping"), 150_000_000u64) {
+                std.Result.Ok { .. } => std.Result.Ok { value: "" },
+                std.Result.Err { error: e } => std.Result.Ok { value: e.message },
+            }
+        }?
+        assert std.sys.Clock.now() - started < 3_000_000_000u64
+        assert error.contains("timed out")
+        let text: str = std.sys.Fs.read_text(pidfile)?
+        let pid: u64 = std.num.parse_u64(text.trim()) ?? 0u64
+        assert pid > 0u64 && !process_exists(pid)
+    }
+}
+
+
+test "line worker env has exactly one PYTHONUNBUFFERED and no profile entries" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let script: str = r#"envs=$(tr '\0' '\n' < /proc/$$/environ)
+count=$(printf '%s\n' "$envs" | grep -c '^PYTHONUNBUFFERED=')
+val=$(printf '%s\n' "$envs" | grep '^PYTHONUNBUFFERED=' | head -n1 | cut -d= -f2-)
+prof=$(printf '%s\n' "$envs" | grep -c '^BLOOD_PROFILE_')
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"count":%s,"val":"%s","prof":%s}}\n' "$id" "$count" "$val" "$prof"
+"#;
+        let env: Vec<str> = ["PYTHONUNBUFFERED=0", "PYTHONUNBUFFERED=", "BLOOD_PROFILE_STATS_FD=9", "BLOOD_PROFILE_ALLOC_SITES=x", "BLOOD_PROFILE_STATS_PPID=1"]
+        let args: Vec<str> = ["-c", script]
+        let spec = WorkerSpec { label: "test", program: "/bin/sh", args, env: Option.Some { value: env }, max_response_bytes: 4096u64 }
+        let answer: std.json.Value = LineClient.with_worker<std.json.Value>(spec) { client =>
+            client.request_result(request_json("ping"), LONG_NS)
+        }?
+        assert (value_u64(answer, "count") ?? 0u64) == 1u64
+        assert str_field(answer, "val") == "1"
+        assert (value_u64(answer, "prof") ?? 999u64) == 0u64
+    }
+}
+
+priv fn rlp_kill(pid: u64) needs { std.sys.Process, std.sys.Clock } {
+    if pid > 0u64 {
+        let _ = try { std.sys.Process.kill(pid, 9i32)?; true } catch { std.os.Errno { .. } => false }
+        nap_ms(100i64)
+    }
+}
+
+test "line worker escaped helper keeps valid answer and sends one unclean shutdown event" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Record } {
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-rlp-")?
+        defer TempDir.close_quiet(move dir)
+        let pidfile: str = std.path.join(TempDir.path(dir), "pid")
+        let tpl: str = r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+setsid sh -c 'echo $$ > "@PID@"; sleep 30' &
+while [ ! -s "@PID@" ]; do sleep 0.01; done
+printf '{"id":%s,"ok":true,"result":{"ok":true}}\n' "$id"
+exit 0
+"#;
+        let script: str = std.text.replace(tpl, "@PID@", pidfile)
+        let ok: bool = LineClient.with_worker<bool>(shell_spec("test", script, 4096u64)) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: true },
+                std.Result.Err { .. } => std.Result.Ok { value: false },
+            }
+        }?
+        assert ok
+        let events: Vec<proc.ObserverShutdown> = proc.ObserverControl.shutdowns()
+        assert events.len() == 1u64
+        assert events[0].label == "test"
+        assert events[0].incomplete && !events[0].cancelled && !events[0].group_alive
+        let pid: u64 = std.num.parse_u64((std.sys.Fs.read_text(pidfile) ?? "").trim()) ?? 0u64
+        rlp_kill(pid)
+    }
+}
+
+test "line worker clean shutdown sends no unclean shutdown event" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Record } {
+        let ok: bool = LineClient.with_worker<bool>(shell_spec("test", ECHO_PID, 1024u64)) { client =>
+            match client.request_result(request_json("ping"), LONG_NS) {
+                std.Result.Ok { .. } => std.Result.Ok { value: true },
+                std.Result.Err { .. } => std.Result.Ok { value: false },
+            }
+        }?
+        assert ok
+        assert proc.ObserverControl.shutdowns().len() == 0u64
+    }
+}

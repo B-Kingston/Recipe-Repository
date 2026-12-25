@@ -1,0 +1,33 @@
+/// The one provider-neutral model service. Provider layers (`claude.Api`,
+/// `openai.Chat`, …) implement it with their own configuration in the layer
+/// constructor; callers see only neutral requests and replies.
+namespace llm;
+
+pub shareable service Model {
+    /// One request -> one reply, with provider continuations (pause_turn),
+    /// retries on retryable HTTP failures and the whole-call deadline handled
+    /// inside the layer.
+    fn send(request: Request) -> Reply fails { Error };
+    /// The provider's model ids, newest first when the provider orders them.
+    /// `cancel` stops a retry wait or the next page when cancelled.
+    fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { Error };
+    /// Proves the configured credential works (list models or a minimal
+    /// authenticated call); an auth refusal fails `.Auth`.
+    fn check(cancel: Option<std.tasks.CancelToken>) fails { Error };
+}
+
+pub fn send(request: Request) -> Reply needs { Model } fails { Error } {
+    Model.send(request)?
+}
+pub fn list_models() -> Vec<str> needs { Model } fails { Error } {
+    Model.list_models(Option.None)?
+}
+pub fn list_models_cancellable(cancel: std.tasks.CancelToken) -> Vec<str> needs { Model } fails { Error } {
+    Model.list_models(Option.Some(cancel))?
+}
+pub fn check() needs { Model } fails { Error } {
+    Model.check(Option.None)?
+}
+pub fn check_cancellable(cancel: std.tasks.CancelToken) needs { Model } fails { Error } {
+    Model.check(Option.Some(cancel))?
+}

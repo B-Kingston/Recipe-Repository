@@ -1,0 +1,409 @@
+/// Ported dish-photo, candidate and still tests from `src/tests/ai.rs` and
+/// `src/tests/groups.rs`, plus the image ETag behaviour from `src/main.rs`.
+namespace photos
+
+priv const NOW: str = "2026-01-01T00:00:00+00:00"
+priv const TOKEN1: str = "u1tok"
+priv const TOKEN2: str = "u2tok"
+priv const TOKEN3: str = "u3tok"
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") ?? "" {
+            "u1tok" => web.Admit.Pass(web.Session { user_id: "u1", menu: .None, cookies: [] }),
+            "u2tok" => web.Admit.Pass(web.Session { user_id: "u2", menu: .None, cookies: [] }),
+            "u3tok" => web.Admit.Pass(web.Session { user_id: "u3", menu: .None, cookies: [] }),
+            _ => web.Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+}
+
+priv layer TestErrors: web.ErrorPage {
+    fn render(_call: web.Call, err: web.Error) -> http.Response {
+        let v: web.ErrorView = err.view()
+        http.Response.text(v.status, "error: ${v.message}").with_content_type("text/html; charset=utf-8")
+    }
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn get_req(path: str, token: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", "recipe_session=$token")
+}
+priv fn post_req(path: str, token: str) -> http.TestReq {
+    http.TestReq.post(path).header("Cookie", "recipe_session=$token")
+}
+priv fn form_req(path: str, token: str, body: str) -> http.TestReq {
+    post_req(path, token).header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+
+priv fn multipart_image(data: Vec<u8>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+    out.push_bytes(data.view_of())
+    out.push_str("\r\n--B--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+priv fn upload_req(path: str, token: str, data: Vec<u8>) -> http.TestReq {
+    let body: Vec<u8> = multipart_image(data)
+    post_req(path, token).header("Content-Type", "multipart/form-data; boundary=B").body_bytes(body.view_of())
+}
+
+priv fn fake_jpeg() -> Vec<u8> {
+    let out: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    for _ in 0..64u64 { out.push(0x11u8) }
+    out.push(0xFFu8)
+    out.push(0xD9u8)
+    out
+}
+
+priv fn db_setup() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','u1','',?),('u2','u2','',?),('u3','u3','',?)", [sql.text(NOW), sql.text(NOW), sql.text(NOW)])?
+    let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES('g1',?)", [sql.text(NOW)])?
+    let _ = sql.exec("INSERT INTO group_members(user_id,group_id,joined_at) VALUES('u1','g1',?),('u2','g1',?)", [sql.text(NOW), sql.text(NOW)])?
+    ()
+}
+
+priv fn seed_recipe(id: str, user_id: str, shared: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO recipes(id,user_id,title,shared,created_at,updated_at) VALUES(?,?,'Photo test',?,?,?)",
+        [sql.text(id), sql.text(user_id), sql.bool(shared), sql.text(NOW), sql.text(NOW)],
+    )?
+    ()
+}
+
+priv fn seed_source(recipe_id: str, url: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('s1',?,0,'Reel',?)",
+        [sql.text(recipe_id), sql.text(url)],
+    )?
+    ()
+}
+
+// src/tests/ai.rs: upload_replaces_the_photo_and_clears_pending_frames
+test "src/tests/ai.rs upload replaces the photo and clears pending frames" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r1',0,9,x'00')", [])?
+        let res: http.TestRes = http.call_exchange(upload_req("/recipes/r1/thumbnail/upload", TOKEN1, fake_jpeg()))
+        assert res.status == 303u16 && header_of(res, "Location") == "/recipes/r1"
+        let stored: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r1'", [])?
+        let bytes: Vec<u8> = match stored { .Some(v) => v, .None => [] }
+        assert bytes.len() >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8
+        let leftovers: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id='r1'", [])?
+        assert leftovers == 0i64
+    }
+}
+
+// src/tests/ai.rs: choose_persists_the_pick_while_discard_and_remove_behave
+test "src/tests/ai.rs choose persists the pick while discard and remove behave" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r2", "u1", false)?
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r2',0,7,x'4141'),('r2',1,7,x'4242')", [])?
+        let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=x'4B454550' WHERE id='r2'", [])?
+        let chosen: http.TestRes = http.call_exchange(form_req("/recipes/r2/thumbnail/choose", TOKEN1, "choice=1"))
+        assert chosen.status == 303u16 && header_of(chosen, "Location") == "/recipes/r2"
+        let stored: Vec<u8> = sql.scalar<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r2'", [])?
+        assert stored == std.bytes.of_str("BB")
+        let leftovers: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id='r2'", [])?
+        assert leftovers == 0i64
+        // Discard clears future picks but keeps the current photo.
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r2',0,3,x'00')", [])?
+        assert http.call_exchange(post_req("/recipes/r2/thumbnail/discard", TOKEN1)).status == 303u16
+        let still_there: Vec<u8> = sql.scalar<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r2'", [])?
+        assert still_there == std.bytes.of_str("BB")
+        // Remove clears both.
+        assert http.call_exchange(post_req("/recipes/r2/thumbnail/remove", TOKEN1)).status == 303u16
+        let gone: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r2'", [])?
+        assert gone is .None
+        // Missing candidate is 404; a non-number is 400; missing field is 422.
+        let missing: http.TestRes = http.call_exchange(form_req("/recipes/r2/thumbnail/choose", TOKEN1, "choice=0"))
+        assert missing.status == 404u16
+        let bad: http.TestRes = http.call_exchange(form_req("/recipes/r2/thumbnail/choose", TOKEN1, "choice=abc"))
+        assert bad.status == 400u16 && text_of(bad).contains("The selected dish photo was not recognised.")
+        let no_choice: http.TestRes = http.call_exchange(form_req("/recipes/r2/thumbnail/choose", TOKEN1, "other=x"))
+        assert no_choice.status == 422u16
+    }
+}
+
+// src/tests/ai.rs: recompute_needs_a_social_video_source
+test "src/tests/ai.rs recompute needs a social video source" {
+    let with_embedder: base.Config = base.Config {}
+    with_embedder.embedding_url = .Some("http://embeddings:8080")
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(with_embedder), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r3", "u1", false)?
+        seed_source("r3", "https://example.com/not-a-reel")?
+        let res: http.TestRes = http.call_exchange(post_req("/recipes/r3/thumbnail/recompute", TOKEN1))
+        assert res.status == 400u16 && text_of(res).contains("no social-video source")
+        let moments: http.TestRes = http.call_exchange(post_req("/recipes/r3/moments/capture", TOKEN1))
+        assert moments.status == 400u16 && text_of(moments).contains("no social-video source")
+        // Another owner's recipe and a missing one are 404 before any check.
+        seed_recipe("r4", "u2", false)?
+        assert http.call_exchange(post_req("/recipes/r4/thumbnail/recompute", TOKEN1)).status == 404u16
+        assert http.call_exchange(post_req("/recipes/missing/moments/capture", TOKEN1)).status == 404u16
+    }
+}
+
+// src/tests/ai.rs: upload route rejections; pkg/multipart handler table rows
+test "upload rejects a missing boundary, no image, wrong owner and an unreadable body" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        let no_boundary: http.TestRes = http.call_exchange(
+            post_req("/recipes/r1/thumbnail/upload", TOKEN1).header("Content-Type", "multipart/form-data").body_text(""),
+        )
+        assert no_boundary.status == 400u16 && text_of(no_boundary) == multipart.INVALID_BOUNDARY_MESSAGE
+        let no_image: http.TestRes = http.call_exchange(
+            post_req("/recipes/r1/thumbnail/upload", TOKEN1)
+                .header("Content-Type", "multipart/form-data; boundary=B")
+                .body_text("--B\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny\r\n--B--\r\n"),
+        )
+        assert no_image.status == 400u16 && text_of(no_image).contains("Choose an image file to upload.")
+        let stranger: http.TestRes = http.call_exchange(upload_req("/recipes/r1/thumbnail/upload", TOKEN2, fake_jpeg()))
+        assert stranger.status == 404u16
+        let broken: http.TestRes = http.call_exchange(
+            post_req("/recipes/r1/thumbnail/upload", TOKEN1)
+                .header("Content-Type", "multipart/form-data; boundary=B").body_text("--B\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nJPEG"),
+        )
+        assert broken.status == 400u16 && text_of(broken).contains("Images are limited to 8 MiB.")
+    }
+}
+
+// src/tests/groups.rs: a_group_member_reads_shared_photos_and_notes_but_not_private_ones
+test "photos, candidates and stills follow owner and shared group membership" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("soup", "u1", true)?
+        seed_recipe("secret", "u1", false)?
+        let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=x'FFD8FF01' WHERE id='soup'", [])?
+        let _ = sql.exec("INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) VALUES('soup',4,x'FFD8FF02')", [])?
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('soup',0,9,x'FFD8FF03')", [])?
+        // Owner and group member read the shared dish photo and still; a candidate is owner-only.
+        for token in [TOKEN1, TOKEN2] {
+            let thumb: http.TestRes = http.call_exchange(get_req("/recipes/soup/thumbnail", token))
+            assert thumb.status == 200u16 && header_of(thumb, "Content-Type") == "image/jpeg"
+            let still: http.TestRes = http.call_exchange(get_req("/recipes/soup/stills/4", token))
+            let expected: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 2u8]
+            assert still.status == 200u16 && still.body == expected
+        }
+        let member_candidate: http.TestRes = http.call_exchange(get_req("/recipes/soup/candidate/0", TOKEN2))
+        assert member_candidate.status == 404u16
+        let owner_candidate: http.TestRes = http.call_exchange(get_req("/recipes/soup/candidate/0", TOKEN1))
+        assert owner_candidate.status == 200u16
+        // A stranger gets 404 everywhere, and an unshared recipe stays private.
+        for path in ["/recipes/soup/thumbnail", "/recipes/soup/stills/4", "/recipes/soup/candidate/0"] {
+            assert http.call_exchange(get_req(path, TOKEN3)).status == 404u16
+        }
+        assert http.call_exchange(get_req("/recipes/soup/candidate/0", TOKEN2)).status == 404u16
+        // Missing still seconds and malformed path numbers behave like Rust.
+        assert http.call_exchange(get_req("/recipes/soup/stills/99", TOKEN1)).status == 404u16
+        assert http.call_exchange(get_req("/recipes/soup/stills/-1", TOKEN1)).status == 404u16
+        assert http.call_exchange(get_req("/recipes/soup/candidate/5", TOKEN1)).status == 404u16
+        let bad_idx: http.TestRes = http.call_exchange(get_req("/recipes/soup/candidate/x", TOKEN1))
+        assert bad_idx.status == 400u16
+    }
+}
+
+// src/main.rs image_tests: an_unchanged_photo_revalidates_and_a_replaced_one_is_sent_again
+test "src/main.rs an unchanged image revalidates and a replaced one is sent again" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=x'6F6C642070686F746F' WHERE id='r1'", [])?
+        let first: http.TestRes = http.call_exchange(get_req("/recipes/r1/thumbnail", TOKEN1))
+        assert first.status == 200u16
+        assert header_of(first, "Cache-Control") == "private, no-cache"
+        let etag: str = header_of(first, "ETag")
+        assert etag.starts_with("\"") && etag.ends_with("\"")
+        let unchanged: http.TestRes = http.call_exchange(
+            get_req("/recipes/r1/thumbnail", TOKEN1).header("If-None-Match", "\"other\", W/$etag"),
+        )
+        assert unchanged.status == 304u16 && unchanged.body.len() == 0u64
+        assert header_of(unchanged, "ETag") == etag
+        assert header_of(unchanged, "Cache-Control") == "private, no-cache"
+        // A new photo at the same URL no longer matches, so it is sent.
+        let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=x'6E65772070686F746F' WHERE id='r1'", [])?
+        let replaced: http.TestRes = http.call_exchange(
+            get_req("/recipes/r1/thumbnail", TOKEN1).header("If-None-Match", etag.clone()),
+        )
+        assert replaced.status == 200u16 && header_of(replaced, "ETag") != etag
+        assert replaced.body == std.bytes.of_str("new photo")
+    }
+}
+
+test "photo upload keeps the 8 MiB message and HTML refusal for oversized bodies" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        web.LiveTokens.add(.Session, web.token_hash(TOKEN1))
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        let one_over: u64 = 8u64 * 1024u64 * 1024u64 + 1u64
+        let over: Vec<u8> = Vec.filled(one_over, 0x11u8)
+        let res: http.TestRes = http.call_exchange(upload_req("/recipes/r1/thumbnail/upload", TOKEN1, over), web.http_config())
+        assert res.status == 400u16 && text_of(res).contains("Images are limited to 8 MiB.")
+        assert header_of(res, "Content-Type").contains("text/html")
+        let huge: Vec<u8> = Vec.filled(17u64 * 1024u64 * 1024u64, 0x11u8)
+        let large: http.TestRes = http.call_exchange(upload_req("/recipes/r1/thumbnail/upload", TOKEN1, huge), web.http_config())
+        assert large.status == 400u16 && text_of(large).contains("Images are limited to 8 MiB.")
+        assert header_of(large, "Content-Type").contains("text/html")
+    }
+}
+
+priv fn expected_etag(body: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(body)
+    let out: str = "\""
+    for i in 0u64..16u64 {
+        let b: u8 = digest[i]
+        let hi: u8 = (b >> 4u8) & 15u8
+        let lo: u8 = b & 15u8
+        out.push(std.text.from_scalar((if hi < 10u8 { hi + '0' } else { hi - 10u8 + 'a' }).to_u32()))
+        out.push(std.text.from_scalar((if lo < 10u8 { lo + '0' } else { lo - 10u8 + 'a' }).to_u32()))
+    }
+    out.push("\"")
+    out
+}
+
+test "dish photo ETag is the first 16 SHA-256 bytes as lowercase hex" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        let bytes: Vec<u8> = std.bytes.of_str("exact photo bytes for the etag")
+        let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=? WHERE id='r1'", [sql.bytes(bytes.view_of())])?
+        let res: http.TestRes = http.call_exchange(get_req("/recipes/r1/thumbnail", TOKEN1))
+        assert res.status == 200u16
+        assert header_of(res, "ETag") == expected_etag(bytes.view_of())
+    }
+}
+
+test "discard refuses another account and leaves the candidates alone" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r1',0,1,x'FFD8FF01')", [])?
+        let stranger: http.TestRes = http.call_exchange(post_req("/recipes/r1/thumbnail/discard", TOKEN2))
+        assert stranger.status == 404u16
+        let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id='r1'", [])?
+        assert count == 1i64
+        let owner: http.TestRes = http.call_exchange(post_req("/recipes/r1/thumbnail/discard", TOKEN1))
+        assert owner.status == 303u16
+        let after: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id='r1'", [])?
+        assert after == 0i64
+    }
+}
+
+test "PhotoJobs.None reports not ready and follows the configured environment" {
+    let off: base.Config = base.Config {}
+    off.thumbnails = false
+    off.embedding_url = .None
+    provide { base.Settings.Fixed(off), PhotoJobs.None } {
+        assert !PhotoJobs.ready()
+        assert !PhotoJobs.thumbs_enabled()
+        assert !PhotoJobs.embedder_available()
+    }
+    let on: base.Config = base.Config {}
+    on.thumbnails = true
+    on.embedding_url = .Some("http://embeddings:8080")
+    provide { base.Settings.Fixed(on), PhotoJobs.None } {
+        assert !PhotoJobs.ready()
+        assert PhotoJobs.thumbs_enabled()
+        assert PhotoJobs.embedder_available()
+    }
+}
+
+test "unavailable photo jobs answer Rust's 400s and never redirect as success" {
+    let off: base.Config = base.Config {}
+    off.thumbnails = false
+    off.embedding_url = .None
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(off), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        seed_source("r1", "https://www.instagram.com/reel/ABC/")?
+        let recompute: http.TestRes = http.call_exchange(post_req("/recipes/r1/thumbnail/recompute", TOKEN1))
+        assert recompute.status == 400u16 && text_of(recompute).contains("Dish-photo frame picking is disabled on this server.")
+        let moments: http.TestRes = http.call_exchange(post_req("/recipes/r1/moments/capture", TOKEN1))
+        assert moments.status == 400u16 && text_of(moments).contains("Video step moments need the embedding service (EMBEDDING_URL).")
+    }
+    let on: base.Config = base.Config {}
+    on.thumbnails = true
+    on.embedding_url = .Some("http://embeddings:8080")
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
+        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(on), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        db_setup()?
+        seed_recipe("r1", "u1", false)?
+        seed_source("r1", "https://www.instagram.com/reel/ABC/")?
+        let recompute: http.TestRes = http.call_exchange(post_req("/recipes/r1/thumbnail/recompute", TOKEN1))
+        assert recompute.status == 500u16 && !text_of(recompute).contains("/recipes/r1")
+        let moments: http.TestRes = http.call_exchange(post_req("/recipes/r1/moments/capture", TOKEN1))
+        assert moments.status == 500u16 && !text_of(moments).contains("/recipes/r1")
+    }
+}

@@ -1,0 +1,834 @@
+/// Axum-like typed JSON extraction for the three `/v1` JSON routes: required
+/// `application/json`, 400 parse text, 422 data text, duplicate fields refused,
+/// unknown fields skipped (deep or odd values accepted), and struct-sequence form.
+namespace syncapi
+
+priv fn json_decode_fail(src: [u8], pos: u64, message: str) -> web.Error {
+    let line: u64 = 1u64
+    let column: u64 = 0u64
+    let limit: u64 = if pos < src.len { pos } else { src.len }
+    for i in 0..limit {
+        if src[i] == '\n' {
+            line += 1u64
+            column = 0u64
+        } else {
+            column += 1u64
+        }
+    }
+    web.Error.Rejected { status: 400u16, message: "Failed to parse the request body as JSON: ${message} at line ${line} column ${column}" }
+}
+
+priv fn json_parse_fail(src: [u8], pos: u64, message: str) -> web.Error { json_decode_fail(src, pos, message) }
+
+priv fn json_data_fail(src: [u8], pos: u64, message: str) -> web.Error {
+    let line: u64 = 1u64
+    let column: u64 = 0u64
+    let limit: u64 = if pos < src.len { pos } else { src.len }
+    for i in 0..limit {
+        if src[i] == '\n' {
+            line += 1u64
+            column = 0u64
+        } else {
+            column += 1u64
+        }
+    }
+    web.Error.Rejected { status: 422u16, message: "Failed to deserialize the JSON body into the target type: ${message} at line ${line} column ${column}" }
+}
+
+priv fn json_starts(src: [u8], at: u64, word: str) -> bool {
+    if at + word.len > src.len { return false }
+    for i in 0..word.len {
+        if src[at + i] != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn json_skip_ws(src: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i < src.len && json_ws(src[i]) { i += 1u64 }
+    i
+}
+
+priv fn json_eof(src: [u8], pos: u64, path: str) -> web.Error {
+    let where: str = if path == "" { "" } else { "${path}: " }
+    json_parse_fail(src, pos, "${where}EOF while parsing a value")
+}
+
+priv fn json_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+
+priv fn json_scan_string(src: [u8], at: u64, path: str) -> (str, u64) fails { web.Error } {
+    if at >= src.len || src[at] != '"' { fail json_parse_fail(src, at + 1u64, "expected string") }
+    let out: str = ""
+    let i: u64 = at + 1u64
+    while i < src.len {
+        let b: u8 = src[i]
+        if b == '"' { return (out, i + 1u64) }
+        if b == '\\' {
+            if i + 1u64 >= src.len { fail json_eof(src, i, path) }
+            let esc: u8 = src[i + 1u64]
+            if esc == '"' || esc == '\\' || esc == '/' { out.push_byte(esc); i += 2u64; continue }
+            if esc == 'b' { out.push_byte(8u8); i += 2u64; continue }
+            if esc == 'f' { out.push_byte(12u8); i += 2u64; continue }
+            if esc == 'n' { out.push_byte(10u8); i += 2u64; continue }
+            if esc == 'r' { out.push_byte(13u8); i += 2u64; continue }
+            if esc == 't' { out.push_byte(9u8); i += 2u64; continue }
+            if esc != 'u' {
+                fail json_parse_fail(src, i + 2u64, "${path}: invalid escape")
+            }
+            if i + 5u64 >= src.len { fail json_eof(src, i, path) }
+            let cp: u32 = 0u32
+            let ok: bool = true
+            for d in 0..4u64 {
+                match json_hex_digit(src[i + 2u64 + d]) {
+                    .Some(hex) => cp = (cp << 4u32) | hex.to_u32(),
+                    .None => { ok = false; break },
+                }
+            }
+            if !ok { fail json_parse_fail(src, i + 2u64, "${path}: invalid unicode escape") }
+            let next_i: u64 = i + 6u64
+            let scalar: u32 = 0u32
+            if cp >= 0xd800u32 && cp <= 0xdbffu32 {
+                if next_i + 5u64 >= src.len || src[next_i] != '\\' || src[next_i + 1u64] != 'u' {
+                    fail json_parse_fail(src, next_i + 1u64, "${path}: unexpected end of hex escape")
+                }
+                let low: u32 = 0u32
+                let low_ok: bool = true
+                for d in 0..4u64 {
+                    match json_hex_digit(src[next_i + 2u64 + d]) {
+                        .Some(hex) => low = (low << 4u32) | hex.to_u32(),
+                        .None => { low_ok = false; break },
+                    }
+                }
+                if !low_ok || low < 0xdc00u32 || low > 0xdfffu32 {
+                    fail json_parse_fail(src, next_i + 1u64, "${path}: unexpected end of hex escape")
+                }
+                scalar = 0x10000u32 + ((cp - 0xd800u32) << 10u32) + (low - 0xdc00u32)
+                next_i += 6u64
+            } else if cp >= 0xdc00u32 && cp <= 0xdfffu32 {
+                scalar = 0xfffdu32
+            } else {
+                scalar = cp
+            }
+            out.push(std.text.from_scalar(scalar))
+            i = next_i
+            continue
+        }
+        if b < 0x20u8 { fail json_parse_fail(src, i + 1u64, "${path}: control character found while parsing a string") }
+        if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let start: u64 = i
+        while i < src.len && src[i] >= 128u8 { i += 1u64 }
+        let chunk: str = match (try { std.bytes.to_str(src[start..i])? }) {
+            .Ok(v) => v,
+            .Err(_) => fail json_parse_fail(src, i, "${path}: invalid unicode code point"),
+        }
+        out.push(chunk)
+    }
+    fail json_eof(src, i, path)
+}
+
+/// Skips a JSON string without decoding it, for ignored unknown fields. Escape sequences
+/// and UTF-8 are checked syntactically only; lone surrogates and huge numbers in ignored
+/// values are accepted, as serde_json's `IgnoredAny` does.
+priv fn json_skip_string_raw(src: [u8], at: u64, path: str) -> u64 fails { web.Error } {
+    if at >= src.len || src[at] != '"' { fail json_parse_fail(src, at + 1u64, "expected string") }
+    let i: u64 = at + 1u64
+    while i < src.len {
+        let b: u8 = src[i]
+        if b == '"' { return i + 1u64 }
+        if b == '\\' {
+            if i + 1u64 >= src.len { fail json_eof(src, i, path) }
+            let esc: u8 = src[i + 1u64]
+            if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+                i += 2u64
+                continue
+            }
+            if esc != 'u' { fail json_parse_fail(src, i + 2u64, "${path}: invalid escape") }
+            if i + 5u64 >= src.len { fail json_eof(src, i, path) }
+            for d in 0..4u64 {
+                if json_hex_digit(src[i + 2u64 + d]) is .None {
+                    fail json_parse_fail(src, i + 2u64, "${path}: invalid unicode escape")
+                }
+            }
+            i += 6u64
+            continue
+        }
+        if b < 0x20u8 { fail json_parse_fail(src, i + 1u64, "${path}: control character found while parsing a string") }
+        if b < 128u8 { i += 1u64; continue }
+        let start: u64 = i
+        while i < src.len && src[i] >= 128u8 { i += 1u64 }
+        match (try { std.bytes.to_str(src[start..i])? }) {
+            .Ok(_) => (),
+            .Err(_) => fail json_parse_fail(src, i, "${path}: invalid unicode code point"),
+        }
+    }
+    fail json_eof(src, i, path)
+}
+
+priv fn json_scan_number(src: [u8], at: u64, path: str) -> u64 fails { web.Error } {
+    let i: u64 = at
+    if i < src.len && src[i] == '-' { i += 1u64 }
+    if i >= src.len { fail json_parse_fail(src, at + 1u64, "${path}: invalid number") }
+    if src[i] == '0' {
+        i += 1u64
+    } else if src[i] >= '1' && src[i] <= '9' {
+        while i < src.len && src[i] >= '0' && src[i] <= '9' { i += 1u64 }
+    } else {
+        fail json_parse_fail(src, at + 1u64, "${path}: invalid number")
+    }
+    if i < src.len && src[i] == '.' {
+        i += 1u64
+        let frac_start: u64 = i
+        while i < src.len && src[i] >= '0' && src[i] <= '9' { i += 1u64 }
+        if i == frac_start { fail json_parse_fail(src, i + 1u64, "${path}: invalid number") }
+    }
+    if i < src.len && (src[i] == 'e' || src[i] == 'E') {
+        i += 1u64
+        if i < src.len && (src[i] == '+' || src[i] == '-') { i += 1u64 }
+        let exp_start: u64 = i
+        while i < src.len && src[i] >= '0' && src[i] <= '9' { i += 1u64 }
+        if i == exp_start { fail json_parse_fail(src, i + 1u64, "${path}: invalid number") }
+    }
+    i
+}
+
+/// Skips one complete JSON value without a depth cap (unknown serde fields ignore deep values).
+priv fn json_skip_value(src: [u8], at: u64, path: str) -> u64 fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    let b: u8 = src[i]
+    if b == '"' {
+        return json_skip_string_raw(src, i, path)?
+    }
+    if b == '{' {
+        let j: u64 = json_skip_ws(src, i + 1u64)
+        if j < src.len && src[j] == '}' { return j + 1u64 }
+        let cur: u64 = j
+        loop {
+            let key_start: u64 = json_skip_ws(src, cur)
+            if key_start >= src.len || src[key_start] != '"' {
+                fail json_parse_fail(src, key_start + 1u64, "${path}: key must be a string")
+            }
+            let after_key: u64 = json_skip_string_raw(src, key_start, path)?
+            let colon: u64 = json_skip_ws(src, after_key)
+            if colon >= src.len || src[colon] != ':' {
+                fail json_parse_fail(src, colon + 1u64, "expected `:`")
+            }
+            let after_val: u64 = json_skip_value(src, colon + 1u64, path)?
+            let sep: u64 = json_skip_ws(src, after_val)
+            if sep >= src.len { fail json_eof(src, sep, path) }
+            if src[sep] == ',' { cur = sep + 1u64; continue }
+            if src[sep] == '}' { return sep + 1u64 }
+            fail json_parse_fail(src, sep + 1u64, "expected `,` or `}`")
+        }
+    }
+    if b == '[' {
+        let j: u64 = json_skip_ws(src, i + 1u64)
+        if j < src.len && src[j] == ']' { return j + 1u64 }
+        let cur: u64 = j
+        loop {
+            let after_val: u64 = json_skip_value(src, cur, path)?
+            let sep: u64 = json_skip_ws(src, after_val)
+            if sep >= src.len { fail json_eof(src, sep, path) }
+            if src[sep] == ',' { cur = sep + 1u64; continue }
+            if src[sep] == ']' { return sep + 1u64 }
+            fail json_parse_fail(src, sep + 1u64, "expected `,` or `]`")
+        }
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return json_scan_number(src, i, path)?
+    }
+    if b == 't' && i + 4u64 <= src.len && json_starts(src, i, "true") { return i + 4u64 }
+    if b == 'f' && i + 5u64 <= src.len && json_starts(src, i, "false") { return i + 5u64 }
+    if b == 'n' && i + 4u64 <= src.len && json_starts(src, i, "null") { return i + 4u64 }
+    let where: str = if path == "" { "" } else { "${path}: " }
+    fail json_parse_fail(src, i + 1u64, "${where}expected value")
+}
+
+priv fn json_raw_token(src: [u8], start: u64, end: u64) -> str {
+    std.bytes.to_str(src[start..end]) ?? ""
+}
+
+priv fn json_number_text(src: [u8], start: u64, end: u64) -> str {
+    json_raw_token(src, start, end)
+}
+
+priv fn json_type_error(src: [u8], path: str, expected: str, at: u64) -> () fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    let b: u8 = src[i]
+    let where: str = if path == "" { "" } else { "${path}: " }
+    if b == '[' {
+        fail json_data_fail(src, i, "${where}invalid type: sequence, expected ${expected}")
+    }
+    if b == '{' {
+        fail json_data_fail(src, i, "${where}invalid type: map, expected ${expected}")
+    }
+    if b == '"' {
+        let (_, end): (str, u64) = json_scan_string(src, i, path)?
+        let raw: str = json_raw_token(src, i, end)
+        fail json_data_fail(src, end, "${where}invalid type: string ${raw}, expected ${expected}")
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let end: u64 = json_scan_number(src, i, path)?
+        let raw: str = json_raw_token(src, i, end)
+        let is_float: bool = raw.contains(".") || raw.contains("e") || raw.contains("E")
+        if is_float {
+            fail json_data_fail(src, end, "${where}invalid type: floating point `${raw}`, expected ${expected}")
+        }
+        fail json_data_fail(src, end, "${where}invalid type: integer `${raw}`, expected ${expected}")
+    }
+    if b == 't' || b == 'f' {
+        let end: u64 = json_skip_value(src, i, path)?
+        let raw: str = json_raw_token(src, i, end)
+        fail json_data_fail(src, end, "${where}invalid type: boolean `${raw}`, expected ${expected}")
+    }
+    if b == 'n' {
+        fail json_data_fail(src, i + 4u64, "${where}invalid type: null, expected ${expected}")
+    }
+    fail json_parse_fail(src, i + 1u64, "${where}expected value")
+}
+
+priv fn json_parse_string_value(src: [u8], at: u64, path: str, expected: str) -> (str, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    if src[i] != '"' { json_type_error(src, path, expected, i)? }
+    return json_scan_string(src, i, path)?
+}
+
+priv fn json_parse_bool_value(src: [u8], at: u64, path: str) -> (bool, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    if i + 4u64 <= src.len && json_starts(src, i, "true") { return (true, i + 4u64) }
+    if i + 5u64 <= src.len && json_starts(src, i, "false") { return (false, i + 5u64) }
+    json_type_error(src, path, "a boolean", i)?
+    (false, i)
+}
+
+priv fn json_parse_i64_value(src: [u8], at: u64, path: str) -> (i64, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    let b: u8 = src[i]
+    if !(b == '-' || (b >= '0' && b <= '9')) { json_type_error(src, path, "i64", i)? }
+    let end: u64 = json_scan_number(src, i, path)?
+    let raw: str = json_raw_token(src, i, end)
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+        json_type_error(src, path, "i64", i)?
+    }
+    let neg: bool = raw.starts_with("-")
+    let digits: str = if neg { raw[1u64..raw.len].clone() } else { raw.clone() }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(mag) => {
+            if neg {
+                if mag > 9_223_372_036_854_775_808u64 {
+                    fail json_data_fail(src, end, "${path}: invalid value: integer `${raw}`, expected i64")
+                }
+                if mag == 9_223_372_036_854_775_808u64 { return (-9_223_372_036_854_775_808i64, end) }
+                return ((0u64 - mag).to_i64() * -1i64, end)
+            }
+            if mag > 9_223_372_036_854_775_807u64 {
+                fail json_data_fail(src, end, "${path}: invalid value: integer `${raw}`, expected i64")
+            }
+            (mag.to_i64(), end)
+        },
+        .None => fail json_data_fail(src, end, "${path}: invalid value: integer `${raw}`, expected i64"),
+    }
+}
+
+priv fn json_parse_string_array(src: [u8], at: u64, path: str) -> (Vec<str>, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    if src[i] != '[' { json_type_error(src, path, "a sequence", i)? }
+    let out: Vec<str> = []
+    let cur: u64 = json_skip_ws(src, i + 1u64)
+    if cur < src.len && src[cur] == ']' { return (out, cur + 1u64) }
+    let pos: u64 = cur
+    loop {
+        let (value, after): (str, u64) = json_parse_string_value(src, pos, "${path}[${out.len()}]", "a string")?
+        out.push(value)
+        let sep: u64 = json_skip_ws(src, after)
+        if sep >= src.len { fail json_eof(src, sep, path) }
+        if src[sep] == ',' {
+            let next: u64 = json_skip_ws(src, sep + 1u64)
+            if next < src.len && src[next] == ']' { fail json_parse_fail(src, next + 1u64, "trailing comma") }
+            pos = sep + 1u64
+            continue
+        }
+        if src[sep] == ']' { return (out, sep + 1u64) }
+        fail json_parse_fail(src, sep + 1u64, "expected `,` or `]`")
+    }
+    (out, pos)
+}
+
+priv fn json_parse_value_raw(src: [u8], at: u64, path: str) -> (syncmerge.Value, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, path) }
+    let end: u64 = json_skip_value(src, i, path)?
+    let raw: str = std.bytes.to_str(src[i..end]) ?? ""
+    let parsed: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(raw)? }
+    let value: syncmerge.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+    (value, end)
+}
+
+// ---------------------------------------------------------------------------
+// Typed route bodies
+// ---------------------------------------------------------------------------
+
+priv fn json_pair_object(src: [u8], at: u64) -> (str, str, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, "") }
+    if src[i] != '{' { json_type_error(src, "", "struct PairRequest", i)? }
+    let seen: Set<str> = Set.new<str>()
+    let code: str = ""
+    let have_code: bool = false
+    let device_name: str = ""
+    let cur: u64 = i + 1u64
+    let j: u64 = json_skip_ws(src, cur)
+    if j < src.len && src[j] == '}' {
+        fail json_data_fail(src, j + 1u64, "missing field `code`")
+    }
+    let pos: u64 = cur
+    loop {
+        let ks: u64 = json_skip_ws(src, pos)
+        if ks >= src.len { fail json_eof(src, ks, "") }
+        if src[ks] != '"' { fail json_parse_fail(src, ks + 1u64, "key must be a string") }
+        let (key, after_key): (str, u64) = json_scan_string(src, ks, "")?
+        if key == "code" || key == "deviceName" {
+            if seen.contains(key.clone()) {
+                fail json_data_fail(src, after_key, "duplicate field `${key}`")
+            }
+            let _ = seen.insert(key.clone())
+        }
+        let colon: u64 = json_skip_ws(src, after_key)
+        if colon >= src.len || src[colon] != ':' { fail json_parse_fail(src, colon + 1u64, "expected `:`") }
+        if key == "code" {
+            let (value, after_val): (str, u64)= json_parse_string_value(src, colon + 1u64, "code", "a string")?
+            code = value
+            have_code = true
+            pos = after_val
+        } else if key == "deviceName" {
+            let (value, after_val): (str, u64) = json_parse_string_value(src, colon + 1u64, "deviceName", "a string")?
+            device_name = value
+            pos = after_val
+        } else {
+            pos = json_skip_value(src, colon + 1u64, key.clone())?
+        }
+        let sep: u64 = json_skip_ws(src, pos)
+        if sep >= src.len { fail json_eof(src, sep, "") }
+        if src[sep] == ',' {
+            pos = sep + 1u64
+            continue
+        }
+        if src[sep] == '}' {
+            let end: u64 = sep + 1u64
+            if !have_code { fail json_data_fail(src, end, "missing field `code`") }
+            return (code, device_name, end)
+        }
+        fail json_parse_fail(src, sep + 1u64, "expected `,` or `}`")
+    }
+    (code, device_name, pos)
+}
+
+pub fn parse_pair_request(src: [u8]) -> (str, str) fails { web.Error } {
+    let at: u64 = json_skip_ws(src, 0u64)
+    if at >= src.len { fail json_parse_fail(src, 0u64, "EOF while parsing a value") }
+    if src[at] == '{' {
+        let (code, name, end): (str, str, u64) = json_pair_object(src, at)?
+        let trailer: u64 = json_skip_ws(src, end)
+        if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+        return (code, name)
+    }
+    if src[at] == '[' {
+        let cur: u64 = json_skip_ws(src, at + 1u64)
+        if cur >= src.len { fail json_eof(src, cur, "") }
+        if src[cur] == ']' { fail json_data_fail(src, cur + 1u64, "invalid length 0, expected struct PairRequest with 2 elements") }
+        let (code, after1): (str, u64) = json_parse_string_value(src, cur, "[0]", "a string")?
+        let sep1: u64 = json_skip_ws(src, after1)
+        if sep1 >= src.len { fail json_eof(src, sep1, "") }
+        let name: str = ""
+        let end: u64 = sep1
+        if src[sep1] == ',' {
+            let next: u64 = json_skip_ws(src, sep1 + 1u64)
+            if next >= src.len { fail json_eof(src, next, "") }
+            if src[next] == ']' { fail json_parse_fail(src, next + 1u64, "trailing comma") }
+            let (v, after2): (str, u64) = json_parse_string_value(src, next, "[1]", "a string")?
+            name = v
+            let sep2: u64 = json_skip_ws(src, after2)
+            if sep2 >= src.len { fail json_eof(src, sep2, "") }
+            if src[sep2] == ',' {
+                let extra: u64 = json_skip_value(src, sep2 + 1u64, "")?
+                fail json_data_fail(src, extra, "invalid length 3, expected struct PairRequest with 2 elements")
+            }
+            if src[sep2] != ']' { fail json_parse_fail(src, sep2 + 1u64, "expected `,` or `]`") }
+            end = sep2 + 1u64
+        } else if src[sep1] == ']' {
+            end = sep1 + 1u64
+        } else {
+            fail json_parse_fail(src, sep1 + 1u64, "expected `,` or `]`")
+        }
+        let trailer: u64 = json_skip_ws(src, end)
+        if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+        return (code, name)
+    }
+    json_type_error(src, "", "struct PairRequest", at)?
+    ("", "")
+}
+
+priv fn json_login_object(src: [u8], at: u64) -> (str, str, str, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    let seen: Set<str> = Set.new<str>()
+    let username: str = ""
+    let password: str = ""
+    let device_name: str = ""
+    let have_user: bool = false
+    let have_password: bool = false
+    let cur: u64 = i + 1u64
+    let j: u64 = json_skip_ws(src, cur)
+    if j < src.len && src[j] == '}' {
+        fail json_data_fail(src, j + 1u64, "missing field `username`")
+    }
+    let pos: u64 = cur
+    loop {
+        let ks: u64 = json_skip_ws(src, pos)
+        if ks >= src.len { fail json_eof(src, ks, "") }
+        if src[ks] != '"' { fail json_parse_fail(src, ks + 1u64, "key must be a string") }
+        let (key, after_key): (str, u64) = json_scan_string(src, ks, "")?
+        if key == "username" || key == "password" || key == "deviceName" {
+            if seen.contains(key.clone()) { fail json_data_fail(src, after_key, "duplicate field `${key}`") }
+            let _ = seen.insert(key.clone())
+        }
+        let colon: u64 = json_skip_ws(src, after_key)
+        if colon >= src.len || src[colon] != ':' { fail json_parse_fail(src, colon + 1u64, "expected `:`") }
+        if key == "username" {
+            let (v, after): (str, u64) = json_parse_string_value(src, colon + 1u64, "username", "a string")?
+            username = v
+            have_user = true
+            pos = after
+        } else if key == "password" {
+            let (v, after): (str, u64) = json_parse_string_value(src, colon + 1u64, "password", "a string")?
+            password = v
+            have_password = true
+            pos = after
+        } else if key == "deviceName" {
+            let (v, after): (str, u64) = json_parse_string_value(src, colon + 1u64, "deviceName", "a string")?
+            device_name = v
+            pos = after
+        } else {
+            pos = json_skip_value(src, colon + 1u64, key.clone())?
+        }
+        let sep: u64 = json_skip_ws(src, pos)
+        if sep >= src.len { fail json_eof(src, sep, "") }
+        if src[sep] == ',' { pos = sep + 1u64; continue }
+        if src[sep] == '}' {
+            let end: u64 = sep + 1u64
+            if !have_user { fail json_data_fail(src, end, "missing field `username`") }
+            if !have_password { fail json_data_fail(src, end, "missing field `password`") }
+            return (username, password, device_name, end)
+        }
+        fail json_parse_fail(src, sep + 1u64, "expected `,` or `}`")
+    }
+    (username, password, device_name, pos)
+}
+
+pub fn parse_login_request(src: [u8]) -> (str, str, str) fails { web.Error } {
+    let at: u64 = json_skip_ws(src, 0u64)
+    if at >= src.len { fail json_parse_fail(src, 0u64, "EOF while parsing a value") }
+    if src[at] == '{' {
+        let (u, p, d, end): (str, str, str, u64) = json_login_object(src, at)?
+        let trailer: u64 = json_skip_ws(src, end)
+        if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+        return (u, p, d)
+    }
+    if src[at] == '[' {
+        let cur: u64 = json_skip_ws(src, at + 1u64)
+        if cur >= src.len { fail json_eof(src, cur, "") }
+        if src[cur] == ']' { fail json_data_fail(src, cur + 1u64, "invalid length 0, expected struct LoginRequest with 3 elements") }
+        let (u, after1): (str, u64) = json_parse_string_value(src, cur, "[0]", "a string")?
+        let sep1: u64 = json_skip_ws(src, after1)
+        if sep1 >= src.len { fail json_eof(src, sep1, "") }
+        if src[sep1] != ',' { fail json_data_fail(src, sep1 + 1u64, "invalid length 1, expected struct LoginRequest with 3 elements") }
+        let c2: u64 = json_skip_ws(src, sep1 + 1u64)
+        if c2 >= src.len { fail json_eof(src, c2, "") }
+        if src[c2] == ']' { fail json_parse_fail(src, c2 + 1u64, "trailing comma") }
+        let (p, after2): (str, u64) = json_parse_string_value(src, c2, "[1]", "a string")?
+        let sep2: u64 = json_skip_ws(src, after2)
+        if sep2 >= src.len { fail json_eof(src, sep2, "") }
+        let d: str = ""
+        let end: u64 = sep2
+        if src[sep2] == ',' {
+            let c3: u64 = json_skip_ws(src, sep2 + 1u64)
+            if c3 >= src.len { fail json_eof(src, c3, "") }
+            if src[c3] == ']' { fail json_parse_fail(src, c3 + 1u64, "trailing comma") }
+            let (v, after3): (str, u64) = json_parse_string_value(src, c3, "[2]", "a string")?
+            d = v
+            let sep3: u64 = json_skip_ws(src, after3)
+            if sep3 >= src.len { fail json_eof(src, sep3, "") }
+            if src[sep3] == ',' {
+                let extra: u64 = json_skip_value(src, sep3 + 1u64, "")?
+                fail json_data_fail(src, extra, "invalid length 4, expected struct LoginRequest with 3 elements")
+            }
+            if src[sep3] != ']' { fail json_parse_fail(src, sep3 + 1u64, "expected `,` or `]`") }
+            end = sep3 + 1u64
+        } else if src[sep2] == ']' {
+            end = sep2 + 1u64
+        } else {
+            fail json_parse_fail(src, sep2 + 1u64, "expected `,` or `]`")
+        }
+        let trailer: u64 = json_skip_ws(src, end)
+        if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+        return (u, p, d)
+    }
+    json_type_error(src, "", "struct LoginRequest", at)?
+    ("", "", "")
+}
+
+priv fn json_parse_push_doc_object(src: [u8], at: u64, base: str) -> (syncmerge.PushDoc, u64) fails { web.Error } {
+    let seen: Set<str> = Set.new<str>()
+    let id: str = ""
+    let kind: str = ""
+    let base_rev: i64 = 0i64
+    let deleted: bool = false
+    let blobs: Vec<str> = []
+    let body: Option<syncmerge.Value> = .None
+    let cur: u64 = at + 1u64
+    let j: u64 = json_skip_ws(src, cur)
+    if j < src.len && src[j] == '}' { return (syncmerge.PushDoc { id, kind, base_rev, deleted, blobs, body }, j + 1u64) }
+    let pos: u64 = cur
+    loop {
+        let ks: u64 = json_skip_ws(src, pos)
+        if ks >= src.len { fail json_eof(src, ks, base) }
+        if src[ks] != '"' { fail json_parse_fail(src, ks + 1u64, "key must be a string") }
+        let (key, after_key): (str, u64) = json_scan_string(src, ks, base)?
+        let known: bool = key == "id" || key == "kind" || key == "baseRev" || key == "deleted" || key == "blobs" || key == "body"
+        if known {
+            if seen.contains(key.clone()) { fail json_data_fail(src, after_key, "${base}: duplicate field `${key}`") }
+            let _ = seen.insert(key.clone())
+        }
+        let colon: u64 = json_skip_ws(src, after_key)
+        if colon >= src.len || src[colon] != ':' { fail json_parse_fail(src, colon + 1u64, "expected `:`") }
+        if key == "id" {
+            let (v, after): (str, u64) = json_parse_string_value(src, colon + 1u64, "${base}.id", "a string")?
+            id = v
+            pos = after
+        } else if key == "kind" {
+            let (v, after): (str, u64) = json_parse_string_value(src, colon + 1u64, "${base}.kind", "a string")?
+            kind = v
+            pos = after
+        } else if key == "baseRev" {
+            let (v, after): (i64, u64) = json_parse_i64_value(src, colon + 1u64, "${base}.baseRev")?
+            base_rev = v
+            pos = after
+        } else if key == "deleted" {
+            let (v, after): (bool, u64) = json_parse_bool_value(src, colon + 1u64, "${base}.deleted")?
+            deleted = v
+            pos = after
+        } else if key == "blobs" {
+            let (v, after): (Vec<str>, u64) = json_parse_string_array(src, colon + 1u64, "${base}.blobs")?
+            blobs = v
+            pos = after
+        } else if key == "body" {
+            let vi: u64 = json_skip_ws(src, colon + 1u64)
+            if vi < src.len && src[vi] == 'n' && vi + 4u64 <= src.len && json_starts(src, vi, "null") {
+                body = .None
+                pos = vi + 4u64
+            } else {
+                let (v, after): (syncmerge.Value, u64) = json_parse_value_raw(src, colon + 1u64, "${base}.body")?
+                body = .Some(v)
+                pos = after
+            }
+        } else {
+            pos = json_skip_value(src, colon + 1u64, key.clone())?
+        }
+        let sep: u64 = json_skip_ws(src, pos)
+        if sep >= src.len { fail json_eof(src, sep, base) }
+        if src[sep] == ',' { pos = sep + 1u64; continue }
+        if src[sep] == '}' { return (syncmerge.PushDoc { id, kind, base_rev, deleted, blobs, body }, sep + 1u64) }
+        fail json_parse_fail(src, sep + 1u64, "expected `,` or `}`")
+    }
+    (syncmerge.PushDoc { id, kind, base_rev, deleted, blobs, body }, pos)
+}
+
+priv fn json_parse_push_doc(src: [u8], at: u64, base: str) -> (syncmerge.PushDoc, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, base) }
+    if src[i] == '{' { return json_parse_push_doc_object(src, i, base)? }
+    if src[i] != '[' { json_type_error(src, base, "struct PushDoc", i)? }
+    let id: str = ""
+    let kind: str = ""
+    let base_rev: i64 = 0i64
+    let deleted: bool = false
+    let blobs: Vec<str> = []
+    let body: Option<syncmerge.Value> = .None
+    let cur: u64 = i + 1u64
+    let j: u64 = json_skip_ws(src, cur)
+    if j < src.len && src[j] == ']' { return (syncmerge.PushDoc { id, kind, base_rev, deleted, blobs, body }, j + 1u64) }
+    let idx: u64 = 0u64
+    let pos: u64 = cur
+    loop {
+        let fpath: str = "${base}[${idx}]"
+        if idx == 0u64 {
+            let (v, after): (str, u64) = json_parse_string_value(src, pos, fpath, "a string")?
+            id = v
+            pos = after
+        } else if idx == 1u64 {
+            let (v, after): (str, u64) = json_parse_string_value(src, pos, fpath, "a string")?
+            kind = v
+            pos = after
+        } else if idx == 2u64 {
+            let (v, after): (i64, u64) = json_parse_i64_value(src, pos, fpath)?
+            base_rev = v
+            pos = after
+        } else if idx == 3u64 {
+            let (v, after): (bool, u64) = json_parse_bool_value(src, pos, fpath)?
+            deleted = v
+            pos = after
+        } else if idx == 4u64 {
+            let (v, after): (Vec<str>, u64) = json_parse_string_array(src, pos, fpath)?
+            blobs = v
+            pos = after
+        } else if idx == 5u64 {
+            let vi: u64 = json_skip_ws(src, pos)
+            if vi < src.len && src[vi] == 'n' && vi + 4u64 <= src.len && json_starts(src, vi, "null") {
+                body = .None
+                pos = vi + 4u64
+            } else {
+                let (v, after): (syncmerge.Value, u64) = json_parse_value_raw(src, pos, fpath)?
+                body = .Some(v)
+                pos = after
+            }
+        } else {
+            pos = json_skip_value(src, pos, fpath)?
+        }
+        idx += 1u64
+        let sep: u64 = json_skip_ws(src, pos)
+        if sep >= src.len { fail json_eof(src, sep, base) }
+        if src[sep] == ',' { pos = sep + 1u64; continue }
+        if src[sep] == ']' { return (syncmerge.PushDoc { id, kind, base_rev, deleted, blobs, body }, sep + 1u64) }
+        fail json_parse_fail(src, sep + 1u64, "expected `,` or `]`")
+    }
+    (syncmerge.PushDoc { id, kind, base_rev, deleted, blobs, body }, pos)
+}
+
+priv fn json_parse_push_docs(src: [u8], at: u64, base: str) -> (Vec<syncmerge.PushDoc>, u64) fails { web.Error } {
+    let i: u64 = json_skip_ws(src, at)
+    if i >= src.len { fail json_eof(src, i, base) }
+    if src[i] != '[' { json_type_error(src, base, "a sequence", i)? }
+    let out: Vec<syncmerge.PushDoc> = []
+    let cur: u64 = json_skip_ws(src, i + 1u64)
+    if cur < src.len && src[cur] == ']' { return (out, cur + 1u64) }
+    let pos: u64 = cur
+    loop {
+        let base_doc: str = if base == "" { "[${out.len()}]" } else { "${base}[${out.len()}]" }
+        let (doc, after): (syncmerge.PushDoc, u64) = json_parse_push_doc(src, pos, base_doc)?
+        out.push(doc)
+        let sep: u64 = json_skip_ws(src, after)
+        if sep >= src.len { fail json_eof(src, sep, base) }
+        if src[sep] == ',' {
+            let next: u64 = json_skip_ws(src, sep + 1u64)
+            if next < src.len && src[next] == ']' { fail json_parse_fail(src, next + 1u64, "trailing comma") }
+            pos = sep + 1u64
+            continue
+        }
+        if src[sep] == ']' { return (out, sep + 1u64) }
+        fail json_parse_fail(src, sep + 1u64, "expected `,` or `]`")
+    }
+    (out, pos)
+}
+
+pub fn parse_push_request(src: [u8]) -> Vec<syncmerge.PushDoc> fails { web.Error } {
+    let at: u64 = json_skip_ws(src, 0u64)
+    if at >= src.len { fail json_parse_fail(src, 0u64, "EOF while parsing a value") }
+    if src[at] == '{' {
+        let seen: Set<str> = Set.new<str>()
+        let docs: Vec<syncmerge.PushDoc> = []
+        let cur: u64 = at + 1u64
+        let j: u64 = json_skip_ws(src, cur)
+        if j < src.len && src[j] == '}' {
+            let trailer: u64 = json_skip_ws(src, j + 1u64)
+            if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+            return docs
+        }
+        let pos: u64 = cur
+        loop {
+            let ks: u64 = json_skip_ws(src, pos)
+            if ks >= src.len { fail json_eof(src, ks, "") }
+            if src[ks] != '"' { fail json_parse_fail(src, ks + 1u64, "key must be a string") }
+            let (key, after_key): (str, u64) = json_scan_string(src, ks, "")?
+            if key == "docs" {
+                if seen.contains(key.clone()) { fail json_data_fail(src, after_key, "duplicate field `docs`") }
+                let _ = seen.insert(key.clone())
+            }
+            let colon: u64 = json_skip_ws(src, after_key)
+            if colon >= src.len || src[colon] != ':' { fail json_parse_fail(src, colon + 1u64, "expected `:`") }
+            if key == "docs" {
+                let (v, after): (Vec<syncmerge.PushDoc>, u64) = json_parse_push_docs(src, colon + 1u64, "docs")?
+                docs = v
+                pos = after
+            } else {
+                pos = json_skip_value(src, colon + 1u64, key.clone())?
+            }
+            let sep: u64 = json_skip_ws(src, pos)
+            if sep >= src.len { fail json_eof(src, sep, "") }
+            if src[sep] == ',' { pos = sep + 1u64; continue }
+            if src[sep] == '}' {
+                let trailer: u64 = json_skip_ws(src, sep + 1u64)
+                if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+                return docs
+            }
+            fail json_parse_fail(src, sep + 1u64, "expected `,` or `}`")
+        }
+    }
+    if src[at] == '[' {
+        let cur: u64 = json_skip_ws(src, at + 1u64)
+        if cur >= src.len { fail json_eof(src, cur, "") }
+        if src[cur] == ']' {
+            let trailer: u64 = json_skip_ws(src, cur + 1u64)
+            if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+            return Vec.new<syncmerge.PushDoc>()
+        }
+        let (docs, after): (Vec<syncmerge.PushDoc>, u64) = json_parse_push_docs(src, cur, "[0]")?
+        let sep: u64 = json_skip_ws(src, after)
+        if sep >= src.len { fail json_eof(src, sep, "") }
+        if src[sep] == ',' {
+            let extra: u64 = json_skip_value(src, sep + 1u64, "")?
+            fail json_data_fail(src, extra, "invalid length 2, expected struct PushRequest with 1 element")
+        }
+        if src[sep] != ']' { fail json_parse_fail(src, sep + 1u64, "expected `,` or `]`") }
+        let trailer: u64 = json_skip_ws(src, sep + 1u64)
+        if trailer < src.len { fail json_parse_fail(src, trailer + 1u64, "trailing characters") }
+        return docs
+    }
+    json_type_error(src, "", "struct PushRequest", at)?
+    Vec.new<syncmerge.PushDoc>()
+}
+
+/// Axum's `Json` extractor requires `application/json` (or a `+json` media type).
+pub fn require_json_content_type(call: web.Call) fails { web.Error } {
+    let raw: str = call.ctx.header("Content-Type") ?? ""
+    let essence: str = raw.split(";")[0u64].trim()
+    let lower: str = std.text.ascii_lower_str(essence)
+    let plus_json: bool = lower.starts_with("application/") && lower.ends_with("+json")
+    if lower != "application/json" && !plus_json {
+        fail web.Error.Rejected { status: 415u16, message: "Expected request with `Content-Type: application/json`" }
+    }
+}

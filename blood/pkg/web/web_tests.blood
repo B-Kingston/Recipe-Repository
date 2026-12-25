@@ -1,0 +1,784 @@
+/// The seam behind a real socket and worker pool: three small features, sign-in, errors, events
+/// and uploads. One server answers every check.
+namespace web
+
+priv const T_ACCOUNTS: u32 = 1
+priv const T_THINGS: u32 = 2
+priv const T_SYNC: u32 = 3
+
+/// Counts how often each part ran, so a check can tell a refusal before the handler from one after.
+priv shareable service Seen { fn handled(); fn count() -> u64; }
+priv layer Seen.Memory: Seen {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn handled() { let _ = n.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn count() -> u64 { n.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer TAccounts: Feature needs { Feature, Seen } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        route(mut b, .Get, "/login", id(T_ACCOUNTS, 1, .Public))?
+        route(mut b, .Post, "/login", id(T_ACCOUNTS, 2, .Public))?
+        route(mut b, .Post, "/accounts/switch", id(T_ACCOUNTS, 3))?
+        route(mut b, .Get, "/where", id(T_ACCOUNTS, 4, .Public))?
+        fast_get(mut b, "/healthz", id(T_ACCOUNTS, 5, .Public))?
+        // Its path begins like the sync API's, but its access level is not Raw.
+        route(mut b, .Post, "/v1x", id(T_ACCOUNTS, 6, .Public))?
+        b.add(.Post, "/open", id(T_ACCOUNTS, 7, .Public), http.RoutePolicy { max_body: .Some(200_000u64), body_plan: http.BodyPlan.Worker { max_bytes: .Some(200_000u64) } })?
+        Feature.routes(mut b)?
+    }
+    fn handle(mut call: Call) -> server.Reply fails { Error } {
+        if !call.is_for(T_ACCOUNTS) { return Feature.handle(mut call)? }
+        Seen.handled()
+        match call.route() {
+            1 => server.Reply.html(200u16, "login as '${call.session.user_id}'"),
+            2 => fail Error.TooManyRequests("Try again in 3 minutes."),
+            3 => server.Reply.Response(http.Response.empty(303u16).with_header("Location", "/").with_added_header("Set-Cookie", "recipe_session=switched; Path=/")),
+            4 => server.Reply.text(200u16, call.ctx.client_address()),
+            5 => server.Reply.text(200u16, "ok"),
+            6 => server.Reply.text(200u16, "v1x"),
+            _ => fail Error.NotFound,
+        }
+    }
+}
+
+priv layer TThings: Feature needs { Feature, Seen } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        route(mut b, .Get, "/things/{id}", id(T_THINGS, 1))?
+        route(mut b, .Post, "/things", id(T_THINGS, 2))?
+        route(mut b, .Post, "/things/photo", id(T_THINGS, 3), .Some(200_000u64))?
+        route(mut b, .Get, "/things-live", id(T_THINGS, 4))?
+        route(mut b, .Get, "/things-broken", id(T_THINGS, 5))?
+        route(mut b, .Get, "/things-tagged", id(T_THINGS, 6))?
+        route(mut b, .Get, "/things-badstream", id(T_THINGS, 7))?
+        route(mut b, .Get, "/things-fails", id(T_THINGS, 8))?
+        route(mut b, .Get, "/query", id(T_THINGS, 9))?
+        route(mut b, .Post, "/note", id(T_THINGS, 10), .Some(1_000u64))?
+        Feature.routes(mut b)?
+    }
+    fn handle(mut call: Call) -> server.Reply fails { Error } {
+        if !call.is_for(T_THINGS) { return Feature.handle(mut call)? }
+        Seen.handled()
+        match call.route() {
+            1 => server.Reply.html(200u16, "thing ${call.param("id")?} of ${call.session.user_id}"),
+            2 => server.Reply.html(200u16, "got ${call.form()?.need("name")?}"),
+            3 | 10 => server.Reply.text(200u16, "${call.ctx.body_len()} bytes"),
+            4 => server.Reply.sse("things/${call.session.user_id}", .Some("first")),
+            5 => server.Reply.redirect("/a\r\nSet-Cookie: evil=1"),
+            6 => server.Reply.Response(http.Response.text(200u16, "tagged").with_content_type("text/html").with_header("ETag", "\"t\"")),
+            7 => server.Reply.sse("a\r\nb"),
+            8 => fail Error.Internal("secret detail"),
+            9 => server.Reply.text(200u16, "q=${call.ctx.query("q") ?? ""};"),
+            _ => fail Error.NotFound,
+        }
+    }
+}
+
+priv layer TSync: Feature needs { Feature, Seen } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        route(mut b, .Post, "/v1/login", id(T_SYNC, 1, .Raw))?
+        route(mut b, .Post, "/v1/push", id(T_SYNC, 2, .Raw), .Some(200_000u64))?
+        route(mut b, .Post, "/v1/rawopen", id(T_SYNC, 3, .RawOpen))?
+        Feature.routes(mut b)?
+    }
+    fn handle(mut call: Call) -> server.Reply fails { Error } {
+        if !call.is_for(T_SYNC) { return Feature.handle(mut call)? }
+        Seen.handled()
+        if call.route() == 1u32 { return server.Reply.html(200u16, "from ${call.ctx.client_address()}") }
+        if call.route() == 3u32 { return server.Reply.text(200u16, "rawopen ${call.ctx.body_len()}") }
+        if bearer_token(call.ctx.header("Authorization") ?? "") != Option.Some("dev") { fail Error.SyncUnauthorized }
+        server.Reply.text(200u16, "pushed ${call.ctx.body_len()}")
+    }
+}
+
+/// `tok` is signed in. `ghost` is in [[LiveTokens]] but no longer in the table.
+priv layer TGate: Gate {
+    fn admit(ctx: server.Ctx) -> Admit fails { Error } {
+        match ctx.cookie("recipe_session") ?? "" {
+            "tok" => Admit.Pass(Session { user_id: "u1", cookies: [("recipe_session", "recipe_session=extended; Path=/")] }),
+            "trouble" => fail Error.Internal("no database"),
+            _ => Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+    fn finish(_call: Call, move res: http.Response) -> http.Response { res.with_header("X-Finished", "yes") }
+}
+
+priv layer TPages: ErrorPage {
+    fn render(call: Call, err: Error) -> http.Response {
+        let v: ErrorView = err.view()
+        http.Response.text(v.status, "error page: ${v.message} user=${call.session.user_id}").with_content_type("text/html; charset=utf-8")
+    }
+}
+
+/// Keeps what is logged at `error`.
+priv shareable service Logged { fn has(part: str) -> bool; }
+priv layer TLog: std.Log, Logged {
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sync.Mutex.with<str, ()>(lines, |mut l: str| {
+            l.push("${level.as_str()} $msg")
+            for f in fields { match f { .Str(k, v) => l.push(" $k=$v"), .Uint(k, v) => l.push(" $k=$v"), _ => {} } }
+            l.push("\n")
+        })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn has(part: str) -> bool { std.sync.Mutex.with<str, bool>(lines, |mut l: str| -> bool { l.contains(part) }) }
+}
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+}
+
+/// Reads until the server closes, or until the reply holds `until`.
+priv fn read_reply(fd: std.os.Fd, until: str = "") -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut got, 65_536u64)?
+        let text: str = std.bytes.to_str(got.view_of())?
+        if n == 0u64 || (until != "" && text.contains(until)) { return text }
+    }
+}
+
+/// One request on its own connection; `lines` are extra header lines, each ending in CR LF.
+priv fn ask(port: u16, line: str, lines: str = "", body: str = "") -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let length: str = if body == "" { "" } else { "Content-Length: ${body.len()}\r\n" }
+    std.sys.Net.send(fd, "$line HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n$length$lines\r\n$body")?
+    read_reply(fd)?
+}
+
+/// Sends only the head of a request with a large body, so an answer proves the body was not awaited.
+priv fn ask_head_only(port: u16, line: str, lines: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$line HTTP/1.1\r\nHost: app.test\r\n$lines\r\n")?
+    read_reply(fd)?
+}
+
+priv fn status(reply: str) -> str { if reply.len() < 12u64 { "" } else { reply[9u64..12u64].clone() } }
+/// Whether the reply has this header line, ignoring the name's case.
+priv fn line(reply: str, want: str) -> bool {
+    for l in reply.split("\r\n") { if l.eq_ignore_ascii_case(want) { return true } }
+    false
+}
+
+priv const IN: str = "Cookie: recipe_session=tok\r\n"
+priv const HX: str = "HX-Request: true\r\n"
+priv const FORM: str = "Content-Type: application/x-www-form-urlencoded\r\n"
+
+priv fn check_sign_in(port: u16) needs { std.sys.Net, Seen, Logged } fails { std.sys.IoError, std.Malformed } {
+    // Without a session the handler never runs.
+    let before: u64 = Seen.count()
+    let out: str = ask(port, "GET /things/7")?
+    assert status(out) == "303" && line(out, "Location: /login") && !out.contains("thing 7")
+    let popup: str = ask(port, "GET /things/7", HX)?
+    assert status(popup) == "200" && line(popup, "hx-redirect: /login")
+    assert status(ask(port, "POST /accounts/switch")?) == "303" && Seen.count() == before
+
+    let page: str = ask(port, "GET /things/7", IN)?
+    assert status(page) == "200" && page.contains("thing 7 of u1")
+    assert line(page, "Set-Cookie: recipe_session=extended; Path=/") && line(page, "X-Finished: yes")
+    let switched: str = ask(port, "POST /accounts/switch", IN)?
+    assert line(switched, "Set-Cookie: recipe_session=switched; Path=/") && !switched.contains("extended")
+    // A public route needs no session and gets none.
+    let login: str = ask(port, "GET /login", IN)?
+    assert status(login) == "200" && login.contains("login as ''") && !login.contains("extended")
+    // A sign-in that fails is an error page, not a way in.
+    let trouble: str = ask(port, "GET /things/7", "Cookie: recipe_session=trouble\r\n")?
+    assert status(trouble) == "500" && trouble.contains("error page: Something went wrong on our side")
+    assert !trouble.contains("no database") && Logged.has("error request failed route=/things/{id} error=no database")
+    assert status(ask(port, "GET /nope")?) == "404"
+    check_wrong_method(port)?
+    check_odd_requests(port)?
+}
+
+/// Requests browsers and scripts really send, answered as by hyper and axum.
+priv fn check_odd_requests(port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    // Unusual targets are refused by the strict RFC 3986 parser (accepted difference).
+    let odd: str = ask(port, "GET /query?q=a|b{c}\\^`[\u{e9}]%zz#part", IN)?
+    assert status(odd) == "400"
+    assert status(ask(port, "GET /query?q=<b>", IN)?) == "400"
+    assert status(ask(port, "GET /login%2f")?) == "400" && status(ask(port, "GET /login%zz")?) == "400"
+    // Unknown methods are 501 and RFC-invalid forms are 400, as in upstream `pkg/http`.
+    for m in ["get", "PROPFIND"] {
+        assert status(ask(port, "$m /login", "", "some body")?) == "501"
+    }
+    for m in ["CONNECT", "TRACE"] {
+        assert status(ask(port, "$m /login", "", "some body")?) == "400"
+    }
+    let trace_plain: str = ask(port, "TRACE /login")?
+    assert status(trace_plain) == "405" && line(trace_plain, "Allow: GET,HEAD,POST")
+    assert status(ask(port, "TRACE /things/7")?) == "303"
+    assert status(ask(port, "GET /healthz", "", "a body nobody reads")?) == "200"
+    // Upstream's limits: 32 header fields and an 8 KiB head.
+    let many: str = "X-A: 1\r\n".repeat(30u64)
+    assert status(ask(port, "GET /healthz", many)?) == "200" && status(ask(port, "GET /healthz", "${many}X-B: 1\r\n")?) == "431"
+    assert status(ask(port, "GET /healthz", "X-Long: ${"x".repeat(7_800u64)}\r\n")?) == "200"
+    assert status(ask(port, "GET /healthz", "X-Long: ${"x".repeat(8_300u64)}\r\n")?) == "431"
+    // Who asks before sending a body is not told to go on when the answer is no.
+    let first: str = ask_head_only(port, "POST /things", "${FORM}Content-Length: 6\r\nExpect: 100-continue\r\n")?
+    assert status(first) == "303"
+}
+
+/// A wrong method goes through the layers of its path before the 405, as in Rust.
+priv fn check_wrong_method(port: u16) needs { std.sys.Net, Seen } fails { std.sys.IoError, std.Malformed } {
+    let before: u64 = Seen.count()
+    let stranger: str = ask(port, "PUT /things/7")?
+    assert status(stranger) == "303" && line(stranger, "Location: /login") && line(stranger, "Allow: GET,HEAD")
+    let wrong: str = ask(port, "PUT /things/7", IN)?
+    assert status(wrong) == "405" && line(wrong, "Allow: GET,HEAD") && line(wrong, "X-Finished: yes") && line(wrong, "Set-Cookie: recipe_session=extended; Path=/")
+    assert status(ask(port, "PUT /things/7", "${IN}Sec-Fetch-Site: cross-site\r\n")?) == "403"
+    assert status(ask(port, "PUT /login")?) == "405"
+    assert status(ask(port, "PUT /login", "Sec-Fetch-Site: cross-site\r\n")?) == "403"
+    assert status(ask(port, "DELETE /healthz", "Sec-Fetch-Site: cross-site\r\n")?) == "403"
+    // /v1 has no layers, and an unknown path has none to run.
+    let raw: str = ask(port, "PUT /v1/login", "Sec-Fetch-Site: cross-site\r\n")?
+    assert status(raw) == "405" && line(raw, "Allow: POST")
+    assert status(ask(port, "POST /nope", "Sec-Fetch-Site: cross-site\r\n")?) == "404"
+    // A large body does not get a stranger further.
+    assert status(ask_head_only(port, "PUT /things/photo", "Content-Length: 150000\r\n")?) == "303"
+    assert status(ask_head_only(port, "PUT /v1/push", "Content-Length: 150000\r\n")?) == "405"
+    assert Seen.count() == before
+}
+
+priv fn check_layers(port: u16) needs { std.sys.Net, Seen, Logged } fails { std.sys.IoError, std.Malformed } {
+    // Cross-origin: refused before sign-in and handler, with the page htmx can show.
+    let before: u64 = Seen.count()
+    let cross: str = ask(port, "POST /login", "${HX}Sec-Fetch-Site: cross-site\r\n")?
+    assert status(cross) == "403" && cross.contains("error page: This form was sent from another site")
+    assert line(cross, "hx-retarget: .app-shell") && line(cross, "hx-push-url: false")
+    assert status(ask(port, "POST /v1x", "Sec-Fetch-Site: cross-site\r\n")?) == "403" && Seen.count() == before
+    // /v1 has none of the web layers.
+    let raw: str = ask(port, "POST /v1/login", "${HX}Cookie: recipe_flash=saved\r\nSec-Fetch-Site: cross-site\r\n")?
+    assert status(raw) == "200" && raw.contains("from 127.0.0.1") && !raw.contains("hx-push-url") && !raw.contains("recipe_flash")
+
+    // A failing handler: the page, the session's cookie, and the htmx headers.
+    let failed: str = ask(port, "GET /things-fails", "$IN$HX")?
+    assert status(failed) == "500" && failed.contains("error page: ${GENERIC_FAILURE} user=u1") && !failed.contains("secret")
+    assert line(failed, "hx-retarget: .app-shell") && line(failed, "Set-Cookie: recipe_session=extended; Path=/")
+    assert Logged.has("error=secret detail")
+    let limited: str = ask(port, "POST /login")?
+    assert status(limited) == "429" && limited.contains("Try again in 3 minutes.")
+
+    // The not-modified layer is inside the htmx one: a 304 does not use up the notice.
+    let fresh: str = ask(port, "GET /things-tagged", "${IN}Cookie: recipe_flash=saved\r\n")?
+    assert status(fresh) == "200" && fresh.contains("recipe_flash=;")
+    let same: str = ask(port, "GET /things-tagged", "${IN}Cookie: recipe_flash=saved\r\nIf-None-Match: \"t\"\r\n")?
+    assert status(same) == "304" && !same.contains("recipe_flash=;") && same.contains("extended")
+
+    // A redirect target with a line break is an error, not a page without a target.
+    let broken: str = ask(port, "GET /things-broken", IN)?
+    assert status(broken) == "500" && broken.contains("error page") && !broken.contains("evil")
+    assert Logged.has("a redirect had no usable target")
+    assert status(ask(port, "GET /things-badstream", IN)?) == "500"
+    assert Logged.has("debug request route=/things/{id} status=200")
+}
+
+priv fn check_forms(port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    assert ask(port, "POST /things", "$IN$FORM", "name=a+b%26c")?.contains("got a b&c")
+    let missing: str = ask(port, "POST /things", "$IN$FORM", "other=1")?
+    assert status(missing) == "422" && missing.contains("missing field `name`")
+    assert status(ask(port, "POST /things", "$IN$FORM", "name=1&name=2")?) == "422"
+    assert status(ask(port, "POST /things", "${IN}Content-Type: text/plain\r\n", "name=1")?) == "415"
+    assert status(ask(port, "GET /things/%ff", IN)?) == "400"
+    assert ask(port, "GET /where", "X-Forwarded-For: 198.51.100.7\r\n")?.contains("127.0.0.1")
+}
+
+priv fn check_uploads(port: u16) needs { std.sys.Net, Seen, LiveTokens, server.Peers } fails { std.sys.IoError, std.Malformed } {
+    let big: str = "x".repeat(150_000u64)
+    let length: str = "Content-Length: 150000\r\n"
+    check_open_connection(port, big)?
+
+    // Strangers: answered from the head alone, and the handler never runs.
+    let before: u64 = Seen.count()
+    let out: str = ask_head_only(port, "POST /things/photo", length)?
+    assert status(out) == "303" && line(out, "Location: /login")
+    assert status(ask_head_only(port, "POST /things/photo", "${length}Cookie: recipe_session=old\r\n")?) == "303"
+    assert status(ask_head_only(port, "POST /things/photo", "Transfer-Encoding: chunked\r\n")?) == "303"
+    assert status(ask_head_only(port, "POST /things/photo", "$length${IN}Sec-Fetch-Site: cross-site\r\n")?) == "403"
+    let device: str = ask_head_only(port, "POST /v1/push", length)?
+    assert status(device) == "401" && device.contains("\"code\":\"unauthorized\"")
+    // A session token is no device token, and the other way round.
+    assert status(ask_head_only(port, "POST /v1/push", "${length}Authorization: Bearer tok\r\n")?) == "401"
+    assert status(ask_head_only(port, "POST /things/photo", "${length}Cookie: recipe_session=dev\r\n")?) == "303"
+    // Over the route's limit, and a public route's small default.
+    assert status(ask_head_only(port, "POST /things/photo", "${IN}Content-Length: 200001\r\n")?) == "413"
+    assert status(ask_head_only(port, "POST /login", "Content-Length: 65537\r\n")?) == "413"
+    assert status(ask_head_only(port, "POST /v1/rawopen", "Content-Length: 65537\r\n")?) == "413" && server.Peers.reserved() == 0u64
+    // A public route registered past `web.route` with a higher limit: still nothing, token or not.
+    for more in ["Content-Length: 150000\r\n", "Transfer-Encoding: chunked\r\n", "${IN}Content-Length: 150000\r\n"] {
+        assert status(ask_head_only(port, "POST /open", more)?) == "413" && server.Peers.reserved() == 0u64
+    }
+    assert Seen.count() == before
+
+    assert ask(port, "POST /v1/push", "Authorization: bearer dev\r\n", big)?.contains("pushed 150000")
+    // Another signed-in account of this browser is enough here; the gate then decides as always.
+    assert status(ask(port, "POST /things/photo", "Cookie: recipe_session=gone; recipe_accounts=x.tok\r\n", big)?) == "303"
+    // Rust keeps seven other accounts; an eighth does not count.
+    assert status(ask(port, "POST /things/photo", "Cookie: recipe_accounts=1.2.3.4.5.6.tok\r\n", big)?) == "303"
+    let before_eighth: u64 = server.Peers.reserved()
+    assert status(ask_head_only(port, "POST /things/photo", "${length}Cookie: recipe_accounts=1.2.3.4.5.6.7.tok\r\n")?) == "303" && before_eighth == 0u64
+    // A session made a moment ago works at once, and one that ended stops working.
+    LiveTokens.add(.Session, token_hash("ghost"))
+    assert status(ask(port, "POST /things/photo", "Cookie: recipe_session=ghost\r\n", big)?) == "303" && Seen.count() == before + 1u64
+    LiveTokens.remove(.Session, token_hash("ghost"))
+    assert status(ask_head_only(port, "POST /things/photo", "${length}Cookie: recipe_session=ghost\r\n")?) == "303"
+
+    check_full_memory(port, length)?
+    // Hanging up gives the memory back.
+    for _ in 0u64..400u64 { if server.Peers.reserved() == 0u64 { break }; t_sleep(5u64) }
+    assert server.Peers.reserved() == 0u64
+}
+
+/// The memory of an answered upload is free again although its connection stays open.
+priv fn check_open_connection(port: u16, big: str) needs { std.sys.Net, server.Peers } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    for _ in 0u64..2u64 {
+        std.sys.Net.send(fd, "POST /things/photo HTTP/1.1\r\nHost: app.test\r\n${IN}Content-Length: ${big.len()}\r\n\r\n$big")?
+        assert read_reply(fd, "150000 bytes")?.contains("150000 bytes")
+        assert server.Peers.reserved() == 0u64
+    }
+}
+
+/// The test server's body memory holds one upload of 150,000 bytes but not two (it is 250,000).
+priv fn check_full_memory(port: u16, length: str) needs { std.sys.Net, server.Peers } fails { std.sys.IoError, std.Malformed } {
+    let first: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move first)
+    std.sys.Net.send(first, "POST /things/photo HTTP/1.1\r\nHost: app.test\r\n$IN$length\r\nabc")?
+    for _ in 0u64..400u64 { if server.Peers.reserved() > 0u64 { break }; t_sleep(5u64) }
+    assert server.Peers.reserved() == 150_000u64
+    let full: str = ask_head_only(port, "POST /things/photo", "$IN$length")?
+    assert status(full) == "503" && line(full, "Retry-After: 5")
+}
+
+priv fn check_stream(port: u16) needs { std.sys.Net, Live } fails { std.sys.IoError, std.Malformed } {
+    check_events(port)?
+    for _ in 0u64..400u64 { if Live.watchers("things/u1") == 0u64 { break }; t_sleep(5u64) }
+    assert Live.watchers("things/u1") == 0u64
+}
+
+priv fn check_events(port: u16) needs { std.sys.Net, Live } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /things-live HTTP/1.1\r\nHost: app.test\r\n$IN\r\n")?
+    let head: str = read_reply(fd, "data: first\n\n")?
+    assert status(head) == "200" && line(head, "Content-Type: text/event-stream") && !head.contains("x-server-sse")
+    assert Live.watchers("things/u1") == 1u64 && Live.watchers("things/u2") == 0u64
+    // Nothing else wakes the server now, so this also proves that publishing does.
+    assert Live.publish("things/u1", "second") == 1u64
+    assert read_reply(fd, "data: second\n\n")?.contains("data: second")
+}
+
+priv fn t_sleep(ms: u64) {
+    let f: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+}
+
+test "features behind a real socket and worker pool: sign-in, layers, forms, uploads and streams" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let pool: http.WorkerPool = http.WorkerPool.new(worker_config(4u64, 16u64))?
+        defer pool.release()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { config: http_config(), drain_ms: 1_000u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        provide {
+            TLog, server.Peers.Memory(250_000u64, server.MAX_CONNECTIONS_PER_PEER), server.PeerNet, server.PeerPoll,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), hub_config()), Live.Hub(handle), LiveTokens.Memory, Seen.Memory,
+            Feature.End, TSync, TThings, TAccounts, TGate, TPages,
+            JobHooks.None, Jobs.Memory, JobWork.End,
+            Web.Exchange(false), Web.Worker(false), http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None,
+        } {
+            LiveTokens.add(.Session, token_hash("tok"))
+            LiveTokens.add(.Device, token_hash("dev"))
+            let (fault, checked): (str, str) = scope {
+                let client = fork {
+                    let told: str = try {
+                        assert ask(port, "GET /healthz")?.contains("ok")
+                        check_sign_in(port)?
+                        check_layers(port)?
+                        check_forms(port)?
+                        check_uploads(port)?
+                        check_stream(port)?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "io: $kind",
+                        std.Malformed { at } => "not text at $at",
+                    }
+                    handle.shutdown()
+                    told
+                }
+                let fault: str = serve_until_shutdown(srv, pool)
+                (fault, client.join_ok())
+            }
+            assert fault == "" && checked == ""
+        }
+    }
+}
+
+test "behind a trusted proxy the forwarded address counts, on web and /v1 routes" {
+    provide { server.Peers.None, std.Log.Null, http.SseHub.None, web.Live.None, LiveTokens.Memory, Seen.Memory, Feature.End, TSync, TAccounts, TGate, TPages, Web.Exchange(true) } {
+        let r: http.TestRes = http.call_exchange(http.TestReq.get("/where").header("X-Forwarded-For", "198.51.100.7, 10.0.0.1"))
+        assert std.bytes.to_str(r.body)? == "198.51.100.7"
+        let v1: http.TestRes = http.call_exchange(http.TestReq.post("/v1/login").header("X-Forwarded-For", "2001:db8::9"))
+        assert std.bytes.to_str(v1.body)? == "from 2001:db8:0:0::/64"
+    }
+}
+
+test "a route says nothing and is signed-in only" {
+    assert access_of(id(5, 7)) is .Session && access_of(id(5, 7, .Public)) is .Public && access_of(id(5, 7, .Raw)) is .Raw
+    // Another feature's ids never look like this one's, whatever the access.
+    assert id(5, 7) != id(6, 7) && id(5, 7, .Raw) != id(5, 7)
+}
+
+test "errors answer with the status, text and form of the Rust AppError" {
+    assert Error.NotFound.view() == ErrorView { status: 404u16, heading: "Not found", message: "That page was not found.", settings_link: false }
+    assert Error.Internal("sql").view() == ErrorView { status: 500u16, heading: "Something went wrong", message: GENERIC_FAILURE, settings_link: false }
+    assert Error.CodexAuth("denied").user_message() == GENERIC_FAILURE && Error.CodexAuth("denied").view().message == "Codex authorisation failed: denied"
+    assert Error.AiNotConfigured.view().settings_link && Error.CrossOrigin.view().message.ends_with(" Open the page here and try again.")
+    let quota: http.Response = Error.SyncTooLarge("Too \"big\".").plain_response() ?? http.Response.empty(1u16)
+    assert quota.status == 413u16 && quota.content_type == "application/json"
+    match quota.body { .Text(t) => assert t == "{\"code\":\"quota\",\"message\":\"Too \\\"big\\\".\"}", _ => assert false }
+    let blobs: http.Response = Error.SyncMissingBlob(["a", "b"]).plain_response() ?? http.Response.empty(1u16)
+    match blobs.body { .Text(t) => assert t == "{\"blobs\":[\"a\",\"b\"],\"code\":\"missing_blob\"}", _ => assert false }
+    let conflict: http.Response = Error.SyncConflict("[{\"id\":\"r1\"}]").plain_response() ?? http.Response.empty(1u16)
+    assert conflict.status == 409u16
+    match conflict.body { .Text(t) => assert t == "{\"code\":\"conflict\",\"conflicts\":[{\"id\":\"r1\"}]}", _ => assert false }
+    assert Error.BadRequest("x").plain_response() is .None
+}
+
+test "token hashes and bearer headers match Rust" {
+    assert token_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert bearer_token("Bearer abc ") == .Some("abc") && bearer_token("bEARER abc") == .Some("abc")
+    for bad in ["", "Bearer", "Bearer ", "Basic abc", "Bearerabc"] { assert bearer_token(bad) is .None }
+}
+
+/// A feature with the number `n` and the routes `add` gives it.
+priv layer TOdd(n: u32, move add: Vec<(str, u32, Access)>): Feature needs { Feature } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for r in add { route(mut b, if r.0 == "/p" { http.Method.Post } else { http.Method.Get }, r.0, id(n, r.1, r.2))? }
+        Feature.routes(mut b)?
+    }
+    fn handle(mut call: Call) -> server.Reply fails { Error } {
+        if !call.is_for(n) { return Feature.handle(mut call)? }
+        server.Reply.text(200u16, "$n")
+    }
+}
+/// Answers everything itself.
+priv layer TGreedy: Feature needs { Feature } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { Feature.routes(mut b)? }
+    fn handle(mut _call: Call) -> server.Reply fails { Error } { server.Reply.text(200u16, "mine") }
+}
+
+/// Why the chain is refused at start, or `""`.
+priv fn refusal() -> str needs { Feature } {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    try { add_routes(mut b)?; "" } catch {
+        http.RouteConflict.InvalidPattern { path, reason, .. } => "$path: $reason",
+        e => "$e",
+    }
+}
+
+test "mistakes in the numbers of features and routes are refused at start" {
+    provide { Feature.End, TOdd(5u32, [("/a", 1u32, .Session), ("/b", 2u32, .Public)]), TOdd(6u32, [("/c", 1u32, .Session)]) } { assert refusal() == "" }
+    // Neighbours or not, and although no route id is there twice.
+    provide { Feature.End, TOdd(5u32, [("/a", 1u32, .Session)]), TOdd(5u32, [("/b", 2u32, .Session)]) } {
+        assert refusal() == "/a: two features use the number 5; give one of them another"
+    }
+    provide { Feature.End, TOdd(5u32, [("/a", 1u32, .Session)]), TOdd(6u32, []), TOdd(5u32, []) } { assert refusal().contains("two features use the number 5") }
+    provide { Feature.End, TOdd(5u32, [("/a", 1u32, .Session), ("/b", 1u32, .Public)]) } { assert refusal().contains("its number 1 with two access levels") }
+    provide { Feature.End, TOdd(5u32, [("/p", 1u32, .Session)]), TOdd(6u32, [("/p", 1u32, .Public)]) } { assert refusal().contains("one path have two access levels") }
+    provide { Feature.End, TOdd(5u32, [("/a", 1u32, .Session)]), TGreedy } { assert refusal().starts_with("/a: no feature in the chain answers the number 5") }
+}
+
+test "a public route may not take more than 64 KiB" {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    route(mut b, .Post, "/x", id(5, 1, .Public), .Some(SMALL_BODY))?
+    let told: str = try { route(mut b, .Post, "/y", id(5, 2, .Public), .Some(SMALL_BODY + 1u64))?; "" } catch { e => "$e" }
+    assert told.contains("at most 64 KiB") && b.len() == 1u64
+}
+
+test "a route before sign-in (RawOpen) is also capped at 64 KiB" {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    route(mut b, .Post, "/pair", id(5, 1, .RawOpen))?
+    assert b.len() == 1u64
+    let told: str = try { route(mut b, .Post, "/login", id(5, 2, .RawOpen), .Some(SMALL_BODY + 1u64))?; "" } catch { e => "$e" }
+    assert told.contains("at most 64 KiB") && b.len() == 1u64
+}
+
+test "the limits of the real server" {
+    let c: http.Config = http_config()
+    assert c.max_body == READ_BODY_CEILING && c.idle_ms == 300_000u64 && c.write_ms == 900_000u64 && c.read_progress_ms == 15_000u64
+    // Upstream's header limits stay as they are (8 KiB and 32 fields).
+    assert c.max_chunked_wire == 0u64 && c.linger_ms == 2_000u64 && c.linger_max_bytes == 0u64 && c.max_requests == 0u64
+    // An export or a photo page is larger than the 16 MiB `pkg/http` would allow.
+    assert worker_config().max_response_bytes == 134_217_728u64
+}
+
+test "a worker takes the request body instead of copying it" {
+    provide { server.Peers.None, std.Log.Null, http.SseHub.None, web.Live.None, LiveTokens.Memory, Seen.Memory, Feature.End, TThings, TGate, TPages, Web.Worker(false) } {
+        let head: str = "POST /things/photo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\n"
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_str("${head}abc")
+        let wire: http.WireRequest = http.WireRequest { head: http.parse_head(rx.view_of(), head.len())?, body: std.bytes.Span { off: head.len().to_u32(), len: 3u32 } }
+        let req: http.Request = http.Request.from_wire(wire, move rx)
+        let _ = http.WorkerHandler.handle(http.RequestMeta {}, mut req, http.CompletedBody.Buffered)
+        assert req.rx.len() == 0u64
+    }
+}
+
+/// Milliseconds until the server closes the connection, and what it said.
+priv fn until_closed(fd: std.os.Fd) -> (u64, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let from: u64 = std.sys.Clock.now()
+    let said: str = read_reply(fd)?
+    ((std.sys.Clock.now() - from) / 1_000_000u64, said)
+}
+
+test "silent and slow strangers are let go, a slow upload is not" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let pool: http.WorkerPool = http.WorkerPool.new(worker_config(2u64, 8u64))?
+        defer pool.release()
+        let limits: http.Config = http_config()
+        limits.idle_ms = 1_000u64
+        limits.read_progress_ms = 300u64
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { config: limits, drain_ms: 1_000u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        provide {
+            std.Log.Null, server.Peers.Memory(250_000u64, server.MAX_CONNECTIONS_PER_PEER), server.PeerNet, server.PeerPoll,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), hub_config()), Live.None, LiveTokens.Memory, Seen.Memory,
+            Feature.End, TThings, TAccounts, TGate, TPages, JobHooks.None, Jobs.Memory, JobWork.End,
+            Web.Exchange(false), Web.Worker(false), http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None,
+        } {
+            let (fault, checked): (str, str) = scope {
+                let client = fork {
+                    let told: str = try { check_patience(port)?; "" } catch {
+                        std.sys.IoError { kind, .. } => "io: $kind",
+                        std.Malformed { at } => "not text at $at",
+                    }
+                    handle.shutdown()
+                    told
+                }
+                let fault: str = serve_until_shutdown(srv, pool)
+                (fault, client.join_ok())
+            }
+            assert fault == "" && checked == ""
+        }
+    }
+}
+
+priv fn check_patience(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    // A silent new connection closes after the whole-request limit, without a word.
+    let silent: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move silent)
+    let (a, nothing): (u64, str) = until_closed(silent)?
+    assert a >= 800u64 && a < 1_500u64 && nothing == ""
+
+    // Sending a little now and then does not help: a pause of read_progress_ms cuts it.
+    let slow: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move slow)
+    std.sys.Net.send(slow, "GET /healthz HTTP/1.1\r\n")?
+    for _ in 0u64..3u64 { t_sleep(100u64); std.sys.Net.send(slow, "X: 1\r\n")? }
+    let (b, late): (u64, str) = until_closed(slow)?
+    assert b < 600u64 && status(late) == "408"
+
+    // After an answer a kept-alive connection may wait again, then closes after idle_ms.
+    let known: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move known)
+    std.sys.Net.send(known, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert read_reply(known, "ok")?.contains("200 OK")
+    t_sleep(400u64)
+    std.sys.Net.send(known, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert read_reply(known, "ok")?.contains("200 OK")
+    let (c, _): (u64, str) = until_closed(known)?
+    assert c >= 800u64 && c < 1_600u64
+
+    // A trickling head cannot stretch one request past idle_ms.
+    let again: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move again)
+    std.sys.Net.send(again, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert read_reply(again, "ok")?.contains("200 OK")
+    let started: u64 = std.sys.Clock.now()
+    std.sys.Net.send(again, "GET /healthz")?
+    for _ in 0u64..3u64 { t_sleep(250u64); std.sys.Net.send(again, "X: 1")? }
+    let (_, cut): (u64, str) = until_closed(again)?
+    let total: u64 = (std.sys.Clock.now() - started) / 1_000_000u64
+    assert total >= 800u64 && total < 1_600u64 && status(cut) == "408"
+
+    // A slow body may take longer than a head, as long as the whole request ends in idle_ms.
+    let upload: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move upload)
+    std.sys.Net.send(upload, "POST /things/photo HTTP/1.1\r\nHost: x\r\n${IN}Connection: close\r\nContent-Length: 8\r\n\r\n")?
+    for _ in 0u64..8u64 { t_sleep(80u64); std.sys.Net.send(upload, "x")? }
+    assert read_reply(upload)?.contains("8 bytes")
+    // A body that keeps sending slowly still hits the whole-request limit, with a length or in chunks.
+    for c in [("POST /things/photo", "Content-Length: 900"), ("POST /note", "Transfer-Encoding: chunked")] {
+        let slow_body: std.os.Fd = dial(port)?
+        defer std.sys.Net.close_quiet(move slow_body)
+        std.sys.Net.send(slow_body, "${c.0} HTTP/1.1\r\nHost: x\r\n$IN${c.1}\r\n\r\n")?
+        let sent: str = if c.1.starts_with("T") { "1\r\nx\r\n" } else { "x" }
+        for _ in 0u64..8u64 { t_sleep(100u64); std.sys.Net.send(slow_body, sent)? }
+        let (e, _): (u64, str) = until_closed(slow_body)?
+        assert e < 600u64
+    }
+    // A body that arrives within the limit is read whole.
+    let big: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move big)
+    std.sys.Net.send(big, "POST /things/photo HTTP/1.1\r\nHost: x\r\n${IN}Connection: close\r\nContent-Length: 1001\r\n\r\n")?
+    t_sleep(150u64)
+    std.sys.Net.send(big, "x".repeat(1001u64))?
+    assert read_reply(big, "1001 bytes")?.contains("1001 bytes")
+}
+
+test "a token counts from any of the browser's seven other accounts, and never on a public page" {
+    provide { LiveTokens.Memory } {
+        LiveTokens.add(.Session, token_hash("tok"))
+        for c in [
+            ("recipe_session=tok", true), ("recipe_session=old", false),
+            ("recipe_accounts=tok", true), ("recipe_accounts=1.tok", true), ("recipe_accounts=1.2.3.4.5.6.tok", true),
+            ("recipe_accounts=1.2.3.4.5.6.7.tok", false), ("recipe_accounts=", false),
+        ] {
+            let head: str = "POST /x HTTP/1.1\r\nHost: x\r\nCookie: ${c.0}\r\n\r\n"
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            rx.push_str(head)
+            let wire: http.WireRequest = http.WireRequest { head: http.parse_head(rx.view_of(), head.len())?, body: std.bytes.Span { off: 0u32, len: 0u32 } }
+            let req: http.Request = http.Request.from_wire(wire, move rx)
+            assert presents_token(req, .Session) == c.1
+            assert !presents_token(req, .Public) && !presents_token(req, .Raw)
+        }
+    }
+}
+
+/// A counter as the state of a page, read slowly, so that it often changes before the stream opens.
+priv const T_COUNT: u32 = 40
+priv shareable service Count {
+    fn value() -> u64;
+    fn next() -> u64;
+    /// A client saw the end of a round.
+    fn seen();
+    fn seen_count() -> u64;
+}
+priv layer Count.Memory: Count {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn value() -> u64 { n.load(.SeqCst) }
+    fn next() -> u64 { n.fetch_add(1u64, .SeqCst) + 1u64 }
+    fn seen() { let _ = done.fetch_add(1u64, .SeqCst) }
+    fn seen_count() -> u64 { done.load(.SeqCst) }
+}
+priv layer TCount: Feature needs { Feature, Count } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        route(mut b, .Get, "/count-live", id(T_COUNT, 1))?
+        Feature.routes(mut b)?
+    }
+    fn handle(mut call: Call) -> server.Reply fails { Error } {
+        if !call.is_for(T_COUNT) { return Feature.handle(mut call)? }
+        let now: u64 = Count.value()
+        t_sleep(1u64)
+        server.Reply.sse("count", .Some("$now"))
+    }
+}
+
+priv const ROUNDS: u64 = 100
+priv const BURST: u64 = 1_000
+
+/// Reads one stream until each round's last value in `[from, to)`; says so each time.
+priv fn follow(port: u16, from: u64, to: u64) needs { std.sys.Net, Count } fails { std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /count-live HTTP/1.1\r\nHost: x\r\n$IN\r\n")?
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    for r in from..to {
+        let want: str = "data: ${(r + 1u64) * BURST}\n\n"
+        loop {
+            let text: str = std.bytes.to_str(got.view_of())?
+            if text.contains(want) { break }
+            // Only the tail can hold the start of an event still arriving.
+            if text.len() > 64u64 { let tail: str = text[text.len() - 64u64..text.len()].clone(); got = std.bytes.Bytes.new(); got.push_str(tail) }
+            if std.sys.Net.recv_upto(fd, mut got, 65_536u64)? == 0u64 { fail std.Malformed { at: r } }
+        }
+        Count.seen()
+    }
+}
+
+priv fn leave_at_once(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /count-live HTTP/1.1\r\nHost: x\r\n$IN\r\n")?
+}
+
+/// Client `n`: 0 to 3 stay; the others connect again in every round, after a stream they leave at once.
+priv fn watch(port: u16, n: u64) -> str needs { std.sys.Net, Count } {
+    try {
+        if n < 4u64 { follow(port, 0u64, ROUNDS)?; return "" }
+        for r in 0u64..ROUNDS {
+            while Count.value() < r * BURST + 1u64 { t_sleep(1u64) }
+            leave_at_once(port)?
+            follow(port, r, r + 1u64)?
+        }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "client $n: $kind",
+        std.Malformed { at } => "client $n: closed in $at",
+    }
+}
+
+/// The longest wait in milliseconds for all clients after a round's last event.
+priv fn publish_rounds(clients: u64) -> u64 needs { Live, Count, std.sys.Clock } {
+    let worst: u64 = 0u64
+    for r in 0u64..ROUNDS {
+        for i in 0u64..BURST {
+            let _ = Live.publish("count", "${Count.next()}")
+            if i % 100u64 == 0u64 { t_sleep(1u64) }
+        }
+        let from: u64 = std.sys.Clock.now()
+        while Count.seen_count() < clients * (r + 1u64) {
+            if std.sys.Clock.now() - from > 5_000_000_000u64 { return 5_000u64 }
+            t_sleep(1u64)
+        }
+        worst = std.num.max<u64>(worst, (std.sys.Clock.now() - from) / 1_000_000u64)
+    }
+    worst
+}
+
+test "every stream ends on the last of 100,000 events while clients come and go" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let pool: http.WorkerPool = http.WorkerPool.new(worker_config(8u64, 64u64))?
+        defer pool.release()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { config: http_config(), drain_ms: 1_000u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        provide {
+            std.Log.Null, server.Peers.Memory(250_000u64, server.MAX_CONNECTIONS_PER_PEER), server.PeerNet, server.PeerPoll,
+            http.SseHub.MemoryWithKey(std.crypto.SipKey.from_bytes([7u8; 16]), hub_config()), Live.Hub(handle), LiveTokens.Memory, Count.Memory,
+            Feature.End, TCount, TGate, TPages, JobHooks.None, Jobs.Memory, JobWork.End,
+            Web.Exchange(false), Web.Worker(false), http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None,
+        } {
+            let (fault, worst, told): (str, u64, str) = scope {
+                let a = fork { watch(port, 0u64) }
+                let b = fork { watch(port, 1u64) }
+                let c = fork { watch(port, 2u64) }
+                let d = fork { watch(port, 3u64) }
+                let e = fork { watch(port, 4u64) }
+                let f = fork { watch(port, 5u64) }
+                let g = fork { watch(port, 6u64) }
+                let h = fork { watch(port, 7u64) }
+                let publisher = fork {
+                    let worst: u64 = publish_rounds(8u64)
+                    // Ends the streams of clients still waiting.
+                    handle.shutdown()
+                    worst
+                }
+                let fault: str = serve_until_shutdown(srv, pool)
+                let told: str = "${a.join_ok()}${b.join_ok()}${c.join_ok()}${d.join_ok()}${e.join_ok()}${f.join_ok()}${g.join_ok()}${h.join_ok()}"
+                let worst: u64 = publisher.join_ok()
+                (fault, worst, told)
+            }
+            assert fault == "" && told == ""
+            assert worst < 1_000u64
+            assert Count.value() == ROUNDS * BURST
+        }
+    }
+}

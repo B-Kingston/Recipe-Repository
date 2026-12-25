@@ -1,0 +1,234 @@
+namespace library
+
+// src/tests/recipes.rs: version_dates_read_as_short_utc_dates
+test "src/tests/recipes.rs version_dates_read_as_short_utc_dates" {
+    assert display_timestamp("2026-10-15T22:11:05+00:00") == "15 Oct 2026, 22:11"
+    assert display_timestamp("2026-10-16T08:05:00+10:00") == "15 Oct 2026, 22:05"
+    assert display_timestamp("not a date") == "not a date"
+}
+
+// src/tests/recipes.rs: ticket_stamp_adds_the_time_only_when_dates_clash
+test "src/tests/recipes.rs ticket_stamp_adds_the_time_only_when_dates_clash" {
+    let cards: Vec<LibraryCard> = [card("Dal"), card("Pho"), card("Ragu"), card("Old")]
+    cards[0u64].created_at = "2026-10-15T09:05:00+00:00"
+    cards[1u64].created_at = "2026-10-15T22:11:00+00:00"
+    cards[2u64].created_at = "2026-10-16T08:00:00+00:00"
+    cards[3u64].created_at = "not a time"
+    stamp_added(mut cards)
+    assert cards[0u64].added == "15 Oct 2026, 09:05"
+    assert cards[1u64].added == "15 Oct 2026, 22:11"
+    assert cards[2u64].added == "16 Oct 2026"
+    assert cards[3u64].added == ""
+}
+
+// src/tests/recipes.rs: library_is_filed_a_to_z
+test "src/tests/recipes.rs library_is_filed_a_to_z" {
+    let cards: Vec<LibraryCard> = [card("chicken adobo"), card("Banana bread"), card("10-minute soup"), card("Charred corn"), card("Éclairs")]
+    file_a_to_z(mut cards)
+    assert cards[0u64].title == "10-minute soup"
+    assert cards[1u64].title == "Éclairs"
+    assert cards[2u64].title == "Banana bread"
+    assert cards[3u64].title == "Charred corn"
+    assert cards[4u64].title == "chicken adobo"
+}
+
+// src/tests/recipes.rs: library_card_shows_servings_and_total_time
+test "src/tests/recipes.rs library_card_shows_servings_and_total_time" {
+    let dal = card("Dal")
+    assert dal.serves() == ""
+    assert dal.total_time() == ""
+    dal.servings = .Some(4i64)
+    dal.prep_minutes = .Some(15i64)
+    dal.cook_minutes = .Some(20i64)
+    assert dal.serves() == "Serves 4"
+    assert dal.total_time() == "35 min"
+    dal.cook_minutes = .Some(55i64)
+    assert dal.total_time() == "1 h 10 min"
+    dal.prep_minutes = .None
+    dal.cook_minutes = .Some(120i64)
+    assert dal.total_time() == "2 h"
+}
+
+// src/tests/recipes.rs: library_tickets_are_pinned_print_ingredients_and_pack_long_lists
+test "src/tests/recipes.rs library_tickets_are_pinned_print_ingredients_and_pack_long_lists" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        seed_recipe("big", "u1", "Big stew")?
+        let _ = sql.exec("UPDATE recipes SET servings=6,prep_minutes=40,thumbnail_jpeg=X'FFD8FFD9' WHERE id='big'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i0','r','ingredient',0,'Silken tofu','300','g',0),('i1','r','ingredient',1,'Chilli flakes','1/2','tsp',1),('s0','r','step',0,'Blend everything','','',0)", [])?
+        for position in 0u64..=TICKET_COLUMNS_AFTER {
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES(?,'big','ingredient',?,?)", [sql.text("b$position"), sql.int(position.to_i64()), sql.text("Item $position")])?
+        }
+        let cards = library_cards("u1")?
+        assert cards.len() == 2u64
+        attach_ingredients("u1", mut cards)?
+        let found_big = false
+        let found_r = false
+        for c in cards {
+            if c.id == "big" {
+                found_big = true
+                assert c.has_thumbnail
+                assert c.serves() == "Serves 6"
+                assert c.total_time() == "40 min"
+                assert c.packed()
+                assert c.ingredients.len() == 9u64
+                assert c.phone_hidden() == 3u64
+            } else if c.id == "r" {
+                found_r = true
+                assert !c.has_thumbnail
+                assert !c.packed()
+                assert c.ingredients.len() == 2u64
+                assert c.ingredients[0u64].text == "Silken tofu"
+                assert c.ingredients[1u64].optional() == true
+            }
+        }
+        assert found_big && found_r
+    }
+}
+
+// src/tests/recipes.rs: revisions_store_version_snapshots_and_render_read_only (read side)
+test "src/tests/recipes.rs revisions store version snapshots and find scopes to owner" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('b1','r','step',0,'Boil water')", [])?
+        let snap = recipe_snapshot("u1", "r")?
+        assert snap.title == "Test"
+        assert snap.steps[0u64].text == "Boil water"
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v1','r',1,'Original recipe',?,'2026-10-15T22:11:05+00:00')", [sql.text(std.json.encode(snap))])?
+        let got = find_version("u1", "r", 1i64)?
+        assert got.label == "Original recipe"
+        assert got.snapshot.steps[0u64].text == "Boil water"
+        assert got.created_at == "2026-10-15T22:11:05+00:00"
+        let versions = recipe_versions("u1", "r")?
+        assert versions.len() == 1u64
+        assert versions[0u64].created_display == "15 Oct 2026, 22:11"
+        assert (try { find_version("u1", "r", 3i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { find_version("u2", "r", 1i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { find_recipe("u2", "r")?; false } catch { sql.Error.NotFound => true, e => fail e })
+    }
+}
+
+// AGENTS.md invariant: every query scoped to the owner except the shared read-only view
+test "shared read-only view follows group membership and sharing" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_user("u3")?
+        seed_group("g1", ["u1", "u2"])?
+        seed_recipe("r", "u1", "Shared")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('b','r','ingredient',0,'Salt')", [])?
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='r'", [])?
+        let (own, owner) = find_readable_recipe("u1", "r")?
+        assert owner is .None
+        assert own.title == "Shared"
+        let (shared, owner2) = find_readable_recipe("u2", "r")?
+        assert shared.title == "Shared"
+        assert owner2 is .Some(o) && o.id == "u1" && o.username == "u1"
+        // A non-member cannot read it even when shared.
+        assert (try { find_readable_recipe("u3", "r")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        // Unsharing hides it from the group member.
+        let _ = sql.exec("UPDATE recipes SET shared=0 WHERE id='r'", [])?
+        assert (try { find_readable_recipe("u2", "r")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        // Membership ending hides it again.
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='r'", [])?
+        let _ = sql.exec("DELETE FROM group_members WHERE user_id='u2'", [])?
+        assert (try { find_readable_recipe("u2", "r")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        // Group cards list only shared recipes of the viewer's group.
+        seed_recipe("r2", "u1", "Private")?
+        let cards = group_cards("u1")?
+        assert cards.len() == 1u64
+        assert cards[0u64].id == "r"
+        assert cards[0u64].owner == "u1"
+        // Attach ingredients uses the readable scope.
+        attach_ingredients("u1", mut cards)?
+        assert cards[0u64].ingredients.len() == 1u64
+    }
+}
+
+// Review breaks B04-B08: owner scoping and the version schema check.
+test "sources are scoped to the recipe owner" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "R")?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('s1','r',0,'Web','https://x.test')", [])?
+        let own = sources("u1", "r")?
+        assert own.len() == 1u64 && own[0u64].title == "Web"
+        assert sources("u2", "r")?.is_empty()
+        assert sources("u1", "missing")?.is_empty()
+    }
+}
+
+test "attach_ingredients only loads ingredients readable by the viewer" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_user("u3")?
+        seed_group("g1", ["u1", "u2"])?
+        seed_recipe("r", "u1", "Shared")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('i1','r','ingredient',0,'Salt')", [])?
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='r'", [])?
+        let out_cards = group_cards("u2")?
+        attach_ingredients("u2", mut out_cards)?
+        assert out_cards[0u64].ingredients.len() == 1u64
+        let outsider_cards: Vec<LibraryCard> = [card("r")]
+        attach_ingredients("u3", mut outsider_cards)?
+        assert outsider_cards[0u64].ingredients.is_empty()
+    }
+}
+
+test "recipe_versions is empty for another owner" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "R")?
+        let snap = recipe_snapshot("u1", "r")?
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v1','r',1,'Original recipe',?,'2026-10-15T22:11:05+00:00')", [sql.text(std.json.encode(snap))])?
+        assert recipe_versions("u1", "r")?.len() == 1u64
+        assert recipe_versions("u2", "r")?.is_empty()
+        assert recipe_versions("u1", "missing")?.is_empty()
+    }
+}
+
+test "find_version rejects an unsupported snapshot schema" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "R")?
+        let snap = "{\"schemaVersion\":2,\"title\":\"R\",\"plateName\":\"\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v2','r',1,'Future',?,'2026-10-15T22:11:05+00:00')", [sql.text(snap)])?
+        assert (try { find_version("u1", "r", 1i64)?; false } catch { sql.Error.Decode => true, e => fail e })
+        assert (try { find_version("u2", "r", 1i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+    }
+}
+
+test "library_cards lists only the user's recipes" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r1", "u1", "One")?
+        seed_recipe("r2", "u2", "Two")?
+        let one = library_cards("u1")?
+        assert one.len() == 1u64 && one[0u64].id == "r1"
+        let two = library_cards("u2")?
+        assert two.len() == 1u64 && two[0u64].id == "r2"
+        assert library_cards("u3")?.is_empty()
+    }
+}
+
+test "display_timestamp accepts space leap seconds and far years" {
+    assert display_timestamp("2026-10-15 22:11:05Z") == "15 Oct 2026, 22:11"
+    assert display_timestamp("2026-10-15T22:11:60+00:00") == "15 Oct 2026, 22:11"
+    assert display_timestamp("0001-01-01T00:00:00+00:00") == "1 Jan 0001, 00:00"
+    assert display_timestamp("9999-12-31T23:59:59+00:00") == "31 Dec 9999, 23:59"
+}

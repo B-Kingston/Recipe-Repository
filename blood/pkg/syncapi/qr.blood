@@ -1,0 +1,31 @@
+/// The production QR provider: `bqr` core (fast_qr 0.15 compatible) modules
+/// drawn as the same plain SVG path `sync::qr_svg_path` builds with a
+/// four-module quiet zone.
+namespace syncapi
+
+pub layer Qr.Svg: syncstore.Qr {
+    fn svg(text: str) -> (u64, str) fails { syncstore.QrError } {
+        let input: Vec<u8> = std.bytes.of_str(text.clone())
+        let encoded_res: Result<bqr.QrCode, bqr.Error> = try { bqr.encode(input.view_of(), bqr.Options.default())? }
+        let encoded: bqr.QrCode = match encoded_res {
+            .Ok(v) => v,
+            .Err(e) => fail syncstore.QrError { message: bqr.Error.message(e) },
+        }
+        let quiet: u64 = 4u64
+        let n: u64 = encoded.size()
+        let size: u64 = n + quiet * 2u64
+        let path: str = ""
+        let y: u64 = 0u64
+        while y < n {
+            let x: u64 = 0u64
+            while x < n {
+                if encoded.is_dark(y, x) {
+                    path.push("M${x + quiet} ${y + quiet}h1v1h-1z")
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        (size, path)
+    }
+}

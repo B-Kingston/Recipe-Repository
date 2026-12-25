@@ -1,0 +1,130 @@
+namespace library
+
+@derive(sql.Row)
+priv struct RecipeVectorRow {
+    priv kind: str,
+    priv seconds: f64,
+    priv vector: Vec<u8>,
+}
+
+/// Moment vectors of a recipe, ordered by seconds.
+pub fn recipe_moment_vectors(recipe_id: str) -> Vec<MomentVector> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<MomentVectorRow>(
+        "SELECT kind,seconds,vector FROM recipe_moment_vectors WHERE recipe_id=? ORDER BY seconds",
+        [sql.text(recipe_id)],
+    )?
+    moment_vectors(move rows)
+}
+
+/// True when the recipe has a moment pool to match its steps against.
+pub fn recipe_has_moment_pool(recipe_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let exists: bool = sql"SELECT EXISTS(SELECT 1 FROM recipe_moment_vectors WHERE recipe_id=$recipe_id)".scalar<bool>()?
+    exists
+}
+
+/// Replaces a saved recipe's moment pool with a freshly captured one.
+pub fn store_recipe_moment_pool(recipe_id: str, pool: MomentPool) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("DELETE FROM recipe_moment_vectors WHERE recipe_id=?", [sql.text(recipe_id)])?
+            let _ = sql.exec("DELETE FROM recipe_moment_stills WHERE recipe_id=?", [sql.text(recipe_id)])?
+            for vector in pool.vectors {
+                let blob: Vec<u8> = to_blob(vector.vector.view_of())
+                let _ = sql.exec(
+                    "INSERT INTO recipe_moment_vectors(recipe_id,kind,seconds,vector)VALUES(?,?,?,?)",
+                    [sql.text(recipe_id), sql.text(vector.kind.as_str()), sql.real(vector.seconds), sql.bytes(blob.view_of())],
+                )?
+            }
+            for still in pool.stills {
+                let _ = sql.exec(
+                    "INSERT OR REPLACE INTO recipe_moment_stills(recipe_id,seconds,jpeg)VALUES(?,?,?)",
+                    [sql.text(recipe_id), sql.int(still.seconds.to_i64()), sql.bytes(still.jpeg.view_of())],
+                )?
+            }
+            ()
+        }
+    })?
+    ()
+}
+
+/// Replaces the matched moments of every step of a recipe.
+@derive(sql.Row)
+priv struct BlockIdOnlyRow { priv id: str }
+
+pub fn replace_recipe_step_moments(recipe_id: str, moments: Vec<StepMomentEntry>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let step_ids = sql.query_as<BlockIdOnlyRow>("SELECT id FROM recipe_blocks WHERE recipe_id=?", [sql.text(recipe_id.clone())])?
+            for row in move step_ids {
+                let _ = sql.exec("DELETE FROM recipe_step_moments WHERE step_id=?", [sql.text(row.id)])?
+            }
+            for entry in moments {
+                let _ = sql.exec(
+                    "INSERT INTO recipe_step_moments(step_id,seconds,source)VALUES(?,?,?)",
+                    [sql.text(entry.step_id), sql.int(entry.moment.seconds.to_i64()), sql.text(entry.moment.source.as_str())],
+                )?
+            }
+            ()
+        }
+    })?
+    ()
+}
+
+@derive(sql.Row)
+priv struct RecipeStepMomentRow {
+    priv step_id: str,
+    priv position: i64,
+    priv seconds: i64,
+    priv source: str,
+}
+
+/// Matched moments of a recipe's steps, keyed by step block id.
+pub fn recipe_step_moments(recipe_id: str) -> Map<str, StepMoment> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<RecipeStepMomentRow>(
+        "SELECT m.step_id AS step_id,b.position AS position,m.seconds AS seconds,m.source AS source FROM recipe_step_moments m JOIN recipe_blocks b ON b.id=m.step_id WHERE b.recipe_id=?",
+        [sql.text(recipe_id)],
+    )?
+    let out: Map<str, StepMoment> = Map.new<str, StepMoment>()
+    for row in move rows {
+        if row.position < 0i64 || row.seconds < 0i64 { continue }
+        let source: Option<MomentKind> = MomentKind.parse(row.source)
+        if source is .Some(src) {
+            out.insert(row.step_id, StepMoment { step_index: row.position.to_u64(), seconds: row.seconds.to_u64(), source: src })
+        }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct RecipeStepTextRow {
+    priv id: str,
+    priv text: str,
+}
+
+/// The recipe's step blocks in order: (block id, text).
+pub fn recipe_step_texts(recipe_id: str) -> Vec<StepText> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<RecipeStepTextRow>(
+        "SELECT id,text FROM recipe_blocks WHERE recipe_id=? AND section='step' ORDER BY position",
+        [sql.text(recipe_id)],
+    )?
+    let out: Vec<StepText> = []
+    for row in move rows { out.push(StepText { id: row.id, text: row.text }) }
+    out
+}
+
+/// Seconds of the stills a recipe can show.
+pub fn recipe_still_seconds(recipe_id: str) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SecondsRow>(
+        "SELECT seconds FROM recipe_moment_stills WHERE recipe_id=? ORDER BY seconds",
+        [sql.text(recipe_id)],
+    )?
+    let out: Vec<u64> = []
+    for row in move rows { out.push(if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }) }
+    out
+}
+
+/// One still of a recipe's moment pool, readable by owner or shared group member.
+pub fn find_recipe_still(viewer_id: str, recipe_id: str, seconds: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    let query: str = "SELECT s.jpeg FROM recipe_moment_stills s JOIN recipes r ON r.id=s.recipe_id WHERE r.id=?2 AND s.seconds=?3 AND $READABLE_BY_VIEWER"
+    sql.scalar_opt<Vec<u8>>(query, [sql.text(viewer_id), sql.text(recipe_id), sql.int(seconds)])?
+}

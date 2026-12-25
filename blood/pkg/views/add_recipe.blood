@@ -1,0 +1,31 @@
+/// Add-recipe card page (templates/add_recipe.html).
+namespace views
+
+@derive(std.Json)
+pub struct AddRecipeView {
+    pub account_menu: Option<AccountMenu>
+    pub error: str
+    pub guidance: str
+    pub search_grounding: bool
+    pub prompt: str
+    pub use_description: bool
+    pub use_audio: bool
+    pub use_ocr: bool
+    pub cleaner_configured: bool
+    pub ai_key_needed: bool = false
+}
+
+pub fn AddRecipeView.to_value(move view: AddRecipeView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("error", v_str(view.error)),
+        ("guidance", v_str(view.guidance)),
+        ("search_grounding", v_bool(view.search_grounding)),
+        ("prompt", v_str(view.prompt)),
+        ("use_description", v_bool(view.use_description)),
+        ("use_audio", v_bool(view.use_audio)),
+        ("use_ocr", v_bool(view.use_ocr)),
+        ("cleaner_configured", v_bool(view.cleaner_configured)),
+        ("ai_key_needed", v_bool(view.ai_key_needed)),
+    ])
+}

@@ -600,6 +600,11 @@ pub(crate) fn checked_versions(
                 "Recipe {number}: saved version {place} must be numbered 1 or more."
             ));
         }
+        if version.version > 1_000_000_000 {
+            return Err(format!(
+                "Recipe {number}: saved version {place} must be numbered at most 1,000,000,000."
+            ));
+        }
         if checked
             .last()
             .is_some_and(|last| version.version <= last.version)

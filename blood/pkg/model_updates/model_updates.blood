@@ -1,0 +1,572 @@
+/// Newer-model notices from models.dev (feature 26), from `src/model_updates.rs`.
+/// Only API endpoints are checked: this app reaches AI services by API key only
+/// and ships without Pi, so subscription models and the npm Pi version check
+/// are not part of this port.
+namespace model_updates
+
+priv const FEATURE: u32 = 26
+priv const R_DISMISS: u32 = 1
+
+pub const CATALOG_URL: str = "https://models.dev/api.json"
+/// app_settings keys: the last finding, and the model the cook dismissed.
+pub const FOUND_SETTING: str = "model_update"
+pub const DISMISSED_SETTING: str = "model_update_dismissed"
+/// Background job kind and id.
+pub const JOB_KIND: str = "model-updates"
+pub const JOB_ID: str = "model-updates"
+/// Largest catalog reply accepted, in bytes. models.dev is a few megabytes; a
+/// hostile or runaway reply is refused before JSON parsing.
+pub const MAX_RESPONSE_BYTES: u64 = 8_388_608u64
+/// models.dev lookup timeout: connect 10 s, total 60 s.
+const CATALOG_CONNECT_MS: u64 = 10_000u64
+const CATALOG_TOTAL_MS: u64 = 60_000u64
+/// Endpoint model discovery: 30 s total, 20 pages of 1000 models.
+const MODEL_LIST_TIMEOUT_MS: u64 = 30_000u64
+const MODEL_LIST_MAX_PAGES: u64 = 20u64
+
+@derive(Eq)
+pub struct Model {
+    pub family: Option<str>
+    pub release_date: Option<str>
+    pub status: Option<str>
+    pub tool_call: bool
+}
+
+@derive(Eq)
+pub struct Provider {
+    pub models: Map<str, Model>
+}
+
+/// models.dev, by provider id; only the fields compared are read.
+@derive(Eq)
+pub struct Catalog {
+    pub providers: Map<str, Provider>
+}
+
+/// A newer model, as stored and as the library page shows it.
+@derive(Eq)
+pub struct Update {
+    pub current: str,
+    pub newer: str,
+    /// Always false in this port: the Pi/npm rebuild notice is omitted.
+    pub rebuild: bool,
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i: u64 = n
+            while i > 0u64 {
+                let idx: u64 = i - 1u64
+                if keys.get(idx) == key { return .Some(values.get(idx).clone()) }
+                i -= 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_string(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match json_field(obj, key) {
+        .None => .Ok(.None),
+        .Some(.Null) => .Ok(.None),
+        .Some(.Str { value }) => .Ok(.Some(value)),
+        .Some(_) => .Err("the catalog could not be read"),
+    }
+}
+
+priv fn parse_model(v: std.json.Value) -> Result<Model, str> {
+    match v {
+        .Object { .. } => {
+            let family: Option<str> = match opt_string(v.clone(), "family") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            let release_date: Option<str> = match opt_string(v.clone(), "release_date") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            let status: Option<str> = match opt_string(v.clone(), "status") {
+                .Ok(x) => x,
+                .Err(e) => return .Err(e),
+            }
+            let tool_call: bool = match json_field(v, "tool_call") {
+                .None => false,
+                .Some(.Bool { value }) => value,
+                .Some(_) => return .Err("the catalog could not be read"),
+            }
+            .Ok(Model { family, release_date, status, tool_call })
+        },
+        _ => .Err("the catalog could not be read"),
+    }
+}
+
+priv fn parse_provider(v: std.json.Value) -> Result<Provider, str> {
+    match v {
+        .Object { .. } => {
+            let models_value: std.json.Value = match json_field(v, "models") {
+                .Some(m) => m,
+                .None => return .Err("the catalog could not be read"),
+            }
+            let .Object { keys, values } = models_value else { return .Err("the catalog could not be read") }
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let models: Map<str, Model> = Map.new<str, Model>()
+            for i in 0u64..n {
+                let model: Model = match parse_model(values.get(i).clone()) {
+                    .Ok(m) => m,
+                    .Err(e) => return .Err(e),
+                }
+                models.insert(keys.get(i).clone(), move model)
+            }
+            .Ok(Provider { models })
+        },
+        _ => .Err("the catalog could not be read"),
+    }
+}
+
+/// Parses a models.dev catalog reply. Unknown fields are ignored; missing or
+/// wrongly typed compared fields fail the whole catalog, as serde does.
+pub fn parse_catalog(text: str) -> Result<Catalog, str> {
+    if text.len() > MAX_RESPONSE_BYTES {
+        return .Err("the catalog reply was too large")
+    }
+    let root: std.json.Value = match settings.parse_json(text) {
+        .Some(v) => v,
+        .None => return .Err("the catalog could not be read"),
+    }
+    let .Object { keys, values } = root else { return .Err("the catalog could not be read") }
+    let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+    let providers: Map<str, Provider> = Map.new<str, Provider>()
+    for i in 0u64..n {
+        let provider: Provider = match parse_provider(values.get(i).clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        providers.insert(keys.get(i).clone(), move provider)
+    }
+    .Ok(Catalog { providers })
+}
+
+/// An id without its version numbers, so `claude-opus-5-6` matches
+/// `claude-opus-5-5` but `gpt-6-luna-healthcare` does not match `gpt-6-luna`.
+pub fn shape(id: str) -> str {
+    let out: str = ""
+    for dash in id.split("-") {
+        for part in dash.split(".") {
+            let digits: bool = is_all_digits(part)
+            if digits { continue }
+            if out.len() > 0u64 { out.push("-") }
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    for cp: u32 in text.chars() {
+        if !(cp >= '0' && cp <= '9') { return false }
+    }
+    true
+}
+
+/// The latest released model of `current`'s line that is newer than it.
+pub fn newer_model(catalog: Catalog, provider: str, current: str) -> Option<str> {
+    let prov: Provider = match catalog.providers.lookup(provider) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let mine: Model = match prov.models.lookup(current.clone()) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let family: str = match mine.family { .Some(f) => f, .None => return .None }
+    let released: str = match mine.release_date { .Some(r) => r, .None => return .None }
+    let current_shape: str = shape(current)
+    let best: Option<str> = .None
+    let best_date: str = ""
+    for key in prov.models.keys_view() {
+        let id: str = key.clone()
+        let model: Model = match prov.models.lookup(id.clone()) {
+            .Some(m) => m,
+            .None => continue,
+        }
+        match model.family {
+            .Some(f) => if f != family { continue },
+            .None => continue,
+        }
+        let date: str = match model.release_date { .Some(d) => d, .None => continue }
+        if !(date > released) { continue }
+        if model.status is .Some(_) { continue }
+        if !model.tool_call { continue }
+        if shape(id.clone()) != current_shape { continue }
+        let better: bool = match best {
+            .None => true,
+            .Some(previous) => date > best_date || (date == best_date && id > previous),
+        }
+        if better {
+            best = .Some(id)
+            best_date = date
+        }
+    }
+    best
+}
+
+/// Parses the stored finding. Required fields match Rust's Update.
+pub fn parse_update(text: str) -> Option<Update> {
+    let root: std.json.Value = settings.parse_json(text)?
+    match root {
+        .Object { .. } => (),
+        _ => return .None,
+    }
+    let current: str = match json_field(root.clone(), "current") {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let newer: str = match json_field(root.clone(), "newer") {
+        .Some(.Str { value }) => value,
+        _ => return .None,
+    }
+    let rebuild: bool = match json_field(root, "rebuild") {
+        .Some(.Bool { value }) => value,
+        _ => return .None,
+    }
+    .Some(Update { current, newer, rebuild })
+}
+
+/// The compact JSON Rust's `serde_json::to_string(&Update)` writes.
+pub fn update_json(update: Update) -> str {
+    let out: str = "{\"current\":"
+    out.push(std.json.encode<str>(update.current))
+    out.push(",\"newer\":")
+    out.push(std.json.encode<str>(update.newer))
+    out.push(",\"rebuild\":")
+    if update.rebuild { out.push("true") } else { out.push("false") }
+    out.push("}")
+    out
+}
+
+priv fn is_http_ok(status: u16) -> bool { status >= 200u16 && status < 300u16 }
+
+priv fn get_text(url: str, timeout_ms: u64) -> Result<str, str> needs { https.Https, std.sys.Clock } {
+    let req: https.Request = https.Request.get(url.clone())
+        .with_header("User-Agent", "recipe-repository")
+        .with_timeouts(10_000u64, timeout_ms)
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let resp: https.Response = match (try { https.send_following(req, 10u32)? }) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("request failed: ${std.text.show(e)}"),
+    }
+    if !is_http_ok(resp.status) { return .Err("HTTP ${resp.status}") }
+    if resp.body.len() > MAX_RESPONSE_BYTES { return .Err("reply too large") }
+    let text: str = match (try { https.Response.text(resp)? }) {
+        .Ok(t) => t,
+        .Err(_) => return .Err("reply was not UTF-8"),
+    }
+    .Ok(text)
+}
+
+/// What an account writes recipes with: the models.dev provider and the model,
+/// for an API endpoint only. Subscription providers and another account's
+/// shared setup return None.
+priv struct Active {
+    priv provider: str,
+    priv model: str,
+    priv endpoint: settings.Endpoint,
+}
+
+priv fn active(user_id: str) -> Option<Active> needs { sql.Db } fails { sql.Error } {
+    let ai_user: str = settings.ai_account(user_id)?
+    if ai_user != user_id { return .None }
+    let chosen: str = settings.ai_provider(user_id)?
+    // This app has no subscription models; only its own API endpoints count.
+    if settings.pi_provider_for(chosen.clone()) is .Some(_) { return .None }
+    let endpoint: settings.Endpoint = match settings.find_endpoint(user_id, chosen)? {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let native: bool = settings.endpoint_has_web_search(endpoint.spec.clone(), endpoint.base_url.clone())
+    let spec: str = endpoint.spec.clone()
+    let provider: str = if spec == settings.OPENAI_SPEC && native {
+        "openai"
+    } else if spec == settings.ANTHROPIC_SPEC && native {
+        "anthropic"
+    } else if spec == "google" {
+        "google"
+    } else if spec == "mistral" {
+        "mistral"
+    } else if spec == "xai" {
+        "xai"
+    } else if spec == "deepseek" {
+        "deepseek"
+    } else if spec == "openrouter" {
+        "openrouter"
+    } else if spec == "groq" {
+        "groq"
+    } else if spec == "together" {
+        "togetherai"
+    } else if spec == "fireworks" {
+        "fireworks-ai"
+    } else if spec == "cerebras" {
+        "cerebras"
+    } else {
+        return .None
+    }
+    let model: str = settings.endpoint_model(endpoint.clone())
+    .Some(Active { provider, model, endpoint })
+}
+
+/// The finding to show `user_id`: still about the model in use, and not dismissed.
+pub fn pending(user_id: str) -> Option<Update> needs { sql.Db } fails { sql.Error } {
+    let found: str = match settings.app_setting(user_id.clone(), FOUND_SETTING)? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if found == "" { return .None }
+    let update: Update = match parse_update(found) {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    let dismissed: Option<str> = settings.app_setting(user_id.clone(), DISMISSED_SETTING)?
+    if dismissed is .Some(x) && x == update.newer { return .None }
+    let current: Option<str> = match active(user_id)? {
+        .Some(a) => .Some(a.model),
+        .None => .None,
+    }
+    match current {
+        .Some(model) => if model == update.current { .Some(update) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
+/// `POST /model-updates/dismiss`: hides the notice until a newer model appears.
+pub fn dismiss(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let update: Option<Update> = try {
+        pending(call.session.user_id)?
+    } catch { e => fail sql_failure(e) }
+    match update {
+        .Some(u) => {
+            try {
+                settings.set_app_setting(call.session.user_id, DISMISSED_SETTING, u.newer)?
+            } catch { e => fail sql_failure(e) }
+        },
+        .None => (),
+    }
+    server.Reply.redirect("/")
+}
+
+// ---- Endpoint model list (the API-key half of Rust's discover_models) ----
+
+priv fn without_trailing_slash(url: str) -> str {
+    let end: u64 = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == '/' { end -= 1u64 }
+    url[0u64..end].clone()
+}
+
+priv fn anthropic_models_url(base_url: str) -> str {
+    let base: str = without_trailing_slash(base_url)
+    let lower: str = std.text.ascii_lower_str(base)
+    if lower.ends_with("/v1") { "$base/models" } else { "$base/v1/models" }
+}
+
+priv fn parse_model_ids(text: str) -> (Vec<str>, bool, str) {
+    let ids: Vec<str> = []
+    let more: bool = false
+    let last: str = ""
+    let root: std.json.Value = match settings.parse_json(text.clone()) {
+        .Some(v) => v,
+        .None => return (ids, false, last),
+    }
+    let data: Option<std.json.Value> = json_field(root.clone(), "data")
+    match data {
+        .Some(.List { items }) => {
+            for i in 0u64..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                match json_field(item, "id") {
+                    .Some(.Str { value }) => {
+                        if scale.trim_unicode(value.clone()) != "" && !ids.contains(value.clone()) {
+                            ids.push(value)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    match json_field(root.clone(), "has_more") {
+        .Some(.Bool { value }) => more = value,
+        _ => (),
+    }
+    match json_field(root, "last_id") {
+        .Some(.Str { value }) => last = value,
+        _ => (),
+    }
+    (ids, more, last)
+}
+
+priv fn anthropic_list_request(url: str, key: str) -> https.Request {
+    https.Request.get(url.clone())
+        .with_header("User-Agent", "recipe-repository")
+        .with_header("x-api-key", key.clone())
+        .with_header("anthropic-version", "2023-06-01")
+        .with_timeouts(10_000u64, MODEL_LIST_TIMEOUT_MS)
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+}
+
+priv fn endpoint_models(endpoint: settings.Endpoint) -> Vec<str> needs { https.Https, std.sys.Clock } {
+    let spec: str = endpoint.spec.clone()
+    let base: str = scale.trim_unicode(endpoint.base_url.clone())
+    let key: str = scale.trim_unicode(endpoint.api_key.clone())
+    if base == "" { return [] }
+    let ids: Vec<str> = []
+    if spec == settings.ANTHROPIC_SPEC && key != "" {
+        let after: str = ""
+        let models_url: str = anthropic_models_url(base.clone())
+        for _ in 0u64..MODEL_LIST_MAX_PAGES {
+            let full: str = if after == "" {
+                "$models_url?limit=1000"
+            } else {
+                "$models_url?limit=1000&after_id=$after"
+            }
+            let req: https.Request = anthropic_list_request(full, key)
+            let resp: https.Response = match (try { https.send_following(req, 10u32)? }) {
+                .Ok(r) => r,
+                .Err(_) => return [],
+            }
+            if !is_http_ok(resp.status) { return [] }
+            if resp.body.len() > MAX_RESPONSE_BYTES { return [] }
+            let text: str = match (try { https.Response.text(resp)? }) {
+                .Ok(t) => t,
+                .Err(_) => return [],
+            }
+            let (page_ids, more, last) = parse_model_ids(text)
+            for id in page_ids { if !ids.contains(id.clone()) { ids.push(id.clone()) } }
+            if !more || last == "" { break }
+            after = last
+        }
+        return ids
+    }
+    let url: str = "${without_trailing_slash(base)}/models"
+    let req: https.Request = https.Request.get(url.clone())
+        .with_header("User-Agent", "recipe-repository")
+        .with_timeouts(10_000u64, MODEL_LIST_TIMEOUT_MS)
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+    if key != "" { req = req.with_header("Authorization", "Bearer $key") }
+    let resp: https.Response = match (try { https.send_following(req, 10u32)? }) {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    if !is_http_ok(resp.status) { return [] }
+    if resp.body.len() > MAX_RESPONSE_BYTES { return [] }
+    let text: str = match (try { https.Response.text(resp)? }) {
+        .Ok(t) => t,
+        .Err(_) => return [],
+    }
+    let (page_ids, _, _) = parse_model_ids(text)
+    page_ids
+}
+
+priv fn check_account(user_id: str, catalog: Catalog) -> () needs { sql.Db, std.sys.Clock, https.Https } fails { sql.Error } {
+    let found: str = ""
+    match active(user_id.clone())? {
+        .Some(active) => {
+            let current: str = active.model.clone()
+            match newer_model(catalog, active.provider, current.clone()) {
+                .Some(newer) => {
+                    let listed: bool = endpoint_models(active.endpoint).contains(newer.clone())
+                    // No Pi rebuild notice in this port: only a model the
+                    // endpoint itself lists is reported.
+                    if listed {
+                        found = update_json(Update { current, newer, rebuild: false })
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    settings.set_app_setting(user_id, FOUND_SETTING, found)?
+}
+
+/// Fetches models.dev once and updates every account's finding. Errors are for
+/// the caller to log; one account's failure never stops the others.
+pub fn check() -> Result<(), str> needs { sql.Db, std.sys.Clock, https.Https, std.Log } {
+    let text: str = match get_text(CATALOG_URL, CATALOG_TOTAL_MS) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let catalog: Catalog = match parse_catalog(text) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let users: Vec<str> = match (try { settings.all_user_ids()? }) {
+        .Ok(u) => u,
+        .Err(e) => return .Err("database: $e"),
+    }
+    for user_id in users {
+        match (try { check_account(user_id.clone(), catalog)? }) {
+            .Ok(_) => (),
+            .Err(e) => std.Log.warn("Newer-model check failed for an account", [std.log.Field.Str("error", std.text.show(e))]),
+        }
+    }
+    std.Log.info("Checked for newer models", [])
+    .Ok(())
+}
+
+/// Starts the daily update job. Called at startup when MODEL_UPDATE_CHECK is on.
+pub fn start() needs { web.Jobs } {
+    let _ = web.Jobs.start(web.NewJob {
+        id: JOB_ID.clone(),
+        owner: "",
+        kind: JOB_KIND.clone(),
+        lane: .Background,
+    })
+}
+
+/// Runs one daily check job; the app's scheduler thread starts the next one when due,
+/// so no job runner ever sleeps.
+pub fn watch(job_id: str) needs { web.Jobs, https.Https, sql.Db, std.sys.Clock, std.Log } {
+    if web.Jobs.cancelled(job_id) { return }
+    match check() {
+        .Ok(_) => (),
+        .Err(e) => std.Log.warn("Newer-model check could not run", [std.log.Field.Str("error", e)]),
+    }
+}
+
+pub layer UpdateWork: web.JobWork needs { web.JobWork, web.Jobs, https.Https, sqlite.Db, std.sys.Clock, std.Log } {
+    fn run(job: web.Job) -> web.JobState {
+        provide { sqlite.SqlDb } {
+        if job.kind != JOB_KIND { return web.JobWork.run(job) }
+        watch(job.id.clone())
+        .Done("")
+
+        }}
+}
+
+pub layer Updates: web.Feature needs { web.Feature, sqlite.Db, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Post, "/model-updates/dismiss", web.id(FEATURE, R_DISMISS))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(FEATURE) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_DISMISS => dismiss(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

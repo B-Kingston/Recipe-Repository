@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Authorise Codex · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+
+<div class="auth-flow" id="auth-flow">
+
+<div class="form-intro">
+  <p class="eyebrow">Configuration / AI</p>
+  <h1>Authorise Codex</h1>
+  <p class="deck">Sign in with your ChatGPT Plus or Pro account so Recipe Repository can generate recipes with Codex.</p>
+</div>
+<div class="compact-panel" data-codex-flow="" data-codex-interval="1099511627776">
+  <div class="block" id="codex-flow-waiting" hidden>
+    <h2>1. Open the sign-in page</h2>
+    <p class="muted">Open <a href="?q" target="_blank" rel="noopener">chatgpt.com/codex/device</a> (it opens in a new tab) and sign in to ChatGPT. Then come back here.</p>
+    <h2>2. Enter this code</h2>
+    <p class="codex-user-code"></p>
+    <p class="muted">This checks automatically and finishes as soon as your account is connected. The code expires in -1 seconds.</p>
+    
+    <div class="actions">
+      <form class="inline" method="post" action="/settings/authorise-codex/check/" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" data-busy-label="Checking…">
+        <button class="primary" type="submit">I’ve approved — check now</button>
+      </form>
+      <a class="button" href="/settings" data-auth-close>Cancel</a>
+    </div>
+  </div>
+  <div class="block" id="codex-flow-done" hidden>
+    <h2>Connected</h2>
+    <p class="muted">Your Codex account is connected. Returning to Settings…</p>
+  </div>
+  <div class="block" id="codex-flow-failed">
+    <h2>Authorisation incomplete</h2>
+    <p class="error" role="alert" id="codex-flow-failed-message">--&#62;</p>
+    <p class="actions"><a class="button primary" href="/settings/authorise-codex" hx-get="/settings/authorise-codex" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" hx-push-url="false">Try again</a><a class="button" href="/settings" data-auth-close>Back to Settings</a></p>
+  </div>
+</div>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

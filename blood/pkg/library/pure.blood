@@ -1,0 +1,97 @@
+namespace library
+
+/// A stored RFC3339 timestamp as a short UTC display date, e.g. "15 Oct 2026, 22:11".
+pub fn display_timestamp(stored: str) -> str {
+    let t: Option<scale.UtcTime> = scale.parse_rfc3339(stored)
+    match t {
+        .None => stored.clone(),
+        .Some(dt) => format_stamp_display(dt, true),
+    }
+}
+
+fn format_stamp_display(dt: scale.UtcTime, with_time: bool) -> str {
+    let month: str = scale.short_month(dt.month)
+    let year: str = scale.UtcTime.year_text(dt)
+    if with_time {
+        let hh: u64 = dt.hour.to_u64()
+        let mm: u64 = dt.minute.to_u64()
+        let htext: str = if hh < 10u64 { "0$hh" } else { "$hh" }
+        let mtext: str = if mm < 10u64 { "0$mm" } else { "$mm" }
+        "${dt.day.to_u64()} $month $year, $htext:$mtext"
+    } else {
+        "${dt.day.to_u64()} $month $year"
+    }
+}
+
+/// The block-change label, e.g. "Step added" or "Ingredient edited".
+pub fn block_label(section: str, action: str) -> str {
+    let noun: str = if section == "step" { "Step" } else { "Ingredient" }
+    "$noun $action"
+}
+
+/// A title's filing letter (first alphanumeric) followed by lower-case title; a plain key
+/// string that keeps the Rust tuple order.
+pub fn a_to_z_sort_key(title: str) -> str {
+    let (letter, lower) = recipe.a_to_z_key(title)
+    "$letter$lower"
+}
+
+/// Files cards A to Z by the same key as Rust's `file_a_to_z`.
+pub fn file_a_to_z(mut cards: Vec<LibraryCard>) {
+    cards.sort_by_key(|card: LibraryCard| -> str { a_to_z_sort_key(card.title) })
+}
+
+/// Stamps each card with its creation date as printed on a ticket.
+pub fn stamp_added(mut cards: Vec<LibraryCard>) {
+    let parsed: Vec<Option<scale.UtcTime>> = []
+    for card in cards {
+        parsed.push(scale.parse_rfc3339(card.created_at))
+    }
+    let per_day: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..parsed.len() {
+        match parsed[i] {
+            .Some(dt) => {
+                let key: str = scale.UtcTime.date_key(dt)
+                let seen: u64 = per_day.lookup(key.clone()) ?? 0u64
+                per_day.insert(key, seen + 1u64)
+            },
+            .None => (),
+        }
+    }
+    for i in 0u64..cards.len() {
+        match parsed[i] {
+            .Some(dt) => {
+                let key: str = scale.UtcTime.date_key(dt)
+                let count: u64 = per_day.lookup(key) ?? 0u64
+                cards[i].added = format_stamp_display(dt, count > 1u64)
+            },
+            .None => { cards[i].added = "" },
+        }
+    }
+}
+
+/// Little-endian f32 bytes for a BLOB column.
+pub fn to_blob(vector: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(vector.len() * 4u64)
+    for v in vector {
+        let bits: u32 = v.to_bits()
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+    }
+    out
+}
+
+/// Reads a stored vector; None when the BLOB is not a full vector.
+pub fn from_blob(bytes: [u8]) -> Option<Vec<f32>> {
+    if bytes.len() != EMBEDDING_DIMENSIONS * 4u64 { return .None }
+    let out: Vec<f32> = Vec.with_capacity<f32>(EMBEDDING_DIMENSIONS)
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let bits: u32 = std.bytes.load_u32_le(bytes, at)
+        out.push(std.f32.from_bits(bits))
+        at += 4u64
+    }
+    .Some(out)
+}

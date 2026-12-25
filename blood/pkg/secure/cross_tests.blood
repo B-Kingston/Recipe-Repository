@@ -1,0 +1,79 @@
+namespace secure
+
+@derive(std.Json)
+priv struct RustWrapped {
+    alg: str,
+    salt: str,
+    m: u32,
+    t: u32,
+    p: u32,
+    nonce: str,
+    ct: str,
+}
+
+priv fn secure_data_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let a: str = std.path.join("pkg/secure/testdata", name)
+    if std.sys.Fs.exists(a)? { return a }
+    let b: str = std.path.join("testdata", name)
+    if std.sys.Fs.exists(b)? { return b }
+    fail std.NotFound {}
+}
+
+priv fn fixture_value(text: str, key: str) -> str fails { std.NotFound } {
+    for line in text.lines() {
+        let tab: u64 = try { line.find("\t")? } catch { std.NotFound {} => continue }
+        let k: view str = line[0u64..tab]
+        if k == key {
+            return line[tab + 1u64..line.len()].clone()
+        }
+    }
+    fail std.NotFound {}
+}
+
+test "Rust crypto fixtures verify and open in Blood" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed, Crypto.Live } {
+        let path: str = secure_data_path("rust_fixtures.txt")?
+        let text: str = std.sys.Fs.read_text(path)?
+        let pass: str = fixture_value(text, "rust_passphrase")?
+        let phc: str = fixture_value(text, "rust_phc")?
+        let phc_empty: str = fixture_value(text, "rust_phc_empty")?
+        assert pass == "correct horse battery staple"
+        assert Crypto.verify_password_checked(pass, phc)?
+        assert !Crypto.verify_password_checked("wrong password", phc)?
+        assert Crypto.verify_password_checked("", phc_empty)?
+        assert !Crypto.verify_password_checked("x", phc_empty)?
+
+        let key: Vec<u8> = Crypto.base64_decode(fixture_value(text, "rust_key_b64")?, Base64Alphabet.Standard, true)?
+        assert key.len() == 32u64
+        for i in 0..32u64 { assert key[i] == i.to_u8() }
+        let key_qr: str = fixture_value(text, "rust_key_qr")?
+        let expected_qr: str = "rrkey:1:${Crypto.base64_encode(key.view_of(), Base64Alphabet.UrlSafe, false)}"
+        assert key_qr == expected_qr
+        assert Crypto.sha256_hex(b"abc") == fixture_value(text, "rust_sha256_hex")?
+        assert Crypto.hmac_sha256_hex(key.view_of(), b"message") == fixture_value(text, "rust_hmac_hex")?
+        let jpeg: [u8; 10] = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x10u8, 0x4au8, 0x46u8, 0x49u8, 0x46u8]
+        assert Crypto.hmac_sha256_hex(key.view_of(), jpeg) == fixture_value(text, "rust_blob_id_hex")?
+
+        let sealed: Vec<u8> = Crypto.base64_decode(fixture_value(text, "rust_blob_b64")?, Base64Alphabet.Standard, true)?
+        let opened: Vec<u8> = Crypto.open_sealed(key.view_of(), sealed.view_of(), b"blob-abc-123")?
+        assert opened == jpeg
+
+        let doc: Vec<u8> = Crypto.base64_decode(fixture_value(text, "rust_doc_body_b64")?, Base64Alphabet.Standard, true)?
+        let doc_plain: Vec<u8> = Crypto.open_sealed(key.view_of(), doc.view_of(), b"doc-123|recipe")?
+        let want_json: str = "{\"title\":\"Soup\",\"steps\":[\"Boil\"]}"
+        assert doc_plain == std.bytes.of_str(want_json)
+
+        let wrapped: RustWrapped = std.json.decode<RustWrapped>(fixture_value(text, "rust_wrapped_json")?)?
+        assert wrapped.alg == "argon2id-aes256gcm"
+        let salt: Vec<u8> = Crypto.base64_decode(wrapped.salt, Base64Alphabet.Standard, true)?
+        let nonce: Vec<u8> = Crypto.base64_decode(wrapped.nonce, Base64Alphabet.Standard, true)?
+        let ct: Vec<u8> = Crypto.base64_decode(wrapped.ct, Base64Alphabet.Standard, true)?
+        let pass_bytes: Vec<u8> = std.bytes.of_str(pass)
+        let kek: Vec<u8> = Crypto.argon2id(pass_bytes.view_of(), salt.view_of(), wrapped.m, wrapped.t, wrapped.p, 32u64)?
+        let mut_sealed: Vec<u8> = Vec.with_capacity_u8(12u64 + ct.len())
+        mut_sealed.push_bytes(nonce.view_of())
+        mut_sealed.push_bytes(ct.view_of())
+        let unwrapped: Vec<u8> = Crypto.open_sealed(kek.view_of(), mut_sealed.view_of(), b"recipe-repository-key-v1")?
+        assert unwrapped == key
+    }
+}

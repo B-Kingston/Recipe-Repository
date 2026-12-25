@@ -1,0 +1,27 @@
+/// What the home page needs from the search package (being written separately):
+/// ranked recipe ids with a notice, the user's vectors, and the folder prototypes.
+/// `None` is the default layer: it reports itself not ready, so `main` refuses to start
+/// with it. Tests and parity use it only inside their own provide chains.
+namespace home
+
+@derive(Eq)
+pub struct SearchResult {
+    pub ids: Vec<str>
+    pub notice: str
+}
+
+pub shareable service Search default Search.None {
+    fn find(user_id: str, query: str) -> SearchResult;
+    fn vectors(user_id: str) -> Map<str, Vec<f32>>;
+    fn prototypes() -> Option<Prototypes>;
+}
+
+pub layer Search.None: Search {
+    fn find(_user_id: str, _query: str) -> SearchResult {
+        SearchResult { ids: [], notice: "" }
+    }
+    fn vectors(_user_id: str) -> Map<str, Vec<f32>> {
+        Map.new<str, Vec<f32>>()
+    }
+    fn prototypes() -> Option<Prototypes> { .None }
+}

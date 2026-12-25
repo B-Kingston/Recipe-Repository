@@ -1,0 +1,15 @@
+/// Standalone first-run setup page (templates/setup.html).
+namespace views
+
+@derive(std.Json)
+pub struct SetupView {
+    pub error: str
+    pub username: str
+}
+
+pub fn SetupView.to_value(move view: SetupView) -> html_template.Value {
+    html_template.Value.map([
+        ("error", v_str(view.error)),
+        ("username", v_str(view.username)),
+    ])
+}

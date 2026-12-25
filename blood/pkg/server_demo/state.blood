@@ -1,0 +1,131 @@
+/// Stand-in stateful services shared by reactor and worker threads: a bounded connection pool
+/// (`KvStore.Pooled`) and shared counters (`DemoState.Memory`).
+namespace server_demo
+
+/// Stand-in database service (replace with `sql.Db` in the real backend). Handlers declare
+/// `needs { KvStore }` and stay independent of the concrete pool implementation.
+pub shareable service KvStore default KvStore.None {
+    /// Reads `key` (0 when absent).
+    fn get(key: str) -> u64;
+    /// Atomically increments `key` while holding one pooled connection.
+    fn incr(key: str) -> u64;
+    /// Increments `key` while holding a pooled connection for `hold_ms` milliseconds, proving
+    /// the pool bounds concurrent work.
+    fn incr_holding(key: str, hold_ms: u64) -> u64;
+    /// Configured pool size.
+    fn max_connections() -> u64;
+    /// Idle connections currently available.
+    fn available() -> u64;
+    /// Total connection checkouts so far.
+    fn acquired_total() -> u64;
+}
+
+/// Default no-op store for tests.
+pub layer KvStore.None: KvStore {
+    fn get(_key: str) -> u64 { 0u64 }
+    fn incr(_key: str) -> u64 { 0u64 }
+    fn incr_holding(_key: str, _hold_ms: u64) -> u64 { 0u64 }
+    fn max_connections() -> u64 { 0u64 }
+    fn available() -> u64 { 0u64 }
+    fn acquired_total() -> u64 { 0u64 }
+}
+
+/// Bounded connection-pool stand-in: `max_connections` permits gate access to a shared map.
+/// When every connection is checked out, a worker blocks on the semaphore until one releases
+/// (exactly what a real SQL pool does), and handler state is reachable from every worker thread.
+pub layer KvStore.Pooled(max_connections: u64): KvStore needs { std.sys.Clock } {
+    let rows: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new<Map<str, u64>>(Map.new<str, u64>())
+    let pool: std.sync.Semaphore = std.sync.Semaphore.new(max_connections)
+    let acquired: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn get(key: str) -> u64 {
+        std.sync.Semaphore.acquire(pool, 1u64)
+        defer std.sync.Semaphore.release(pool, 1u64)
+        let v: u64 = std.sync.Mutex.with<Map<str, u64>, u64>(rows, |mut m: Map<str, u64>| -> u64 {
+            m.get_cloned(key) ?? 0u64
+        })
+        let _ = acquired.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        v
+    }
+
+    fn incr(key: str) -> u64 {
+        std.sync.Semaphore.acquire(pool, 1u64)
+        defer std.sync.Semaphore.release(pool, 1u64)
+        let next: u64 = std.sync.Mutex.with<Map<str, u64>, u64>(rows, |mut m: Map<str, u64>| -> u64 {
+            let cur: u64 = m.get_cloned(key) ?? 0u64
+            let n: u64 = cur + 1u64
+            m.insert(key.clone(), n)
+            n
+        })
+        let _ = acquired.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        next
+    }
+
+    fn incr_holding(key: str, hold_ms: u64) -> u64 {
+        std.sync.Semaphore.acquire(pool, 1u64)
+        defer std.sync.Semaphore.release(pool, 1u64)
+        if hold_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(hold_ms.to_i64()))
+        }
+        let next: u64 = std.sync.Mutex.with<Map<str, u64>, u64>(rows, |mut m: Map<str, u64>| -> u64 {
+            let cur: u64 = m.get_cloned(key) ?? 0u64
+            let n: u64 = cur + 1u64
+            m.insert(key.clone(), n)
+            n
+        })
+        let _ = acquired.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        next
+    }
+
+    fn max_connections() -> u64 { max_connections }
+    fn available() -> u64 { std.sync.Semaphore.available_permits(pool) }
+    fn acquired_total() -> u64 { acquired.load(std.sync.Ordering.Acquire) }
+}
+
+/// Shared counters and stop flag visible from the reactor, workers and background jobs.
+pub shareable service DemoState default DemoState.None {
+    fn note_request();
+    fn requests() -> u64;
+    fn note_tick();
+    fn ticks() -> u64;
+    fn note_prune();
+    fn prunes() -> u64;
+    fn note_job_done();
+    fn jobs_done() -> u64;
+    fn request_stop();
+    fn stop_requested() -> bool;
+}
+
+/// Default no-op state for pure tests.
+pub layer DemoState.None: DemoState {
+    fn note_request() {}
+    fn requests() -> u64 { 0u64 }
+    fn note_tick() {}
+    fn ticks() -> u64 { 0u64 }
+    fn note_prune() {}
+    fn prunes() -> u64 { 0u64 }
+    fn note_job_done() {}
+    fn jobs_done() -> u64 { 0u64 }
+    fn request_stop() {}
+    fn stop_requested() -> bool { true }
+}
+
+/// In-memory atomics shared by every thread in the process.
+pub layer DemoState.Memory: DemoState {
+    let requests_ct: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let ticks_ct: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let prunes_ct: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let stopped_ct: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let jobs_done_ct: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn note_request() { let _ = requests_ct.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn requests() -> u64 { requests_ct.load(std.sync.Ordering.Acquire) }
+    fn note_tick() { let _ = ticks_ct.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn ticks() -> u64 { ticks_ct.load(std.sync.Ordering.Acquire) }
+    fn note_prune() { let _ = prunes_ct.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn prunes() -> u64 { prunes_ct.load(std.sync.Ordering.Acquire) }
+    fn note_job_done() { let _ = jobs_done_ct.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn jobs_done() -> u64 { jobs_done_ct.load(std.sync.Ordering.Acquire) }
+    fn request_stop() { stopped_ct.store(true, std.sync.Ordering.Release) }
+    fn stop_requested() -> bool { stopped_ct.load(std.sync.Ordering.Acquire) }
+}

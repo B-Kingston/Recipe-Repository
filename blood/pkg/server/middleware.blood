@@ -1,0 +1,84 @@
+/// The pieces of the Rust web middleware, used by `web.answer` in the Rust order: [[htmx_capture]]
+/// and [[htmx_apply]] outermost, then [[same_origin_allows]], then [[not_modified]].
+namespace server
+
+/// Captured request facts needed by the htmx response middleware (mirrors `htmx_layer` inputs).
+@derive(Copy)
+pub struct HtmxState {
+    pub htmx: bool,
+    pub had_flash: bool,
+    pub get: bool,
+}
+
+/// Captures htmx/flash/method flags from a request before it moves into the context.
+pub fn htmx_capture(req: http.Request) -> HtmxState {
+    let htmx: bool = request_has_header(req, "HX-Request")
+    let had_flash: bool = flash_key(request_cookie_all(req, "recipe_flash")).len() > 0u64
+    let get: bool = req.head.method is http.Method.Get | http.Method.Head
+    HtmxState { htmx, had_flash, get }
+}
+
+/// The state used when the htmx layer is disabled.
+pub fn HtmxState.off() -> HtmxState {
+    HtmxState { htmx: false, had_flash: false, get: false }
+}
+
+/// Applies the Rust `htmx_layer` response rules to `r`:
+///
+/// - the first successful HTML response after a flash clears the flash cookie (unless it sets a
+///   new one);
+/// - a non-GET htmx request answered with a successful HTML page gets `hx-push-url: false`;
+/// - an htmx request answered with a 4xx/5xx HTML error page gets `hx-retarget: .app-shell`,
+///   `hx-reselect: .app-shell`, `hx-reswap: outerHTML show:top` (and `hx-push-url: false` for a
+///   non-GET request).
+pub fn htmx_apply(state: HtmxState, move r: http.Response) -> http.Response {
+    let html: bool = r.content_type.starts_with("text/html")
+    let success: bool = r.status >= 200u16 && r.status <= 299u16
+    let client_error: bool = r.status >= 400u16 && r.status <= 499u16
+    let server_error: bool = r.status >= 500u16 && r.status <= 599u16
+    if state.had_flash && html && success && !sets_cookie(r, "recipe_flash") {
+        r = r.with_added_header("Set-Cookie", clear_flash_cookie())
+    }
+    if state.htmx && !state.get && html && success {
+        r = r.with_header("hx-push-url", "false")
+    }
+    if state.htmx && html && (client_error || server_error) {
+        r = r.with_header("hx-retarget", ".app-shell")
+        r = r.with_header("hx-reselect", ".app-shell")
+        r = r.with_header("hx-reswap", "outerHTML show:top")
+        if !state.get {
+            r = r.with_header("hx-push-url", "false")
+        }
+    }
+    r
+}
+
+/// Whether a request may pass `same_origin_only`: safe methods always pass; unsafe methods pass
+/// when `Sec-Fetch-Site` is absent/same-origin/none (or, without that header, `Origin` is absent
+/// or its scheme-stripped authority equals `Host` ignoring ASCII case). Mirrors
+/// `auth::same_origin` + `auth::same_origin_only`.
+pub fn same_origin_allows(ctx: Ctx) -> bool {
+    if ctx.method() is http.Method.Get | http.Method.Head | http.Method.Options { return true }
+    match ctx.header("Sec-Fetch-Site") {
+        .Some(site) => site == "same-origin" || site == "none",
+        // A header that is there but is not text is refused, never read as absent.
+        .None => if ctx.has_header("Sec-Fetch-Site") { false } else { match ctx.header("Origin") {
+            .Some(origin) => {
+                let authority: Option<str> = if origin.starts_with("http://") {
+                    let a: str = origin[7u64..origin.len()].clone()
+                    .Some(a)
+                } else if origin.starts_with("https://") {
+                    let a: str = origin[8u64..origin.len()].clone()
+                    .Some(a)
+                } else {
+                    .None
+                }
+                match (authority, ctx.header("Host")) {
+                    (.Some(a), .Some(host)) => a.eq_ignore_ascii_case(host),
+                    _ => false,
+                }
+            },
+            .None => !ctx.has_header("Origin"),
+        } },
+    }
+}

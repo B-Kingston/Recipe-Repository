@@ -1,0 +1,594 @@
+/// Shared HTTP transport for both layers: one deadline, retries via llm policy,
+/// cancellation, response cap, error envelopes, secret redaction and model listing.
+namespace openai;
+
+/// Resolved provider configuration for one call. Never shown; carries the key only to
+/// put it in the Authorization header and never into text.
+priv struct Resolved {
+    priv record: Provider
+    priv compat: Compat
+    priv base_url: str
+    priv api_key: str
+    priv allow_private: bool
+    priv options: Options
+}
+
+/// A model list entry before ordering/deduplication.
+priv struct ModelEntry {
+    priv id: str
+    priv created: u64
+    priv order: u64
+}
+
+/// Redacts an API key from text. Long keys are replaced everywhere by llm.redact;
+/// a short key (below 8 bytes, which llm.redact leaves alone) is replaced only as
+/// a standalone token, so ordinary words like `test-api` are not mangled while a
+/// standalone echo is still caught. Never emits the key.
+pub fn redact(text: str, key: str) -> str {
+    if key.is_empty() { return text.clone() }
+    if key.len() >= 8u64 { return llm.redact(text, key) }
+    redact_short(text, key)
+}
+
+priv fn short_key_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.'
+}
+
+priv fn redact_short(text: str, key: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n: u64 = text.len()
+    while pos < n {
+        let at: u64 = text.find_from(key, pos) ?? n
+        if at >= n {
+            out.push(text[pos..n])
+            break
+        }
+        let end: u64 = at + key.len()
+        let before_ok: bool = at == 0u64 || !short_key_word_byte(text.byte(at - 1u64))
+        let after_ok: bool = end >= n || !short_key_word_byte(text.byte(end))
+        if before_ok && after_ok {
+            if at > pos { out.push(text[pos..at]) }
+            out.push("[key]")
+            pos = end
+        } else {
+            out.push(text[pos..at + 1u64])
+            pos = at + 1u64
+        }
+    }
+    out
+}
+
+priv fn resolve(options: Options) -> Resolved fails { llm.Error } {
+    let record: Provider = match provider(options.spec) {
+        .Some(p) => p,
+        .None => fail llm.Error.config("Unsupported AI provider: ${options.spec}"),
+    }
+    let check: UrlCheck = check_base_url(options.spec, options.base_url)
+    let base: str = ""
+    let allow_private: bool = false
+    match check {
+        .Ok { base: b, allow_private: a } => { base = b; allow_private = a || options.allow_private },
+        .Bad { message } => fail llm.Error.config(message),
+    }
+    let key: str = options.api_key.clone()
+    if record.key_required && key.is_empty() {
+        fail llm.Error.config("Missing API key for this AI provider.")
+    }
+    if record.spec == "fireworks" { let _ = fireworks_account_id(options)? }
+    if !key.is_empty() && !llm.header_safe_key(key) {
+        fail llm.Error.config("That API key contains characters that cannot be sent in a request header.")
+    }
+    let compat: Compat = match options.compat {
+        .Some(c) => c,
+        .None => record.compat,
+    }
+    Resolved { record, compat, base_url: base, api_key: key, allow_private, options: options.clone() }
+}
+
+priv fn url_for(base: str, path: str) -> str {
+    if path.is_empty() { return base.clone() }
+    if path.starts_with("/") {
+        // Fallback paths are relative to the URL origin.
+        let parsed: Option<std.url.Url> = try {
+            Option.Some(std.url.parse(base)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        match parsed {
+            .Some(u) => {
+                let out: str = ""
+                out.push(u.scheme)
+                out.push("://")
+                out.push(u.host)
+                match u.port {
+                    .Some(p) => {
+                        out.push(":")
+                        out.push_u64(p.to_u64())
+                    },
+                    .None => (),
+                }
+                out.push(path)
+                out
+            },
+            .None => "$base$path",
+        }
+    } else {
+        "$base/$path"
+    }
+}
+
+priv fn map_https_error(e: https.Error, key: str) -> llm.Error {
+    match e {
+        https.Error.Cancelled => llm.Error.cancelled(),
+        https.Error.Timeout { .. } => llm.Error.timeout("The provider request timed out."),
+        https.Error.BodyTooLarge { .. } => llm.Error.new(llm.ErrorKind.Output, "The provider response exceeded the size limit.", false),
+        https.Error.PrivateAddress => llm.Error.private_address("The address points to the home network and is not allowed for this service."),
+        https.Error.InvalidUrl => llm.Error.config("The server URL is invalid."),
+        https.Error.UnsupportedScheme => llm.Error.config("The server URL must use http or https."),
+        https.Error.Downgrade | https.Error.BadRedirect | https.Error.TooManyRedirects { .. } => llm.Error.config("The provider redirected to another address; redirects with the API key are not followed."),
+        https.Error.InvalidHeader => llm.Error.config("A request header was refused by the HTTP client."),
+        https.Error.NoStubReply => llm.Error.bad_reply("The provider did not reply."),
+        _ => {
+            let text: str = map_https_detail(e)
+            llm.Error.network("The provider request failed: ${redact(text, key)}", true)
+        },
+    }
+}
+
+priv fn map_https_detail(e: https.Error) -> str {
+    match e {
+        https.Error.Dns => "the host name could not be resolved",
+        https.Error.Connect => "could not connect",
+        https.Error.Tls { kind } => "TLS failed (${kind})",
+        https.Error.Transport => "connection failed",
+        https.Error.BodyRead => "the response body was cut short",
+        https.Error.MalformedResponse => "the response was malformed",
+        https.Error.HttpStatus { status } => "HTTP ${status}",
+        _ => "request failed",
+    }
+}
+
+/// Sends one request with retries through llm policy. Returns any non-retried response
+/// (including a 4xx/5xx the caller wants to inspect). Transport failures that are not
+/// retryable fail immediately.
+priv fn send_with_retry(
+    cfg: Resolved,
+    method: https.Method,
+    url: str,
+    headers: Vec<https.Header>,
+    body: str,
+    deadline_ms: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> https.Response needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let deadline: llm.Deadline = llm.deadline_at(std.sys.Clock.now(), deadline_ms)
+    let body_bytes: Vec<u8> = []
+    body_bytes.push_str(body)
+    let attempt: u64 = 1u64
+    loop {
+        if is_cancelled(cancel) { fail llm.Error.cancelled() }
+        let remaining: u64 = match deadline.remaining_ms(std.sys.Clock.now()) {
+            .Some(ms) => ms,
+            .None => fail llm.Error.timeout("The provider request timed out."),
+        }
+        let req: https.Request = https.Request { method, url: url.clone(), body: body_bytes.clone() }
+            .with_timeouts(if remaining < 10_000u64 { remaining } else { 10_000u64 }, remaining)
+            .with_max_response_bytes(cfg.options.max_response_bytes)
+        if cfg.allow_private { req = req.allow_private() }
+        for i in 0..headers.len() {
+            req.headers.push(headers[i].clone())
+        }
+        let sent: Result<https.Response, https.Error> = try {
+            .Ok(https.Https.send(req, cancel)?)
+        } catch {
+            e => .Err(e),
+        }
+        let resp: https.Response = match sent {
+            .Ok(r) => r,
+            .Err(e) => {
+                let err: llm.Error = map_https_error(e, cfg.api_key)
+                let expired: bool = deadline.remaining_ms(std.sys.Clock.now()) is .None
+                if expired && err.retryable {
+                    fail llm.Error.timeout("The provider request timed out.")
+                }
+                if !err.retryable || attempt >= cfg.options.retry.max_attempts {
+                    fail err
+                }
+                let wait: u64 = cfg.options.retry.delay_ms(attempt, Option.None)
+                let left: u64 = match deadline.remaining_ms(std.sys.Clock.now()) {
+                    .Some(ms) => ms,
+                    .None => fail llm.Error.timeout("The provider request timed out."),
+                }
+                if wait > left { fail err }
+                wait_before_retry(wait, cancel)?
+                attempt += 1u64
+                continue
+            },
+        }
+        match deadline.remaining_ms(std.sys.Clock.now()) {
+            .Some(_) => (),
+            .None => fail llm.Error.timeout("The provider request timed out."),
+        }
+        if resp.body.len() > cfg.options.max_response_bytes {
+            fail llm.Error.new(llm.ErrorKind.Output, "The provider response exceeded the size limit.", false)
+        }
+        if llm.status_retryable(resp.status) {
+            let retry_after: Option<u64> = match resp.header("retry-after") {
+                .Some(v) => llm.parse_retry_after(v),
+                .None => Option.None,
+            }
+            let left: u64 = match deadline.remaining_ms(std.sys.Clock.now()) {
+                .Some(ms) => ms,
+                .None => {
+                    let status: u16 = resp.status
+                    fail llm.http_error(status, error_detail(resp, cfg.api_key), retry_after)
+                },
+            }
+            match llm.plan_retry(cfg.options.retry, attempt, resp.status, retry_after, left) {
+                .Some(wait) => {
+                    wait_before_retry(wait, cancel)?
+                    attempt += 1u64
+                    continue
+                },
+                .None => (),
+            }
+        }
+        break resp
+    }
+}
+
+priv fn is_cancelled(cancel: Option<std.tasks.CancelToken>) -> bool needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(tok) => std.tasks.CancelToken.is_cancelled(tok),
+        .None => false,
+    }
+}
+
+priv fn wait_before_retry(wait_ms: u64, cancel: Option<std.tasks.CancelToken>) needs { std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    if wait_ms == 0u64 { return }
+    let ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
+    match cancel {
+        .Some(tok) => if std.tasks.CancelToken.wait_timeout(tok, ns) { fail llm.Error.cancelled() },
+        .None => std.sys.Clock.sleep(std.time.nanos(ns)),
+    }
+}
+
+priv fn post_headers(cfg: Resolved) -> Vec<https.Header> {
+    let out: Vec<https.Header> = []
+    out.push(https.Header.text("Content-Type", "application/json"))
+    if !cfg.api_key.is_empty() {
+        out.push(https.Header.text("Authorization", "Bearer ${cfg.api_key}"))
+    }
+    out
+}
+
+/// POST JSON and return the non-retried response (status may be non-2xx).
+pub fn post_json(
+    options: Options,
+    path: str,
+    body: str,
+    deadline_ms: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> https.Response needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let cfg: Resolved = resolve(options)?
+    let url: str = url_for(cfg.base_url, path)
+    let headers: Vec<https.Header> = post_headers(cfg)
+    send_with_retry(cfg, https.Method.Post, url, headers, body, deadline_ms, cancel)?
+}
+
+/// Response body text (valid UTF-8) with size already enforced.
+pub fn response_text(resp: https.Response) -> str fails { llm.Error } {
+    try {
+        std.text.from_utf8_slice(resp.body.view_of())?
+    } catch {
+        std.Malformed { .. } => fail llm.Error.bad_reply("The provider reply was not valid UTF-8."),
+    }
+}
+
+/// Important provider error message from a JSON body, or empty.
+priv fn json_error_message(v: std.json.Value) -> str {
+    match field(v, "error") {
+        .Some(e) => match e {
+            .Str { value } => value.clone(),
+            .Object { .. } => {
+                match field_str(e, "message") {
+                    .Some(m) => m,
+                    .None => "",
+                }
+            },
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+/// Extracts a bounded, redacted error detail from a non-2xx response body.
+pub fn error_detail(resp: https.Response, key: str) -> str {
+    let raw: str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+    let trimmed_raw: str = raw.trim()
+    let from_json: str = match parse_json_bytes(resp.body.view_of()) {
+        .Some(v) => {
+            let m: str = json_error_message(v)
+            if m.is_empty() {
+                match field_str(v, "message") {
+                    .Some(s) => s,
+                    .None => match field_str(v, "detail") {
+                        .Some(s) => s,
+                        .None => trimmed_raw.clone(),
+                    },
+                }
+            } else { m }
+        },
+        .None => trimmed_raw.clone(),
+    }
+    bounded_detail(redact(from_json, key), 300u64)
+}
+
+priv fn guardrail_message(detail: str) -> bool {
+    contains_ci(detail, "guardrail") || contains_ci(detail, "guard rail")
+}
+
+/// Maps a non-2xx response to the shared provider error.
+pub fn ensure_status(resp: https.Response, key: str) -> () fails { llm.Error } {
+    let code: u64 = resp.status.to_u64()
+    if code >= 200u64 && code < 300u64 { return }
+    let detail: str = error_detail(resp, key)
+    let retry_after: Option<u64> = match resp.header("retry-after") {
+        .Some(v) => llm.parse_retry_after(v),
+        .None => Option.None,
+    }
+    if resp.status == 404u16 && guardrail_message(detail) {
+        let message: str = "The provider's guardrails blocked this model for this account."
+        if !detail.is_empty() {
+            message.push(" ")
+            message.push(detail)
+        }
+        fail llm.Error {
+            kind: llm.ErrorKind.Rejected,
+            message,
+            retryable: false,
+            retry_after_ms: retry_after,
+            status: Option.Some(404u16),
+        }
+    }
+    fail llm.http_error(resp.status, detail, retry_after)
+}
+
+/// A 200 reply that carries an error object (OpenRouter and some proxies do this).
+pub fn embedded_error(v: std.json.Value, key: str) -> Option<llm.Error> {
+    let errv: Option<std.json.Value> = match field(v, "error") {
+        .Some(e) => match e { .Null => Option.None, _ => Option.Some(e) },
+        .None => Option.None,
+    }
+    match errv {
+        .None => Option.None,
+        .Some(e) => {
+            let msg: str = match e.clone() {
+                .Str { value } => value,
+                .Object { .. } => field_str(e, "message") ?? "",
+                _ => "",
+            }
+            let status: Option<u16> = Option.None
+            match field_u64(e, "code") {
+                .Some(n) => if n <= 65535u64 { status = Option.Some(n.to_u16()) },
+                .None => {
+                    let code_text: str = field_str(e, "code") ?? ""
+                    let parsed_code: Option<u64> = try {
+                        Option.Some(std.num.parse_u64(code_text.trim())?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+                    }
+                    match parsed_code {
+                        .Some(n) => if n <= 65535u64 { status = Option.Some(n.to_u16()) },
+                        .None => (),
+                    }
+                },
+            }
+            let detail: str = bounded_detail(redact(if msg.is_empty() { "unknown provider error" } else { msg }, key), 300u64)
+            if guardrail_message(detail) {
+                return Option.Some(llm.Error {
+                    kind: llm.ErrorKind.Rejected,
+                    message: "The provider's guardrails blocked this model for this account. $detail",
+                    retryable: false,
+                    retry_after_ms: Option.None,
+                    status: Option.Some(404u16),
+                })
+            }
+            match status {
+                .Some(s) => Option.Some(llm.http_error(s, detail, Option.None)),
+                .None => Option.Some(llm.Error.new(llm.ErrorKind.Rejected, "The provider returned an error: $detail", false)),
+            }
+        },
+    }
+}
+
+/// GET with an optional Authorization header and no retry on non-retryable status.
+priv fn get_json_response(options: Options, url: str, deadline_ms: u64, cancel: Option<std.tasks.CancelToken>) -> https.Response needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let cfg: Resolved = resolve(options)?
+    let headers: Vec<https.Header> = []
+    if !cfg.api_key.is_empty() {
+        headers.push(https.Header.text("Authorization", "Bearer ${cfg.api_key}"))
+    }
+    send_with_retry(cfg, https.Method.Get, url, headers, "", deadline_ms, cancel)?
+}
+
+priv const MAX_MODEL_LIST_BYTES: u64 = 4_194_304u64;
+priv const MAX_MODEL_NAMES: u64 = 5000u64;
+priv const MAX_MODEL_PAGES: u64 = 100u64;
+priv const FIREWORKS_DEFAULT_ACCOUNT: str = "fireworks";
+priv const FIREWORKS_PAGE_SIZE: u64 = 200u64;
+
+priv fn fireworks_account_id(options: Options) -> str fails { llm.Error } {
+    let raw: str = options.fireworks_account.trim()
+    let id: str = if raw.is_empty() { FIREWORKS_DEFAULT_ACCOUNT.clone() } else { raw.clone() }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail llm.Error.config("The Fireworks account id contains unsupported characters.")
+        }
+    }
+    id
+}
+
+priv fn model_list_options(options: Options) -> Options {
+    let out: Options = options.clone()
+    if out.max_response_bytes < MAX_MODEL_LIST_BYTES {
+        out.max_response_bytes = MAX_MODEL_LIST_BYTES
+    }
+    out
+}
+
+priv fn add_query_param(base: str, name: str, value: str) -> str {
+    let sep: str = if base.contains("?") { "&" } else { "?" }
+    let encoded: str = ""
+    std.enc.push_percent(mut encoded, value, std.enc.PercentSet.Query)
+    "$base$sep$name=$encoded"
+}
+
+priv fn remaining_list_ms(deadline: llm.Deadline) -> u64 needs { std.sys.Clock } fails { llm.Error } {
+    match deadline.remaining_ms(std.sys.Clock.now()) {
+        .Some(ms) => ms,
+        .None => fail llm.Error.timeout("The provider request timed out."),
+    }
+}
+
+priv struct ModelPage {
+    priv entries: Vec<ModelEntry>
+    priv next_token: Option<str>
+    priv order: u64
+}
+
+priv fn parse_model_page(v: std.json.Value, start_order: u64) -> ModelPage {
+    let raw: Option<Vec<std.json.Value>> = match get_items(v, "data") {
+        .Some(xs) => Option.Some(xs),
+        .None => match get_items(v, "models") {
+            .Some(xs) => Option.Some(xs),
+            .None => items(v),
+        },
+    }
+    let entries: Vec<ModelEntry> = []
+    let order: u64 = start_order
+    match raw {
+        .Some(xs) => {
+            for i in 0..xs.len() {
+                let item: std.json.Value = xs[i].clone()
+                let id: Option<str> = match field_str(item, "id") {
+                    .Some(s) => Option.Some(s),
+                    .None => match field_str(item, "name") {
+                        .Some(s) => Option.Some(s),
+                        .None => match item {
+                            .Str { value } => Option.Some(value.clone()),
+                            _ => Option.None,
+                        },
+                    },
+                }
+                match id {
+                    .Some(name) => {
+                        let trimmed: str = name.trim()
+                        if !trimmed.is_empty() {
+                            let created: u64 = field_u64(item, "created") ?? 0u64
+                            entries.push(ModelEntry { id: trimmed.clone(), created, order })
+                            order += 1u64
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let next_token: Option<str> = match field_str(v, "nextPageToken") {
+        .Some(t) => if t.trim().is_empty() { Option.None } else { Option.Some(t.trim().clone()) },
+        .None => Option.None,
+    }
+    ModelPage { entries, next_token, order }
+}
+
+priv fn parse_models_response(resp: https.Response, key: str, start_order: u64) -> ModelPage fails { llm.Error } {
+    let text: str = response_text(resp)?
+    let root: std.json.Value = match parse_json_text_with_limit(text, MAX_MODEL_LIST_STRUCTURE_TOKENS) {
+        .Some(v) => v,
+        .None => fail llm.Error.bad_reply("The models list was not valid JSON."),
+    }
+    match embedded_error(root, key) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    parse_model_page(root, start_order)
+}
+
+pub fn list_models(options: Options, cancel: Option<std.tasks.CancelToken>) -> Vec<str> needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let cfg: Resolved = resolve(options)?
+    let list_options: Options = model_list_options(options)
+    let deadline: llm.Deadline = llm.deadline_at(std.sys.Clock.now(), 30_000u64)
+    let first_url: str = url_for(cfg.base_url, "models")
+    let first_left: u64 = remaining_list_ms(deadline)?
+    let first_resp: https.Response = get_json_response(list_options, first_url, first_left, cancel)?
+    let current_url: str = ""
+    let current_resp: https.Response = first_resp
+    if current_resp.status == 404u16 && options.model_list is .Provider && !cfg.record.models_fallback.is_empty() {
+        let account: str = fireworks_account_id(options)?
+        let path: str = cfg.record.models_fallback.replace("{account}", account)
+        let fallback: str = add_query_param(url_for(cfg.base_url, path), "pageSize", "${FIREWORKS_PAGE_SIZE}")
+        let left: u64 = remaining_list_ms(deadline)?
+        let resp: https.Response = get_json_response(list_options, fallback, left, cancel)?
+        current_url = fallback
+        current_resp = resp
+    } else {
+        current_url = first_url
+    }
+    ensure_status(current_resp, cfg.api_key)?
+
+    let entries: Vec<ModelEntry> = []
+    let order: u64 = 0u64
+    let pages: u64 = 0u64
+    let last_token: str = ""
+    let url: str = current_url
+    let resp: https.Response = current_resp
+    loop {
+        let page: ModelPage = parse_models_response(resp, cfg.api_key, order)?
+        order = page.order
+        for i in 0..page.entries.len() {
+            entries.push(page.entries[i].clone())
+        }
+        pages += 1u64
+        let next: Option<str> = page.next_token
+        match next {
+            .Some(tok) => {
+                if tok == last_token || pages >= MAX_MODEL_PAGES { break }
+                last_token = tok.clone()
+                let page_url: str = add_query_param(url, "pageToken", tok)
+                let left_ms: u64 = remaining_list_ms(deadline)?
+                let next_resp: https.Response = get_json_response(list_options, page_url, left_ms, cancel)?
+                ensure_status(next_resp, cfg.api_key)?
+                url = page_url
+                resp = next_resp
+            },
+            .None => break,
+        }
+    }
+    entries.sort_by { a, b =>
+        if a.created != b.created {
+            if a.created > b.created { .Less } else { .Greater }
+        } else if a.id == b.id {
+            if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
+        } else if a.id < b.id { .Less } else { .Greater }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for i in 0..entries.len() {
+        if out.len() >= MAX_MODEL_NAMES { break }
+        let id: str = entries[i].id.clone()
+        if seen.insert(id.clone()) { out.push(id) }
+    }
+    out
+}
+
+/// Proves the key works by listing models.
+pub fn check_models(options: Options, cancel: Option<std.tasks.CancelToken>) needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let _ = list_models(options, cancel)?
+}
+

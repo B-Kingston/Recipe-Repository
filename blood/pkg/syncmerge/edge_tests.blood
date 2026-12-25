@@ -1,0 +1,124 @@
+/// Extra parity tests for integer extremes and merge edge cases (rule 11).
+namespace syncmerge
+
+priv fn test_body(title: str, updated: str) -> Value {
+    parse_json("{\"title\":\"${title}\",\"updatedAt\":\"${updated}\"}") ?? .Null
+}
+
+test "i64 min and max flow through merge, clash plans, JSON and typed bodies" {
+    // Value / JSON number round-trips at both extremes.
+    assert Value.from_i64(std.i64.MAX).encode() == "9223372036854775807"
+    assert Value.from_i64(std.i64.MIN).encode() == "-9223372036854775808"
+    let parsed: Value = parse_json("[9223372036854775807,-9223372036854775808]")?
+    let list: Vec<Value> = match parsed {
+        .List { items } => items.clone(),
+        _ => Vec.new<Value>(),
+    }
+    assert list.len() == 2u64
+    assert list[0].as_i64() == .Some(std.i64.MAX)
+    assert list[1].as_i64() == .Some(std.i64.MIN)
+    assert list[0].as_u64() == .Some(std.i64.MAX.to_u64())
+    assert list[1].as_u64().is_none()
+
+    // Typed body limits: i64 accepts min/max, rejects max+1.
+    let vb: VersionBody = VersionBody.parse("{\"number\":9223372036854775807}")?
+    assert vb.number == std.i64.MAX
+    let vb_min: VersionBody = VersionBody.parse("{\"number\":-9223372036854775808}")?
+    assert vb_min.number == std.i64.MIN
+    assert vb_min.to_json() == "{\"recipeId\":\"\",\"number\":-9223372036854775808,\"label\":\"\",\"snapshot\":null,\"createdAt\":\"\"}"
+    let rb: RecipeBody = RecipeBody.parse("{\"servings\":-9223372036854775808,\"prepMinutes\":9223372036854775807,\"servingChoices\":[-9223372036854775808,9223372036854775807]}")?
+    assert rb.servings == .Some(std.i64.MIN) && rb.prep_minutes == .Some(std.i64.MAX)
+    assert rb.serving_choices[0] == std.i64.MIN && rb.serving_choices[1] == std.i64.MAX
+    let env: Envelope = Envelope { id: "x", kind: "recipe", rev: std.i64.MIN, deleted: false, blobs: [], body: .Null }
+    assert env.rev == std.i64.MIN
+    assert env.to_json().contains("\"rev\":-9223372036854775808")
+    let bad_version: bool = try { let _: VersionBody = VersionBody.parse("{\"number\":9223372036854775808}")?; false } catch { JsonError { .. } => true }
+    assert bad_version
+
+    // Recipe extra version number carries next_version extremes untouched.
+    let local_body: Value = test_body("Local", "2026-12-04T10:00:00Z")
+    let remote_body: Value = test_body("Remote", "2026-12-05T10:00:00Z")
+    let max_result: RecipeMergeResult = merge_recipe(.Some(.Live(local_body)), .Live(remote_body), true, "r", std.i64.MAX, "2026-12-17T00:00:00Z")
+    let max_number: Option<i64> = match max_result.extra_version {
+        .Some(v) => match v.get_view("number") {
+            .Some(n) => n.as_i64(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    assert max_number == .Some(std.i64.MAX)
+    let local_body2: Value = test_body("Local", "2026-12-04T10:00:00Z")
+    let remote_body2: Value = test_body("Remote", "2026-12-05T10:00:00Z")
+    let min_result: RecipeMergeResult = merge_recipe(.Some(.Live(local_body2)), .Live(remote_body2), true, "r", std.i64.MIN, "2026-12-17T00:00:00Z")
+    let min_number: Option<i64> = match min_result.extra_version {
+        .Some(v) => match v.get_view("number") {
+            .Some(n) => n.as_i64(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    assert min_number == .Some(std.i64.MIN)
+
+    // Version clash renumbering wraps from max to min and continues,
+    // and notes follow the final number for a duplicated old number.
+    let versions: Vec<VersionRef> = Vec.new<VersionRef>()
+    versions.push(VersionRef { id: "v1", number: 5, created_at: "2026-12-01T00:00:00Z", body: parse_json("{\"number\":5}") ?? .Null })
+    versions.push(VersionRef { id: "v2", number: 5, created_at: "2026-12-02T00:00:00Z", body: parse_json("{\"number\":5}") ?? .Null })
+    let incoming: Set<i64> = Set.new<i64>()
+    let _ = incoming.insert(5)
+    let notes: Vec<NoteVersionRef> = Vec.new<NoteVersionRef>()
+    notes.push(NoteVersionRef { id: "n1", version: .Some(5) })
+    notes.push(NoteVersionRef { id: "n2", version: .None })
+    let plan: VersionClashPlan = plan_version_clash(versions, incoming, std.i64.MAX, notes)
+    assert plan.renumbered.len() == 2u64
+    assert plan.renumbered[0].new_number == std.i64.MIN
+    assert plan.renumbered[1].new_number == std.i64.MIN + 1i64
+    assert plan.renumbered[0].body.get_view("number") != .None
+    assert plan.note_updates.len() == 1u64
+    assert plan.note_updates[0].id == "n1"
+    assert plan.note_updates[0].version == std.i64.MIN + 1i64
+
+    // A single collision above min simply increments.
+    let versions2: Vec<VersionRef> = Vec.new<VersionRef>()
+    versions2.push(VersionRef { id: "v3", number: -1, created_at: "2026-12-01T00:00:00Z", body: parse_json("{\"number\":-1}") ?? .Null })
+    let incoming2: Set<i64> = Set.new<i64>()
+    let _ = incoming2.insert(-1)
+    let plan2: VersionClashPlan = plan_version_clash(versions2, incoming2, std.i64.MIN, Vec.new<NoteVersionRef>())
+    assert plan2.renumbered.len() == 1u64
+    assert plan2.renumbered[0].new_number == std.i64.MIN + 1i64
+}
+
+test "missing local, tombstones and state envelopes follow merge rules" {
+    let remote_body: Value = test_body("Remote", "2026-12-05T10:00:00Z")
+    let result: RecipeMergeResult = merge_recipe(.None, .Live(remote_body), true, "r", 2, "2026-12-17T00:00:00Z")
+    assert !result.push_local && result.extra_version.is_none()
+    let local_tomb: DocState = .Tombstone
+    let remote_tomb: DocState = .Tombstone
+    let both: RecipeMergeResult = merge_recipe(.Some(local_tomb), remote_tomb, true, "r", 2, "2026-12-17T00:00:00Z")
+    assert both.winner.is_deleted() && !both.push_local
+    let local_live_body: Value = test_body("Local", "2026-12-04T10:00:00Z")
+    let remote_tomb2: DocState = .Tombstone
+    let edit_beats_delete: RecipeMergeResult = merge_recipe(.Some(.Live(local_live_body)), remote_tomb2, true, "r", 2, "2026-12-17T00:00:00Z")
+    assert !edit_beats_delete.winner.is_deleted() && edit_beats_delete.push_local
+    let local_tomb2: DocState = .Tombstone
+    let remote_live_body: Value = test_body("Remote", "2026-12-05T10:00:00Z")
+    let delete_loses: RecipeMergeResult = merge_recipe(.Some(local_tomb2), .Live(remote_live_body), true, "r", 2, "2026-12-17T00:00:00Z")
+    assert !delete_loses.winner.is_deleted() && !delete_loses.push_local
+    // doc_state_of: deleted flag wins; null body is a tombstone; bare object is live.
+    let raw_deleted: Value = parse_json("{\"deleted\":true,\"body\":{\"x\":1}}")?
+    assert doc_state_of(.Some(raw_deleted)).is_some()
+    match doc_state_of(.Some(parse_json("{\"deleted\":true,\"body\":{\"x\":1}}") ?? .Null)) {
+        .Some(.Tombstone) => (),
+        _ => assert false,
+    }
+    match doc_state_of(.Some(parse_json("{\"deleted\":false,\"body\":null}") ?? .Null)) {
+        .Some(.Tombstone) => (),
+        _ => assert false,
+    }
+    match doc_state_of(.Some(parse_json("{\"deleted\":1,\"body\":{\"x\":1}}") ?? .Null)) {
+        .Some(.Live(_)) => (),
+        _ => assert false,
+    }
+    assert doc_state_of(.Some(.Null)).is_none()
+    assert doc_state_of(.Some(parse_json("5") ?? .Null)).is_none()
+}

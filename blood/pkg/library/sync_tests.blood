@@ -1,0 +1,339 @@
+namespace library
+
+priv fn tx_apply_recipe(user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+        let v = apply_synced_recipe(tx, user_id, synced)?
+        v
+    })?
+    outcome
+}
+
+priv fn tx_delete_recipe(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let v = delete_synced_recipe(tx, user_id, id)?
+        v
+    })?
+    out
+}
+
+priv fn tx_apply_version(user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+        let v = apply_synced_version(tx, user_id, id, recipe_id, number, label, snapshot_json, created_at)?
+        v
+    })?
+    out
+}
+
+priv fn tx_delete_version(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let v = delete_synced_version(tx, user_id, id)?
+        v
+    })?
+    out
+}
+
+priv fn tx_apply_note(user_id: str, synced: SyncedNote) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+        let v = apply_synced_note(tx, user_id, synced)?
+        v
+    })?
+    out
+}
+
+priv fn tx_delete_note(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let v = delete_synced_note(tx, user_id, id)?
+        v
+    })?
+    out
+}
+
+priv fn tx_apply_chat(user_id: str, synced: SyncedChat) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+        let v = apply_synced_chat(tx, user_id, synced)?
+        v
+    })?
+    out
+}
+
+priv fn tx_delete_chat(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let out = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let v = delete_synced_chat(tx, user_id, id)?
+        v
+    })?
+    out
+}
+
+priv fn synced_content(title: str) -> RecipeData {
+    RecipeData {
+        title: title.clone(),
+        plate_name: "Roti",
+        description: "d",
+        servings: .Some(4i64),
+        serving_choices: [2i64, 4i64],
+        prep_minutes: .Some(5i64),
+        cook_minutes: .Some(10i64),
+        folder: "breakfast",
+        cuisine: "french",
+        ingredients: [recipe.SnapshotIngredient { name: "flour", quantity: "1", unit: "cup", optional: false }],
+        steps: [recipe.SnapshotStep { text: "Mix.", ingredients: ["1 cup flour"] }],
+        sources: [recipe.Source { title: "Reel", url: "https://example.com/reel" }],
+        photo: .Some([0xFFu8, 0xD8u8, 7u8]),
+        versions: [],
+        chat: [],
+        notes: [],
+    }
+}
+
+test "apply synced recipe validates owners blocks and sources" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("other", "u2", "Other")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('theirs','other','step',0,'x')", [])?
+        let good = SyncedRecipe {
+            id: "sr1",
+            content: synced_content("Synced"),
+            ingredient_ids: ["si1"],
+            step_ids: ["ss1"],
+            chart_json: "",
+            photo: .Some([0xFFu8, 0xD8u8, 8u8]),
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-01T00:00:00+00:00",
+        }
+        assert tx_apply_recipe("u1", good)? is SyncApplyOutcome.Applied
+        let rec = find_recipe("u1", "sr1")?
+        assert rec.title == "Synced" && rec.has_photo && rec.shared == false
+        assert blocks("sr1")?.len() == 2u64 && sources("u1", "sr1")?.len() == 1u64
+        assert (try { find_recipe("u2", "sr1")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        // Wrong owner cannot overwrite.
+        let stolen = good.clone()
+        stolen.content.title = "Stolen"
+        match tx_apply_recipe("u2", stolen)? {
+            SyncApplyOutcome.Invalid(msg) => assert msg == "That recipe belongs to another account.",
+            _ => assert false,
+        }
+        assert find_recipe("u1", "sr1")?.title == "Synced"
+        // A block id owned by another recipe is refused.
+        let clash = good.clone()
+        clash.step_ids = ["theirs"]
+        match tx_apply_recipe("u1", clash)? {
+            SyncApplyOutcome.Invalid(msg) => assert msg == "A block id belongs to another recipe.",
+            _ => assert false,
+        }
+        // Updating an existing recipe replaces its blocks, ingredients and sources.
+        let updated_content = synced_content("Updated")
+        updated_content.sources = []
+        let updated = SyncedRecipe {
+            id: "sr1",
+            content: updated_content,
+            ingredient_ids: ["ni1"],
+            step_ids: ["ns1"],
+            chart_json: "{\"v\":1}",
+            photo: .None,
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-02T00:00:00+00:00",
+        }
+        assert tx_apply_recipe("u1", updated)? is SyncApplyOutcome.Applied
+        let rec2 = find_recipe("u1", "sr1")?
+        assert rec2.title == "Updated" && rec2.chart_json == "{\"v\":1}" && !rec2.has_photo
+        let blks = blocks("sr1")?
+        assert blks[0u64].id == "ni1" && blks[1u64].id == "ns1"
+        let uses = step_ingredients_by_step("sr1")?
+        assert (uses.get("ns1") ?? []) == ["1 cup flour"]
+        assert sources("u1", "sr1")?.is_empty()
+        assert tx_delete_recipe("u1", "sr1")?
+        assert !tx_delete_recipe("u1", "sr1")?
+        assert (try { find_recipe("u1", "sr1")?; false } catch { sql.Error.NotFound => true, e => fail e })
+    }
+}
+
+test "apply synced version note and chat validate ownership and links" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "R")?
+        seed_recipe("other", "u2", "Other")?
+        let snap_json = std.json.encode(recipe_snapshot("u1", "r")?)
+        assert tx_apply_version("u1", "v1", "r", 1i64, "Orig", snap_json, "2026-01-01T00:00:00+00:00")? is SyncApplyOutcome.Applied
+        let counter: i64 = sql.scalar<i64>("SELECT last_version FROM recipe_version_counters WHERE recipe_id='r'", [])?
+        assert counter == 1i64
+        assert tx_apply_version("u1", "v2", "r", 2i64, "Next", snap_json, "2026-01-02T00:00:00+00:00")? is SyncApplyOutcome.Applied
+        match tx_apply_version("u1", "v3", "r", 2i64, "Clash", snap_json, "2026-01-03T00:00:00+00:00")? {
+            SyncApplyOutcome.Invalid(msg) => assert msg == "Version 2 is already used by another version of this recipe.",
+            _ => assert false,
+        }
+        match tx_apply_version("u2", "v4", "r", 3i64, "Bad", snap_json, "2026-01-03T00:00:00+00:00")? {
+            SyncApplyOutcome.Invalid(msg) => assert msg == "A version must belong to one of your recipes.",
+            _ => assert false,
+        }
+        assert tx_delete_version("u1", "v2")?
+        assert !tx_delete_version("u2", "v1")?
+        assert (try { find_version("u1", "r", 2i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert tx_apply_note("u1", SyncedNote {
+            id: "n1",
+            recipe_id: "r",
+            version: .Some(1i64),
+            body: "note",
+            photo: .Some([0xFFu8, 0xD8u8, 1u8]),
+            chat_message_id: .None,
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-01T00:00:00+00:00",
+        })? is SyncApplyOutcome.Applied
+        assert find_note("u1", "r", "n1")?.body == "note"
+        // A note pointing at a missing chat answer is refused.
+        match tx_apply_note("u1", SyncedNote {
+            id: "n2",
+            recipe_id: "r",
+            version: .None,
+            body: "bad",
+            photo: .None,
+            chat_message_id: .Some("missing-chat"),
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-01T00:00:00+00:00",
+        })? {
+            SyncApplyOutcome.Invalid(msg) => assert msg == "A note points at a chat message that is not there.",
+            _ => assert false,
+        }
+        match tx_apply_note("u2", SyncedNote {
+            id: "n3",
+            recipe_id: "r",
+            version: .None,
+            body: "bad",
+            photo: .None,
+            chat_message_id: .None,
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-01T00:00:00+00:00",
+        })? {
+            SyncApplyOutcome.Invalid(msg) => assert msg == "A note must belong to one of your recipes.",
+            _ => assert false,
+        }
+        assert tx_apply_chat("u1", SyncedChat {
+            id: "c1",
+            recipe_id: "r",
+            role: "assistant",
+            content: "Hi",
+            status: "done",
+            change_label: "",
+            change_state: "",
+            proposal_json: "",
+            proposal_base: "",
+            sources: [recipe.Source { title: "T", url: "https://x.test" }],
+            created_at: "2026-01-01T00:00:00+00:00",
+        })? is SyncApplyOutcome.Applied
+        assert chat_thread("u1", "r")?.len() == 1u64
+        assert tx_apply_note("u1", SyncedNote {
+            id: "n1",
+            recipe_id: "r",
+            version: .None,
+            body: "note2",
+            photo: .None,
+            chat_message_id: .Some("c1"),
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-02T00:00:00+00:00",
+        })? is SyncApplyOutcome.Applied
+        assert find_note("u1", "r", "n1")?.body == "note2"
+        assert !tx_delete_note("u2", "n1")?
+        assert tx_delete_note("u1", "n1")?
+        assert !tx_delete_chat("u2", "c1")?
+        assert tx_delete_chat("u1", "c1")?
+        assert chat_thread("u1", "r")?.is_empty()
+    }
+}
+
+test "apply and delete synced recipe roll back on failure" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r1", "u1", "One")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('i1','r1','ingredient',0,'salt')", [])?
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r1',0,1,X'FFD8FFD9')", [])?
+        let content = synced_content("Updated")
+        let synced = SyncedRecipe {
+            id: "r1",
+            content: content,
+            ingredient_ids: ["ns1"],
+            step_ids: ["ns2"],
+            chart_json: "{\"v\":1}",
+            photo: .None,
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-02T00:00:00+00:00",
+        }
+        let _ = sql.exec_script("CREATE TRIGGER zz_abort_blocks BEFORE INSERT ON recipe_blocks WHEN NEW.id='ns2' BEGIN SELECT RAISE(ABORT,'x'); END")?
+        assert (try { let _ = tx_apply_recipe("u1", synced)?; false } catch { sql.Error.Constraint => true, e => fail e })
+        let _ = sql.exec_script("DROP TRIGGER zz_abort_blocks")?
+        assert find_recipe("u1", "r1")?.title == "One"
+        assert blocks("r1")?.len() == 1u64 && blocks("r1")?[0u64].id == "i1"
+        let _ = sql.exec_script("CREATE TRIGGER zz_abort_recipe BEFORE DELETE ON recipes WHEN OLD.id='r1' BEGIN SELECT RAISE(ABORT,'x'); END")?
+        assert (try { let _ = tx_delete_recipe("u1", "r1")?; false } catch { sql.Error.Constraint => true, e => fail e })
+        let _ = sql.exec_script("DROP TRIGGER zz_abort_recipe")?
+        let candidates: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id='r1'", [])?
+        assert candidates == 1i64
+        assert find_recipe("u1", "r1")?.title == "One"
+    }
+}
+
+test "apply synced recipe replaces sources and keeps the first duplicate" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let recipe: SyncedRecipe = SyncedRecipe {
+            id: "sr-src",
+            content: synced_content("Soup"),
+            ingredient_ids: ["si1"],
+            step_ids: ["ss1"],
+            chart_json: "",
+            photo: .None,
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-02T00:00:00+00:00",
+        }
+        recipe.content.sources = [
+            recipe.Source { title: "A", url: "https://example.com/a" },
+            recipe.Source { title: "B", url: "https://example.com/b" },
+        ]
+        assert tx_apply_recipe("u1", recipe)? is SyncApplyOutcome.Applied
+        let ss = sources("u1", "sr-src")?
+        assert ss.len() == 2u64 && ss[0u64].title == "A" && ss[1u64].title == "B"
+        // Changing the recipe with the same two sources replaces them.
+        let changed: SyncedRecipe = recipe.clone()
+        changed.content.title = "Stew"
+        changed.updated_at = "2026-01-03T00:00:00+00:00"
+        assert tx_apply_recipe("u1", changed)? is SyncApplyOutcome.Applied
+        let ss = sources("u1", "sr-src")?
+        assert ss.len() == 2u64 && ss[0u64].url == "https://example.com/a" && ss[1u64].url == "https://example.com/b"
+        // Change both source titles and URLs.
+        let changed2: SyncedRecipe = changed.clone()
+        changed2.updated_at = "2026-01-04T00:00:00+00:00"
+        changed2.content.sources = [
+            recipe.Source { title: "A2", url: "https://example.com/a2" },
+            recipe.Source { title: "B2", url: "https://example.com/b2" },
+        ]
+        assert tx_apply_recipe("u1", changed2)? is SyncApplyOutcome.Applied
+        let ss = sources("u1", "sr-src")?
+        assert ss.len() == 2u64 && ss[0u64].title == "A2" && ss[1u64].url == "https://example.com/b2"
+        // Remove one source.
+        let changed3: SyncedRecipe = changed2.clone()
+        changed3.updated_at = "2026-01-05T00:00:00+00:00"
+        changed3.content.sources = [recipe.Source { title: "B2", url: "https://example.com/b2" }]
+        assert tx_apply_recipe("u1", changed3)? is SyncApplyOutcome.Applied
+        let ss = sources("u1", "sr-src")?
+        assert ss.len() == 1u64 && ss[0u64].title == "B2"
+        // Reorder and repeat a URL: keep its first occurrence.
+        let repeated: SyncedRecipe = changed3.clone()
+        repeated.updated_at = "2026-01-06T00:00:00+00:00"
+        repeated.content.sources = [
+            recipe.Source { title: "B3", url: "https://example.com/b2" },
+            recipe.Source { title: "A", url: "https://example.com/a" },
+            recipe.Source { title: "B first", url: "https://example.com/b2" },
+        ]
+        assert tx_apply_recipe("u1", repeated)? is SyncApplyOutcome.Applied
+        let ss = sources("u1", "sr-src")?
+        assert ss.len() == 2u64 && ss[0u64].title == "B3" && ss[1u64].title == "A"
+        // Pushing the same document twice keeps the same sources.
+        assert tx_apply_recipe("u1", repeated)? is SyncApplyOutcome.Applied
+        let ss = sources("u1", "sr-src")?
+        assert ss.len() == 2u64 && ss[0u64].title == "B3" && ss[1u64].url == "https://example.com/a"
+    }
+}

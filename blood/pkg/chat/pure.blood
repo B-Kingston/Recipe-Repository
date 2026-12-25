@@ -1,0 +1,413 @@
+/// Pure chat helpers (panel data, prompt history, library JSON, conversions) and constants.
+namespace chat;
+
+pub const CHAT_SETTING: str = "recipe_chat";
+pub const DRAWER_SETTING: str = "recipe_chat_drawer";
+pub const MAX_QUESTION_CHARS: u64 = 1_000u64;
+pub const MAX_OFFER_CHARS: u64 = 60u64;
+pub const MAX_REPLY_CHARS: u64 = 6_000u64;
+pub const HISTORY_ROWS: u64 = 16u64;
+pub const MAX_HISTORY_ROW_CHARS: u64 = 1_500u64;
+pub const MAX_CHAT_NOTE_CHARS: u64 = 2_000u64;
+pub const CHAT_PHOTOS: u64 = 6u64;
+pub const CHAT_VERSIONS: u64 = 12u64;
+
+/// Whether the user has the recipe chat switched on (on unless set to "off").
+pub fn chat_enabled(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
+    let value: Option<str> = try {
+        settings.app_setting(user_id, CHAT_SETTING)?
+    } catch {
+        e => fail base.db_error("reading the chat setting", e),
+    }
+    match value {
+        .Some(v) => v != "off",
+        .None => true,
+    }
+}
+
+pub fn drawer_open(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
+    let value: Option<str> = try {
+        settings.app_setting(user_id, DRAWER_SETTING)?
+    } catch {
+        e => fail base.db_error("reading the chat drawer setting", e),
+    }
+    match value {
+        .Some(v) => v == "on",
+        .None => false,
+    }
+}
+
+/// The recipe page's chat switches in one read: whether chat is on, and whether its drawer was open.
+pub fn panel_prefs(user_id: str) -> (bool, bool) needs { sql.Db } fails { web.Error } {
+    let rows: Vec<PrefRow> = try {
+        sql"SELECT key, value FROM app_settings WHERE user_id=$user_id AND key IN ('recipe_chat', 'recipe_chat_drawer')".query_as<PrefRow>()?
+    } catch {
+        e => fail base.db_error("reading the chat settings", e),
+    }
+    let enabled: bool = true
+    let open: bool = false
+    for row in move rows {
+        if row.key == CHAT_SETTING {
+            enabled = row.value != "off"
+        } else if row.key == DRAWER_SETTING {
+            open = row.value == "on"
+        }
+    }
+    (enabled, open)
+}
+
+@derive(sql.Row)
+priv struct PrefRow {
+    priv key: str,
+    priv value: str,
+}
+
+/// The line a chat notice key shows, or empty for no notice.
+pub fn notice_text(key: str) -> str {
+    match key {
+        "chat_busy" => "Wait for the answer before asking again.",
+        "chat_cleared" => "Conversation cleared.",
+        "note_kept" => "Kept in this recipe's notes.",
+        "change_applied" => "Change saved to the recipe.",
+        "change_declined" => "Change denied. The recipe is as it was.",
+        "change_undone" => "Change undone.",
+        "undo_stale" => "The recipe changed since, so it was not undone.",
+        "change_stale" => "The recipe changed since this was proposed, so it was not saved. Ask again for a fresh proposal.",
+        _ => "",
+    }
+}
+
+/// Percent-encodes a path for a query value: unreserved and `/` stay, every other byte %XX.
+pub fn encode_query_value(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len)
+    for byte in std.bytes.of_str(value) {
+        let plain: bool = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_'
+            || byte == '~' || byte == '/'
+        if plain {
+            out.push_byte(byte & 127u8)
+        } else {
+            out.push("%")
+            out.push_byte(hex_upper(byte >> 4u8) & 127u8)
+            out.push_byte(hex_upper(byte & 15u8) & 127u8)
+        }
+    }
+    out
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+priv fn is_control(cp: u32) -> bool {
+    (cp <= 0x1Fu32) || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+/// `back` when it is this recipe's own page (card or chart, any query), else the recipe page.
+pub fn return_target(recipe_id: str, back: str) -> str {
+    let page: str = "/recipes/$recipe_id"
+    let same_page: bool = back == page || {
+        if !back.starts_with(page) {
+            false
+        } else {
+            let rest: str = back[page.len..back.len].clone()
+            rest.starts_with("?")
+        }
+    }
+    let bad_control: bool = false
+    for cp in back.chars() {
+        if is_control(cp) {
+            bad_control = true
+            break
+        }
+    }
+    if same_page && !back.contains("#") && !bad_control {
+        back.clone()
+    } else {
+        page
+    }
+}
+
+pub fn convert_recipe(r: recipe.Recipe) -> views.Recipe {
+    views.Recipe {
+        id: r.id.clone(),
+        title: r.title.clone(),
+        description: r.description.clone(),
+        servings: r.servings,
+        serving_choices_json: r.serving_choices_json.clone(),
+        prep_minutes: r.prep_minutes,
+        cook_minutes: r.cook_minutes,
+        chart_json: r.chart_json.clone(),
+        updated_at: r.updated_at.clone(),
+        plate_name: r.plate_name.clone(),
+        has_photo: r.has_photo,
+        shared: r.shared,
+    }
+}
+
+pub fn convert_source(s: recipe.Source) -> views.Source {
+    views.Source { title: s.title.clone(), url: s.url.clone() }
+}
+
+pub fn convert_sources(sources: Vec<recipe.Source>) -> Vec<views.Source> {
+    let out: Vec<views.Source> = []
+    for source in sources { out.push(convert_source(source)) }
+    out
+}
+
+priv fn convert_segment(s: textdiff.Segment) -> views.Segment {
+    views.Segment { kind: textdiff.SegmentKind.as_str(s.kind), text: s.text.clone() }
+}
+
+priv fn convert_segments(segments: Vec<textdiff.Segment>) -> Vec<views.Segment> {
+    let out: Vec<views.Segment> = []
+    for s in segments { out.push(convert_segment(s)) }
+    out
+}
+
+priv fn convert_item(item: textdiff.ItemChange) -> views.ItemChange {
+    views.ItemChange {
+        kind: textdiff.ItemKind.as_str(item.kind),
+        place: item.place.clone(),
+        words: convert_segments(item.words.clone()),
+        uses: convert_segments(item.uses.clone()),
+        moved_from: item.moved_from.clone(),
+    }
+}
+
+pub fn convert_proposal_view(view: textdiff.ProposalView) -> views.ProposalView {
+    let details: Vec<views.DetailChange> = []
+    for d in view.details.clone() {
+        details.push(views.DetailChange { name: textdiff.DetailName.as_str(d.name), before: d.before.clone(), after: d.after.clone() })
+    }
+    let ingredients: Vec<views.ItemChange> = []
+    for item in view.ingredients.clone() { ingredients.push(convert_item(item)) }
+    let steps: Vec<views.ItemChange> = []
+    for item in view.steps.clone() { steps.push(convert_item(item)) }
+    views.ProposalView {
+        details,
+        ingredients,
+        steps,
+        summary: view.summary.clone(),
+        stale: view.stale,
+    }
+}
+
+/// The sources an answer stores, as JSON ("" for none).
+pub fn sources_json(sources: [recipe.Source]) -> str {
+    library.sources_json(sources)
+}
+
+/// One line telling the model what its tools can find.
+pub fn library_summary(notes: Vec<library.ChatNoteRow>, versions: Vec<library.VersionListRow>) -> str {
+    let photos: u64 = 0u64
+    for note in notes.clone() {
+        if note.photo_jpeg is Option.Some { photos += 1u64 }
+    }
+    let count: str = if notes.len().to_i64() >= library.CHAT_NOTES {
+        "${notes.len()} or more"
+    } else {
+        "${notes.len()}"
+    }
+    let line: str = if notes.len() == 0u64 {
+        "The cook has not kept any notes on this recipe yet."
+    } else if notes.len() == 1u64 && photos == 0u64 {
+        "The cook has kept 1 note on this recipe."
+    } else if photos == 0u64 {
+        "The cook has kept $count notes on this recipe."
+    } else if notes.len() == 1u64 {
+        "The cook has kept 1 note on this recipe, with a photo."
+    } else if photos == 1u64 {
+        "The cook has kept $count notes on this recipe, 1 with a photo."
+    } else {
+        "The cook has kept $count notes on this recipe, $photos with photos."
+    }
+    if versions.len() > 0u64 {
+        let current = versions[0u64].clone()
+        let n: u64 = versions.len()
+        let plural: str = if n == 1u64 { "" } else { "s" }
+        line.push(" The recipe has $n saved version$plural; the current recipe is version ${current.version}.")
+    } else {
+        line.push(" The recipe has no saved versions yet.")
+    }
+    line
+}
+
+/// The prompt for one answer: recipe, library summary, earlier conversation, latest question.
+pub fn chat_prompt(
+    recipe_json: str,
+    library_summary: str,
+    thread: Vec<library.ChatMessage>,
+    answer_id: str,
+) -> Option<str> {
+    let position: Option<u64> = Option.None
+    for i in 0u64..thread.len() {
+        if thread[i].id == answer_id {
+            position = Option.Some { value: i }
+            break
+        }
+    }
+    let pos: u64 = match position {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    // Latest user question before the pending answer.
+    let question: Option<str> = Option.None
+    let j: u64 = pos
+    while j > 0u64 {
+        j -= 1u64
+        if thread[j].role == "user" {
+            question = Option.Some { value: thread[j].content.clone() }
+            break
+        }
+    }
+    let q: str = match question {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let end: u64 = if pos > 0u64 { pos - 1u64 } else { 0u64 }
+    let earlier: Vec<str> = []
+    for i in 0u64..end {
+        let row: library.ChatMessage = thread[i].clone()
+        if row.role == "user" {
+            earlier.push("Cook: ${textdiff.clip(row.content.clone(), MAX_HISTORY_ROW_CHARS)}")
+        } else if row.role == "assistant" && row.status == "done" {
+            let line: str = "Assistant: ${textdiff.clip(row.content.clone(), MAX_HISTORY_ROW_CHARS)}"
+            if !row.offer.is_empty() {
+                line.push(" [Offered as a button: ${row.offer}]")
+            }
+            if row.change_state == "ready" {
+                line.push(" [The changes proposed here await the cook's Accept or Deny; they are not in the recipe JSON above.]")
+            } else if row.change_state == "discarded" {
+                line.push(" [The cook denied the changes proposed here; they were not saved and are not in the recipe JSON above.]")
+            }
+            earlier.push(line)
+        } else if row.role == "change" {
+            earlier.push("[The cook saved a change to the recipe here: ${row.content}. The recipe JSON above already includes it.]")
+        }
+    }
+    let start: u64 = if earlier.len() > HISTORY_ROWS { earlier.len() - HISTORY_ROWS } else { 0u64 }
+    let prompt: str = "Current recipe JSON:\n$recipe_json\n\n$library_summary\n\n"
+    if start < earlier.len() {
+        prompt.push("Conversation so far, oldest first:\n")
+        for i in start..earlier.len() {
+            if i > start { prompt.push("\n") }
+            prompt.push(earlier[i].clone())
+        }
+        prompt.push("\n\n")
+    }
+    prompt.push("Latest question from the cook:\n")
+    prompt.push(q)
+    if !thread[pos].offered_by.is_empty() {
+        prompt.push("\n(The cook pressed your button for this. Make the edits. They are saved at once and the cook can undo them, so say only what changed and do not mention accepting or denying.)")
+    }
+    Option.Some { value: prompt }
+}
+
+/// What the chat's tools read, as the worker request's `library` JSON. Photo bytes go only to
+/// the worker and are never logged.
+pub fn chat_library(
+    user_id: str,
+    recipe_id: str,
+    notes: Vec<library.ChatNoteRow>,
+    versions: Vec<library.VersionListRow>,
+) -> std.json.Value needs { sql.Db } fails { web.Error } {
+    let photos_left: u64 = CHAT_PHOTOS
+    let notes_out: Vec<aiwire.ChatNote> = []
+    for note in notes.clone() {
+        let photo: Option<str> = Option.None
+        if photos_left > 0u64 {
+            match note.photo_jpeg.clone() {
+                Option.Some { value: jpeg } => {
+                    photos_left -= 1u64
+                    photo = Option.Some { value: std.enc.base64_str(jpeg.view_of(), std.enc.Base64.Standard) }
+                }
+                Option.None => (),
+            }
+        }
+        let has_photo: bool = note.photo_jpeg is Option.Some { .. }
+        notes_out.push(aiwire.ChatNote {
+            version: note.version,
+            created_at: library.display_timestamp(note.created_at.clone()),
+            text: textdiff.clip(note.body.clone(), MAX_CHAT_NOTE_CHARS),
+            has_photo,
+            photo,
+        })
+    }
+    // Versions: the newest CHAT_VERSIONS plus any version a note is about, newest first.
+    let wanted_set: Set<i64> = Set.new<i64>()
+    let take_n: u64 = if versions.len() < CHAT_VERSIONS { versions.len() } else { CHAT_VERSIONS }
+    for i in 0u64..take_n { let _ = wanted_set.insert(versions[i].version) }
+    for note in notes.clone() {
+        match note.version {
+            .Some(v) => {
+                let exists: bool = false
+                for row in versions { if row.version == v { exists = true } }
+                if exists { let _ = wanted_set.insert(v) }
+            }
+            .None => (),
+        }
+    }
+    let wanted: Vec<i64> = []
+    for v in wanted_set.items_view() { wanted.push(v) }
+    wanted.sort()
+    wanted.reverse()
+    let saved: Vec<aiwire.ChatVersion> = []
+    for version in wanted {
+        let found: Result<library.VersionDetail, sql.Error> = try {
+            Result.Ok { value: library.find_version(user_id, recipe_id, version)? }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        let detail: library.VersionDetail = match found {
+            Result.Ok { value: d } => d,
+            Result.Err { error: e } => fail base.db_error("reading a saved version for chat", e),
+        }
+        saved.push(aiwire.ChatVersion {
+            version: detail.version,
+            label: detail.label,
+            created_at: library.display_timestamp(detail.created_at),
+            recipe: detail.snapshot,
+        })
+    }
+    let current: Option<i64> = if versions.len() > 0u64 {
+        Option.Some { value: versions[0u64].version }
+    } else {
+        Option.None
+    }
+    aiwire.chat_library_to_value(aiwire.ChatLibrary {
+        notes: notes_out,
+        versions: saved,
+        current_version: current,
+    })
+}
+
+/// The model's offered change as a button can show it, or empty.
+pub fn offered(raw: str) -> str {
+    let trimmed: str = scale.trim_unicode(raw)
+    let stop: u64 = trimmed.len
+    while stop > 0u64 {
+        let b: u8 = trimmed.byte(stop - 1u64)
+        if b == '.' || b == '!' || b == '?' { stop -= 1u64 } else { break }
+    }
+    let offer: str = scale.own_view(trimmed[0..stop])
+    if std.text.char_count(offer) > MAX_OFFER_CHARS { return "" }
+    for cp in offer.chars() {
+        if is_control(cp) { return "" }
+    }
+    offer
+}
+
+/// What a failed answer shows, and whether the fix is in Settings.
+pub fn failure(error: web.Error) -> (str, str) {
+    let detail: str = web.Error.detail(error)
+    let settings: bool = match error {
+        .AiNotConfigured | .AiAddressNotAllowed | .AiLoginRefused(_) => true,
+        _ => false,
+    }
+    if settings {
+        ("needs_settings", detail)
+    } else {
+        ("failed", "The assistant could not answer just now. Ask again in a moment.")
+    }
+}

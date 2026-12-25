@@ -1,0 +1,1473 @@
+/// Photo blobs and index, document building, changes, current revision, pruning,
+/// blob upload/download, and push preparation/application (`src/sync.rs`).
+namespace syncstore
+
+@derive(sql.Row)
+priv struct DocRowSql {
+    priv doc_id: str,
+    priv kind: str,
+    priv seq: i64,
+    priv deleted: i64,
+}
+
+@derive(sql.Row)
+priv struct BlobIndexRow {
+    priv kind: str,
+    priv doc_id: str,
+}
+
+@derive(sql.Row)
+priv struct RecipePhotoRow {
+    priv id: str,
+    priv jpeg: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct NotePhotoRow {
+    priv id: str,
+    priv jpeg: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct RecipeDocRow {
+    priv title: str,
+    priv plate_name: str,
+    priv description: str,
+    priv servings: Option<i64>,
+    priv serving_choices_json: str,
+    priv prep_minutes: Option<i64>,
+    priv cook_minutes: Option<i64>,
+    priv folder: str,
+    priv cuisine: str,
+    priv chart_json: str,
+    priv thumbnail_jpeg: Option<Vec<u8>>,
+    priv created_at: str,
+    priv updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct BlockRow {
+    priv id: str,
+    priv text: str,
+    priv quantity: str,
+    priv unit: str,
+    priv optional: i64,
+}
+
+@derive(sql.Row)
+priv struct StepRow {
+    priv id: str,
+    priv text: str,
+}
+
+@derive(sql.Row)
+priv struct UseRow {
+    priv id: str,
+    priv text: str,
+}
+
+@derive(sql.Row)
+priv struct SourceRow {
+    priv title: str,
+    priv url: str,
+}
+
+@derive(sql.Row)
+priv struct VersionDocRow {
+    priv recipe_id: str,
+    priv version: i64,
+    priv label: str,
+    priv snapshot: str,
+    priv created_at: str,
+}
+
+@derive(sql.Row)
+priv struct NoteDocRow {
+    priv recipe_id: str,
+    priv version: Option<i64>,
+    priv body: str,
+    priv photo_jpeg: Option<Vec<u8>>,
+    priv chat_message_id: Option<str>,
+    priv created_at: str,
+    priv updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct ChatDocRow {
+    priv recipe_id: str,
+    priv role: str,
+    priv content: str,
+    priv status: str,
+    priv change_label: str,
+    priv change_state: str,
+    priv proposal_json: str,
+    priv proposal_base: str,
+    priv sources_json: str,
+    priv created_at: str,
+}
+
+@derive(sql.Row)
+priv struct HorizonRow {
+    priv user_id: str,
+    priv seq: i64,
+}
+
+@derive(sql.Row)
+priv struct CurrentRevRow {
+    priv kind: str,
+    priv recipe_id: str,
+    priv seq: i64,
+    priv deleted: i64,
+}
+
+@derive(sql.Row)
+priv struct ForeignIdRow {
+    priv id: str,
+    priv user_id: str,
+}
+
+@derive(sql.Row)
+priv struct ForeignDocRow {
+    priv id: str,
+    priv user_id: str,
+    priv recipe_id: str,
+}
+
+priv struct IgnoredInfo {
+    pub docs: Set<str>,
+    pub recipes: Set<str>,
+}
+
+@derive(sql.Row)
+priv struct NoteIdRow {
+    priv id: str,
+}
+
+
+// ---------------------------------------------------------------------------
+// Blob ids and photo index
+// ---------------------------------------------------------------------------
+
+/// `sha256(jpeg)` as 64 lowercase hex characters.
+pub fn jpeg_blob_id(jpeg: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(jpeg))
+}
+
+/// Whether `id` is 64 lowercase hexadecimal characters.
+pub fn is_blob_id(id: str) -> bool {
+    if id.len() != 64u64 { return false }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn blob_id_problem(id: str) -> Option<str> {
+    if is_blob_id(id) { .None }
+    else { .Some("blob id ${debug_str(id)} is not 64 lowercase hex characters") }
+}
+
+priv fn insert_photo_index(
+    user_id: str,
+    blob_id: str,
+    kind: str,
+    doc_id: str,
+) needs { sql.Db } fails { web.Error } {
+    let _ = q_exec(sql"
+        INSERT OR IGNORE INTO sync_photo_index(user_id,blob_id,kind,doc_id)
+        VALUES($user_id,$blob_id,$kind,$doc_id)
+    ")?
+}
+
+priv fn set_photo_index(
+    user_id: str,
+    kind: str,
+    doc_id: str,
+    blob_id: Option<str>,
+) needs { sql.Db } fails { web.Error } {
+    let _ = q_exec(sql"DELETE FROM sync_photo_index WHERE user_id = $user_id AND kind = $kind AND doc_id = $doc_id")?
+    match blob_id {
+        .Some(id) => insert_photo_index(user_id, id, kind, doc_id)?,
+        .None => (),
+    }
+}
+
+/// Reads one blob for `user_id`: first client uploads (`sync_blobs`), then the
+/// bytes-free `sync_photo_index`. When the index has no rows for the account
+/// (a library from before the index was filled), recipe and note photos are
+/// hashed one at a time and indexed all at once; after that a miss is trusted
+/// without touching the photo table.
+pub fn find_blob(user_id: str, id: str) -> Option<Vec<u8>> needs { sql.Db } fails { web.Error } {
+    let stored: Option<Vec<u8>> = q_scalar_opt(sql"SELECT jpeg FROM sync_blobs WHERE user_id = $user_id AND id = $id")?
+    match stored {
+        .Some(bytes) => return .Some(bytes),
+        .None => (),
+    }
+    let indexed: Vec<BlobIndexRow> = q_all(sql"
+        SELECT kind, doc_id FROM sync_photo_index
+        WHERE user_id = $user_id AND blob_id = $id ORDER BY kind, doc_id
+    ")?
+    for i in 0..indexed.len() {
+        let kind: str = indexed[i].kind.clone()
+        let doc_id: str = indexed[i].doc_id.clone()
+        let bytes: Option<Vec<u8>> = if kind == "recipe" {
+            let r: Result<Option<Vec<u8>>, sql.Error> = try {
+                sql"SELECT thumbnail_jpeg FROM recipes WHERE id = $doc_id AND user_id = $user_id AND thumbnail_jpeg IS NOT NULL".scalar_opt<Vec<u8>>()?
+            }
+            match r {
+                .Ok(v) => v,
+                .Err(e) => fail sql_fail(e),
+            }
+        } else if kind == "note" {
+            let r: Result<Option<Vec<u8>>, sql.Error> = try {
+                sql"SELECT photo_jpeg FROM recipe_notes WHERE id = $doc_id AND user_id = $user_id AND photo_jpeg IS NOT NULL".scalar_opt<Vec<u8>>()?
+            }
+            match r {
+                .Ok(v) => v,
+                .Err(e) => fail sql_fail(e),
+            }
+        } else {
+            .None
+        }
+        match bytes {
+            .Some(jpeg) => {
+                if jpeg_blob_id(jpeg.view_of()) == id { return .Some(jpeg) }
+            },
+            .None => (),
+        }
+        let _ = q_exec(sql"
+            DELETE FROM sync_photo_index
+            WHERE user_id = $user_id AND blob_id = $id AND kind = $kind AND doc_id = $doc_id
+        ")?
+    }
+    let indexed_rows: i64 = q_scalar(sql"SELECT COUNT(*) FROM sync_photo_index WHERE user_id = $user_id")?
+    if indexed_rows != 0i64 { return .None }
+    let found: Option<Vec<u8>> = .None
+    let recipe_ids: Vec<NoteIdRow> = q_all(sql"
+        SELECT doc_id AS id FROM sync_docs
+        WHERE user_id = $user_id AND kind = 'recipe' ORDER BY doc_id
+    ")?
+    for i in 0..recipe_ids.len() {
+        let doc_id: str = recipe_ids[i].id.clone()
+        let row: Option<RecipePhotoRow> = q_opt(sql"
+            SELECT id AS id, thumbnail_jpeg AS jpeg FROM recipes
+            WHERE id = $doc_id AND user_id = $user_id AND thumbnail_jpeg IS NOT NULL
+        ")?
+        let .Some(photo) = row else { continue }
+        let actual: str = jpeg_blob_id(photo.jpeg.view_of())
+        insert_photo_index(user_id, actual.clone(), "recipe", doc_id)?
+        if actual == id { found = .Some(photo.jpeg) }
+    }
+    let note_ids: Vec<NoteIdRow> = q_all(sql"
+        SELECT doc_id AS id FROM sync_docs
+        WHERE user_id = $user_id AND kind = 'note' ORDER BY doc_id
+    ")?
+    for i in 0..note_ids.len() {
+        let doc_id: str = note_ids[i].id.clone()
+        let row: Option<NotePhotoRow> = q_opt(sql"
+            SELECT id AS id, photo_jpeg AS jpeg FROM recipe_notes
+            WHERE id = $doc_id AND user_id = $user_id AND photo_jpeg IS NOT NULL
+        ")?
+        let .Some(photo) = row else { continue }
+        let actual: str = jpeg_blob_id(photo.jpeg.view_of())
+        insert_photo_index(user_id, actual.clone(), "note", doc_id)?
+        if actual == id { found = .Some(photo.jpeg) }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Documents and /v1/changes
+// ---------------------------------------------------------------------------
+
+fn tombstone_envelope(id: str, kind: str, rev: i64) -> syncmerge.Envelope {
+    syncmerge.Envelope {
+        id: id.clone(),
+        kind: kind.clone(),
+        rev,
+        deleted: true,
+        blobs: Vec.new<str>(),
+        body: .Null,
+    }
+}
+
+priv fn recipe_photo_id(jpeg: Option<Vec<u8>>) -> Option<str> {
+    match jpeg {
+        .Some(bytes) => {
+            if bytes.is_empty() { .None } else { .Some(jpeg_blob_id(bytes.view_of())) }
+        },
+        .None => .None,
+    }
+}
+
+/// Builds the current wire document for one `sync_docs` row, refreshing the
+/// photo index for a recipe or note photo.
+pub fn build_envelope(row: syncmerge.SyncDocRow, user_id: str) -> syncmerge.Envelope needs { sql.Db } fails { web.Error } {
+    if row.deleted != 0i64 {
+        return tombstone_envelope(row.doc_id, row.kind, row.seq)
+    }
+    if row.kind == "recipe" {
+        let found: Option<RecipeDocRow> = q_opt(sql"
+            SELECT title,plate_name,description,servings,serving_choices_json,
+                   prep_minutes,cook_minutes,folder,cuisine,chart_json,thumbnail_jpeg,
+                   created_at,updated_at
+            FROM recipes WHERE id = ${row.doc_id} AND user_id = $user_id
+        ")?
+        let .Some(recipe) = found else {
+            return tombstone_envelope(row.doc_id, row.kind, row.seq)
+        }
+        let block_rows: Vec<BlockRow> = q_all(sql"
+            SELECT id,text,quantity,unit,optional FROM recipe_blocks
+            WHERE recipe_id = ${row.doc_id} AND section = 'ingredient' ORDER BY position
+        ")?
+        let ingredients: Vec<syncmerge.RecipeIngredient> = []
+        for i in 0..block_rows.len() {
+            let b: BlockRow = block_rows[i]
+            ingredients.push(syncmerge.RecipeIngredient {
+                id: b.id.clone(),
+                name: b.text.clone(),
+                quantity: b.quantity.clone(),
+                unit: b.unit.clone(),
+                optional: b.optional != 0i64,
+            })
+        }
+        let step_rows: Vec<StepRow> = q_all(sql"
+            SELECT id,text FROM recipe_blocks
+            WHERE recipe_id = ${row.doc_id} AND section = 'step' ORDER BY position
+        ")?
+        let use_rows: Vec<UseRow> = q_all(sql"
+            SELECT b.id AS id, s.text AS text FROM recipe_step_ingredients s
+            JOIN recipe_blocks b ON b.id = s.step_id
+            WHERE b.recipe_id = ${row.doc_id} AND b.section = 'step'
+            ORDER BY b.position, s.position
+        ")?
+        let uses: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+        for i in 0..use_rows.len() {
+            let step_id: str = use_rows[i].id.clone()
+            let text: str = use_rows[i].text.clone()
+            let prev: Vec<str> = uses.lookup(step_id.clone()) ?? Vec.new<str>()
+            prev.push(text)
+            uses.insert(step_id, move prev)
+        }
+        let steps: Vec<syncmerge.RecipeStep> = []
+        for i in 0..step_rows.len() {
+            let step_id: str = step_rows[i].id.clone()
+            let uses_for_step: Vec<str> = uses.lookup(step_id.clone()) ?? Vec.new<str>()
+            steps.push(syncmerge.RecipeStep {
+                id: step_id,
+                text: step_rows[i].text.clone(),
+                ingredients: uses_for_step,
+            })
+        }
+        let source_rows: Vec<SourceRow> = q_all(sql"
+            SELECT title,url FROM recipe_sources WHERE recipe_id = ${row.doc_id} ORDER BY position
+        ")?
+        let sources: Vec<syncmerge.TransferSource> = []
+        for i in 0..source_rows.len() {
+            sources.push(syncmerge.TransferSource {
+                title: source_rows[i].title.clone(),
+                url: source_rows[i].url.clone(),
+            })
+        }
+        let photo: Option<str> = recipe_photo_id(recipe.thumbnail_jpeg.clone())
+        set_photo_index(user_id, "recipe", row.doc_id, photo)?
+        let blobs: Vec<str> = []
+        match photo {
+            .Some(p) => blobs.push(p.clone()),
+            .None => (),
+        }
+        let proposed: Vec<i64> = scale.parse_choices(recipe.serving_choices_json.clone())
+        let serving_choices: Vec<i64> = scale.serving_choices(recipe.servings, proposed.view_of())
+        let body: syncmerge.RecipeBody = syncmerge.RecipeBody {
+            title: recipe.title.clone(),
+            plate_name: recipe.plate_name.clone(),
+            description: recipe.description.clone(),
+            servings: recipe.servings,
+            serving_choices,
+            prep_minutes: recipe.prep_minutes,
+            cook_minutes: recipe.cook_minutes,
+            folder: recipe.folder.clone(),
+            cuisine: recipe.cuisine.clone(),
+            ingredients,
+            steps,
+            sources,
+            chart_json: recipe.chart_json.clone(),
+            photo,
+            created_at: recipe.created_at.clone(),
+            updated_at: recipe.updated_at.clone(),
+        }
+        return syncmerge.Envelope {
+            id: row.doc_id.clone(),
+            kind: row.kind.clone(),
+            rev: row.seq,
+            deleted: false,
+            blobs,
+            body: syncmerge.RecipeBody.to_value(body),
+        }
+    }
+    if row.kind == "version" {
+        let found: Option<VersionDocRow> = q_opt(sql"
+            SELECT v.recipe_id,v.version,v.label,v.snapshot,v.created_at FROM recipe_versions v
+            JOIN recipes r ON r.id = v.recipe_id
+            WHERE v.id = ${row.doc_id} AND r.user_id = $user_id
+        ")?
+        let .Some(version) = found else {
+            return tombstone_envelope(row.doc_id, row.kind, row.seq)
+        }
+        let snapshot: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(version.snapshot.clone())? }
+        let snapshot_value: syncmerge.Value = match snapshot {
+            .Ok(v) => v,
+            .Err(e) => fail web.Error.Internal("stored version snapshot: $e"),
+        }
+        let body: syncmerge.VersionBody = syncmerge.VersionBody {
+            recipe_id: version.recipe_id.clone(),
+            number: version.version,
+            label: version.label.clone(),
+            snapshot: snapshot_value,
+            created_at: version.created_at.clone(),
+        }
+        return syncmerge.Envelope {
+            id: row.doc_id.clone(),
+            kind: row.kind.clone(),
+            rev: row.seq,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: syncmerge.VersionBody.to_value(body),
+        }
+    }
+    if row.kind == "note" {
+        let found: Option<NoteDocRow> = q_opt(sql"
+            SELECT recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at
+            FROM recipe_notes WHERE id = ${row.doc_id} AND user_id = $user_id
+        ")?
+        let .Some(note) = found else {
+            return tombstone_envelope(row.doc_id, row.kind, row.seq)
+        }
+        let photo: Option<str> = recipe_photo_id(note.photo_jpeg.clone())
+        set_photo_index(user_id, "note", row.doc_id, photo)?
+        let blobs: Vec<str> = []
+        match photo {
+            .Some(p) => blobs.push(p.clone()),
+            .None => (),
+        }
+        let body: syncmerge.NoteBody = syncmerge.NoteBody {
+            recipe_id: note.recipe_id.clone(),
+            version: note.version,
+            body: note.body.clone(),
+            photo,
+            chat_message_id: note.chat_message_id.clone(),
+            created_at: note.created_at.clone(),
+            updated_at: note.updated_at.clone(),
+        }
+        return syncmerge.Envelope {
+            id: row.doc_id.clone(),
+            kind: row.kind.clone(),
+            rev: row.seq,
+            deleted: false,
+            blobs,
+            body: syncmerge.NoteBody.to_value(body),
+        }
+    }
+    if row.kind == "chat" {
+        let found: Option<ChatDocRow> = q_opt(sql"
+            SELECT recipe_id,role,content,status,change_label,change_state,
+                   proposal_json,proposal_base,sources_json,created_at
+            FROM recipe_chat_messages WHERE id = ${row.doc_id} AND user_id = $user_id
+        ")?
+        let .Some(message) = found else {
+            return tombstone_envelope(row.doc_id, row.kind, row.seq)
+        }
+        let proposal: Option<syncmerge.Value> = if scale.trim_unicode(message.proposal_json.clone()) == "" {
+            .None
+        } else {
+            let parsed: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(message.proposal_json.clone())? }
+            match parsed {
+                .Ok(v) => .Some(v),
+                .Err(e) => fail web.Error.Internal("stored chat proposal: $e"),
+            }
+        }
+        let sources: Vec<syncmerge.TransferSource> = parse_stored_sources(message.sources_json.clone())
+        let body: syncmerge.ChatBody = syncmerge.ChatBody {
+            recipe_id: message.recipe_id.clone(),
+            role: message.role.clone(),
+            content: message.content.clone(),
+            status: message.status.clone(),
+            change_label: message.change_label.clone(),
+            change_state: message.change_state.clone(),
+            proposal,
+            proposal_base: message.proposal_base.clone(),
+            sources,
+            created_at: message.created_at.clone(),
+        }
+        return syncmerge.Envelope {
+            id: row.doc_id.clone(),
+            kind: row.kind.clone(),
+            rev: row.seq,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: syncmerge.ChatBody.to_value(body),
+        }
+    }
+    fail web.Error.Internal("unknown sync document kind ${row.kind}")
+}
+
+/// `serde_json::from_str::<Vec<Source>>(&text).unwrap_or_default()` for stored chat sources.
+priv fn parse_stored_sources(text: str) -> Vec<syncmerge.TransferSource> {
+    if scale.trim_unicode(text) == "" { return Vec.new<syncmerge.TransferSource>() }
+    let parsed: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(text)? }
+    let root: syncmerge.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<syncmerge.TransferSource>(),
+    }
+    let .Some(items) = syncmerge.Value.as_array(root) else {
+        return Vec.new<syncmerge.TransferSource>()
+    }
+    let out: Vec<syncmerge.TransferSource> = []
+    for i in 0..items.len() {
+        let one: Result<syncmerge.TransferSource, syncmerge.JsonError> = try {
+            syncmerge.TransferSource.from_value(items[i])?
+        }
+        match one {
+            .Ok(source) => out.push(source),
+            .Err(_) => return Vec.new<syncmerge.TransferSource>(),
+        }
+    }
+    out
+}
+
+/// Parses one `/v1/changes` query parameter as `query_number` in `src/sync.rs`.
+pub fn query_number(value: Option<str>, name: str, default: i64) -> i64 fails { web.Error } {
+    let raw: str = match value {
+        .None => return default,
+        .Some(v) => scale.trim_unicode(v),
+    }
+    if raw == "" { return default }
+    let parsed: Option<i64> = parse_i64_text(raw)
+    match parsed {
+        .Some(n) if n >= 0i64 => n,
+        _ => fail web.Error.SyncInvalidRequest("${name} must be a whole number."),
+    }
+}
+
+/// `/v1/changes`: documents with `rev > since`, ascending, paged by `limit` (1..=500).
+pub fn changes(
+    user_id: str,
+    since_text: Option<str>,
+    limit_text: Option<str>,
+) -> ChangesPage needs { sql.Db } fails { web.Error } {
+    // Reads run as autocommit statements on the pool's WAL reader connections, so a pull
+    // never holds the single writer lock while envelopes (and photo-index refreshes) are built.
+    let since: i64 = query_number(since_text, "since", 0i64)?
+    let limit: i64 = std.num.clamp(query_number(limit_text, "limit", 500i64)?, 1i64, 500i64)
+    let horizon: i64 = q_scalar_opt<i64>(sql"SELECT seq FROM sync_tombstone_horizon WHERE user_id = $user_id")? ?? 0i64
+    let reset: bool = since < horizon
+    let rows: Vec<DocRowSql> = q_all(sql"
+        SELECT doc_id,kind,seq,deleted FROM sync_docs
+        WHERE user_id = $user_id AND seq > $since ORDER BY seq LIMIT ${limit + 1i64}
+    ")?
+    let more: bool = rows.len().to_i64() > limit
+    let docs: Vec<syncmerge.Envelope> = []
+    let take: u64 = if limit.to_u64() < rows.len() { limit.to_u64() } else { rows.len() }
+    for i in 0..take {
+        let row: syncmerge.SyncDocRow = syncmerge.SyncDocRow {
+            doc_id: rows[i].doc_id.clone(),
+            kind: rows[i].kind.clone(),
+            seq: rows[i].seq,
+            deleted: rows[i].deleted,
+        }
+        docs.push(build_envelope(row, user_id)?)
+    }
+    let next: i64 = if docs.is_empty() { since } else { docs[docs.len() - 1u64].rev }
+    ChangesPage { docs, next, more, reset }
+}
+
+/// `/v1/changes` over one consistent write-pool transaction. Bearer authentication has just
+/// committed `last_seen_at` on the writer, so WAL readers would refresh their snapshots on every
+/// statement; the writer connection is already current and keeps the page of documents cheap.
+pub fn changes_in_tx(
+    user_id: str,
+    since_text: Option<str>,
+    limit_text: Option<str>,
+) -> ChangesPage needs { sql.Db } fails { web.Error } {
+    tx_write_web<ChangesPage, web.Error>(|mut tx: sql.Tx| -> ChangesPage {
+        provide { sql.InTx(tx.id()) } {
+            changes(user_id, since_text, limit_text)?
+        }
+    })?
+}
+
+/// The account's highest local sync sequence, if it has any documents.
+pub fn current_rev_opt(user_id: str) -> Option<i64> needs { sql.Db } fails { web.Error } {
+    q_scalar_opt<i64>(sql"SELECT seq FROM sync_docs WHERE user_id = $user_id ORDER BY seq DESC LIMIT 1")?
+}
+
+/// The account's highest local sync sequence (`src/sync.rs current_rev`).
+pub fn current_rev(user_id: str) -> i64 needs { sql.Db } fails { web.Error } {
+    current_rev_opt(user_id)? ?? 0i64
+}
+
+/// The global sync revision, bumped by triggers on every sync document write.
+pub fn live_counter() -> i64 needs { sql.Db } fails { web.Error } {
+    q_scalar_opt<i64>(sql"SELECT seq FROM sync_counter WHERE id = 1")? ?? 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Blob upload and download
+// ---------------------------------------------------------------------------
+
+/// `PUT /v1/blobs/{id}` from borrowed request bytes: checks id shape, size and SHA-256 and
+/// binds one copy without materialising an intermediate Vec.
+pub fn put_blob_slice(user_id: str, id: str, body: [u8]) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    if !is_blob_id(id) {
+        fail web.Error.SyncInvalidRequest("A blob id must be 64 lowercase hex characters.")
+    }
+    if body.len > MAX_BLOB_BYTES {
+        fail web.Error.SyncTooLarge("A blob may be at most 10 MiB.")
+    }
+    if jpeg_blob_id(body) != id {
+        fail web.Error.SyncInvalidRequest("The blob id does not match the uploaded bytes.")
+    }
+    if !library.is_supported_image(body) {
+        fail web.Error.SyncInvalidRequest("The uploaded bytes are not a supported image.")
+    }
+    let created_at: str = stamp_now()
+    let _ = q_exec(sql"
+        INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES($user_id,$id,${sql.bytes(body)},$created_at)
+        ON CONFLICT(user_id,id) DO NOTHING
+    ")?
+    ()
+}
+
+/// `PUT /v1/blobs/{id}` over an owned body (test and storage helpers).
+pub fn put_blob(user_id: str, id: str, body: Vec<u8>) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    put_blob_slice(user_id, id, body.view_of())?
+}
+
+/// `GET /v1/blobs/{id}`: the stored JPEG, or `SyncNotFound` for an invalid or missing id.
+pub fn get_blob(user_id: str, id: str) -> Vec<u8> needs { sql.Db } fails { web.Error } {
+    if !is_blob_id(id) {
+        fail web.Error.SyncNotFound("That blob was not found.")
+    }
+    let found: Option<Vec<u8>> = find_blob(user_id, id)?
+    match found {
+        .Some(bytes) => bytes,
+        .None => fail web.Error.SyncNotFound("That blob was not found."),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pruning
+// ---------------------------------------------------------------------------
+
+/// Prunes tombstones older than 180 days, recording each account's highest pruned
+/// rev in `sync_tombstone_horizon`; drops expired pairing codes and uploads older
+/// than 24 hours. Returns the number of tombstone rows removed.
+pub fn prune(now: str) -> u64 needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let parsed: Option<UtcStamp> = parse_utc(now)
+    let stamp: UtcStamp = match parsed {
+        .Some(s) => s,
+        .None => now_utc(),
+    }
+    let cutoff: str = format_seconds_utc(subtract_seconds(stamp, TOMBSTONE_DAYS * 86400i64))
+    let upload_cutoff: str = format_rfc3339(subtract_seconds(stamp, 86400i64))
+    tx_write_web<u64, web.Error>(|mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<HorizonRow> = q_all(sql"
+                SELECT user_id, MAX(seq) AS seq FROM sync_docs
+                WHERE deleted = 1 AND deleted_at IS NOT NULL AND deleted_at < $cutoff
+                GROUP BY user_id
+            ")?
+            for i in 0..rows.len() {
+                let user_id: str = rows[i].user_id.clone()
+                let seq: i64 = rows[i].seq
+                let _ = q_exec(sql"
+                    INSERT INTO sync_tombstone_horizon(user_id,seq) VALUES($user_id,$seq)
+                    ON CONFLICT(user_id) DO UPDATE SET seq = MAX(seq, excluded.seq)
+                ")?
+            }
+            let removed: i64 = q_exec(sql"
+                DELETE FROM sync_docs
+                WHERE deleted = 1 AND deleted_at IS NOT NULL AND deleted_at < $cutoff
+            ")?
+            let _ = q_exec(sql"DELETE FROM sync_pair_codes WHERE expires_at <= $now")?
+            let _ = q_exec(sql"DELETE FROM sync_blobs WHERE created_at < $upload_cutoff")?
+            removed.to_u64()
+        }
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// Push preparation and application
+// ---------------------------------------------------------------------------
+
+priv fn invalid_doc(id: str, message: str) -> web.Error {
+    web.Error.SyncInvalidRequest("Document ${id}: ${message}")
+}
+
+priv fn parse_body_object(id: str, body: Option<syncmerge.Value>) -> syncmerge.Value fails { web.Error } {
+    let .Some(value) = body.clone() else {
+        fail invalid_doc(id, "a live document needs a body")
+    }
+    if !(value is .Object { .. }) {
+        fail invalid_doc(id, "the document body must be a JSON object")
+    }
+    value
+}
+
+priv fn check_blob_list(id: str, blobs: Vec<str>) fails { web.Error } {
+    for i in 0..blobs.len() {
+        match blob_id_problem(blobs[i].clone()) {
+            .Some(message) => fail invalid_doc(id, message),
+            .None => (),
+        }
+    }
+}
+
+priv fn check_optional_blob(id: str, blob: Option<str>) fails { web.Error } {
+    match blob {
+        .Some(value) => match blob_id_problem(value) {
+            .Some(message) => fail invalid_doc(id, message),
+            .None => (),
+        },
+        .None => (),
+    }
+}
+
+priv fn checked_recipe_or_fail(id: str, body: syncmerge.RecipeBody) -> RecipeContent fails { web.Error } {
+    let r: Result<RecipeContent, Invalid> = try { checked_recipe(body)? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail invalid_doc(id, e.message),
+    }
+}
+
+priv fn prepare_doc(doc: syncmerge.PushDoc) -> PreparedDoc needs { std.sys.Clock } fails { web.Error } {
+    let id: str = scale.trim_unicode(doc.id.clone())
+    if id == "" {
+        fail web.Error.SyncInvalidRequest("A document has no id.")
+    }
+    if id.starts_with("sync:") {
+        fail web.Error.SyncInvalidRequest("A document id cannot start with sync:.")
+    }
+    if doc.base_rev < 0i64 {
+        fail invalid_doc(id, "baseRev cannot be negative")
+    }
+    let kind: str = doc.kind.clone()
+    if kind != "recipe" && kind != "version" && kind != "note" && kind != "chat" {
+        fail invalid_doc(id, "unknown kind ${doc.kind}")
+    }
+    if doc.deleted {
+        match doc.body.clone() {
+            .Some(body) => {
+                if !(body is .Null) {
+                    fail invalid_doc(id, "a deleted document has no body")
+                }
+            },
+            .None => (),
+        }
+        if !doc.blobs.is_empty() {
+            fail invalid_doc(id, "a deleted document has no blobs")
+        }
+        let recipe_id: str = if kind == "recipe" { id.clone() } else { "" }
+        return PreparedDoc {
+            id,
+            kind,
+            base_rev: doc.base_rev,
+            deleted: true,
+            blobs: Vec.new<str>(),
+            recipe_id,
+            prepared: .None,
+        }
+    }
+    check_blob_list(id, doc.blobs.clone())?
+    let body_value: syncmerge.Value = parse_body_object(id, doc.body.clone())?
+    let prepared: PreparedKind = if kind == "recipe" {
+        let parsed: Result<syncmerge.RecipeBody, syncmerge.JsonError> = try { syncmerge.RecipeBody.from_value(body_value)? }
+        let body: syncmerge.RecipeBody = match parsed {
+            .Ok(v) => v,
+            .Err(_) => fail invalid_doc(id, "the recipe body could not be read"),
+        }
+        check_optional_blob(id, body.photo.clone())?
+        let ids: Set<str> = Set.new<str>()
+        for i in 0..body.ingredients.len() {
+            let ingredient_id: str = body.ingredients[i].id.clone()
+            let trimmed_id: str = scale.trim_unicode(ingredient_id.clone())
+            if trimmed_id.starts_with("sync:") {
+                fail invalid_doc(id, "a block id cannot start with sync:.")
+            }
+            if trimmed_id == "" || !ids.insert(ingredient_id) {
+                fail invalid_doc(id, "every ingredient needs its own block id")
+            }
+        }
+        for i in 0..body.steps.len() {
+            let step_id: str = body.steps[i].id.clone()
+            let trimmed_id: str = scale.trim_unicode(step_id.clone())
+            if trimmed_id.starts_with("sync:") {
+                fail invalid_doc(id, "a block id cannot start with sync:.")
+            }
+            if trimmed_id == "" || !ids.insert(step_id) {
+                fail invalid_doc(id, "every step needs its own block id")
+            }
+        }
+        let content: RecipeContent = checked_recipe_or_fail(id, body)?
+        let .Some(created_at) = clamped_timestamp(body.created_at.clone()) else {
+            fail invalid_doc(id, "the recipe has no valid createdAt")
+        }
+        let .Some(updated_at) = clamped_timestamp(body.updated_at.clone()) else {
+            fail invalid_doc(id, "the recipe has no valid updatedAt")
+        }
+        let ingredient_ids: Vec<str> = []
+        for i in 0..body.ingredients.len() { ingredient_ids.push(body.ingredients[i].id.clone()) }
+        let step_ids: Vec<str> = []
+        for i in 0..body.steps.len() { step_ids.push(body.steps[i].id.clone()) }
+        PreparedKind.Recipe {
+            content,
+            ingredient_ids,
+            step_ids,
+            chart_json: body.chart_json.clone(),
+            photo: body.photo.clone(),
+            created_at,
+            updated_at,
+        }
+    } else if kind == "version" {
+        let parsed: Result<syncmerge.VersionBody, syncmerge.JsonError> = try { syncmerge.VersionBody.from_value(body_value)? }
+        let body: syncmerge.VersionBody = match parsed {
+            .Ok(v) => v,
+            .Err(_) => fail invalid_doc(id, "the version body could not be read"),
+        }
+        if scale.trim_unicode(body.recipe_id.clone()) == "" {
+            fail invalid_doc(id, "a version needs a recipeId")
+        }
+        if scale.trim_unicode(body.recipe_id.clone()).starts_with("sync:") {
+            fail invalid_doc(id, "a recipeId cannot start with sync:.")
+        }
+        let r: Result<CheckedVersion, Invalid> = try {
+            checked_version(body.number, body.label.clone(), body.snapshot.clone(), body.created_at.clone())?
+        }
+        let checked: CheckedVersion = match r {
+            .Ok(v) => v,
+            .Err(e) => fail invalid_doc(id, e.message),
+        }
+        PreparedKind.Version {
+            recipe_id: body.recipe_id.clone(),
+            number: checked.number,
+            label: checked.label,
+            snapshot_json: checked.snapshot_json,
+            created_at: checked.created_at,
+        }
+    } else if kind == "note" {
+        let parsed: Result<syncmerge.NoteBody, syncmerge.JsonError> = try { syncmerge.NoteBody.from_value(body_value)? }
+        let body: syncmerge.NoteBody = match parsed {
+            .Ok(v) => v,
+            .Err(_) => fail invalid_doc(id, "the note body could not be read"),
+        }
+        if scale.trim_unicode(body.recipe_id.clone()) == "" {
+            fail invalid_doc(id, "a note needs a recipeId")
+        }
+        if scale.trim_unicode(body.recipe_id.clone()).starts_with("sync:") {
+            fail invalid_doc(id, "a recipeId cannot start with sync:.")
+        }
+        check_optional_blob(id, body.photo.clone())?
+        match body.chat_message_id.clone() {
+            .Some(chat_id) => {
+                if scale.trim_unicode(chat_id.clone()) == "" {
+                    fail invalid_doc(id, "chatMessageId cannot be blank")
+                }
+                if scale.trim_unicode(chat_id.clone()).starts_with("sync:") {
+                    fail invalid_doc(id, "chatMessageId cannot start with sync:.")
+                }
+            },
+            .None => (),
+        }
+        match body.version {
+            .Some(version) => {
+                if version < 1i64 {
+                    fail invalid_doc(id, "a note's version must be 1 or more")
+                }
+            },
+            .None => (),
+        }
+        let text_result: Result<str, Invalid> = try { checked_note_body(body.body.clone(), body.photo.is_some())? }
+        let text: str = match text_result {
+            .Ok(v) => v,
+            .Err(e) => fail invalid_doc(id, e.message),
+        }
+        let dates_result: Result<(str, str), Invalid> = try {
+            checked_note_dates(body.created_at.clone(), body.updated_at.clone())?
+        }
+        let (created_at, updated_at): (str, str) = match dates_result {
+            .Ok(v) => v,
+            .Err(e) => fail invalid_doc(id, e.message),
+        }
+        PreparedKind.Note {
+            recipe_id: body.recipe_id.clone(),
+            version: body.version,
+            body: text,
+            photo: body.photo.clone(),
+            chat_message_id: body.chat_message_id.clone(),
+            created_at,
+            updated_at,
+        }
+    } else {
+        let parsed: Result<syncmerge.ChatBody, syncmerge.JsonError> = try { syncmerge.ChatBody.from_value(body_value)? }
+        let body: syncmerge.ChatBody = match parsed {
+            .Ok(v) => v,
+            .Err(_) => fail invalid_doc(id, "the chat body could not be read"),
+        }
+        if scale.trim_unicode(body.recipe_id.clone()) == "" {
+            fail invalid_doc(id, "a chat message needs a recipeId")
+        }
+        if scale.trim_unicode(body.recipe_id.clone()).starts_with("sync:") {
+            fail invalid_doc(id, "a recipeId cannot start with sync:.")
+        }
+        let chat_result: Result<CheckedChat, Invalid> = try {
+            checked_chat_message(
+                body.role.clone(),
+                body.content.clone(),
+                body.status.clone(),
+                body.change_label.clone(),
+                body.change_state.clone(),
+                body.sources.clone(),
+                body.created_at.clone(),
+                true,
+            )?
+        }
+        let chat: CheckedChat = match chat_result {
+            .Ok(v) => v,
+            .Err(e) => fail invalid_doc(id, e.message),
+        }
+        let proposal_json: str = match body.proposal.clone() {
+            .None => "",
+            .Some(value) => {
+                if value is .Null {
+                    ""
+                } else if value is .Object { .. } {
+                    value.encode()
+                } else {
+                    fail invalid_doc(id, "a chat proposal must be an object or null")
+                }
+            },
+        }
+        if scale.trim_unicode(body.proposal_base.clone()) != "" && timestamp(body.proposal_base.clone()).is_none() {
+            fail invalid_doc(id, "proposalBase is not a valid date")
+        }
+        PreparedKind.Chat {
+            recipe_id: body.recipe_id.clone(),
+            role: chat.role,
+            content: chat.content,
+            status: chat.status,
+            change_label: chat.change_label,
+            change_state: chat.change_state,
+            proposal_json,
+            proposal_base: body.proposal_base.clone(),
+            sources: chat.sources,
+            created_at: chat.created_at,
+        }
+    }
+    let recipe_id: str = if kind == "recipe" { id.clone() } else {
+        match prepared.clone() {
+            .Version { recipe_id, .. } | .Note { recipe_id, .. } | .Chat { recipe_id, .. } => recipe_id,
+            .Recipe { .. } => id.clone(),
+        }
+    }
+    let blobs: Vec<str> = if doc.blobs.is_empty() {
+        match prepared {
+            .Recipe { photo, .. } | .Note { photo, .. } => match photo {
+                .Some(photo_id) => [photo_id.clone()],
+                .None => Vec.new<str>(),
+            },
+            _ => Vec.new<str>(),
+        }
+    } else {
+        doc.blobs.clone()
+    }
+    PreparedDoc {
+        id,
+        kind,
+        base_rev: doc.base_rev,
+        deleted: false,
+        blobs,
+        recipe_id,
+        prepared: .Some(prepared),
+    }
+}
+
+/// Validates every document of a push with the import validators before the write
+/// transaction starts, refusing more than 100 documents and duplicate ids.
+pub fn prepare_push_docs(docs: Vec<syncmerge.PushDoc>) -> Vec<PreparedDoc> needs { std.sys.Clock } fails { web.Error } {
+    if docs.len() > PUSH_DOC_LIMIT {
+        fail web.Error.SyncInvalidRequest("A push may hold at most ${PUSH_DOC_LIMIT} documents.")
+    }
+    let seen: Set<str> = Set.new<str>()
+    let prepared: Vec<PreparedDoc> = []
+    for i in 0..docs.len() {
+        let doc: syncmerge.PushDoc = docs[i].clone()
+        let item: PreparedDoc = prepare_doc(doc)?
+        if !seen.insert(item.id.clone()) {
+            fail invalid_doc(item.id, "the same document appears twice")
+        }
+        prepared.push(item)
+    }
+    prepared
+}
+
+priv fn prepared_photo_id(doc: PreparedDoc) -> Option<str> {
+    match doc.prepared.clone() {
+        .Some(.Recipe { photo, .. }) => photo,
+        .Some(.Note { photo, .. }) => photo,
+        _ => .None,
+    }
+}
+
+priv fn apply_order_key(doc: PreparedDoc) -> i32 {
+    if doc.deleted {
+        if doc.kind == "recipe" { 5i32 } else { 4i32 }
+    } else if doc.kind == "recipe" { 0i32
+    } else if doc.kind == "version" { 1i32
+    } else if doc.kind == "chat" { 2i32
+    } else if doc.kind == "note" { 3i32
+    } else { 6i32 }
+}
+
+priv fn q_all_raw<T: sql.Row>(query: str, params: Vec<sql.Val>) -> Vec<T> needs { sql.Db } fails { web.Error } {
+    let r: Result<Vec<T>, sql.Error> = try { sql.query_as<T>(query, params.view_of())? }
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail sql_fail(e),
+    }
+}
+
+/// Finds documents owned by another account's LIVE recipe, version, note or chat now.
+/// Foreign tombstones are not foreign: a live copy pushed after the other account deleted its
+/// row is stored and takes over `sync_docs`. Ignoring also follows the recipe: any document
+/// whose `recipeId` belongs to another account's live recipe (and any tombstone of a foreign
+/// live document) is skipped together with it.
+priv fn ignored_cross_account_documents(user_id: str, prepared: Vec<PreparedDoc>) -> IgnoredInfo needs { sql.Db } fails { web.Error } {
+    let docs: Set<str> = Set.new<str>()
+    let recipes: Set<str> = Set.new<str>()
+    if prepared.is_empty() { return IgnoredInfo { docs, recipes } }
+    let marks: str = ""
+    let params: Vec<sql.Val> = []
+    for i in 0..prepared.len() {
+        if i > 0u64 { marks.push(",") }
+        marks.push("?")
+    }
+    for _copy in 0..4u64 {
+        for i in 0..prepared.len() { params.push(sql.text(prepared[i].id.clone())) }
+    }
+    let query: str = "SELECT id AS id, user_id AS user_id, id AS recipe_id FROM recipes WHERE id IN ($marks)
+        UNION ALL SELECT v.id AS id, r.user_id AS user_id, v.recipe_id AS recipe_id FROM recipe_versions v JOIN recipes r ON r.id = v.recipe_id WHERE v.id IN ($marks)
+        UNION ALL SELECT n.id AS id, n.user_id AS user_id, n.recipe_id AS recipe_id FROM recipe_notes n WHERE n.id IN ($marks)
+        UNION ALL SELECT c.id AS id, c.user_id AS user_id, c.recipe_id AS recipe_id FROM recipe_chat_messages c WHERE c.id IN ($marks)"
+    let rows: Vec<ForeignDocRow> = q_all_raw<ForeignDocRow>(query, params)?
+    let foreign_docs: Map<str, str> = Map.new<str, str>()
+    let foreign_recipes: Set<str> = Set.new<str>()
+    for i in 0..rows.len() {
+        let row: ForeignDocRow = rows[i].clone()
+        if row.user_id != user_id {
+            foreign_docs.insert(row.id.clone(), row.recipe_id.clone())
+            if row.id == row.recipe_id { let _ = foreign_recipes.insert(row.id.clone()) }
+        }
+    }
+    let refs: Vec<str> = []
+    for i in 0..prepared.len() {
+        let rid: str = prepared[i].recipe_id.clone()
+        if rid != "" && !refs.contains(rid.clone()) { refs.push(rid) }
+    }
+    if refs.len() > 0u64 {
+        let ref_marks: str = ""
+        let ref_params: Vec<sql.Val> = []
+        for i in 0..refs.len() {
+            if i > 0u64 { ref_marks.push(",") }
+            ref_marks.push("?")
+            ref_params.push(sql.text(refs[i].clone()))
+        }
+        let ref_query: str = "SELECT id AS id, user_id AS user_id, id AS recipe_id FROM recipes WHERE id IN ($ref_marks)"
+        let ref_rows: Vec<ForeignDocRow> = q_all_raw<ForeignDocRow>(ref_query, ref_params)?
+        for i in 0..ref_rows.len() {
+            if ref_rows[i].user_id != user_id { let _ = foreign_recipes.insert(ref_rows[i].id.clone()) }
+        }
+    }
+    for i in 0..prepared.len() {
+        let doc: PreparedDoc = prepared[i].clone()
+        let foreign_id_recipe: Option<str> = foreign_docs.lookup(doc.id.clone())
+        let ref_id: str = doc.recipe_id.clone()
+        let foreign_ref: bool = ref_id != "" && foreign_recipes.contains(ref_id.clone())
+        if foreign_id_recipe.is_some() || foreign_ref {
+            let _ = docs.insert(doc.id.clone())
+            match foreign_id_recipe {
+                .Some(rid) => if rid != "" { let _ = recipes.insert(rid) },
+                .None => (),
+            }
+            if foreign_ref { let _ = recipes.insert(ref_id) }
+        }
+    }
+    IgnoredInfo { docs, recipes }
+}
+
+/// Applies prepared documents in the caller's transaction: checks blobs, applies
+/// recipes, versions, chat, notes then tombstones, and records each doc's new
+/// `sync_docs.seq` exactly as the triggers would.
+pub fn apply_prepared_in_tx(tx: sql.Tx, user_id: str, prepared: Vec<PreparedDoc>) -> ApplyOutcome needs { sql.Db, Library, std.sys.Clock } fails { web.Error } {
+    provide { sql.InTx(tx.id()) } {
+        let ignored: IgnoredInfo = ignored_cross_account_documents(user_id, prepared.clone())?
+        apply_prepared_body(tx, user_id, prepared, ignored.docs, ignored.recipes.len())?
+    }
+}
+
+priv fn apply_prepared_body(tx: sql.Tx, user_id: str, prepared: Vec<PreparedDoc>, ignored: Set<str>, ignored_recipe_count: u64) -> ApplyOutcome needs { sql.Db, Library, std.sys.Clock } fails { web.Error } {
+    let old_revs: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..prepared.len() {
+        let doc_id: str = prepared[i].id.clone()
+        if ignored.contains(doc_id.clone()) { continue }
+        let old: Option<i64> = q_scalar_opt<i64>(sql"SELECT seq FROM sync_docs WHERE doc_id = $doc_id AND user_id = $user_id")?
+        old_revs.insert(doc_id, old ?? 0i64)
+    }
+    let needed: Vec<str> = []
+    for i in 0..prepared.len() {
+        let doc: PreparedDoc = prepared[i].clone()
+        if doc.deleted || ignored.contains(doc.id.clone()) { } else {
+            for j in 0..doc.blobs.len() {
+                let blob: str = doc.blobs[j].clone()
+                if !needed.contains(blob.clone()) { needed.push(blob) }
+            }
+            match prepared_photo_id(doc) {
+                .Some(blob) => {
+                    if !needed.contains(blob.clone()) { needed.push(blob) }
+                },
+                .None => (),
+            }
+        }
+    }
+    let applied_photo_blobs: Vec<str> = []
+    let materialized_at: str = stamp_now()
+    let missing: Vec<str> = []
+    for i in 0..needed.len() {
+        let blob_id: str = needed[i].clone()
+        let stored: i64 = q_scalar(sql"SELECT EXISTS(SELECT 1 FROM sync_blobs WHERE user_id = $user_id AND id = $blob_id)")?
+        if stored != 0i64 { continue }
+        match find_blob(user_id, blob_id.clone())? {
+            .Some(bytes) => {
+                let _ = q_exec(sql"
+                    INSERT OR IGNORE INTO sync_blobs(user_id,id,jpeg,created_at)
+                    VALUES($user_id,$blob_id,${sql.bytes(bytes.view_of())},$materialized_at)
+                ")?
+                applied_photo_blobs.push(blob_id)
+            },
+            .None => missing.push(blob_id),
+        }
+    }
+    if !missing.is_empty() {
+        fail web.Error.SyncMissingBlob(missing)
+    }
+    let order: Vec<u64> = []
+    for i in 0..prepared.len() {
+        if !ignored.contains(prepared[i].id.clone()) { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let ka: i32 = apply_order_key(prepared[a].clone())
+        let kb: i32 = apply_order_key(prepared[b].clone())
+        if ka != kb { ka.cmp(kb) } else { a.cmp(b) }
+    }
+    let refresh_recipes: Vec<str> = []
+    for oi in 0..order.len() {
+        let index: u64 = order[oi]
+        let doc: PreparedDoc = prepared[index].clone()
+        if doc.deleted {
+            if doc.kind == "recipe" {
+                let note_rows: Vec<NoteIdRow> = q_all(sql"SELECT id FROM recipe_notes WHERE recipe_id = ${doc.id}")?
+                for ni in 0..note_rows.len() {
+                    let note_id: str = note_rows[ni].id.clone()
+                    let _ = q_exec(sql"
+                        DELETE FROM sync_photo_index
+                        WHERE user_id = $user_id AND kind = 'note' AND doc_id = $note_id
+                    ")?
+                }
+                set_photo_index(user_id, "recipe", doc.id.clone(), .None)?
+                let _ = Library.delete_synced_recipe(tx, user_id, doc.id.clone())?
+            } else if doc.kind == "version" {
+                let _ = Library.delete_synced_version(tx, user_id, doc.id.clone())?
+            } else if doc.kind == "note" {
+                set_photo_index(user_id, "note", doc.id.clone(), .None)?
+                let _ = Library.delete_synced_note(tx, user_id, doc.id.clone())?
+            } else if doc.kind == "chat" {
+                let _ = Library.delete_synced_chat(tx, user_id, doc.id.clone())?
+            }
+        } else {
+            match doc.prepared.clone() {
+                .Some(.Recipe {
+                    content,
+                    ingredient_ids,
+                    step_ids,
+                    chart_json,
+                    photo,
+                    created_at,
+                    updated_at,
+                }) => {
+                    let photo_bytes: Option<Vec<u8>> = match photo.clone() {
+                        .Some(photo_id) => match find_blob(user_id, photo_id.clone())? {
+                            .Some(bytes) => .Some(bytes),
+                            .None => fail web.Error.SyncMissingBlob([photo_id]),
+                        },
+                        .None => .None,
+                    }
+                    let synced: SyncedRecipe = SyncedRecipe {
+                        id: doc.id.clone(),
+                        content,
+                        ingredient_ids,
+                        step_ids,
+                        chart_json,
+                        photo: photo_bytes,
+                        created_at,
+                        updated_at,
+                    }
+                    Library.apply_synced_recipe(tx, user_id, synced)?
+                    set_photo_index(user_id, "recipe", doc.id.clone(), photo.clone())?
+                    match photo {
+                        .Some(photo_id) => applied_photo_blobs.push(photo_id),
+                        .None => (),
+                    }
+                    refresh_recipes.push(doc.id.clone())
+                },
+                .Some(.Version { recipe_id, number, label, snapshot_json, created_at }) => {
+                    Library.apply_synced_version(tx, user_id, doc.id.clone(), recipe_id, number, label, snapshot_json, created_at)?
+                },
+                .Some(.Note {
+                    recipe_id,
+                    version,
+                    body,
+                    photo,
+                    chat_message_id,
+                    created_at,
+                    updated_at,
+                }) => {
+                    let photo_bytes: Option<Vec<u8>> = match photo.clone() {
+                        .Some(photo_id) => match find_blob(user_id, photo_id.clone())? {
+                            .Some(bytes) => .Some(bytes),
+                            .None => fail web.Error.SyncMissingBlob([photo_id]),
+                        },
+                        .None => .None,
+                    }
+                    let synced: SyncedNote = SyncedNote {
+                        id: doc.id.clone(),
+                        recipe_id,
+                        version,
+                        body,
+                        photo: photo_bytes,
+                        chat_message_id,
+                        created_at,
+                        updated_at,
+                    }
+                    Library.apply_synced_note(tx, user_id, synced)?
+                    set_photo_index(user_id, "note", doc.id.clone(), photo.clone())?
+                    match photo {
+                        .Some(photo_id) => applied_photo_blobs.push(photo_id),
+                        .None => (),
+                    }
+                },
+                .Some(.Chat {
+                    recipe_id,
+                    role,
+                    content,
+                    status,
+                    change_label,
+                    change_state,
+                    proposal_json,
+                    proposal_base,
+                    sources,
+                    created_at,
+                }) => {
+                    let synced: SyncedChat = SyncedChat {
+                        id: doc.id.clone(),
+                        recipe_id,
+                        role,
+                        content,
+                        status,
+                        change_label,
+                        change_state,
+                        proposal_json,
+                        proposal_base,
+                        sources,
+                        created_at,
+                    }
+                    Library.apply_synced_chat(tx, user_id, synced)?
+                },
+                .None => fail invalid_doc(doc.id, "a live document has no prepared body"),
+            }
+        }
+    }
+    for i in 0..applied_photo_blobs.len() {
+        let blob_id: str = applied_photo_blobs[i].clone()
+        let _ = q_exec(sql"DELETE FROM sync_blobs WHERE user_id = $user_id AND id = $blob_id")?
+    }
+    let revs: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..prepared.len() {
+        let doc: PreparedDoc = prepared[i].clone()
+        if ignored.contains(doc.id.clone()) {
+            revs.insert(doc.id.clone(), 0i64)
+            continue
+        }
+        let old: i64 = old_revs.lookup(doc.id.clone()) ?? 0i64
+        let current: Option<CurrentRevRow> = q_opt(sql"
+            SELECT kind,recipe_id,seq,deleted FROM sync_docs
+            WHERE doc_id = ${doc.id} AND user_id = $user_id
+        ")?
+        let matches: bool = match current {
+            .Some(row) => row.seq > old && row.kind == doc.kind && ((row.deleted != 0i64) == doc.deleted),
+            .None => false,
+        }
+        let rev: i64 = if matches {
+            match current {
+                .Some(row) => row.seq,
+                .None => 0i64,
+            }
+        } else {
+            let _ = q_exec(sql"UPDATE sync_counter SET seq = seq + 1 WHERE id = 1")?
+            let seq: i64 = q_scalar<i64>(sql"SELECT seq FROM sync_counter WHERE id = 1")?
+            let recipe_id: str = match current {
+                .Some(row) => row.recipe_id.clone(),
+                .None => doc.recipe_id.clone(),
+            }
+            let deleted_at: Option<str> = if doc.deleted { .Some(sql_now()) } else { .None }
+            let changed: i64 = q_exec(sql"
+                INSERT INTO sync_docs(doc_id,user_id,kind,recipe_id,seq,deleted,deleted_at)
+                VALUES(${doc.id},$user_id,${doc.kind},$recipe_id,$seq,${doc.deleted},$deleted_at)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                  user_id=excluded.user_id,
+                  kind=excluded.kind,
+                  recipe_id=excluded.recipe_id,
+                  seq=excluded.seq,
+                  deleted=excluded.deleted,
+                  deleted_at=excluded.deleted_at
+                WHERE sync_docs.user_id = excluded.user_id OR sync_docs.deleted = 1
+            ")?
+            if changed == 0i64 {
+                fail invalid_doc(doc.id, "the id is taken")
+            }
+            seq
+        }
+        revs.insert(doc.id.clone(), rev)
+    }
+    let next: i64 = q_scalar<i64>(sql"SELECT COALESCE(MAX(seq), 0) FROM sync_docs WHERE user_id = $user_id")?
+    let ignored_list: Vec<str> = []
+    for i in 0..prepared.len() {
+        let id: str = prepared[i].id.clone()
+        if ignored.contains(id.clone()) { ignored_list.push(id) }
+    }
+    ApplyOutcome { revs, next, refresh_recipes, ignored: ignored_list, ignored_recipe_count }
+}
+
+/// Applies prepared documents in one `BEGIN IMMEDIATE` transaction.
+pub fn apply_prepared(user_id: str, prepared: Vec<PreparedDoc>) -> ApplyOutcome needs { sql.Db, Library, std.sys.Clock } fails { web.Error } {
+    tx_write_web<ApplyOutcome, web.Error>(|mut tx: sql.Tx| -> ApplyOutcome {
+        apply_prepared_in_tx(tx, user_id, prepared)?
+    })?
+}
+
+priv fn conflict_json(conflicts: Vec<syncmerge.Envelope>) -> str {
+    let out: str = "["
+    for i in 0..conflicts.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(syncmerge.Envelope.to_value(conflicts[i].clone()).encode())
+    }
+    out.push("]")
+    out
+}
+
+fn collect_conflicts(user_id: str, prepared: Vec<PreparedDoc>, ignored: Set<str>) -> Vec<syncmerge.Envelope> needs { sql.Db } fails { web.Error } {
+    let conflicts: Vec<syncmerge.Envelope> = []
+    for i in 0..prepared.len() {
+        let doc: PreparedDoc = prepared[i].clone()
+        if ignored.contains(doc.id.clone()) { continue }
+        let row: Option<DocRowSql> = q_opt(sql"
+            SELECT doc_id,kind,seq,deleted FROM sync_docs
+            WHERE doc_id = ${doc.id} AND user_id = $user_id
+        ")?
+        let current_rev: i64 = match row {
+            .Some(r) => r.seq,
+            .None => 0i64,
+        }
+        let current_deleted: bool = match row {
+            .Some(r) => r.deleted != 0i64,
+            .None => false,
+        }
+        if doc.base_rev != current_rev && !(doc.base_rev == 0i64 && current_deleted) {
+            let envelope: syncmerge.Envelope = match row {
+                .Some(r) => {
+                    let row_data: syncmerge.SyncDocRow = syncmerge.SyncDocRow {
+                        doc_id: r.doc_id.clone(),
+                        kind: r.kind.clone(),
+                        seq: r.seq,
+                        deleted: r.deleted,
+                    }
+                    build_envelope(row_data, user_id)?
+                },
+                .None => tombstone_envelope(doc.id.clone(), doc.kind.clone(), 0i64),
+            }
+            conflicts.push(envelope)
+        }
+    }
+    conflicts
+}
+
+fn push_in_tx(tx: sql.Tx, device_id: Option<str>, user_id: str, prepared: Vec<PreparedDoc>) -> ApplyOutcome needs { sql.Db, Library, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let ignored: IgnoredInfo = provide { sql.InTx(tx.id()) } {
+        ignored_cross_account_documents(user_id.clone(), prepared.clone())?
+    }
+    let conflicts: Vec<syncmerge.Envelope> = provide { sql.InTx(tx.id()) } {
+        collect_conflicts(user_id.clone(), prepared.clone(), ignored.docs.clone())?
+    }
+    if !conflicts.is_empty() {
+        fail web.Error.SyncConflict(conflict_json(conflicts))
+    }
+    let outcome: ApplyOutcome = provide { sql.InTx(tx.id()) } {
+        apply_prepared_body(tx, user_id.clone(), prepared, ignored.docs, ignored.recipes.len())?
+    }
+    match device_id {
+        .Some(id) => {
+            let _ = provide { sql.InTx(tx.id()) } {
+                q_exec(sql"
+                    UPDATE sync_devices SET ignored_recipes =
+                      CASE WHEN ignored_recipes < ${outcome.ignored_recipe_count.to_i64()}
+                           THEN ${outcome.ignored_recipe_count.to_i64()} ELSE ignored_recipes END
+                    WHERE id = $id AND user_id = $user_id
+                ")?
+            }
+        },
+        .None => (),
+    }
+    outcome
+}
+
+/// `/v1/push` for one authenticated device: stores the batch and records that device's
+/// highest ignored live recipe count in the same transaction.
+pub fn push_for_device(device_id: str, user_id: str, docs: Vec<syncmerge.PushDoc>) -> PushOutcome needs { sql.Db, Library, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let prepared: Vec<PreparedDoc> = prepare_push_docs(docs)?
+    let outcome: ApplyOutcome = tx_write_web<ApplyOutcome, web.Error>(|mut tx: sql.Tx| -> ApplyOutcome {
+        push_in_tx(tx, .Some(device_id.clone()), user_id, prepared)?
+    })?
+    PushOutcome {
+        revs: outcome.revs,
+        next: outcome.next,
+        refresh_recipes: outcome.refresh_recipes,
+        ignored: outcome.ignored,
+        ignored_recipe_count: outcome.ignored_recipe_count,
+    }
+}
+
+/// `/v1/push`: validates the whole batch, checks base revisions, then applies it
+/// completely or not at all in one write transaction.
+pub fn push(user_id: str, docs: Vec<syncmerge.PushDoc>) -> PushOutcome needs { sql.Db, Library, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let prepared: Vec<PreparedDoc> = prepare_push_docs(docs)?
+    let outcome: ApplyOutcome = tx_write_web<ApplyOutcome, web.Error>(|mut tx: sql.Tx| -> ApplyOutcome {
+        push_in_tx(tx, Option.None, user_id, prepared)?
+    })?
+    PushOutcome {
+        revs: outcome.revs,
+        next: outcome.next,
+        refresh_recipes: outcome.refresh_recipes,
+        ignored: outcome.ignored,
+        ignored_recipe_count: outcome.ignored_recipe_count,
+    }
+}

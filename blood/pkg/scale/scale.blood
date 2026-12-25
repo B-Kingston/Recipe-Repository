@@ -1,0 +1,922 @@
+/// Servings scaling for the recipe page: reads the amount at the start of an
+/// ingredient quantity or a step's ingredient line ("1 1/2", "1-1/2", "½",
+/// "200g", "2–3"), multiplies it, and writes it back rounded the way a cook
+/// measures: metric weights and volumes to round figures (fives from 100,
+/// whole numbers from 10, a decimal or two below that), everything else to
+/// kitchen fractions. Text without an amount it can read whole ("to taste",
+/// "a pinch", "1,5 kg") stays as it is. Pure functions, no I/O.
+namespace scale
+
+/// Up to this many serving choices are kept on each side of the default.
+priv const SERVING_CHOICES_PER_SIDE: u64 = 2
+/// The largest `?serves=` the page accepts.
+pub const MAX_SERVINGS: i64 = 48
+
+/// How a page shows a recipe's amounts: the servings it was written for, the
+/// servings asked for, and the query suffix that keeps the choice on links.
+@derive(Eq, Show)
+pub struct Scale {
+    pub original: Option<i64>
+    pub serves: Option<i64>
+    pub factor: f64
+    /// `&serves=N` when scaled, else empty.
+    pub query: str
+    /// The centered serving choices for the picker.
+    priv options: Vec<i64>
+}
+
+/// One servings link: its count, whether it is the one shown, and whether
+/// it is the recipe as written.
+@derive(Copy, Eq, Show)
+pub struct ServesLink {
+    pub serves: i64
+    pub active: bool
+    pub as_written: bool
+}
+
+/// Unscaled, for pages without a servings choice.
+pub fn Scale.none() -> Scale {
+    Scale { original: .None, serves: .None, factor: 1.0, query: "", options: [] }
+}
+
+/// The scale for a recipe written for `original` servings when the page
+/// asks for `requested`, with the recipe's stored serving choices (or the
+/// centered fallback when it has none). A recipe without servings never
+/// scales; an out-of-range request shows the recipe as written.
+pub fn Scale.for_recipe(original: Option<i64>, requested: Option<i64>, proposed: [i64]) -> Scale {
+    let orig: i64 = match original {
+        .Some(servings) if servings > 0 => servings,
+        _ => return Scale.none(),
+    }
+    let serves: i64 = match requested {
+        .Some(count) if count >= 1 && count <= MAX_SERVINGS => count,
+        _ => orig,
+    }
+    Scale {
+        original: .Some(orig),
+        serves: .Some(serves),
+        factor: serves.to_f64() / orig.to_f64(),
+        query: if serves == orig { "" } else { "&serves=$serves" },
+        options: serving_choices(.Some(orig), proposed),
+    }
+}
+
+pub fn Scale.is_scaled(s: Scale) -> bool {
+    s.original != s.serves
+}
+
+/// `?serves=N` when scaled, else empty: the query of the card view.
+pub fn Scale.page_query(s: Scale) -> str {
+    if s.query.starts_with("&") {
+        "?${s.query[1..s.query.len]}"
+    } else {
+        ""
+    }
+}
+
+/// The servings links: the recipe's centered choices, plus the recipe's
+/// own count or the requested count when a hand-edited URL named another.
+pub fn Scale.choices(s: Scale) -> Vec<i64> {
+    let choices: Vec<i64> = s.options.clone()
+    if s.original is .Some(extra) && !choices.contains(extra) {
+        choices.push(extra)
+    }
+    if s.serves is .Some(extra) && !choices.contains(extra) {
+        choices.push(extra)
+    }
+    choices.sort_unstable()
+    choices
+}
+
+/// The servings links as the page draws them.
+pub fn Scale.links(s: Scale) -> Vec<ServesLink> {
+    let choices = s.choices()
+    let out: Vec<ServesLink> = []
+    for serves in choices {
+        out.push(ServesLink {
+            serves,
+            active: s.serves == .Some(serves),
+            as_written: s.original == .Some(serves),
+        })
+    }
+    out
+}
+
+/// An ingredient quantity, scaled. `unit` is the ingredient's own unit
+/// field (it decides the rounding); empty means the quantity carries it.
+pub fn Scale.quantity(s: Scale, quantity: str, unit: str) -> str {
+    scale_text(quantity, unit, s.factor)
+}
+
+/// A free-text line that starts with its amount, such as "200 g flour".
+pub fn Scale.line(s: Scale, line: str) -> str {
+    scale_text(line, "", s.factor)
+}
+/// The serving choices stored on a recipe, from its JSON column.
+pub fn parse_choices(json: str) -> Vec<i64> {
+    if trim_unicode(json).is_empty() {
+        return []
+    }
+    parse_json_i64_array(json)
+}
+
+/// A recipe's serving choices as the JSON column stores them.
+pub fn encode_choices(choices: [i64]) -> str {
+    let out: str = "["
+    for i in 0..choices.len() {
+        if i > 0 { out.push(",") }
+        out.push_i64(choices[i])
+    }
+    out.push("]")
+    out
+}
+
+/// The picker's choices for a recipe written for `original` servings: the
+/// model's proposed amounts on either side of the default, kept balanced so
+/// `original` is the exact middle option. Missing or unusable proposals fall
+/// back to realistic scaled amounts around the default.
+pub fn serving_choices(original: Option<i64>, proposed: [i64]) -> Vec<i64> {
+    let orig: i64 = match original {
+        .Some(servings) if servings > 0 => servings,
+        _ => return [],
+    }
+    let below = nearest_below(proposed, orig)
+    let above = nearest_above(proposed, orig)
+    if orig > 1 && (below.is_empty() || above.is_empty()) {
+        below = fallback_below(orig)
+        above = fallback_above(orig)
+    }
+    if below.is_empty() && above.is_empty() {
+        below = fallback_below(orig)
+        above = fallback_above(orig)
+    }
+    if below.is_empty() {
+        let choices: Vec<i64> = [orig]
+        let taken = 0u64
+        for value in above {
+            if taken >= SERVING_CHOICES_PER_SIDE { break }
+            choices.push(value)
+            taken += 1
+        }
+        return choices
+    }
+    if above.is_empty() {
+        let choices: Vec<i64> = []
+        let skip = below.len().saturating_sub(SERVING_CHOICES_PER_SIDE)
+        let at = 0u64
+        for value in below {
+            if at >= skip { choices.push(value) }
+            at += 1
+        }
+        choices.push(orig)
+        return choices
+    }
+    let shortest = if below.len() < above.len() { below.len() } else { above.len() }
+    let count = if shortest < SERVING_CHOICES_PER_SIDE { shortest } else { SERVING_CHOICES_PER_SIDE }
+    let below_start = below.len() - count
+    let choices: Vec<i64> = []
+    for i in below_start..below.len() {
+        choices.push(below[i])
+    }
+    choices.push(orig)
+    let taken = 0u64
+    for value in above {
+        if taken >= count { break }
+        choices.push(value)
+        taken += 1
+    }
+    choices
+}
+
+priv fn nearest_below(proposed: [i64], original: i64) -> Vec<i64> {
+    let values: Vec<i64> = []
+    for value in proposed {
+        if value > 0 && value < original && value <= MAX_SERVINGS {
+            values.push(value)
+        }
+    }
+    values.sort_unstable()
+    values.dedup()
+    let skip = values.len().saturating_sub(SERVING_CHOICES_PER_SIDE)
+    let out: Vec<i64> = []
+    for i in skip..values.len() {
+        out.push(values[i])
+    }
+    out
+}
+
+priv fn nearest_above(proposed: [i64], original: i64) -> Vec<i64> {
+    let values: Vec<i64> = []
+    for value in proposed {
+        if value > original && value <= MAX_SERVINGS {
+            values.push(value)
+        }
+    }
+    values.sort_unstable()
+    values.dedup()
+    if values.len() > SERVING_CHOICES_PER_SIDE {
+        values.truncate(SERVING_CHOICES_PER_SIDE)
+    }
+    values
+}
+
+priv fn fallback_below(original: i64) -> Vec<i64> {
+    // Rust release builds wrap i64 arithmetic; match it without trapping.
+    let a: i64 = original.wrapping_add(2) / 4
+    let b: i64 = original.wrapping_add(1) / 2
+    let values: Vec<i64> = [a, b]
+    let out: Vec<i64> = []
+    for value in values {
+        if value >= 1 && value < original && value <= MAX_SERVINGS {
+            out.push(value)
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+priv fn fallback_above(original: i64) -> Vec<i64> {
+    let values: Vec<i64> = if original == 1 {
+        [2, 4]
+    } else {
+        [original.wrapping_mul(3).wrapping_add(1) / 2, original.wrapping_mul(2)]
+    }
+    let out: Vec<i64> = []
+    for value in values {
+        if value > original && value <= MAX_SERVINGS {
+            out.push(value)
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Scales the amount at the start of `text` by `factor`, keeping the rest of
+/// the text as written. Returns `text` unchanged when it has no leading
+/// amount, when the number goes on past what could be read, or when the
+/// factor is 1.
+///
+/// The `/` second-measure chain is walked iteratively over offsets into the
+/// original text, so very long chains stay linear and use constant stack.
+pub fn scale_text(text: str, unit: str, factor: f64) -> str {
+    if (factor - 1.0).abs() < 1e-9 || !factor.is_finite() || factor <= 0.0 {
+        return text.clone()
+    }
+    let trimmed_unit: str = trim_unicode(unit)
+    let have_unit: bool = !trimmed_unit.is_empty()
+    let n: u64 = text.len
+    let out: str = ""
+    let cur: u64 = 0u64
+    let is_first: bool = true
+    loop {
+        let current: view str = text[cur..n]
+        let leading: u64 = leading_whitespace_len(current)
+        let body_start: u64 = cur + leading
+        let body: view str = text[body_start..n]
+        let amount_opt: Option<Amount> = parse_amount(body)
+        if amount_opt is .None {
+            out.push(current)
+            break
+        }
+        let amount: Amount = match amount_opt {
+            .Some(value) => value,
+            .None => { out.push(current); break }
+        }
+        let rest_start: u64 = body_start + amount.end
+        let rest: view str = text[rest_start..n]
+        if continues_number(rest) {
+            out.push(current)
+            break
+        }
+        // The unit is the ingredient's own field on the first pass, else the
+        // word after the amount in this segment.
+        let unit_word: str = ""
+        let unit_end: u64 = 0u64
+        if is_first && have_unit {
+            unit_word = trimmed_unit.clone()
+            unit_end = 0u64
+        } else {
+            let u_start: u64 = first_non_break(rest)
+            let u_end: u64 = first_break_from(rest, u_start)
+            unit_word = own_view(rest[u_start..u_end])
+            unit_end = u_end
+        }
+        let metric: bool = is_metric(unit_word)
+        out.push(text[cur..body_start])
+        out.push(format_amount(amount.first * factor, metric))
+        if amount.second is .Some(second) {
+            out.push(amount.separator)
+            out.push(format_amount(second * factor, metric))
+        } else {
+            // A parsed amount has one or two ends; keep the separator only for
+            // a range. The unreachable empty path never traps.
+        }
+        // A second measure after a slash ("400g/14oz") is the same amount in
+        // other units, so it scales too. Continue on the suffix after the
+        // slash instead of recursing.
+        let after_start: u64 = rest_start + unit_end
+        let after_unit: view str = text[after_start..n]
+        let ws: u64 = leading_whitespace_len(after_unit)
+        let slash: u64 = after_start + ws
+        if slash < n && text.byte(slash) == '/' {
+            let alt_start: u64 = slash + 1u64
+            let alt_rest: view str = text[alt_start..n]
+            let alt_ws: u64 = leading_whitespace_len(alt_rest)
+            let alt_body: view str = text[alt_start + alt_ws..n]
+            if parse_amount(alt_body) is .Some(_) {
+                out.push(text[rest_start..alt_start])
+                cur = alt_start
+                is_first = false
+                continue
+            }
+        }
+        out.push(rest)
+        break
+    }
+    out
+}
+
+/// What ends a unit written after an amount: the "g" of "200 g, sifted",
+/// "200g (7oz)", or "400g/14oz".
+priv fn unit_break(c: std.text.Char) -> bool {
+    char_is_whitespace(c) || c == '(' || c == ',' || c == '/'
+}
+
+/// Whether the text after a read amount still belongs to its number: a
+/// decimal comma ("1,5 kg"), a slash or fraction glyph the reader did not
+/// take, or a fraction after a decimal ("1.5 1/2"). Scaling only the part
+/// that was read would print a wrong amount.
+priv fn continues_number(rest: str) -> bool {
+    if rest.is_empty() { return false }
+    let d0: std.text.Decoded = std.text.decode_char(rest, 0)
+    let c = d0.c
+    if c == ',' || c == '.' {
+        if d0.len >= rest.len { return false }
+        let d1: std.text.Decoded = std.text.decode_char(rest, d0.len)
+        return d1.c >= '0' && d1.c <= '9'
+    }
+    if (c >= '0' && c <= '9') || is_slash(c) || is_fraction_glyph(c) {
+        return true
+    }
+    if char_is_whitespace(c) {
+        let ws: u64 = leading_whitespace_len(rest)
+        let after: view str = rest[ws..rest.len]
+        if after.is_empty() { return false }
+        let da: std.text.Decoded = std.text.decode_char(after, 0)
+        if is_fraction_glyph(da.c) { return true }
+        // `integer(after)` then a slash right after its digits.
+        let int = parse_u32_prefix(after)
+        if int is .None { return false }
+        let (_, used) = match int {
+            .Some(pair) => pair,
+            .None => return false,
+        }
+        if used >= after.len { return false }
+        let ds: std.text.Decoded = std.text.decode_char(after, used)
+        return is_slash(ds.c)
+    }
+    false
+}
+
+priv struct Amount {
+    priv first: f64
+    priv second: Option<f64>
+    /// The text between the two ends of a range, kept as written.
+    priv separator: str
+    /// Bytes of the text the amount took.
+    priv end: u64
+}
+
+/// A leading number, fraction, mixed number, or range of two of those. A
+/// dash or "to" before a smaller number ("3-2") reads as no amount at all.
+priv fn parse_amount(text: str) -> Option<Amount> {
+    let first_pair = parse_number(text)
+    if first_pair is .None { return .None }
+    let (first, first_end) = match first_pair {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let second: Option<f64> = .None
+    let separator: str = ""
+    let end: u64 = first_end
+    if end >= text.len {
+        return .Some(Amount { first, second, separator, end })
+    }
+    let after: view str = text[end..text.len]
+    let gap: u64 = leading_whitespace_len(after)
+    let trimmed: view str = after[gap..after.len]
+    let dashes: [str; 4] = ["-", "\u{2013}", "\u{2014}", "to "]
+    for dash in dashes {
+        if trimmed.starts_with(dash) {
+            let tail: view str = trimmed[dash.len..trimmed.len]
+            let tail_ws: u64 = leading_whitespace_len(tail)
+            let tail_trimmed: view str = tail[tail_ws..tail.len]
+            let second_pair = parse_number(tail_trimmed)
+            if second_pair is .Some(pair) {
+                let (second_value, used) = match second_pair {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                if second_value < first {
+                    return .None
+                }
+                let consumed = gap + dash.len + tail_ws
+                separator = own_view(after[0..consumed])
+                end += consumed + used
+                second = .Some(second_value)
+            }
+            break
+        }
+    }
+    .Some(Amount { first, second, separator, end })
+}
+
+/// One number at the start of `text`: "2", "1.5", "1/2", "1 1/2", "1-1/2",
+/// "½", "1½", "1 ½". Returns the value and the bytes it took.
+priv fn parse_number(text: str) -> Option<(f64, u64)> {
+    let g = glyph(text)
+    if g is .Some(pair) {
+        return .Some(pair)
+    }
+    let digits: u64 = ascii_digits_dots_end(text)
+    if digits == 0 {
+        return .None
+    }
+    let prefix: view str = text[0..digits]
+    let whole_len: u64 = trim_end_dots_len(prefix)
+    let whole_text: view str = prefix[0..whole_len]
+    let whole: f64 = try {
+        std.num.parse_f64(whole_text)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let end: u64 = whole_len
+    let rest: view str = text[end..text.len]
+    let slashed = strip_slash(rest)
+    if slashed is .Some(denominator) {
+        let den: view str = match slashed {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let int = parse_u32_prefix(den)
+        if int is .None { return .None }
+        let (bottom, used) = match int {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if bottom == 0 || contains_byte(whole_text, '.') {
+            return .None
+        }
+        return .Some((whole / bottom.to_f64(), text.len - den.len + used))
+    }
+    if !contains_byte(whole_text, '.') {
+        let frac = fraction_part(rest)
+        if frac is .Some(pair) {
+            let (part, used) = match frac {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            return .Some((whole + part, end + used))
+        }
+    }
+    .Some((whole, end))
+}
+
+/// The proper fraction that follows a whole number: a glyph, glued on or
+/// after spaces or a hyphen ("½", " ½", "-½"), or "a/b" with a < b after
+/// spaces or a hyphen (" 1/2", and "-1/2" as in the American "1-1/2").
+/// Returns its value and the bytes it took, separator included.
+priv fn fraction_part(rest: str) -> Option<(f64, u64)> {
+    let after: view str = if rest.starts_with("-") {
+        rest[1..rest.len]
+    } else {
+        let ws: u64 = leading_whitespace_len(rest)
+        rest[ws..rest.len]
+    }
+    let gap: u64 = rest.len - after.len
+    let g = glyph(after)
+    if g is .Some(pair) {
+        let (part, used) = match g {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        return .Some((part, gap + used))
+    }
+    if gap == 0 {
+        return .None
+    }
+    let top_pair = parse_u32_prefix(after)
+    if top_pair is .None { return .None }
+    let (top, top_used) = match top_pair {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if top_used >= after.len { return .None }
+    let after_top: view str = after[top_used..after.len]
+    let bottom_slash = strip_slash(after_top)
+    if bottom_slash is .None { return .None }
+    let bottom_text: view str = match bottom_slash {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let bottom_pair = parse_u32_prefix(bottom_text)
+    if bottom_pair is .None { return .None }
+    let (bottom, bottom_used) = match bottom_pair {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if bottom != 0 && top < bottom {
+        .Some((top.to_f64() / bottom.to_f64(), rest.len - bottom_text.len + bottom_used))
+    } else {
+        .None
+    }
+}
+
+/// A slash, or the Unicode fraction slash of "1⁄2".
+priv fn is_slash(c: std.text.Char) -> bool {
+    c == '/' || c == std.text.Char(0x2044u32)
+}
+
+/// The text after a leading slash, if `text` starts with one.
+priv fn strip_slash(text: str) -> Option<view str> {
+    if text.is_empty() { return .None }
+    let d: std.text.Decoded = std.text.decode_char(text, 0)
+    if is_slash(d.c) {
+        .Some(text[d.len..text.len])
+    } else {
+        .None
+    }
+}
+
+/// Any Unicode vulgar fraction, whether `GLYPHS` reads it or not ("⅟", "↉").
+priv fn is_fraction_glyph(c: std.text.Char) -> bool {
+    let cp: u32 = c
+    (cp >= 0x00BCu32 && cp <= 0x00BEu32)
+        || (cp >= 0x2150u32 && cp <= 0x215Fu32)
+        || cp == 0x2189u32
+}
+
+priv fn parse_u32_prefix(text: str) -> Option<(u32, u64)> {
+    let used: u64 = ascii_digits_end(text)
+    if used == 0 {
+        return .None
+    }
+    let value = parse_rust_u32(text[0..used])
+    if value is .Some(n) {
+        .Some((n, used))
+    } else {
+        .None
+    }
+}
+
+priv const GLYPHS: [(u32, f64); 18] = [
+    (0x00BDu32, 0.5),
+    (0x2153u32, 1.0 / 3.0),
+    (0x2154u32, 2.0 / 3.0),
+    (0x00BCu32, 0.25),
+    (0x00BEu32, 0.75),
+    (0x215Bu32, 0.125),
+    (0x215Cu32, 0.375),
+    (0x215Du32, 0.625),
+    (0x215Eu32, 0.875),
+    (0x2155u32, 0.2),
+    (0x2156u32, 0.4),
+    (0x2157u32, 0.6),
+    (0x2158u32, 0.8),
+    (0x2159u32, 1.0 / 6.0),
+    (0x215Au32, 5.0 / 6.0),
+    (0x2150u32, 1.0 / 7.0),
+    (0x2151u32, 1.0 / 9.0),
+    (0x2152u32, 0.1),
+]
+
+priv fn glyph(text: str) -> Option<(f64, u64)> {
+    if text.is_empty() { return .None }
+    let d: std.text.Decoded = std.text.decode_char(text, 0)
+    for entry in GLYPHS {
+        if d.c == std.text.Char(entry.0) {
+            return .Some((entry.1, d.len))
+        }
+    }
+    .None
+}
+
+/// Metric weights and volumes round to decimals; everything else (spoons,
+/// cups, ounces, counted items) rounds to kitchen fractions.
+priv fn is_metric(unit: str) -> bool {
+    let end = trim_end_dots_len(unit)
+    let trimmed: str = unit[0..end].clone()
+    let lower: str = lower_unicode(trimmed)
+    lower == "g" || lower == "gr"
+        || lower == "gram" || lower == "grams"
+        || lower == "kg" || lower == "kgs"
+        || lower == "kilogram" || lower == "kilograms"
+        || lower == "mg"
+        || lower == "ml"
+        || lower == "millilitre" || lower == "millilitres"
+        || lower == "milliliter" || lower == "milliliters"
+        || lower == "l"
+        || lower == "litre" || lower == "litres"
+        || lower == "liter" || lower == "liters"
+        || lower == "cl" || lower == "dl"
+}
+
+priv fn format_amount(value: f64, metric: bool) -> str {
+    if metric {
+        format_metric(value)
+    } else {
+        format_fraction(value)
+    }
+}
+
+/// 437 → "435", 37.4 → "37", 2.25 → "2.3", 0.333 → "0.33".
+priv fn format_metric(value: f64) -> str {
+    let rounded: f64 = if value >= 100.0 {
+        (value / 5.0).round() * 5.0
+    } else if value >= 10.0 {
+        value.round()
+    } else if value >= 1.0 {
+        (value * 10.0).round() / 10.0
+    } else {
+        let low: f64 = (value * 100.0).round() / 100.0
+        if low.is_nan() {
+            0.01
+        } else if low > 0.01 {
+            low
+        } else {
+            0.01
+        }
+    }
+    let text: str = std.text.fmt_f64_fixed_ties_even(rounded, 2u64)
+    let end = trim_end_zero_dot_len(text)
+    own_view(text[0..end])
+}
+
+/// The nearest kitchen fraction: halves, thirds, quarters, or ⅛ for a small
+/// amount (3/8 comes out as ⅓ and 7/8 as ¾), as "1½"; whole numbers from 10
+/// up. Never rounds a real amount down to 0.
+priv fn format_fraction(value: f64) -> str {
+    if value >= 10.0 {
+        let out: str = ""
+        out.push_i64(value.round().to_i64())
+        return out
+    }
+    // Rust min_by keeps the first PARTS entry on a tie or unordered compare.
+    let parts: [f64; 8] = [
+        0.0,
+        0.125,
+        0.25,
+        1.0 / 3.0,
+        0.5,
+        2.0 / 3.0,
+        0.75,
+        1.0,
+    ]
+    let whole: f64 = value.trunc()
+    let remainder: f64 = value - whole
+    let whole_out: f64 = whole
+    let best: u64 = 0
+    let best_diff: f64 = (parts[0] - remainder).abs()
+    for i in 1..8 {
+        let diff: f64 = (parts[i] - remainder).abs()
+        if diff < best_diff {
+            best = i
+            best_diff = diff
+        }
+    }
+    if best == 7 {
+        whole_out += 1.0
+    }
+    let glyph: str = match best {
+        1 => "⅛",
+        2 => "¼",
+        3 => "⅓",
+        4 => "½",
+        5 => "⅔",
+        6 => "¾",
+        _ => "",
+    }
+    let whole_int: i64 = whole_out.to_i64()
+    if whole_int == 0 && glyph.is_empty() {
+        return "⅛"
+    }
+    if whole_int == 0 {
+        return own_view(glyph)
+    }
+    "${whole_int}${glyph}"
+}
+
+// ── Rust-compatible Unicode text, number and JSON helpers ──────────────────
+
+/// Bytes of the leading ASCII digits or periods, like Rust's `char_indices`
+/// scan for `!(c.is_ascii_digit() || c == '.')`.
+priv fn ascii_digits_dots_end(s: str) -> u64 {
+    let i = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if (b >= '0' && b <= '9') || b == '.' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Bytes of the leading ASCII digits.
+priv fn ascii_digits_end(s: str) -> u64 {
+    let i = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '9' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Length of `s` after Rust `trim_end_matches('.')`.
+priv fn trim_end_dots_len(s: str) -> u64 {
+    let end = s.len
+    while end > 0 && s.byte(end - 1) == '.' {
+        end -= 1
+    }
+    end
+}
+
+/// Whether byte `c` occurs in ASCII/UTF-8 text `s`.
+priv fn contains_byte(s: str, c: u8) -> bool {
+    for i in 0..s.len {
+        if s.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn parse_rust_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let value: u64 = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if value > std.u32.MAX.to_u64() {
+        .None
+    } else {
+        .Some(value.to_u32())
+    }
+}
+
+/// First char that is not a unit break, matching `rest.find(|c| !unit_break(c))`.
+priv fn first_non_break(rest: str) -> u64 {
+    for (i, c) in rest.char_indices() {
+        if !unit_break(c) { return i }
+    }
+    rest.len
+}
+
+/// First unit break at or after byte `from`, matching `rest[start..].find(unit_break)`.
+priv fn first_break_from(rest: str, from: u64) -> u64 {
+    let tail: view str = rest[from..rest.len]
+    for (i, c) in tail.char_indices() {
+        if unit_break(c) { return from + i }
+    }
+    rest.len
+}
+
+/// Length of `s` after trimming trailing ASCII zeros then periods, as Rust's
+/// `trim_end_matches('0').trim_end_matches('.')`.
+priv fn trim_end_zero_dot_len(s: str) -> u64 {
+    let end = s.len
+    while end > 0 && s.byte(end - 1) == '0' {
+        end -= 1
+    }
+    while end > 0 && s.byte(end - 1) == '.' {
+        end -= 1
+    }
+    end
+}
+
+// ── JSON array of i64, matching serde_json::from_str::<Vec<i64>> ──────────
+
+priv fn parse_json_i64_array(text: str) -> Vec<i64> {
+    let pos: u64 = 0
+    let out: Vec<i64> = []
+    // Surrounding JSON whitespace only.
+    pos = skip_json_ws(text, pos)
+    if pos >= text.len || text.byte(pos) != '[' {
+        return out
+    }
+    pos = skip_json_ws(text, pos + 1)
+    if pos < text.len && text.byte(pos) == ']' {
+        pos = skip_json_ws(text, pos + 1)
+        if pos != text.len { return [] }
+        return out
+    }
+    if pos >= text.len { return [] }
+    let done: bool = false
+    while !done {
+        let parsed = parse_json_i64_at(text, pos)
+        if parsed is .None { return [] }
+        let (value, next) = match parsed {
+            .Some(pair) => pair,
+            .None => return [],
+        }
+        out.push(value)
+        pos = skip_json_ws(text, next)
+        if pos >= text.len { return [] }
+        let b: u8 = text.byte(pos)
+        if b == ',' {
+            pos = skip_json_ws(text, pos + 1)
+            // Trailing comma is invalid: a closing bracket here goes around.
+            if pos >= text.len || text.byte(pos) == ']' { return [] }
+        } else if b == ']' {
+            pos = skip_json_ws(text, pos + 1)
+            if pos != text.len { return [] }
+            done = true
+        } else {
+            return []
+        }
+    }
+    out
+}
+
+priv fn skip_json_ws(text: str, from: u64) -> u64 {
+    let pos = from
+    while pos < text.len {
+        let b: u8 = text.byte(pos)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+/// Parses one JSON integer at `pos`; returns its value and the next offset.
+priv fn parse_json_i64_at(text: str, pos: u64) -> Option<(i64, u64)> {
+    if pos >= text.len { return .None }
+    let start = pos
+    let p: u64 = pos
+    let neg = text.byte(p) == '-'
+    if neg { p += 1 }
+    if p >= text.len { return .None }
+    let b0: u8 = text.byte(p)
+    if b0 < '0' || b0 > '9' { return .None }
+    if b0 == '0' {
+        // serde_json reads `-0` as negative zero, which is not an i64.
+        if neg { return .None }
+        p += 1
+        if p < text.len {
+            let bn: u8 = text.byte(p)
+            if bn >= '0' && bn <= '9' { return .None }
+        }
+    } else {
+        while p < text.len {
+            let b: u8 = text.byte(p)
+            if b >= '0' && b <= '9' { p += 1 } else { break }
+        }
+    }
+    // No fraction or exponent can deserialize to i64 in serde_json.
+    let digits: view str = text[if neg { start + 1 } else { start }..p]
+    if digits.len > 19 {
+        // 19 digits may still fit unsigned 2^64-ish for negative? i64 max
+        // has 19 digits; let the checked parse below decide, but reject long
+        // strings early to avoid u64 overflow.
+        return .None
+    }
+    let magnitude = parse_rust_u64_checked_small(digits)
+    if magnitude is .None { return .None }
+    let mag: u64 = match magnitude {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if neg {
+        if mag == 9223372036854775808u64 {
+            .Some((std.i64.MIN, p))
+        } else if mag <= 9223372036854775807u64 {
+            .Some((-mag.to_i64(), p))
+        } else {
+            .None
+        }
+    } else if mag <= 9223372036854775807u64 {
+        .Some((mag.to_i64(), p))
+    } else {
+        .None
+    }
+}
+
+/// Parses up to 19 ASCII digits into a u64, failing on overflow.
+priv fn parse_rust_u64_checked_small(digits: str) -> Option<u64> {
+    if digits.is_empty() || digits.len > 19 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len {
+        let b: u8 = digits.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    .Some(value)
+}

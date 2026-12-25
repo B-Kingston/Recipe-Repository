@@ -1,0 +1,379 @@
+namespace aiwire;
+
+priv const SAMPLE_RECIPE: str = "{\"title\":\"Toast\",\"plateName\":\"Toast\",\"description\":\"\",\"prepMinutes\":1,\"cookMinutes\":3,\"servings\":1,\"servingChoices\":[1,2,4],\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\",\"optional\":false}],\"steps\":[{\"text\":\"Heat pan.\",\"chartLabel\":\"heat pan\",\"timerSeconds\":0,\"ingredientUses\":[],\"inputSteps\":[],\"ingredients\":[]},{\"text\":\"Toast until golden.\",\"chartLabel\":\"toast bread\",\"timerSeconds\":180,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1 slice\"}],\"inputSteps\":[0],\"ingredients\":[\"1 slice bread\"]}]}";
+
+priv fn j(text: str) -> std.json.Value {
+    parse_json(text) ?? .Null
+}
+
+priv fn bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn sub_backend(spec: str) -> RecipeBackend {
+    .Subscription { user_id: "u1", pi_provider: spec.clone() }
+}
+
+priv fn ep_backend(spec: str, base_url: str, key: str) -> RecipeBackend {
+    .Endpoint(EndpointInfo { id: "e1", name: "E", spec: spec.clone(), base_url: base_url.clone(), api_key: key.clone(), model: "" })
+}
+
+// src/tests/settings.rs: only_the_native_apis_keep_grounded_search
+test "only_the_native_apis_keep_grounded_search" {
+    let openai: str = "https://api.openai.com/v1"
+    let anthropic: str = "https://api.anthropic.com"
+    assert endpoint_search_mode("openai", openai, prompts.SearchMode.Grounded) is .Grounded
+    assert endpoint_search_mode("anthropic", anthropic, prompts.SearchMode.Grounded) is .Grounded
+    assert endpoint_search_mode("anthropic", "https://api.anthropic.com/", prompts.SearchMode.Grounded) is .Grounded
+    assert endpoint_search_mode("google", "", prompts.SearchMode.Grounded) is .Off
+    assert endpoint_search_mode("openai-compatible", "http://ollama:11434/v1", prompts.SearchMode.GapFill) is .Off
+    assert endpoint_search_mode("openai", openai, prompts.SearchMode.GapFill) is .GapFill
+    assert endpoint_search_mode("anthropic", "https://api.example.com/anthropic", prompts.SearchMode.Grounded) is .Off
+    assert endpoint_search_mode("openai", "https://proxy.example.com/v1", prompts.SearchMode.Grounded) is .Off
+    assert backend_search_mode(sub_backend("anthropic"), prompts.SearchMode.Grounded) is .Grounded
+    assert backend_search_mode(ep_backend("google", "", "k"), prompts.SearchMode.Grounded) is .Off
+    assert RecipeBackend.has_web_search(sub_backend("openai-codex"))
+    assert !RecipeBackend.has_web_search(ep_backend("groq", "", "k"))
+}
+
+// src/tests/ai.rs: generation_schema_requires_block_shape
+test "generation_schema_requires_block_shape" {
+    let schema: std.json.Value = recipe_schema_value()
+    let required: Vec<str> = []
+    match json_field(schema, "required") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { required.push(json_string(items.get(i).clone()) ?? "") }
+        }
+        _ => assert false,
+    }
+    assert required.contains("ingredients")
+    assert required.contains("steps")
+    assert required.contains("servingChoices")
+    let serving: std.json.Value = json_field(schema, "properties") ?? .Null
+    let sc: std.json.Value = json_field(serving, "servingChoices") ?? .Null
+    let items: std.json.Value = json_field(sc, "items") ?? .Null
+    assert json_i64(json_field(items, "minimum") ?? .Null) == .Some(1)
+    let ing: std.json.Value = json_field(serving, "ingredients") ?? .Null
+    let ing_items: std.json.Value = json_field(ing, "items") ?? .Null
+    let props: std.json.Value = json_field(ing_items, "properties") ?? .Null
+    let optional: std.json.Value = json_field(props, "optional") ?? .Null
+    assert json_string(json_field(optional, "type") ?? .Null) == .Some("boolean")
+    // The serialized schema is the canonical sorted-key JSON.
+    assert recipe_schema().len() == 1295u64
+    assert canonical_json(recipe_schema_value()) == recipe_schema()
+}
+
+// src/tests/ai.rs: pi_response_extracts_recipe_and_search_sources
+test "pi_response_extracts_recipe_and_search_sources" {
+    let response: std.json.Value = j("{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"Toast\",\"url\":\"https://example.com/toast\"}]}")
+    let parsed: GeneratedReply = parse_pi_response(response, true)?
+    assert parsed.recipe.title == "Toast"
+    assert parsed.sources.len() == 1u64
+}
+
+// src/tests/ai.rs: grounding_decides_whether_empty_sources_are_accepted
+test "grounding_decides_whether_empty_sources_are_accepted" {
+    let empty: str = "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[]}"
+    let r: Result<GeneratedReply, AiError> = parse_pi_response(j(empty), true)
+    assert r is .Err(.Ai)
+    let ok: Result<GeneratedReply, AiError> = parse_pi_response(j(empty), false)
+    match ok {
+        .Ok(parsed) => assert parsed.sources.is_empty(),
+        .Err(_) => assert false,
+    }
+}
+
+// src/tests/ai.rs: duplicate_citation_urls_are_removed
+test "duplicate_citation_urls_are_removed" {
+    let deduped: Vec<recipe.Source> = dedupe_sources([
+        recipe.Source { title: "A", url: "https://example.com" },
+        recipe.Source { title: "A", url: "https://example.com" },
+        recipe.Source { title: "A", url: "javascript:alert(1)" },
+        recipe.Source { title: "A", url: "http://example.org" },
+        recipe.Source { title: "A", url: "https://example.com/2" },
+    ])
+    assert deduped.len() == 3u64
+    assert deduped[0].url == "https://example.com"
+    assert deduped[1].url == "http://example.org"
+    assert deduped[2].url == "https://example.com/2"
+}
+
+// src/tests/ai.rs: output_without_chart_labels_is_refused_so_the_retry_runs
+test "output_without_chart_labels_is_refused_so_the_retry_runs" {
+    let text: str = SAMPLE_RECIPE.replace("\"chartLabel\":\"heat pan\"", "\"chartLabel\":\"\"")
+    let response: std.json.Value = j("{\"recipe\":$text,\"sources\":[]}")
+    let r: Result<GeneratedReply, AiError> = parse_pi_response(response, false)
+    assert r is .Err(.Ai)
+}
+
+// src/tests/ai.rs: chart_flow_accepts_branch_and_merge_and_rejects_bad_references
+test "chart_flow_accepts_branch_and_merge_and_rejects_bad_references" {
+    let good: str = SAMPLE_RECIPE.replace("{\"ingredient\":0,\"amount\":\"1 slice\"}]", "{\"ingredient\":0,\"amount\":\"1 slice\"},{\"ingredient\":0,\"amount\":\"half\"}]")
+    // Duplicate ingredient use in one step is refused.
+    let dup: std.json.Value = j("{\"recipe\":$good,\"sources\":[]}")
+    assert (parse_pi_response(dup, false)) is .Err(.Ai)
+}
+
+// src/tests/settings.rs: the_chat_searches_only_when_enabled_and_sends_the_key_it_has
+test "the_chat_searches_only_when_enabled_and_sends_the_key_it_has" {
+    let key: SearchKey = SearchKey { provider: "exa", api_key: "exa-key" }
+    let (mode, sent) = chat_web_search(false, Option.Some(key.clone()))
+    assert mode is .Off
+    assert sent is .Null
+    let (mode2, sent2) = chat_web_search(true, Option.None)
+    assert mode2 is .GapFill
+    assert sent2 is .Null
+    let (mode3, sent3) = chat_web_search(true, Option.Some(key))
+    assert mode3 is .GapFill
+    assert canonical_json(sent3) == "{\"apiKey\":\"exa-key\",\"provider\":\"exa\"}"
+}
+
+// main.rs model_tests: fresh_catalogue_supersedes_fallback
+test "fresh_catalogue_supersedes_fallback" {
+    let fresh: Vec<str> = ["gpt-5.6-sol", "gpt-5.5"]
+    let options: Vec<SelectOption> = model_options(fresh, "gpt-5.6-sol", MODEL_OPTIONS)
+    let vals: Vec<str> = option_values(options)
+    assert vals == ["gpt-5.6-sol", "gpt-5.5"]
+    assert options[0].selected && !options[1].selected
+}
+
+priv fn option_values(options: Vec<SelectOption>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in options { out.push(o.value.clone()) }
+    out
+}
+
+// main.rs model_tests: current_selection_survives_a_catalogue_that_dropped_it
+test "current_selection_survives_a_catalogue_that_dropped_it" {
+    let options: Vec<SelectOption> = model_options(["gpt-5.6-sol"], "gpt-5.5", MODEL_OPTIONS)
+    let vals: Vec<str> = option_values(options)
+    assert vals == ["gpt-5.5", "gpt-5.6-sol"]
+    assert options[0].selected && !options[1].selected
+}
+
+// main.rs model_tests: empty_fresh_list_falls_back_to_builtin
+test "empty_fresh_list_falls_back_to_builtin" {
+    let options: Vec<SelectOption> = model_options([], "gpt-5.5", MODEL_OPTIONS)
+    let vals: Vec<str> = option_values(options)
+    assert vals.len() == 9u64
+    let expected: Vec<str> = []
+    for m in MODEL_OPTIONS { expected.push(m.clone()) }
+    assert vals == expected
+    assert options[7].selected
+}
+
+// main.rs model_tests: effort_options_offer_all_five_with_current_selected
+test "effort_options_offer_all_five_with_current_selected" {
+    let options: Vec<SelectOption> = effort_options("max")
+    let vals: Vec<str> = option_values(options)
+    assert vals == ["low", "medium", "high", "xhigh", "max"]
+    assert options[4].selected
+    assert !options[0].selected && !options[1].selected && !options[2].selected && !options[3].selected
+    for o in effort_options("extreme") { assert !o.selected }
+}
+
+// pi/recipe-worker.test.ts: catalogModelIds sorts newest first, numerically, deduped
+test "catalogModelIds sorts newest first numerically and deduped" {
+    let models: Vec<str> = ["gpt-5.4", "gpt-5.6-sol", "gpt-5.3-codex-spark", "gpt-5.6-terra", "gpt-5.5", "gpt-5.4-mini", "gpt-5.6-luna"]
+    assert catalog_model_ids(models) == [
+        "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4-mini", "gpt-5.4", "gpt-5.3-codex-spark",
+    ]
+    assert catalog_model_ids(["gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.4-mini"]) == ["gpt-5.6-sol", "gpt-5.4-mini"]
+    assert catalog_model_ids(["gpt-5.9", "gpt-5.10", "claude-sonnet-5-9", "claude-sonnet-5-10"]) == ["gpt-5.10", "gpt-5.9", "claude-sonnet-5-10", "claude-sonnet-5-9"]
+}
+
+test "provider models and catalogue merging" {
+    assert provider_fallback_models(CLAUDE_PI_PROVIDER)[0] == "claude-sonnet-5-5"
+    assert provider_fallback_models(CODEX_PI_PROVIDER)[0] == "gpt-6.1-sol"
+    assert provider_models(["live"], CLAUDE_PI_PROVIDER) == ["live"]
+    assert provider_models([], CLAUDE_PI_PROVIDER).len() == 6u64
+    assert merge_model_catalogue(["old"], []) == ["old"]
+    assert merge_model_catalogue(["old"], ["new"]) == ["new"]
+    assert settings_models_json(["a", "b"], "b") == "{\"models\":[\"a\",\"b\"],\"selected\":\"b\"}"
+}
+
+// Request builders byte-for-byte (serde_json sorted keys, compact).
+test "request builders write serde_json bytes" {
+    let sub: RecipeBackend = sub_backend("anthropic")
+    let gen: str = generate_request("Toast?", "Sys", "claude-sonnet-5-5", "low", prompts.SearchMode.Grounded, sub, "/tmp/a.json")
+    assert gen == "{\"authPath\":\"/tmp/a.json\",\"model\":\"claude-sonnet-5-5\",\"piProvider\":\"anthropic\",\"prompt\":\"Toast?\",\"reasoningEffort\":\"low\",\"searchMode\":\"grounded\",\"systemPrompt\":\"Sys\"}"
+    let ep: RecipeBackend = ep_backend("openai", "https://api.openai.com/v1", "sk-secret")
+    let gen2: str = generate_request("P", "S", "m", "max", prompts.SearchMode.Off, ep, "/ignored")
+    assert gen2 == "{\"apiBaseUrl\":\"https://api.openai.com/v1\",\"apiKey\":\"sk-secret\",\"model\":\"m\",\"prompt\":\"P\",\"provider\":\"openai\",\"reasoningEffort\":\"max\",\"searchMode\":\"off\",\"systemPrompt\":\"S\"}"
+    assert list_models_request(sub, "/tmp/a.json") == "{\"authPath\":\"/tmp/a.json\",\"command\":\"listModels\",\"piProvider\":\"anthropic\"}"
+    assert list_models_request(ep, "/tmp/a.json") == "{\"apiBaseUrl\":\"https://api.openai.com/v1\",\"apiKey\":\"sk-secret\",\"command\":\"listModels\",\"provider\":\"openai\"}"
+    assert check_request(sub, "/tmp/a.json") == "{\"authPath\":\"/tmp/a.json\",\"command\":\"checkLogin\",\"piProvider\":\"anthropic\"}"
+    assert check_request(ep, "") == list_models_request(ep, "")
+    let log: str = log_request_json(gen2)
+    assert !log.contains("sk-secret")
+    assert !log.contains("apiKey")
+    assert log == "{\"apiBaseUrl\":\"https://api.openai.com/v1\",\"model\":\"m\",\"prompt\":\"P\",\"provider\":\"openai\",\"reasoningEffort\":\"max\",\"searchMode\":\"off\",\"systemPrompt\":\"S\"}"
+    let log2: str = log_request_json(gen)
+    assert !log2.contains("authPath") && log2.contains("anthropic")
+}
+
+test "chat request includes library, recipe, web search and hosted flag" {
+    let snap: recipe.Snapshot = recipe.Snapshot {
+        schema_version: 1,
+        title: "Toast",
+        plate_name: Option.None,
+        description: "Bread",
+        servings: Option.Some(2),
+        prep_minutes: Option.None,
+        cook_minutes: Option.Some(3),
+        ingredients: [recipe.SnapshotIngredient { name: "bread", quantity: "2", unit: "slice", optional: false }],
+        steps: [recipe.SnapshotStep { text: "Toast", ingredients: ["2 slice bread"] }],
+    }
+    let lib: ChatLibrary = ChatLibrary {
+        notes: [ChatNote { version: Option.None, created_at: "2026-01-01T00:00:00+00:00", text: "good", has_photo: true, photo: Option.Some("AAA") }],
+        versions: [],
+        current_version: Option.None,
+    }
+    let req: str = chat_request("hi", "sys", "m", "low", prompts.SearchMode.GapFill, .Null, false, lib, snap, sub_backend("openai-codex"), "/a")
+    assert req.contains("\"command\":\"chat\"")
+    assert req.contains("\"webSearch\":null")
+    assert req.contains("\"hostedSearch\":false")
+    assert req.contains("\"library\":{\"currentVersion\":null,\"notes\":[{\"createdAt\":\"2026-01-01T00:00:00+00:00\",\"hasPhoto\":true,\"photo\":\"AAA\",\"text\":\"good\",\"version\":null}],\"versions\":[]}")
+    assert req.contains("\"recipe\":{\"cookMinutes\":3,\"description\":\"Bread\",\"ingredients\":[{\"name\":\"bread\",\"optional\":false,\"quantity\":\"2\",\"unit\":\"slice\"}],\"prepMinutes\":null,\"schemaVersion\":1,\"servings\":2,\"steps\":[{\"ingredients\":[\"2 slice bread\"],\"text\":\"Toast\"}],\"title\":\"Toast\"}")
+    assert !RecipeBackend.has_web_search(ep_backend("openai", "https://proxy.example.com/v1", "k"))
+    assert chat_library_log(j("{\"notes\":[{\"version\":1,\"createdAt\":\"x\",\"text\":\"t\",\"hasPhoto\":true,\"photo\":\"AAAA\"}],\"versions\":[{\"version\":2}],\"currentVersion\":2}")) is .Object { .. }
+    assert canonical_json(chat_library_log(j("{\"notes\":[{\"version\":1,\"createdAt\":\"x\",\"text\":\"t\",\"hasPhoto\":true,\"photo\":\"AAAA\"}],\"versions\":[{\"version\":2}],\"currentVersion\":2}"))) == "{\"currentVersion\":2,\"notes\":[{\"createdAt\":\"x\",\"hasPhoto\":true,\"photoSent\":true,\"text\":\"t\",\"version\":1}],\"versions\":[2]}"
+    assert canonical_json(chat_library_log(j("not-json"))) == "{\"currentVersion\":null,\"notes\":[],\"versions\":[]}"
+    assert canonical_json(chat_library_log(.Null)) == "{\"currentVersion\":null,\"notes\":[],\"versions\":[]}"
+}
+
+// src/tests/settings.rs / ai.rs: refused login and failure decoding + retry decisions.
+test "failure decoding and retry decisions match run_with_retry" {
+    let refused: str = "{\"error\":\"OAuth refresh failed for anthropic: invalid_grant\",\"code\":\"auth\",\"retryable\":false}"
+    let f: WorkerFailure = decode_worker_failure(refused)
+    assert f.code == "auth" && f.error == "OAuth refresh failed for anthropic: invalid_grant" && !f.retryable
+    let defaults: WorkerFailure = decode_worker_failure(b"nonsense")
+    assert defaults.code == "worker" && defaults.error == "no readable reply" && !defaults.retryable
+    // retryable defaults to (code == "output").
+    assert decode_worker_failure("{\"code\":\"output\"}").retryable
+    assert !decode_worker_failure("{\"code\":\"input\"}").retryable
+    assert decode_worker_failure("{\"code\":\"input\",\"retryable\":true}").retryable
+    assert !decode_worker_failure("{\"code\":\"output\",\"retryable\":false}").retryable
+    // configuration is never retried and becomes NotConfigured.
+    assert classify_attempt(0u64, false, bytes("{\"code\":\"configuration\",\"retryable\":true}")) is .NotConfigured { .. }
+    // output retries only on attempt 0.
+    assert classify_attempt(0u64, false, bytes("{\"code\":\"output\",\"retryable\":true}")) is .Retry { .. }
+    assert classify_attempt(1u64, false, bytes("{\"code\":\"output\",\"retryable\":true}")) is .Fail { .. }
+    assert classify_attempt(0u64, false, bytes("{\"code\":\"auth\"}")) is .Fail { .. }
+    assert classify_attempt(0u64, true, bytes("{\"x\":1}")) is .Dispatch { .. }
+    assert classify_attempt(0u64, true, bytes("not json")) is .Fail { .. }
+    assert accept_decision(0u64, true) is .Done
+    assert accept_decision(0u64, false) is .Retry
+    assert accept_decision(1u64, false) is .Fail
+    // track_login verdicts.
+    assert track_login_verdict(true, true, bytes("{}"), true, "Claude") is .Clear
+    assert track_login_verdict(true, false, bytes("{}"), true, "Claude") is .Pass
+    assert track_login_verdict(false, true, bytes("{\"error\":\"HTTP 500\",\"code\":\"worker\"}"), true, "Claude") is .Pass
+    match track_login_verdict(false, true, bytes(refused), true, "Claude") {
+        .Refused { provider_message, message } => {
+            assert provider_message == "OAuth refresh failed for anthropic: invalid_grant"
+            assert message == "Your Claude sign-in has expired or was revoked. Reconnect Claude in Settings, then try again."
+        }
+        _ => assert false,
+    }
+    match track_login_verdict(false, true, bytes(refused), false, "Groq") {
+        .Refused { message, .. } => assert message == "Groq rejected its API key. Remove it in Settings and add it again with a working key, then try again.",
+        _ => assert false,
+    }
+}
+
+test "login check and model list replies decode" {
+    assert decode_login_check(true, b"{\"ok\":true}") is .Works
+    assert decode_login_check(false, b"{\"code\":\"auth\",\"error\":\"bad\"}") is .Refused { code: "auth", message: "bad" }
+    assert decode_login_check(false, b"{\"code\":\"worker\",\"error\":\"HTTP 500\"}") is .Failed { code: "worker", message: "HTTP 500" }
+    assert decode_login_check(false, b"junk") is .Failed { code: "worker", message: "no message" }
+    match decode_models_reply(true, b"{\"models\":[\"a\",1,null,\"b\"]}") {
+        .Models { models } => assert models == ["a", "b"],
+        _ => assert false,
+    }
+    match decode_models_reply(true, b"{\"models\":\"nope\"}") {
+        .Models { models } => assert models.is_empty(),
+        _ => assert false,
+    }
+    match decode_models_reply(true, b"junk") {
+        .BadReply => (),
+        _ => assert false,
+    }
+    match decode_models_reply(false, b"{\"code\":\"worker\",\"error\":\"HTTP 500\"}") {
+        .Failed { failure } => assert failure.code == "worker" && failure.error == "HTTP 500",
+        _ => assert false,
+    }
+}
+
+test "parse_pi_response hostile replies fail safely" {
+    let bads: Vec<str> = [
+        "null", "[]", "\"x\"", "{}", "{\"recipe\":null,\"sources\":[]}",
+        "{\"recipe\":{},\"sources\":[]}",
+        "{\"recipe\":{bad},\"sources\":[]}",
+        "{\"recipe\":${SAMPLE_RECIPE},\"sources\":{}}",
+        "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"a\"}]}",
+        "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"a\",\"url\":\"ftp://x\"}]}",
+    ]
+    for bad in bads {
+        let result: Result<GeneratedReply, AiError> = parse_pi_response(j(bad), false)
+        // Non-http sources are dropped; the rest fail parse_pi_response.
+        if bad.contains("ftp://x") {
+            match result {
+                .Ok(r) => assert r.sources.is_empty(),
+                .Err(_) => assert false,
+            }
+        } else {
+            assert result is .Err(.Ai)
+        }
+    }
+    // A reply whose recipe is valid but has duplicate keys last-wins like serde_json Value.
+    let duplicate: str = "{\"recipe\":{\"title\":\"First\",\"title\":\"Toast\"},\"sources\":[]}"
+    // missing fields still fail after duplicate collapse.
+    assert (parse_pi_response(j(duplicate), false)) is .Err(.Ai)
+}
+
+test "decode cleaned media text trims and bounds characters" {
+    let ok: Result<str, AiError> = decode_cleaned_text(j("{\"cleanedText\":\"  Pasta  \"}"))
+    assert ok is .Ok("Pasta")
+    assert decode_cleaned_text(j("{\"cleanedText\":\"   \"}")) is .Err(.Ai)
+    assert decode_cleaned_text(j("{\"cleanedText\":1}")) is .Err(.Ai)
+    assert decode_cleaned_text(j("{}")) is .Err(.Ai)
+    let max: str = "{\"cleanedText\":\"${repeat_x(24000)}\"}"
+    assert (decode_cleaned_text(j(max))) is .Ok(_)
+    let over: str = "{\"cleanedText\":\"${repeat_x(24001)}\"}"
+    assert (decode_cleaned_text(j(over))) is .Err(.Ai)
+    // Character count, not UTF-8 bytes: 24000 two-byte chars are accepted.
+    let wide: str = "{\"cleanedText\":\"${repeat_wide(24000)}\"}"
+    assert (decode_cleaned_text(j(wide))) is .Ok(_)
+}
+
+priv fn repeat_x(n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n { s.push("x") }
+    s
+}
+
+priv fn repeat_wide(n: u64) -> str {
+    let s: str = ""
+    for _ in 0..n { s.push("é") }
+    s
+}
+
+test "resolve_backend and model helpers" {
+    let r: ResolvedBackend = resolve_backend("u1", "pi", "gpt-x", "claude-y", Option.None)?
+    assert r.model == "gpt-x"
+    assert r.backend is .Subscription { pi_provider: "openai-codex", .. }
+    let r2: ResolvedBackend = resolve_backend("u1", "claude", "gpt-x", "claude-y", Option.None)?
+    assert r2.model == "claude-y"
+    assert r2.backend is .Subscription { pi_provider: "anthropic", .. }
+    let ep: EndpointInfo = EndpointInfo { id: "e1", name: "Groq", spec: "groq", base_url: "", api_key: "k", model: "" }
+    let r3: ResolvedBackend = resolve_backend("u1", "e1", "g", "c", Option.Some(ep))?
+    assert r3.model == "openai/gpt-oss-120b"
+    assert r3.backend is .Endpoint(_)
+    let ep2: EndpointInfo = EndpointInfo { id: "e2", name: "Custom", spec: OPENAI_COMPATIBLE_SPEC, base_url: "http://x", api_key: "", model: "  llama  " }
+    assert endpoint_model(ep2) == "llama"
+    assert (resolve_backend("u1", "missing", "g", "c", Option.None)) is .Err(.NotConfigured)
+    assert chat_system_prompt(Option.None) == prompts.CHAT_SYSTEM_PROMPT
+    let with_rule: str = chat_system_prompt(Option.Some("Units: metric."))
+    assert with_rule == "${prompts.CHAT_SYSTEM_PROMPT}\n\nUnits: metric. Apply this to amounts you add or change; convert existing ones only when asked."
+}

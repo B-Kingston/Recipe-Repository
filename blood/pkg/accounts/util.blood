@@ -1,0 +1,27 @@
+/// Shared small helpers for the accounts handlers.
+namespace accounts
+
+/// A store failure as the page error Rust's `From<sqlx::Error>` gives: generic text to the
+/// reader, the detail in the log.
+pub fn db_ok<T: ?Discard>(what: str, move result: Result<T, sql.Error>) -> T fails { web.Error } {
+    match move result {
+        .Ok(v) => v,
+        .Err(e) => fail base.db_error(what, e),
+    }
+}
+
+/// Rust `trim` (Unicode whitespace `str::trim`), returning an owned string.
+pub fn trim(text: str) -> str { scale.trim_unicode(text).clone() }
+
+/// Rust `char::is_control` (Unicode general category Cc: U+0000..=U+001F and U+007F..=U+009F).
+pub fn is_control(cp: u32) -> bool { (cp <= 0x1Fu32) || (cp >= 0x7Fu32 && cp <= 0x9Fu32) }
+
+/// Count Unicode scalar values as Rust `chars().count()`.
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in text.chars() { n += 1u64 }
+    n
+}
+
+/// Byte view as unsigned bytes (Rust `as_bytes`).
+pub fn utf8_len(text: str) -> u64 { text.len() }

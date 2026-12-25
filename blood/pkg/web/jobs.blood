@@ -1,0 +1,668 @@
+/// Background jobs: work a handler starts that outlives its request, and the slots AI and media
+/// work share. Everything is in memory, as in Rust: what must survive a restart is in the database.
+///
+/// Rust ran each job as a loose task, limited by three semaphores. Here each [[Lane]] has its own
+/// queue and runner threads, so a video import never holds up a chat answer, and [[with_slot]]
+/// keeps the limits of `run_worker` (2 AI workers) and `run_subscription_worker` (one run per
+/// login).
+namespace web
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Lane {
+    /// Someone waits for the result: chat answers, recipe generation, sorting folders.
+    Answers,
+    /// Video imports and media debugger runs. At most [[IMPORT_LIMIT]] are kept, finished or not.
+    Imports,
+    /// Dish-photo frames and step moments; kept free of permanent waits.
+    Upkeep,
+    /// Search indexing, prototype warming and model-update checks.
+    Background,
+}
+
+/// `AI_WORKER_CONCURRENCY`
+pub const AI_SLOTS: u64 = 2
+/// `DEBUG_RUN_LIMIT`
+pub const IMPORT_LIMIT: u64 = 4
+/// `DEBUG_HISTORY_CAP`
+pub const EVENT_LIMIT: u64 = 4_000
+/// Slow work a web worker may wait on, each with its own permits so a busy sidecar or AI run
+/// never uses up the slots of photo uploads or another kind of request.
+@derive(Copy, std.Eq, std.Show)
+pub enum SlowWork {
+    /// The synchronous part of recipe generation and alteration. Above this cap generations are
+    /// queued and answer with a polling draft page.
+    Generation,
+    /// Embedding searches and Sort now.
+    Search,
+    /// Uploaded dish photos and note photos (ffmpeg normalisation).
+    Photo,
+    /// Endpoint checks, model lists and library imports.
+    General,
+}
+
+/// Synchronous generations allowed to wait on a web worker. One leaves six of the eight workers
+/// free even when five photo uploads run at the same time; the rest queue for the polling page.
+pub const GENERATION_WAIT_LIMIT: u64 = 1
+/// Search and sort waits on web workers (at most two, leaving six free).
+pub const SEARCH_WAIT_LIMIT: u64 = 2
+/// Photo normalisation waits on web workers (five so five simultaneous uploads are all accepted).
+pub const PHOTO_WAIT_LIMIT: u64 = 5
+/// Everything else slow (endpoint checks, model lists, imports).
+pub const GENERAL_WAIT_LIMIT: u64 = 3
+/// `DEBUG_RUN_TTL_SECONDS`: how long a finished job can still be read.
+pub const KEEP_NS: u64 = 7_200_000_000_000
+/// Finished jobs kept in each of the other lanes, and how long one stays above that number, so that
+/// whoever started it can still begin to wait for it.
+priv const DONE_LIMIT: u64 = 256
+priv const FRESH_NS: u64 = 10_000_000_000
+
+@derive(std.Eq, std.Show)
+pub enum JobState {
+    Queued,
+    Running,
+    /// The result, for example the id of the draft that was made.
+    Done(str),
+    /// What the reader is told.
+    Failed(str),
+    Cancelled,
+}
+
+pub fn JobState.ended(s: JobState) -> bool { !(s is .Queued | .Running) }
+
+/// A job to start. `id` is the caller's (a UUID, or the chat answer's row id).
+@derive(std.Eq, std.Show)
+pub struct NewJob {
+    pub id: str,
+    /// The account's id; only it can see or cancel the job.
+    pub owner: str,
+    /// Which [[JobWork]] link runs it, such as `"chat"`.
+    pub kind: str,
+    pub lane: Lane,
+    /// What the work needs, in its own form.
+    pub payload: str = "",
+    /// Only one job with the same key is queued or running at a time (`"moments/<recipe>"`).
+    pub key: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Start {
+    Started,
+    /// A job with the same key or id is there already.
+    Busy,
+    /// [[IMPORT_LIMIT]] imports are running.
+    Full,
+    /// The server is stopping.
+    Stopping,
+}
+
+/// A job as its owner sees it.
+@derive(std.Eq, std.Show)
+pub struct Job {
+    pub id: str,
+    pub owner: str,
+    pub kind: str,
+    pub payload: str,
+    pub state: JobState,
+    pub created_ns: u64,
+}
+
+/// Events after the cursor the page sent; `next` is its next cursor.
+@derive(std.Eq, std.Show)
+pub struct JobEvents { pub events: Vec<str>, pub next: u64, pub done: bool }
+
+/// What a piece of work must hold while it runs ([[with_slot]]).
+@derive(std.Eq, std.Show)
+pub enum Slot {
+    /// One of the [[AI_SLOTS]]. Runs with the same credential (`"<user>/<provider>"`) take turns;
+    /// `""` is an API key, which has no turn. An import job gets at most one of the slots.
+    Ai(str),
+    /// The one place for downloading and reading a video.
+    Media,
+}
+
+pub shareable service Jobs {
+    /// Queues a job.
+    fn start(job: NewJob) -> Start;
+    /// `owner`'s job of that kind. Another account's job, or another kind, is `None`.
+    fn get(owner: str, kind: str, id: str) -> Option<Job>;
+    /// `owner`'s jobs of that kind, newest first.
+    fn list(owner: str, kind: str) -> Vec<Job>;
+    /// Whether a job with this key is queued or running.
+    fn busy(key: str) -> bool;
+    /// The events after `since`, as [[Jobs.get]] finds the job.
+    fn events(owner: str, kind: str, id: str, since: u64) -> Option<JobEvents>;
+    /// Adds an event (one JSON value) to a job; the oldest go past [[EVENT_LIMIT]].
+    fn emit(id: str, event: str);
+    /// Waits until the job ends, at most `timeout_ns`; answers its state then. A job someone waits
+    /// for is not dropped, so the result arrives also when many others end meanwhile.
+    fn wait(id: str, timeout_ns: u64) -> Option<JobState>;
+    /// Asks a job to stop. False when it is not `owner`'s or has ended.
+    fn cancel(owner: str, id: str) -> bool;
+    /// Cancels and forgets every job of a deleted account.
+    fn forget_owner(owner: str);
+    /// Whether the job should stop. Long work checks this between steps.
+    fn cancelled(id: str) -> bool;
+    /// The next job of a lane; blocks, and answers `None` after [[Jobs.stop]].
+    fn take(lane: Lane) -> Option<Job>;
+    /// Ends a job. A cancelled one ends as [[JobState.Cancelled]] whatever `result` says.
+    fn finish(id: str, result: JobState);
+    /// Takes a permit of `kind` for a web worker about to wait on slow work; false when that
+    /// kind is at its cap. Release with [[Jobs.leave_slow]].
+    fn enter_slow(kind: SlowWork) -> bool;
+    /// Releases a permit taken by [[Jobs.enter_slow]].
+    fn leave_slow(kind: SlowWork);
+    /// Waits for a slot; false when the job was cancelled or the server stops. `job` may be `""`
+    /// for work outside a job. Use [[with_slot]].
+    fn enter(job: str, slot: Slot) -> bool;
+    fn leave(job: str, slot: Slot);
+    /// Refuses new jobs, cancels all, and lets every runner return.
+    fn stop();
+}
+
+/// What must happen outside when a job is cancelled or dropped. The process package kills the
+/// job's child in `cancelled`; the import package deletes the frames directory in `forgotten`.
+/// Called from any thread, also for a job that has no child yet or no longer: both do nothing then.
+pub shareable service JobHooks default JobHooks.None {
+    fn cancelled(id: str);
+    /// The job's row is gone: no page can reach its result any more.
+    fn forgotten(id: str, kind: str);
+}
+pub layer JobHooks.None: JobHooks {
+    fn cancelled(_id: str) {}
+    fn forgotten(_id: str, _kind: str) {}
+}
+
+/// What jobs do, a chain like [[Feature]]: each link runs its own kinds and passes the rest on.
+pub shareable service JobWork { fn run(job: Job) -> JobState; }
+/// The end of the chain.
+pub layer JobWork.End: JobWork {
+    fn run(job: Job) -> JobState { JobState.Failed("There is no work of the kind ${job.kind}.") }
+}
+
+/// Runner threads per lane: how many jobs of it are in progress at once, waiting for slots included.
+@derive(Copy)
+pub struct Runners { pub answers: u64 = 8, pub imports: u64 = 4, pub upkeep: u64 = 2, pub background: u64 = 2 }
+
+/// Runs jobs until [[Jobs.stop]].
+pub fn run_jobs(n: Runners = Runners {}) needs { Jobs, JobWork, std.tasks.Tasks } {
+    scope {
+        let a = fork { run_many(.Answers, n.answers) }
+        let b = fork { run_many(.Imports, n.imports) }
+        let c = fork { run_many(.Background, n.background) }
+        run_many(.Upkeep, n.upkeep)
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+    }
+}
+
+priv fn run_many(lane: Lane, n: u64) needs { Jobs, JobWork, std.tasks.Tasks } {
+    if n == 0u64 { return }
+    scope {
+        let one = fork { run_lane(lane) }
+        run_many(lane, n - 1u64)
+        one.join_ok()
+    }
+}
+
+priv fn run_lane(lane: Lane) needs { Jobs, JobWork } {
+    while Jobs.take(lane) is .Some(job) { Jobs.finish(job.id, JobWork.run(job)) }
+}
+
+/// Runs `work` holding `slot`; `None` when the job was cancelled while it waited.
+pub fn with_slot<T>(job: str, slot: Slot, work: || -> T) -> Option<T> needs { Jobs } {
+    if !Jobs.enter(job, slot) { return .None }
+    defer Jobs.leave(job, slot)
+    .Some(work())
+}
+
+priv struct Row {
+    priv job: Job,
+    priv lane: Lane,
+    priv key: str,
+    priv cancel: bool,
+    /// The owner is gone: invisible, and dropped when it ends.
+    priv forget: bool,
+    priv events: Vec<str>,
+    /// Events already dropped from the front.
+    priv dropped: u64,
+    priv ended_ns: u64,
+    /// Threads in [[Jobs.wait]] for this job.
+    priv waiters: u64,
+}
+
+@derive(std.Eq)
+priv struct Holder { priv ticket: u64, priv job: str, priv slot: Slot, priv import: bool }
+
+/// `rows` is in start order.
+priv struct Table {
+    priv rows: Vec<Row>,
+    priv waiting: Vec<Holder>,
+    priv holding: Vec<Holder>,
+    priv next_ticket: u64,
+    priv stopping: bool,
+    priv generation_waiting: u64,
+    priv search_waiting: u64,
+    priv photo_waiting: u64,
+    priv general_waiting: u64,
+}
+
+priv fn Table.at(t: Table, id: str) -> Option<u64> {
+    for i in 0u64..t.rows.len() { if t.rows[i].job.id == id { return .Some(i) } }
+    .None
+}
+
+/// The row `owner` may see.
+priv fn Table.seen(t: Table, owner: str, kind: str, id: str) -> Option<u64> {
+    let i: u64 = t.at(id)?
+    if t.rows[i].job.owner == owner && t.rows[i].job.kind == kind && !t.rows[i].forget { .Some(i) } else { .None }
+}
+
+/// Removes ended rows that are too old, unwanted, or one too many for their lane. Answers what
+/// was removed, for the hooks.
+priv fn Table.prune(mut t: Table, now: u64, adding: Option<Lane>) -> Vec<(str, str)> {
+    let gone: Vec<(str, str)> = []
+    // Counted once: only the lane that gets a job is limited, and a busy table is long.
+    let kept: u64 = 0u64
+    for r in t.rows { if adding == Option.Some(r.lane) { kept += 1u64 } }
+    let i: u64 = 0u64
+    while i < t.rows.len() {
+        let lane: Lane = t.rows[i].lane
+        let limit: u64 = if lane is .Imports { IMPORT_LIMIT } else { DONE_LIMIT }
+        let age: u64 = std.u64.saturating_sub(now, t.rows[i].ended_ns)
+        let over: bool = adding == Option.Some(lane) && kept >= limit && (lane is .Imports || age > FRESH_NS)
+        if t.rows[i].job.state.ended() && t.rows[i].waiters == 0u64 && (age > KEEP_NS || over || t.rows[i].forget) {
+            gone.push((t.rows[i].job.id.clone(), t.rows[i].job.kind.clone()))
+            let _ = t.rows.try_remove(i)
+            if adding == Option.Some(lane) { kept -= 1u64 }
+        } else {
+            i += 1u64
+        }
+    }
+    gone
+}
+
+/// Whether `h` could start now, whoever else waits.
+priv fn Table.free(t: Table, h: Holder) -> bool {
+    let ai: u64 = 0u64
+    for b in t.holding {
+        match (h.slot, b.slot) {
+            (.Media, .Media) => return false,
+            (.Ai(mine), .Ai(theirs)) => {
+                if mine != "" && mine == theirs { return false }
+                if h.import && b.import { return false }
+                ai += 1u64
+            },
+            _ => {},
+        }
+    }
+    ai < AI_SLOTS
+}
+
+/// Takes the slot for ticket `n` when it is free and nobody before it could use it.
+priv fn Table.grant(mut t: Table, n: u64) -> bool {
+    for i in 0u64..t.waiting.len() {
+        if !t.free(t.waiting[i]) { continue }
+        if t.waiting[i].ticket != n { return false }
+        if t.waiting.try_remove(i) is .Some(h) { t.holding.push(h) }
+        return true
+    }
+    false
+}
+
+/// Threads waiting for a change. Each registers a flag, checks its condition, then waits; a change
+/// sets every flag. So no change is missed. A flag only the bell still holds belongs to a thread
+/// that left; the next to listen drops it.
+priv struct Bell { priv flags: std.sync.Mutex<Vec<std.sync.Shared<std.sync.WaitFlag>>> }
+
+priv fn listen(bell: Bell) -> std.sync.Shared<std.sync.WaitFlag> {
+    let mine: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let theirs: std.sync.Shared<std.sync.WaitFlag> = mine.share()
+    std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, ()>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| {
+        let i: u64 = 0u64
+        while i < all.len() {
+            if all[i].strong_count() > 1u64 { i += 1u64 } else if all.try_remove(i) is .Some(left) { left.release() }
+        }
+        all.push_linear(move theirs)
+    })
+    mine
+}
+
+priv fn ring(bell: Bell) {
+    let all: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, Vec<std.sync.Shared<std.sync.WaitFlag>>>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| -> Vec<std.sync.Shared<std.sync.WaitFlag>> {
+        std.mem.replace(mut all, Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>())
+    })
+    all.drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| {
+        f.with(|w: std.sync.WaitFlag| { w.notify_all() })
+        f.release()
+    })
+}
+
+priv fn end_bell(move bell: Bell) {
+    let Bell { flags } = move bell
+    std.sync.Mutex.into_inner(move flags).drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| { f.release() })
+}
+
+pub layer Jobs.Memory: Jobs needs { JobHooks, std.sys.Clock } {
+    let table: std.sync.Mutex<Table> = std.sync.Mutex.new<Table>(Table {
+        rows: [], waiting: [], holding: [], next_ticket: 1u64, stopping: false,
+        generation_waiting: 0u64, search_waiting: 0u64, photo_waiting: 0u64, general_waiting: 0u64,
+    })
+    let bell: Bell = Bell { flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()) }
+    defer end_bell(move bell)
+
+    fn start(job: NewJob) -> Start {
+        let now: u64 = std.sys.Clock.now()
+        let (answer, gone): (Start, Vec<(str, str)>) = std.sync.Mutex.with<Table, (Start, Vec<(str, str)>)>(table, |mut t: Table| -> (Start, Vec<(str, str)>) {
+            if t.stopping { return (Start.Stopping, []) }
+            for r in t.rows {
+                if r.job.id == job.id || (job.key != "" && r.key == job.key && !r.job.state.ended()) { return (Start.Busy, []) }
+            }
+            let gone: Vec<(str, str)> = t.prune(now, .Some(job.lane))
+            let active: u64 = 0u64
+            for r in t.rows { if r.lane is .Imports { active += 1u64 } }
+            if job.lane is .Imports && active >= IMPORT_LIMIT { return (Start.Full, gone) }
+            t.rows.push(Row {
+                job: Job { id: job.id.clone(), owner: job.owner.clone(), kind: job.kind.clone(), payload: job.payload.clone(), state: JobState.Queued, created_ns: now },
+                lane: job.lane, key: job.key.clone(), cancel: false, forget: false, events: [], dropped: 0u64, ended_ns: 0u64, waiters: 0u64,
+            })
+            (Start.Started, gone)
+        })
+        for g in gone { JobHooks.forgotten(g.0, g.1) }
+        ring(bell)
+        answer
+    }
+
+    fn get(owner: str, kind: str, id: str) -> Option<Job> {
+        std.sync.Mutex.with<Table, Option<Job>>(table, |mut t: Table| -> Option<Job> {
+            let i: u64 = t.seen(owner, kind, id)?
+            .Some(t.rows[i].job.clone())
+        })
+    }
+
+    fn list(owner: str, kind: str) -> Vec<Job> {
+        std.sync.Mutex.with<Table, Vec<Job>>(table, |mut t: Table| -> Vec<Job> {
+            let out: Vec<Job> = []
+            for r in t.rows { if r.job.owner == owner && r.job.kind == kind && !r.forget { out.push(r.job.clone()) } }
+            out.reverse()
+            out
+        })
+    }
+
+    fn busy(key: str) -> bool {
+        std.sync.Mutex.with<Table, bool>(table, |mut t: Table| -> bool {
+            for r in t.rows { if r.key == key && !r.job.state.ended() { return true } }
+            false
+        })
+    }
+
+    fn events(owner: str, kind: str, id: str, since: u64) -> Option<JobEvents> {
+        std.sync.Mutex.with<Table, Option<JobEvents>>(table, |mut t: Table| -> Option<JobEvents> {
+            let i: u64 = t.seen(owner, kind, id)?
+            let next: u64 = t.rows[i].dropped + t.rows[i].events.len()
+            let from: u64 = std.u64.saturating_sub(std.num.min<u64>(since, next), t.rows[i].dropped)
+            .Some(JobEvents { events: t.rows[i].events.slice(from, t.rows[i].events.len()), next, done: t.rows[i].job.state.ended() })
+        })
+    }
+
+    fn emit(id: str, event: str) {
+        std.sync.Mutex.with<Table, ()>(table, |mut t: Table| {
+            let .Some(i) = t.at(id) else { return }
+            t.rows[i].events.push(event.clone())
+            if t.rows[i].events.len() > EVENT_LIMIT {
+                t.rows[i].events.drop_front(1u64)
+                t.rows[i].dropped += 1u64
+            }
+        })
+    }
+
+    fn wait(id: str, timeout_ns: u64) -> Option<JobState> {
+        let until: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+        let there: bool = std.sync.Mutex.with<Table, bool>(table, |mut t: Table| -> bool {
+            let .Some(i) = t.at(id) else { return false }
+            t.rows[i].waiters += 1u64
+            true
+        })
+        if !there { return .None }
+        defer std.sync.Mutex.with<Table, ()>(table, |mut t: Table| { if t.at(id) is .Some(i) { t.rows[i].waiters -= 1u64 } })
+        loop {
+            let flag: std.sync.Shared<std.sync.WaitFlag> = listen(bell)
+            let state: Option<JobState> = std.sync.Mutex.with<Table, Option<JobState>>(table, |mut t: Table| -> Option<JobState> {
+                let i: u64 = t.at(id)?
+                .Some(t.rows[i].job.state.clone())
+            })
+            let now: u64 = std.sys.Clock.now()
+            let over: bool = now >= until || (match state { .Some(s) => s.ended(), .None => true })
+            if !over { let _ = flag.with(|w: std.sync.WaitFlag| -> bool { w.wait_timeout(until - now) }) }
+            flag.release()
+            if over { return state }
+        }
+    }
+
+    fn cancel(owner: str, id: str) -> bool {
+        let now: u64 = std.sys.Clock.now()
+        let done: bool = std.sync.Mutex.with<Table, bool>(table, |mut t: Table| -> bool {
+            let .Some(i) = t.at(id) else { return false }
+            if t.rows[i].job.owner != owner || t.rows[i].job.state.ended() { return false }
+            cancel_row(mut t, i, now)
+            true
+        })
+        if done { JobHooks.cancelled(id) }
+        ring(bell)
+        done
+    }
+
+    fn forget_owner(owner: str) {
+        let now: u64 = std.sys.Clock.now()
+        let (hit, gone): (Vec<str>, Vec<(str, str)>) = std.sync.Mutex.with<Table, (Vec<str>, Vec<(str, str)>)>(table, |mut t: Table| -> (Vec<str>, Vec<(str, str)>) {
+            let hit: Vec<str> = []
+            for i in 0u64..t.rows.len() {
+                if t.rows[i].job.owner == owner {
+                    t.rows[i].forget = true
+                    if !t.rows[i].job.state.ended() {
+                        cancel_row(mut t, i, now)
+                        hit.push(t.rows[i].job.id.clone())
+                    }
+                }
+            }
+            (hit, t.prune(now, .None))
+        })
+        for id in hit { JobHooks.cancelled(id) }
+        for g in gone { JobHooks.forgotten(g.0, g.1) }
+        ring(bell)
+    }
+
+    fn cancelled(id: str) -> bool {
+        std.sync.Mutex.with<Table, bool>(table, |mut t: Table| -> bool { t.is_cancelled(id) })
+    }
+
+    fn take(lane: Lane) -> Option<Job> {
+        loop {
+            let flag: std.sync.Shared<std.sync.WaitFlag> = listen(bell)
+            let (stop, job): (bool, Option<Job>) = std.sync.Mutex.with<Table, (bool, Option<Job>)>(table, |mut t: Table| -> (bool, Option<Job>) {
+                if t.stopping { return (true, .None) }
+                for i in 0u64..t.rows.len() {
+                    if t.rows[i].lane == lane && t.rows[i].job.state is .Queued {
+                        t.rows[i].job.state = JobState.Running
+                        return (false, .Some(t.rows[i].job.clone()))
+                    }
+                }
+                (false, .None)
+            })
+            if !stop && job is .None { let _ = flag.with(|w: std.sync.WaitFlag| -> bool { w.wait_timeout(60_000_000_000u64) }) }
+            flag.release()
+            if stop || job is .Some(_) { return job }
+        }
+    }
+
+    fn finish(id: str, result: JobState) {
+        let now: u64 = std.sys.Clock.now()
+        let gone: Vec<(str, str)> = std.sync.Mutex.with<Table, Vec<(str, str)>>(table, |mut t: Table| -> Vec<(str, str)> {
+            let .Some(i) = t.at(id) else { return [] }
+            if t.rows[i].job.state.ended() { return [] }
+            t.rows[i].job.state = if t.rows[i].cancel { JobState.Cancelled } else { result.clone() }
+            t.rows[i].ended_ns = now
+            t.prune(now, .None)
+        })
+        for g in gone { JobHooks.forgotten(g.0, g.1) }
+        ring(bell)
+    }
+
+    fn enter_slow(kind: SlowWork) -> bool {
+        std.sync.Mutex.with<Table, bool>(table, |mut t: Table| -> bool {
+            let current: u64 = match kind {
+                .Generation => t.generation_waiting,
+                .Search => t.search_waiting,
+                .Photo => t.photo_waiting,
+                .General => t.general_waiting,
+            }
+            let limit: u64 = match kind {
+                .Generation => GENERATION_WAIT_LIMIT,
+                .Search => SEARCH_WAIT_LIMIT,
+                .Photo => PHOTO_WAIT_LIMIT,
+                .General => GENERAL_WAIT_LIMIT,
+            }
+            if current >= limit { return false }
+            match kind {
+                .Generation => t.generation_waiting += 1u64,
+                .Search => t.search_waiting += 1u64,
+                .Photo => t.photo_waiting += 1u64,
+                .General => t.general_waiting += 1u64,
+            }
+            true
+        })
+    }
+
+    fn leave_slow(kind: SlowWork) {
+        std.sync.Mutex.with<Table, ()>(table, |mut t: Table| {
+            match kind {
+                .Generation => if t.generation_waiting > 0u64 { t.generation_waiting -= 1u64 },
+                .Search => if t.search_waiting > 0u64 { t.search_waiting -= 1u64 },
+                .Photo => if t.photo_waiting > 0u64 { t.photo_waiting -= 1u64 },
+                .General => if t.general_waiting > 0u64 { t.general_waiting -= 1u64 },
+            }
+        })
+    }
+
+    fn enter(job: str, slot: Slot) -> bool {
+        let ticket: u64 = std.sync.Mutex.with<Table, u64>(table, |mut t: Table| -> u64 {
+            let import: bool = match t.at(job) { .Some(i) => t.rows[i].lane is .Imports, .None => false }
+            let n: u64 = t.next_ticket
+            t.next_ticket += 1u64
+            t.waiting.push(Holder { ticket: n, job: job.clone(), slot: slot.clone(), import })
+            n
+        })
+        loop {
+            let flag: std.sync.Shared<std.sync.WaitFlag> = listen(bell)
+            let (stop, granted): (bool, bool) = std.sync.Mutex.with<Table, (bool, bool)>(table, |mut t: Table| -> (bool, bool) {
+                if t.stopping || t.is_cancelled(job) {
+                    t.waiting.retain(|h: Holder| -> bool { h.ticket != ticket })
+                    return (true, false)
+                }
+                (false, t.grant(ticket))
+            })
+            if !stop && !granted { let _ = flag.with(|w: std.sync.WaitFlag| -> bool { w.wait_timeout(60_000_000_000u64) }) }
+            flag.release()
+            // A grant or a leaver may make room for the next in line.
+            if stop || granted { ring(bell); return granted }
+        }
+    }
+
+    fn leave(job: str, slot: Slot) {
+        std.sync.Mutex.with<Table, ()>(table, |mut t: Table| {
+            for i in 0u64..t.holding.len() {
+                if t.holding[i].job == job && t.holding[i].slot == slot { let _ = t.holding.try_remove(i); return }
+            }
+        })
+        ring(bell)
+    }
+
+    fn stop() {
+        let now: u64 = std.sys.Clock.now()
+        let hit: Vec<str> = std.sync.Mutex.with<Table, Vec<str>>(table, |mut t: Table| -> Vec<str> {
+            t.stopping = true
+            let hit: Vec<str> = []
+            for i in 0u64..t.rows.len() {
+                if !t.rows[i].job.state.ended() { cancel_row(mut t, i, now); hit.push(t.rows[i].job.id.clone()) }
+            }
+            hit
+        })
+        for id in hit { JobHooks.cancelled(id) }
+        ring(bell)
+    }
+}
+
+/// A queued job ends at once; a running one is only marked.
+priv fn cancel_row(mut t: Table, i: u64, now: u64) {
+    t.rows[i].cancel = true
+    if t.rows[i].job.state is .Queued {
+        t.rows[i].job.state = JobState.Cancelled
+        t.rows[i].ended_ns = now
+    }
+}
+
+/// A job whose row is gone is cancelled too; `""` is no job.
+priv fn Table.is_cancelled(t: Table, id: str) -> bool {
+    if id == "" { return false }
+    match t.at(id) { .Some(i) => t.rows[i].cancel, .None => true }
+}
+
+test "a free slot goes to the first in line that can use it, however many ask" {
+    let t: Table = Table {
+        rows: [], waiting: [], holding: [], next_ticket: 1u64, stopping: false,
+        generation_waiting: 0u64, search_waiting: 0u64, photo_waiting: 0u64, general_waiting: 0u64,
+    }
+    t.holding.push(Holder { ticket: 1u64, job: "", slot: Slot.Ai("u1/codex"), import: false })
+    t.waiting.push(Holder { ticket: 2u64, job: "", slot: Slot.Ai("u1/codex"), import: false })
+    t.waiting.push(Holder { ticket: 3u64, job: "", slot: Slot.Ai(""), import: false })
+    t.waiting.push(Holder { ticket: 4u64, job: "", slot: Slot.Ai("u2/codex"), import: false })
+    // 2 waits for its login; 3 is next, so 4 must not pass it.
+    assert !t.grant(2u64) && !t.grant(4u64) && t.grant(3u64) && !t.grant(4u64)
+    t.holding = []
+    assert !t.grant(4u64) && t.grant(2u64) && t.grant(4u64)
+}
+
+priv fn t_ended(id: str, lane: Lane, ended_ns: u64, waiters: u64) -> Row {
+    Row {
+        job: Job { id: id.clone(), owner: "u1", kind: "k", payload: "", state: JobState.Done(""), created_ns: 0u64 },
+        lane, key: "", cancel: false, forget: false, events: [], dropped: 0u64, ended_ns, waiters,
+    }
+}
+priv fn t_ids(t: Table) -> str {
+    let out: str = ""
+    for r in t.rows { out.push(r.job.id) }
+    out
+}
+
+test "a finished job is dropped by age, by number and with its account, but never while someone waits for it" {
+    let t: Table = Table {
+        rows: [], waiting: [], holding: [], next_ticket: 1u64, stopping: false,
+        generation_waiting: 0u64, search_waiting: 0u64, photo_waiting: 0u64, general_waiting: 0u64,
+    }
+    t.rows = [t_ended("a", .Imports, 1u64, 1u64), t_ended("b", .Imports, 2u64, 0u64), t_ended("c", .Imports, 3u64, 0u64), t_ended("d", .Imports, 4u64, 0u64)]
+    // A fifth import takes the place of the oldest nobody waits for.
+    assert t.prune(5u64, .Some(.Imports)) == [("b", "k")] && t_ids(t) == "acd"
+    t.rows[0].forget = true
+    let _ = t.prune(5u64 + KEEP_NS * 2u64, .None)
+    assert t_ids(t) == "a"
+    t.rows[0].waiters = 0u64
+    let _ = t.prune(6u64, .None)
+    assert t_ids(t) == ""
+    // The other lanes keep a job for a while even above the number.
+    for n in 0u64..DONE_LIMIT { t.rows.push(t_ended("$n ", .Answers, 1_000u64 + n, 0u64)) }
+    assert t.prune(2_000u64, .Some(.Answers)).len() == 0u64
+    assert t.prune(1_001u64 + FRESH_NS, .Some(.Answers)) == [("0 ", "k")]
+}
+
+test "waiting leaves nothing behind" {
+    let bell: Bell = Bell { flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()) }
+    defer end_bell(move bell)
+    let staying: std.sync.Shared<std.sync.WaitFlag> = listen(bell)
+    for _ in 0u64..1_000u64 { listen(bell).release() }
+    let held: u64 = std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, u64>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| -> u64 { all.len() })
+    assert held <= 2u64
+    // The one still listening is still rung.
+    ring(bell)
+    assert staying.with(|w: std.sync.WaitFlag| -> bool { w.wait_timeout(0u64) })
+    staying.release()
+}

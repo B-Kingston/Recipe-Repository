@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Authorise Claude · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+
+<div class="auth-flow" id="auth-flow">
+
+<div class="onboarding-cue" role="group" aria-label="Step 2 of 3, connect your AI provider">
+  <span class="onboarding-cue-label">Step 2 of 3 · Connect</span>
+  <span class="onboarding-dots" aria-hidden="true"><span class="is-done"></span><span class="is-current"></span><span></span></span>
+</div>
+
+<div class="form-intro">
+  <p class="eyebrow">Connect your AI · Claude (Pro/Max)</p>
+  <h1>Authorise Claude</h1>
+  <p class="deck">Sign in with your Claude Pro or Max account so Recipe Repository can generate recipes with Claude.</p>
+</div>
+<div class="compact-panel">
+  <div class="block">
+    <h2>1. Open the sign-in page</h2>
+    <p class="muted"><a href="#ZbloodZ" target="_blank" rel="noopener">Sign in to Claude</a> (it opens in a new tab) and approve access. Then come back here.</p>
+    <h2>2. Paste the code</h2>
+    <p class="muted">Claude shows a code once you approve. Paste it here. This sign-in expires in 0 minutes.</p>
+    <form method="post" action="/settings/authorise-claude" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" data-busy-label="Connecting…">
+      <input type="hidden" name="flow_id" value="">
+      <input type="hidden" name="onboarding" value="1">
+      <label for="claude-code">Code</label>
+      <input type="text" id="claude-code" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <p class="error" role="alert">&#60;!--</p>
+      <p class="actions"><button class="primary" type="submit">Connect Claude</button><a class="button" href="/onboarding" data-auth-close>Cancel</a></p>
+    </form>
+  </div>
+</div>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

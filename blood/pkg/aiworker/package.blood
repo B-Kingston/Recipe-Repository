@@ -1,0 +1,31 @@
+/// `aiworker`: the real AI worker service: recipe generation, chat and media
+/// cleaning through `pkg/aiclient`, provider layers selected from the stored API
+/// endpoints, endpoint model probes for Settings, retries, cancellation and login
+/// health.
+Package {
+    name: "aiworker"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "settings", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "setup", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "prompts", caps: [] }
+        Dep { name: "recipe", caps: [] }
+        Dep { name: "mediatext", caps: [] }
+        Dep { name: "aiwire", caps: [] }
+        Dep { name: "aiclient", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "claude", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "openai", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "llm", caps: [] }
+        Dep { name: "https", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "aiworker", include: ["pkg/aiworker/*.blood"], exclude: ["pkg/aiworker/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/aiworker/*_tests.blood"] }
+    ]
+}

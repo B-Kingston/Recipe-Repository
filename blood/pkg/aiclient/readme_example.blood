@@ -1,0 +1,14 @@
+namespace aiclient;
+
+/// The README example compiled as part of this package.
+pub fn ask() -> str needs { llm.Model, std.Log } fails { llm.Error } {
+    let input: aiclient.GenerateInput = aiclient.GenerateInput {
+        model: "claude-sonnet-5-5",
+        prompt: "A quick chickpea salad for two.",
+        system_prompt: "You are a recipe assistant.",
+        effort: "low",
+        label: "Anthropic",
+    }
+    let reply: aiwire.GeneratedReply = aiclient.generate(input)?
+    reply.recipe.title
+}

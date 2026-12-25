@@ -1,0 +1,200 @@
+namespace library
+
+// src/tests/recipes.rs: pruning_drafts_removes_only_expired_ones_with_their_candidates
+test "src/tests/recipes.rs pruning_drafts_removes_only_expired_ones_with_their_candidates" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        for (id, expires_at) in [("expired", "2026-01-01T00:00:00+00:00"), ("live", "2026-01-03T00:00:00+00:00")] {
+            let _ = sql.exec("INSERT INTO ai_drafts(id,recipe_json,sources_json,created_at,expires_at) VALUES(?,'{}','[]','2026-01-01T00:00:00+00:00',?)", [sql.text(id), sql.text(expires_at)])?
+            let _ = sql.exec("INSERT INTO draft_thumbnails(draft_id,idx,seconds,jpeg) VALUES(?,0,3,x'ff')", [sql.text(id)])?
+        }
+        let removed = delete_expired_drafts("2026-01-02T00:00:00+00:00")?
+        assert removed == 1u64
+        let drafts = sql.query_as<IdRow>("SELECT id FROM ai_drafts", [])?
+        assert drafts.len() == 1u64 && drafts[0u64].id == "live"
+        let candidates = sql.query_as<DraftIdRow>("SELECT draft_id FROM draft_thumbnails", [])?
+        assert candidates.len() == 1u64 && candidates[0u64].draft_id == "live"
+    }
+}
+
+@derive(sql.Row)
+priv struct IdRow { priv id: str }
+@derive(sql.Row)
+priv struct DraftIdRow { priv draft_id: str }
+
+test "draft thumbnails are owned, expire and are consumed with the draft" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        let did = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:09+00:00")?
+        let did2 = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "1969-12-31T23:59:59+00:00")?
+        store_draft_thumbnails(did, [
+            ThumbCandidate { seconds: 3u64, jpeg: [1u8, 2u8, 3u8] },
+            ThumbCandidate { seconds: 5u64, jpeg: [4u8, 5u8] },
+        ])?
+        store_draft_thumbnails(did2, [ThumbCandidate { seconds: 1u64, jpeg: [9u8] }])?
+        assert find_draft("u1", did)?.recipe_json == "{}"
+        assert (try { find_draft("u2", did)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { find_draft("u1", did2)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        let rows = find_draft_thumbnails("u1", did)?
+        assert rows.len() == 2u64 && rows[0u64].seconds == 3i64 && rows[1u64].seconds == 5i64
+        assert find_draft_thumbnail_jpeg("u1", did, 1i64)? == .Some([4u8, 5u8])
+        assert find_draft_thumbnail_jpeg("u2", did, 0i64)? is .None
+        let did3 = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2026-01-03T00:00:00+00:00")?
+        copy_draft_thumbnails(did, did3)?
+        assert find_draft_thumbnails("u1", did3)?.len() == 2u64
+        assert cancel_draft("u1", did3)?
+        assert find_draft_thumbnails("u1", did3)?.is_empty()
+        assert !cancel_draft("u2", did)?
+        delete_draft_thumbnails(did)?
+        assert find_draft_thumbnails("u1", did)?.is_empty()
+    }
+}
+
+test "recipe dish photo candidates are stored, chosen, discarded and readable when shared" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_user("u3")?
+        seed_group("g1", ["u1", "u2"])?
+        seed_recipe("r", "u1", "Test")?
+        store_recipe_thumbnails("r", [
+            ThumbCandidate { seconds: 2u64, jpeg: [0xFFu8, 0xD8u8, 1u8] },
+            ThumbCandidate { seconds: 7u64, jpeg: [0xFFu8, 0xD8u8, 2u8] },
+        ])?
+        let rows = find_recipe_thumbnails("u1", "r")?
+        assert rows.len() == 2u64 && rows[0u64].seconds == 2i64
+        assert find_recipe_thumbnail_jpeg("u2", "r", 0i64)? is .None
+        choose_thumbnail("u1", "r", 1i64)?
+        assert find_recipe_thumbnail("u1", "r")? == .Some([0xFFu8, 0xD8u8, 2u8])
+        assert find_recipe_thumbnails("u1", "r")?.is_empty()
+        assert (try { choose_thumbnail("u1", "r", 0i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='r'", [])?
+        assert find_recipe_thumbnail("u2", "r")? == .Some([0xFFu8, 0xD8u8, 2u8])
+        assert find_recipe_thumbnail("u3", "r")? is .None
+        remove_recipe_thumbnail("u1", "r")?
+        assert find_recipe_thumbnail("u1", "r")? is .None
+        set_uploaded_thumbnail("u1", "r", [0xFFu8, 0xD8u8, 3u8])?
+        assert find_recipe_thumbnail("u1", "r")? == .Some([0xFFu8, 0xD8u8, 3u8])
+        store_recipe_thumbnails("missing", [ThumbCandidate { seconds: 1u64, jpeg: [1u8] }])?
+        assert find_recipe_thumbnails("u1", "missing")?.is_empty()
+    }
+}
+
+test "draft moment pools copy and apply to the saved recipe" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        let did = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00")?
+        let pool = MomentPool {
+            vectors: [
+                MomentVector { kind: .Audio, seconds: 1.5f64, vector: vector_blob(0.25f32) },
+                MomentVector { kind: .Frame, seconds: 3.0f64, vector: vector_blob(0.75f32) },
+            ],
+            stills: [
+                MomentStill { seconds: 2u64, jpeg: [7u8, 8u8] },
+                MomentStill { seconds: 6u64, jpeg: [9u8] },
+            ],
+        }
+        store_draft_moment_pool(did, pool)?
+        let did2 = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00")?
+        copy_draft_moment_pool(did, did2)?
+        let vectors = draft_moment_vectors(did2)?
+        assert vectors.len() == 2u64
+        assert vectors[0u64].kind is MomentKind.Audio && vectors[0u64].seconds == 1.5f64
+        assert vectors[0u64].vector[0u64] == 0.25f32
+        assert draft_still_seconds(did2)? == [2u64, 6u64]
+        assert find_draft_still("u1", did2, 6i64)? == .Some([9u8])
+        assert find_draft_still("u2", did2, 6i64)? is .None
+        replace_draft_step_moments(did2, [
+            StepMoment { step_index: 1u64, seconds: 12u64, source: MomentKind.Audio },
+        ])?
+        let moments = draft_step_moments(did2)?
+        assert moments.len() == 1u64 && moments[0u64].step_index == 1u64 && moments[0u64].seconds == 12u64
+        store_draft_thumbnails(did2, [ThumbCandidate { seconds: 4u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }])?
+        let outcome = apply_draft("u1", did2, sample_generated("Toast"), [recipe.Source { title: "Reel", url: "https://example.com" }], "{\"v\":1}", .Some([0xFFu8, 0xD8u8, 9u8]))?
+        let recipe_id: str = match outcome {
+            ApplyDraftOutcome.Applied(id) => id,
+            ApplyDraftOutcome.Gone => { assert false; "" },
+        }
+        let rec = find_recipe("u1", recipe_id)?
+        assert rec.title == "Toast" && rec.chart_json == "{\"v\":1}" && rec.has_photo
+        assert rec.servings == .Some(4i64)
+        assert rec.serving_choices_json == "[2,4,6]"
+        let blks = blocks(recipe_id)?
+        assert blks.len() == 3u64
+        assert blks[0u64].section == "ingredient" && blks[0u64].text == "eggs"
+        assert blks[1u64].section == "step" && blks[1u64].text == "Beat eggs."
+        let uses = step_ingredients_by_step(recipe_id)?
+        assert (uses.get(blks[1u64].id) ?? []) == ["4 eggs"]
+        let srcs = sources("u1", recipe_id)?
+        assert srcs.len() == 1u64 && srcs[0u64].url == "https://example.com"
+        let vers = recipe_versions("u1", recipe_id)?
+        assert vers.len() == 1u64 && vers[0u64].label == "Recipe created with AI"
+        let step_seconds: i64 = sql.scalar<i64>("SELECT m.seconds FROM recipe_step_moments m JOIN recipe_blocks b ON b.id=m.step_id WHERE b.recipe_id=? AND b.position=1", [sql.text(recipe_id)])?
+        assert step_seconds == 12i64
+        let step_source: str = sql.scalar<str>("SELECT m.source FROM recipe_step_moments m JOIN recipe_blocks b ON b.id=m.step_id WHERE b.recipe_id=? AND b.position=1", [sql.text(recipe_id)])?
+        assert step_source == "audio"
+        let mv: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_moment_vectors WHERE recipe_id=?", [sql.text(recipe_id)])?
+        assert mv == 2i64
+        let ms: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_moment_stills WHERE recipe_id=?", [sql.text(recipe_id)])?
+        assert ms == 2i64
+        assert (try { find_draft("u1", did2)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        let gone = apply_draft("u1", did2, sample_generated("Again"), [], "", .None)?
+        assert gone is ApplyDraftOutcome.Gone
+        let wrong_owner = apply_draft("u2", did, sample_generated("Nope"), [], "", .None)?
+        assert wrong_owner is ApplyDraftOutcome.Gone
+    }
+}
+
+priv layer DraftFixedClock: std.sys.Clock {
+    fn now() -> u64 { 1_767_312_000_000_000_000u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_767_312_000_000_000_000i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "find_draft keeps a draft expiring exactly now and hides an earlier one" {
+    provide { DraftFixedClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _ = sql.exec("INSERT INTO ai_drafts(id,user_id,recipe_json,sources_json,created_at,expires_at) VALUES('now','u1','{}','[]','2026-01-02T00:00:00+00:00','2026-01-02T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO ai_drafts(id,user_id,recipe_json,sources_json,created_at,expires_at) VALUES('old','u1','{}','[]','2026-01-01T00:00:00+00:00','2026-01-01T23:59:59+00:00')", [])?
+        assert find_draft("u1", "now")?.recipe_json == "{}"
+        assert (try { find_draft("u1", "old")?; false } catch { sql.Error.NotFound => true, e => fail e })
+    }
+}
+
+test "apply_draft consumes the draft thumbnails" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let did = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00")?
+        store_draft_thumbnails(did, [ThumbCandidate { seconds: 3u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }])?
+        let outcome = apply_draft("u1", did, sample_generated("Toast"), [], "{}", .None)?
+        assert outcome is ApplyDraftOutcome.Applied
+        let n: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id=?", [sql.text(did)])?
+        assert n == 0i64
+    }
+}
+
+test "draft thumbnails are only stored under an existing draft" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let did = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00")?
+        let _ = sql.exec("DELETE FROM ai_drafts WHERE id=?", [sql.text(did.clone())])?
+        store_draft_thumbnails(did.clone(), [ThumbCandidate { seconds: 3u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails", [])? == 0i64
+        let live = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00")?
+        store_draft_thumbnails(live.clone(), [ThumbCandidate { seconds: 5u64, jpeg: [0xFFu8, 0xD8u8, 2u8] }])?
+        copy_draft_thumbnails(live, "gone")?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id='gone'", [])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id=?", [sql.text(live)])? == 1i64
+    }
+}

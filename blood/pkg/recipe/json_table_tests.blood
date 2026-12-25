@@ -1,0 +1,444 @@
+namespace recipe;
+
+priv fn json_accepts<T: std.Json>(text: str) -> bool {
+    try {
+        let _: T = std.json.decode<T>(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn json_table<T: std.Json>(cases: [(str, bool)]) {
+    for (text, want) in cases {
+        assert json_accepts<T>(text) == want
+    }
+}
+
+test "json source and ingredient tables cover required, defaults, duplicates and types" {
+    json_table<Source>([
+        ("{\"title\":\"T\",\"url\":\"u\"}", true),
+        ("{\"title\":\"T\"}", false),
+        ("{\"url\":\"u\"}", false),
+        ("{}", false),
+        ("{\"title\":null,\"url\":\"u\"}", false),
+        ("{\"title\":1,\"url\":\"u\"}", false),
+        ("{\"title\":\"T\",\"url\":[]}", false),
+        ("{\"title\":\"T\",\"url\":{}}", false),
+        ("{\"title\":\"a\",\"title\":\"b\",\"url\":\"u\"}", false),
+        ("{\"title\":\"T\",\"url\":\"u\",\"url\":\"v\"}", false),
+        ("{\"extra\":[1,{\"a\":null}],\"title\":\"T\",\"url\":\"u\"}", true),
+        ("{\"ti\\u0074le\":\"T\",\"url\":\"u\"}", true),
+    ])
+    json_table<SnapshotIngredient>([
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}", true),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}", true),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\"}", false),
+        ("{\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"unit\":\"u\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":0}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":\"true\"}", false),
+        ("{\"name\":null,\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"quantity\":1,\"unit\":\"u\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":[],\"optional\":false}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false,\"optional\":true}", false),
+        ("{\"name\":\"a\",\"name\":\"b\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false,\"x\":1}", true),
+    ])
+    json_table<Ingredient>([
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\"}", true),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}", true),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}", true),
+        ("{\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}", false),
+        ("{\"name\":\"n\",\"unit\":\"u\"}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\"}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":null}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":1}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false,\"optional\":true}", false),
+        ("{\"name\":\"n\",\"name\":\"m\",\"quantity\":\"q\",\"unit\":\"u\"}", false),
+    ])
+    json_table<IngredientUse>([
+        ("{\"ingredient\":0,\"amount\":\"1\"}", true),
+        ("{\"ingredient\":18446744073709551615,\"amount\":\"1\"}", true),
+        ("{\"amount\":\"1\"}", false),
+        ("{\"ingredient\":0}", false),
+        ("{\"ingredient\":-1,\"amount\":\"1\"}", false),
+        ("{\"ingredient\":-0,\"amount\":\"1\"}", false),
+        ("{\"ingredient\":1.0,\"amount\":\"1\"}", false),
+        ("{\"ingredient\":18446744073709551616,\"amount\":\"1\"}", false),
+        ("{\"ingredient\":0,\"amount\":1}", false),
+        ("{\"ingredient\":0,\"amount\":\"1\",\"amount\":\"2\"}", false),
+        ("{\"ingredient\":0,\"ingredient\":1,\"amount\":\"1\"}", false),
+    ])
+    assert std.json.decode<SnapshotIngredient>("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}")?.optional
+    assert std.json.decode<Ingredient>("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\"}")?.optional == false
+    assert std.json.decode<Ingredient>("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}")?.optional
+    assert std.json.decode<IngredientUse>("{\"ingredient\":42,\"amount\":\"x\"}")?.ingredient == 42u64
+}
+
+test "json proposed, proposal and chat tables cover defaults and preserved fields" {
+    json_table<ProposedIngredient>([
+        ("{\"name\":\"x\"}", true),
+        ("{\"from\":null,\"name\":\"x\"}", true),
+        ("{\"from\":0,\"name\":\"x\"}", true),
+        ("{\"from\":18446744073709551615,\"name\":\"x\"}", true),
+        ("{\"from\":-1,\"name\":\"x\"}", false),
+        ("{\"from\":-0,\"name\":\"x\"}", false),
+        ("{\"from\":1.0,\"name\":\"x\"}", false),
+        ("{\"from\":0}", false),
+        ("{\"name\":\"x\",\"quantity\":1}", false),
+        ("{\"name\":\"x\",\"unit\":null}", false),
+        ("{\"name\":\"x\",\"optional\":0}", false),
+        ("{\"name\":\"x\",\"quantity\":\"1\",\"quantity\":\"2\"}", false),
+    ])
+    json_table<ProposedStep>([
+        ("{\"text\":\"s\"}", true),
+        ("{\"from\":null,\"text\":\"s\"}", true),
+        ("{\"from\":3,\"text\":\"s\"}", true),
+        ("{\"from\":-1,\"text\":\"s\"}", false),
+        ("{\"text\":\"s\",\"ingredients\":[]}", true),
+        ("{\"text\":\"s\",\"ingredients\":[1]}", false),
+        ("{\"from\":0}", false),
+        ("{\"text\":\"s\",\"ingredients\":[],\"ingredients\":[]}", false),
+    ])
+    let pi = std.json.decode<ProposedIngredient>("{\"from\":7,\"name\":\"x\",\"quantity\":\"2\",\"unit\":\"g\",\"optional\":true}")?
+    assert pi.from == .Some(7u64) && pi.name == "x" && pi.quantity == "2" && pi.unit == "g" && pi.optional
+    let ps = std.json.decode<ProposedStep>("{\"from\":5,\"text\":\"s\",\"ingredients\":[\"1 g\"]}")?
+    assert ps.from == .Some(5u64) && ps.text == "s" && ps.ingredients == ["1 g"]
+    json_table<Proposal>([
+        ("{\"title\":\"T\",\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"title\":\"T\",\"description\":\"d\",\"servings\":2,\"prepMinutes\":1,\"cookMinutes\":3,\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"ingredients\":[]}", false),
+        ("{\"title\":\"T\",\"description\":1,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"servings\":-0,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"servings\":\"2\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"a\",\"description\":\"b\",\"ingredients\":[],\"steps\":[]}", false),
+    ])
+    let p = std.json.decode<Proposal>("{\"title\":\"T\",\"description\":\"kept\",\"servings\":6,\"prepMinutes\":1,\"cookMinutes\":2,\"ingredients\":[],\"steps\":[]}")?
+    assert p.description == "kept" && p.servings == .Some(6i64) && p.prep_minutes == .Some(1i64) && p.cook_minutes == .Some(2i64)
+    let blank = std.json.decode<Proposal>("{\"title\":\"T\",\"ingredients\":[],\"steps\":[]}")?
+    assert blank.description == "" && blank.servings is .None && blank.prep_minutes is .None && blank.cook_minutes is .None
+    let chat_ok = "{\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]},\"after\":{\"title\":\"B\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}}"
+    let chat = std.json.decode<ChatProposal>(chat_ok)?
+    assert chat.before.title == "A" && chat.after.title == "B"
+    assert std.json.encode(chat) == chat_ok
+    json_table<ChatProposal>([
+        (chat_ok, true),
+        ("{\"after\":{\"title\":\"B\",\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"b4\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]},\"after\":{\"title\":\"B\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"before\":{},\"after\":{\"title\":\"B\",\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"before\":null,\"after\":{\"title\":\"B\",\"ingredients\":[],\"steps\":[]}}", false),
+    ])
+}
+
+test "json snapshot tables cover options, values, boundaries and duplicates" {
+    let good = "{\"schemaVersion\":1,\"title\":\"T\",\"plateName\":\"Roti\",\"description\":\"d\",\"servings\":6,\"prepMinutes\":7,\"cookMinutes\":8,\"ingredients\":[{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}],\"steps\":[{\"text\":\"s\",\"ingredients\":[\"l\"]}]}"
+    let s = std.json.decode<Snapshot>(good)?
+    assert s.servings == .Some(6i64) && s.prep_minutes == .Some(7i64) && s.cook_minutes == .Some(8i64)
+    assert s.plate_name == .Some("Roti") && s.ingredients[0].optional && s.steps[0].text == "s"
+    let minimal = "{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}"
+    let m = std.json.decode<Snapshot>(minimal)?
+    assert m.plate_name is .None && m.servings is .None && m.prep_minutes is .None && m.cook_minutes is .None
+    let with_null = "{\"schemaVersion\":1,\"title\":\"T\",\"plateName\":null,\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+    assert std.json.encode(std.json.decode<Snapshot>(with_null)?) == "{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+    json_table<Snapshot>([
+        (good, true),
+        (minimal, true),
+        (with_null, true),
+        ("{\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[]}", false),
+        ("{\"schemaVersion\":0,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"schemaVersion\":255,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"schemaVersion\":256,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":-1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":-0,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1.0,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":-0,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":1.0,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":9223372036854775807,\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":-9223372036854775808,\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":9223372036854775808,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"plateName\":1,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"prepMinutes\":\"1\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\"}],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[{\"text\":\"s\",\"ingredients\":[]}]}", true),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"title\":\"U\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"a\",\"description\":\"b\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"extra\":1,\"ingredients\":[],\"steps\":[]}", true),
+    ])
+    json_table<SnapshotStep>([
+        ("{\"text\":\"s\",\"ingredients\":[]}", true),
+        ("{\"text\":\"s\",\"ingredients\":[1]}", false),
+        ("{\"text\":\"s\"}", false),
+        ("{\"ingredients\":[]}", false),
+        ("{\"text\":\"s\",\"ingredients\":[],\"ingredients\":[]}", false),
+    ])
+}
+
+test "json generated and chart tables cover defaults, values, duplicates and ranges" {
+    json_table<GeneratedStep>([
+        ("{\"text\":\"a\"}", true),
+        ("{\"text\":\"a\",\"chartLabel\":\"c\",\"timerSeconds\":180,\"ingredientUses\":[],\"inputSteps\":[],\"ingredients\":[\"x\"]}", true),
+        ("{\"chartLabel\":\"c\"}", false),
+        ("{\"text\":\"a\",\"chartLabel\":1}", false),
+        ("{\"text\":\"a\",\"timerSeconds\":\"1\"}", false),
+        ("{\"text\":\"a\",\"timerSeconds\":-0}", false),
+        ("{\"text\":\"a\",\"timerSeconds\":1.0}", false),
+        ("{\"text\":\"a\",\"timerSeconds\":-9223372036854775808}", true),
+        ("{\"text\":\"a\",\"timerSeconds\":9223372036854775807}", true),
+        ("{\"text\":\"a\",\"ingredientUses\":null}", false),
+        ("{\"text\":\"a\",\"inputSteps\":[-1]}", false),
+        ("{\"text\":\"a\",\"ingredients\":[1]}", false),
+        ("{\"text\":\"a\",\"text\":\"b\"}", false),
+        ("{\"text\":\"a\",\"timerSeconds\":0,\"timerSeconds\":1}", false),
+    ])
+    let gstep = std.json.decode<GeneratedStep>("{\"text\":\"a\",\"chartLabel\":\"c\",\"timerSeconds\":180,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1\"}],\"inputSteps\":[0],\"ingredients\":[\"x\"]}")?
+    assert gstep.chart_label == "c" && gstep.timer_seconds == 180i64 && gstep.ingredient_uses.len() == 1u64 && gstep.input_steps == [0u64] && gstep.ingredients == ["x"]
+    let blank = std.json.decode<GeneratedStep>("{\"text\":\"a\"}")?
+    assert blank.chart_label == "" && blank.timer_seconds == 0i64 && blank.ingredient_uses.is_empty() && blank.input_steps.is_empty() && blank.ingredients.is_empty()
+    assert std.json.encode(gstep) == "{\"text\":\"a\",\"chartLabel\":\"c\",\"timerSeconds\":180,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1\"}],\"inputSteps\":[0],\"ingredients\":[\"x\"]}"
+    let grecipe_good = "{\"title\":\"T\",\"plateName\":\"P\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"servingChoices\":[1,2,6],\"ingredients\":[{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false}],\"steps\":[{\"text\":\"a\"},{\"text\":\"b\"}]}"
+    json_table<GeneratedRecipe>([
+        (grecipe_good.clone(), true),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[]}", false),
+        ("{\"title\":\"T\",\"plateName\":null,\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":-9223372036854775808,\"cookMinutes\":9223372036854775807,\"servings\":-1,\"servingChoices\":[-9223372036854775808,9223372036854775807],\"ingredients\":[],\"steps\":[]}", true),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":-0,\"cookMinutes\":0,\"servings\":0,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":0,\"cookMinutes\":0,\"servings\":0,\"servingChoices\":[1,-0],\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":0,\"cookMinutes\":0,\"servings\":0,\"servingChoices\":[1.0],\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":0,\"cookMinutes\":0,\"servings\":0,\"ingredients\":[],\"steps\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":0,\"cookMinutes\":0,\"servings\":0,\"ingredients\":[],\"steps\":[],\"x\":true}", true),
+    ])
+    let gr = std.json.decode<GeneratedRecipe>(grecipe_good)?
+    assert gr.plate_name == "P" && gr.servings == 6i64 && gr.serving_choices == [1i64, 2i64, 6i64]
+    json_table<ChartStep>([
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[]}", true),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":180,\"ingredient_uses\":[{\"ingredient\":0,\"amount\":\"1\"}],\"input_steps\":[0]}", true),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":[]}", false),
+        ("{\"chart_label\":\"c\",\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":-0,\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":1.0,\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[-1]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[],\"input_steps\":[]}", false),
+    ])
+    let cs = std.json.decode<ChartStep>("{\"chart_label\":\"c\",\"timer_seconds\":180,\"ingredient_uses\":[],\"input_steps\":[0]}")?
+    assert cs.timer_seconds == 180i64 && std.json.encode(cs) == "{\"chart_label\":\"c\",\"timer_seconds\":180,\"ingredient_uses\":[],\"input_steps\":[0]}"
+    json_table<ChartRecipe>([
+        ("{\"version\":1,\"steps\":[]}", true),
+        ("{\"version\":0,\"steps\":[]}", true),
+        ("{\"version\":255,\"steps\":[]}", true),
+        ("{\"version\":256,\"steps\":[]}", false),
+        ("{\"version\":-1,\"steps\":[]}", false),
+        ("{\"version\":-0,\"steps\":[]}", false),
+        ("{\"version\":1.0,\"steps\":[]}", false),
+        ("{\"version\":1}", false),
+        ("{\"steps\":[]}", false),
+        ("{\"version\":1,\"steps\":[],\"steps\":[]}", false),
+    ])
+    let cr = std.json.decode<ChartRecipe>("{\"version\":1,\"steps\":[{\"chart_label\":\"c\",\"timer_seconds\":180,\"ingredient_uses\":[],\"input_steps\":[]}]}")?
+    assert cr.version == 1u8 && std.json.encode(cr) == "{\"version\":1,\"steps\":[{\"chart_label\":\"c\",\"timer_seconds\":180,\"ingredient_uses\":[],\"input_steps\":[]}]}"
+    let built = ChartRecipe.from_generated(std.json.decode<GeneratedRecipe>(grecipe_good)?)
+    assert built.version == 1u8 && built.steps.len() == 2u64
+    assert built.steps[0].chart_label == "" && built.steps[1].chart_label == ""
+}
+
+test "json raw number parsers and strict array reject hostile forms" {
+    assert (parse_i64_raw(b"0", 0) ?? 0i64) == 0i64
+    assert (parse_i64_raw(b"-1", 0) ?? 0i64) == -1i64
+    assert (parse_i64_raw(b"9223372036854775807", 0) ?? 0i64) == std.i64.MAX
+    assert (parse_i64_raw(b"-9223372036854775808", 0) ?? 0i64) == std.i64.MIN
+    let bad_i64 = ["-0", "-01", "01", "00", "1.0", "1e2", "+1", "", "-", "9223372036854775808", "-9223372036854775809", " 1", "1 "]
+    for s in bad_i64 {
+        let bytes: [u8] = s
+        let ok: bool = try { let _ = parse_i64_raw(bytes, 0u64)?; true } catch { std.json.Bad { .. } => false }
+        assert !ok
+    }
+    let bad_u64 = ["01", "00", "-0", "-1", "1.0", "1e2", "+1", "", "18446744073709551616", "256"]
+    for s in bad_u64 {
+        let bytes: [u8] = s
+        let ok: bool = try { let _ = parse_u64_raw(bytes, 255u64, 0u64)?; true } catch { std.json.Bad { .. } => false }
+        assert !ok
+    }
+    assert (parse_u64_raw(b"255", 255u64, 0) ?? 0u64) == 255u64
+    let arr_ok = ["[1,2,3]", " [] ", "[-9223372036854775808,9223372036854775807]", "[1]"]
+    for s in arr_ok {
+        assert try { let _ = decode_i64_array_strict(s)?; true } catch { std.json.Bad { .. } => false }
+    }
+    let arr_bad = ["[1]x", "[1] x", "[1]]", "[1],", "[-0]", "[01]", "[1.0]", "[1e2]", "[9223372036854775808]", "[-9223372036854775809]", "[1,]", "[,1]", "not json", ""]
+    for s in arr_bad {
+        let ok: bool = try { let _ = decode_i64_array_strict(s)?; true } catch { std.json.Bad { .. } => false }
+        assert !ok
+    }
+    assert decode_i64_array_strict("[-9223372036854775808, 0, 9223372036854775807]")? == [std.i64.MIN, 0i64, std.i64.MAX]
+}
+
+test "ignored unknown values keep lone surrogates while keys and used strings reject them" {
+    let ok_cases = [
+        "{\"x\":\"\\ud800\",\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":\"\\udc00\",\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":\"\\ud83dx\",\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":\"\\ud800\\udc00\",\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":{\"a\":\"\\ud800\"},\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":[{\"a\":\"\\uD800\"}],\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":{\"\\ud800\":1},\"title\":\"T\",\"url\":\"u\"}",
+        "{\"x\":[{\"\\ud800\":1}],\"title\":\"T\",\"url\":\"u\"}",
+    ]
+    for text in ok_cases {
+        let v = std.json.decode<Source>(text)?
+        assert v.title == "T" && v.url == "u"
+        assert std.json.encode(v) == "{\"title\":\"T\",\"url\":\"u\"}"
+    }
+    let bad_used = [
+        "{\"title\":\"\\ud800\",\"url\":\"u\"}",
+        "{\"title\":\"T\",\"url\":\"\\udc00\"}",
+        "{\"title\":\"\\ud83dx\",\"url\":\"u\"}",
+    ]
+    for text in bad_used {
+        assert !json_accepts<Source>(text)
+    }
+    assert !json_accepts<Source>("{\"\\ud800\":1,\"title\":\"T\",\"url\":\"u\"}")
+    assert !json_accepts<Ingredient>("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false,\"\\ud800\":1}")
+    assert !json_accepts<Ingredient>("{\"name\":\"n\",\"quantity\":\"\\ud800\",\"unit\":\"u\",\"optional\":false}")
+    assert json_accepts<Ingredient>("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":false,\"extra\":{\"\\ud800\":1}}")
+    let deep_array = "[".repeat(10000u64)
+    let deep_close = "]".repeat(10000u64)
+    let deep = "{\"extra\":${deep_array}1${deep_close},\"title\":\"T\",\"url\":\"u\"}"
+    assert std.json.decode<Source>(deep)?.title == "T"
+}
+
+test "empty constructors supply neutral records for real callers" {
+    let r = Recipe.empty()
+    assert r.id == "" && r.servings is .None && !r.has_photo && !r.shared && r.chart_json == ""
+    let vb = ViewBlock.empty()
+    assert vb.id == "" && vb.position == 0i64 && !vb.editing && vb.shown_quantity == ""
+    let vs = ViewStep.empty()
+    assert vs.block.text == "" && vs.ingredients.is_empty() && vs.moment is .None
+    let s = Snapshot.empty()
+    assert s.schema_version == 1u8 && s.title == "" && s.plate_name is .None && s.ingredients.is_empty()
+    let p = Proposal.empty()
+    assert p.title == "" && p.description == "" && p.ingredients.is_empty()
+    let cp = ChatProposal.empty()
+    assert cp.before.title == "" && cp.after.title == ""
+    let g = GeneratedRecipe.empty()
+    assert g.title == "" && g.servings == 0i64 && g.steps.is_empty()
+}
+
+test "json duplicate and wrong-type tables cover every field family" {
+    let s_min = "{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}"
+    json_table<Snapshot>([
+        ("{\"schemaVersion\":1,\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"title\":\"U\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"servings\":1,\"servings\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"prepMinutes\":1,\"prepMinutes\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"cookMinutes\":1,\"cookMinutes\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"plateName\":\"a\",\"plateName\":\"b\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":1,\"description\":\"\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":{},\"steps\":[]}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":{}}", false),
+        ("{\"schemaVersion\":1,\"title\":\"T\",\"description\":\"\",\"ingredients\":[],\"steps\":[1]}", false),
+        (s_min, true),
+    ])
+    json_table<SnapshotStep>([
+        ("{\"text\":1,\"ingredients\":[]}", false),
+        ("{\"text\":\"s\",\"ingredients\":{}}", false),
+        ("{\"text\":\"s\",\"text\":\"t\",\"ingredients\":[]}", false),
+    ])
+    json_table<ProposedIngredient>([
+        ("{\"from\":0,\"from\":1,\"name\":\"x\"}", false),
+        ("{\"name\":\"x\",\"name\":\"y\"}", false),
+        ("{\"name\":\"x\",\"unit\":\"g\",\"unit\":\"kg\"}", false),
+        ("{\"name\":\"x\",\"optional\":true,\"optional\":false}", false),
+        ("{\"from\":\"1\",\"name\":\"x\"}", false),
+        ("{\"name\":\"x\",\"quantity\":null}", false),
+    ])
+    json_table<ProposedStep>([
+        ("{\"from\":0,\"from\":1,\"text\":\"s\"}", false),
+        ("{\"text\":\"s\",\"text\":\"t\"}", false),
+        ("{\"text\":\"s\",\"ingredients\":null}", false),
+        ("{\"from\":1.0,\"text\":\"s\"}", false),
+        ("{\"text\":1}", false),
+    ])
+    json_table<Proposal>([
+        ("{\"title\":\"T\",\"title\":\"U\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"\",\"description\":\"x\",\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"ingredients\":[],\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"ingredients\":[],\"steps\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"servings\":1,\"servings\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"prepMinutes\":1,\"prepMinutes\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"cookMinutes\":1,\"cookMinutes\":2,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":1,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"ingredients\":{},\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"ingredients\":[],\"steps\":null}", false),
+    ])
+    let chat_ok = "{\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]},\"after\":{\"title\":\"B\",\"description\":\"\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}}"
+    json_table<ChatProposal>([
+        (chat_ok, true),
+        ("{\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"ingredients\":[],\"steps\":[]},\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"ingredients\":[],\"steps\":[]},\"after\":{\"title\":\"B\",\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"ingredients\":[],\"steps\":[]},\"after\":{\"title\":\"B\",\"ingredients\":[],\"steps\":[]},\"after\":{\"title\":\"C\",\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"before\":1,\"after\":{\"title\":\"B\",\"ingredients\":[],\"steps\":[]}}", false),
+        ("{\"before\":{\"schemaVersion\":1,\"title\":\"A\",\"description\":\"\",\"ingredients\":[],\"steps\":[]},\"after\":1}", false),
+    ])
+    json_table<Ingredient>([
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"quantity\":\"r\",\"unit\":\"u\"}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"unit\":\"v\"}", false),
+        ("{\"name\":1,\"quantity\":\"q\",\"unit\":\"u\"}", false),
+        ("{\"name\":\"n\",\"quantity\":[],\"unit\":\"u\"}", false),
+        ("{\"name\":\"n\",\"quantity\":\"q\",\"unit\":false}", false),
+    ])
+    json_table<GeneratedStep>([
+        ("{\"text\":\"a\",\"chartLabel\":\"c\",\"chartLabel\":\"d\"}", false),
+        ("{\"text\":\"a\",\"ingredientUses\":[],\"ingredientUses\":[]}", false),
+        ("{\"text\":\"a\",\"inputSteps\":[],\"inputSteps\":[]}", false),
+        ("{\"text\":\"a\",\"ingredients\":[],\"ingredients\":[]}", false),
+        ("{\"text\":\"a\",\"chartLabel\":null}", false),
+        ("{\"text\":\"a\",\"ingredientUses\":[1]}", false),
+        ("{\"text\":\"a\",\"inputSteps\":[1.0]}", false),
+        ("{\"text\":\"a\",\"ingredients\":[null]}", false),
+    ])
+    let gr_good = "{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}"
+    json_table<GeneratedRecipe>([
+        (gr_good, true),
+        ("{\"title\":\"T\",\"title\":\"U\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"plateName\":\"\",\"plateName\":\"x\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"description\":\"e\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"prepMinutes\":2,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"cookMinutes\":3,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"servings\":7,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"servingChoices\":[],\"servingChoices\":[],\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":\"1\",\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":{},\"steps\":[]}", false),
+        ("{\"title\":\"T\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":6,\"ingredients\":[],\"steps\":[1]}", false),
+    ])
+    json_table<ChartStep>([
+        ("{\"chart_label\":\"c\",\"chart_label\":\"d\",\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"timer_seconds\":1,\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":[],\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":1,\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":{}, \"input_steps\":[]}", false),
+        ("{\"chart_label\":\"c\",\"timer_seconds\":0,\"ingredient_uses\":[],\"input_steps\":1}", false),
+    ])
+    json_table<ChartRecipe>([
+        ("{\"version\":1,\"version\":2,\"steps\":[]}", false),
+        ("{\"version\":1,\"steps\":[]}", true),
+        ("{\"version\":1,\"steps\":{}}", false),
+    ])
+}

@@ -1,0 +1,38 @@
+namespace aiclient;
+
+priv const README_RECIPE: str = r#"{"title":"Toast","plateName":"Toast","description":"","prepMinutes":1,"cookMinutes":3,"servings":1,"servingChoices":[1,2,4],"ingredients":[{"name":"bread","quantity":"1","unit":"slice","optional":false}],"steps":[{"text":"Heat pan.","chartLabel":"heat pan","timerSeconds":0,"ingredientUses":[],"inputSteps":[],"ingredients":[]},{"text":"Toast until golden.","chartLabel":"toast bread","timerSeconds":180,"ingredientUses":[{"ingredient":0,"amount":"1 slice"}],"inputSteps":[0],"ingredients":["1 slice bread"]}]}"#;
+
+priv layer ReadmeModel: llm.Model {
+    fn send(_request: llm.Request) -> llm.Reply fails { llm.Error } {
+        let text: str = "{\"recipe\":${README_RECIPE},\"sources\":[]}"
+        llm.Reply { content: [llm.Content.text(text)], stop: .EndTurn }
+    }
+    fn list_models(_cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } { [] }
+    fn check(_cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {}
+}
+
+test "README aiclient example compiles and runs" {
+    provide { std.Log.Null, ReadmeModel } {
+        let title: str = ask()?
+        assert title == "Toast"
+    }
+}
+
+test "every README blood block line appears in compiled package code" {
+    provide { std.Log.Null, std.sys.SystemFs } {
+        let readme: str = std.sys.Fs.read_text("pkg/aiclient/README.md")?
+        let code: str = std.sys.Fs.read_text("pkg/aiclient/readme_example.blood")?
+        let blocks: Vec<str> = readme.split("```")
+        let checked: u64 = 0u64
+        for i in 0u64..blocks.len() {
+            if i % 2u64 == 0u64 || !blocks[i].starts_with("blood\n") { continue }
+            for line in blocks[i].split("\n") {
+                let t: str = line.trim()
+                if t.is_empty() || t == "blood" || t.starts_with("//") { continue }
+                assert code.contains(t)
+                checked += 1u64
+            }
+        }
+        assert checked >= 9u64
+    }
+}

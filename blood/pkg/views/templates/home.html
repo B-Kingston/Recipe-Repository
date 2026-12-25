@@ -1,0 +1,135 @@
+{{template "base" .}}{{define "title"}}Recipes · Recipe Repository{{end}}{{define "nav_library"}} aria-current="page"{{end}}{{define "content"}}
+<section id="all-recipes">
+  <div class="library-sign">
+    <div class="library-sign-copy">
+    <div id="search-title">
+      {{if $.results}}
+      <p class="eyebrow">Search</p>
+      <h1>Results for “{{$.query}}”</h1>
+      {{else}}{{if (ne $.open_folder nil)}}
+      <p class="eyebrow" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/"><a href="/">{{$.open_folder.shelf}}</a></p>
+      <h1>{{$.open_folder.name}}</h1>
+      <p class="library-count">{{(len $.recipes)}} ticket{{if (ne (len $.recipes) 1)}}s{{end}}</p>
+      {{else}}
+      <h1>Recipes</h1>
+      {{if (eq $.view "group")}}<p class="library-count">{{(len $.recipes)}} ticket{{if (ne (len $.recipes) 1)}}s{{end}} shared in your group</p>
+      {{else if (gt $.total 0)}}<p class="library-count">{{$.total}} ticket{{if (ne $.total 1)}}s{{end}}, {{if (eq $.view "folders")}}by folder{{else if (eq $.view "cuisines")}}by cuisine{{else}}filed A to Z{{end}}</p>{{end}}
+      {{end}}{{end}}
+    </div>
+    
+    {{if (or (gt $.total 0) $.in_group)}}
+    <form class="view-toggle library-toggle" method="post" action="/library/view" aria-label="Library view" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/">
+      <button class="view-tab{{if (eq $.view "az")}} is-active{{end}}" name="view" value="az" aria-pressed="{{(eq $.view "az")}}">A–Z</button>
+      <button class="view-tab{{if (eq $.view "folders")}} is-active{{end}}" name="view" value="folders" aria-pressed="{{(eq $.view "folders")}}"><svg class="toggle-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>Folders</button>
+      <button class="view-tab{{if (eq $.view "cuisines")}} is-active{{end}}" name="view" value="cuisines" aria-pressed="{{(eq $.view "cuisines")}}">Cuisines</button>
+      {{if $.in_group}}<button class="view-tab{{if (eq $.view "group")}} is-active{{end}}" name="view" value="group" aria-pressed="{{(eq $.view "group")}}">Group</button>{{end}}
+    </form>
+    {{end}}
+    </div>
+    
+    <form class="search-form" method="get" action="/" role="search" data-live-search hx-get="/" hx-trigger="submit" hx-target="#search-results" hx-select="#search-results" hx-select-oob="#search-title" hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:replace">
+      <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+      <label class="visually-hidden" for="search-q">Search recipes</label>
+      <input id="search-q" type="text" name="q" value="{{$.query}}" maxlength="200" placeholder="Dish, ingredient or cuisine" hx-get="/" hx-trigger="input changed delay:350ms" hx-sync="closest form:replace">
+      <button class="primary" type="submit">Search</button>
+    </form>
+  </div>
+
+  
+  <div id="search-results"{{if (ne $.open_folder nil)}} data-open-folder="{{$.open_folder.slug}}"{{end}}>
+  {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+  {{if (ne $.update nil)}}
+  <form class="notice" method="post" action="/model-updates/dismiss" role="status">
+    {{if $.update.rebuild}}{{$.update.newer}} is out. Rebuild the app to update Pi before you can choose it.
+    {{else}}A newer model is available on your connected account. <a href="/settings#settings-ai">Change model</a>{{end}}
+    <button class="quiet compact">Dismiss</button>
+  </form>
+  {{end}}
+  {{if $.results}}<div class="actions"><a class="button" href="/">Show all recipes</a></div>{{end}}
+  {{if (ne $.open_folder nil)}}<div class="actions" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/"><a class="button" href="/"><span aria-hidden="true">←</span> All {{(lower $.open_folder.shelf)}}</a></div>
+  {{if (eq (len $.recipes) 0)}}<div class="empty-state"><h2>Nothing in this folder.</h2><p>Recipes filed here will show up as you add them.</p></div>{{end}}
+  {{end}}
+
+  {{if (and (eq (len $.recipes) 0) $.results)}}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{{template "brand_mark" .}}</span>
+    <h2>No dishes match.</h2>
+    <p>Nothing in your library is close to “{{$.query}}”. Try different words.</p>
+  </div>
+  {{end}}
+  {{if (and (and (eq $.view "group") (not $.recipes)) (not $.results))}}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{{template "brand_mark" .}}</span>
+    <h2>Nothing shared yet.</h2>
+    <p>Recipes you and the other members share from their pages show up here.</p>
+  </div>
+  {{else if (and (eq $.total 0) (not $.results))}}
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">{{template "brand_mark" .}}</span>
+    <h2>No recipes yet.</h2>
+    <p>Describe a dish, mention a recipe you love, or paste a link to research.</p>
+    <div class="actions centered"><a class="button primary" href="/recipes/new">Add recipe</a></div>
+  </div>
+  {{end}}
+
+  
+  {{if $.can_sort}}
+  <form class="actions" method="post" action="/library/sort" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/" hx-disabled-elt="find button">
+    <button class="primary">Sort now</button>
+  </form>
+  {{end}}
+  {{if (not (not $.stacks))}}
+  <div class="ticket-board stack-board" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/">
+  {{range $.stacks}}
+    <a class="ticket ticket-stack" href="{{link "/?folder=" .slug}}">
+      {{if (gt .layers 1)}}<span class="ticket-paper stack-under stack-under-2" aria-hidden="true"></span>{{end}}
+      {{if (gt .layers 0)}}<span class="ticket-paper stack-under stack-under-1" aria-hidden="true"></span>{{end}}
+      <span class="ticket-paper stack-top">
+        <span class="ticket-bar ticket-head stack-head"><span class="stack-name">{{.name}}</span><span class="stack-count">{{.count}}<span class="visually-hidden"> recipe{{if (ne .count 1)}}s{{end}}</span></span></span>
+        <span class="stack-titles">
+          {{range .titles}}<span class="stack-title">{{.}}</span>{{end}}
+          {{if (gt .more 0)}}<span class="stack-title stack-more">… {{.more}} more</span>{{end}}
+        </span>
+      </span>
+    </a>
+  {{end}}
+  </div>
+  {{end}}
+
+  
+  {{if (not (not $.recipes))}}
+  <div class="ticket-board">
+  {{range $.recipes}}
+    <article class="ticket">
+      <div class="ticket-paper">
+        <div class="ticket-bars">
+          <h2 class="ticket-bar ticket-head"><a class="ticket-link" href="{{link "/recipes/" .id}}">{{.title}}</a>{{if .has_thumbnail}}<button type="button" class="ticket-thumb-toggle" data-ticket-photo aria-expanded="false" aria-label="Show dish photo"><img class="ticket-thumb" src="{{link "/recipes/" .id "/thumbnail"}}" alt=""></button>{{end}}</h2>
+          {{if (ne .owner "")}}<p class="ticket-bar ticket-owner">Shared by {{.owner}}</p>{{end}}
+          {{if (ne .total_time "")}}<p class="ticket-bar">Ready in {{.total_time}}</p>{{end}}
+          {{if (ne .serves "")}}<p class="ticket-bar">{{.serves}}</p>{{end}}
+        </div>
+        {{if .has_thumbnail}}<img class="ticket-photo" src="{{link "/recipes/" .id "/thumbnail"}}" alt="" data-ticket-photo>{{end}}
+        {{if (ne .description "")}}
+        <div class="ticket-note">
+          <svg class="ticket-note-icon" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><circle cx="9" cy="9" r="9"/><path d="M9 4.6v5.4"/><circle class="ticket-note-dot" cx="9" cy="13.3" r="1.3"/></svg>
+          <p>{{.description}}</p>
+        </div>
+        {{end}}
+        {{if (not (not .ingredients))}}
+        <p class="ticket-label">Ingredients:</p>
+        <ul class="ticket-items{{if .packed}} is-packed{{end}}">
+          {{range .ingredients}}
+          <li><b class="ticket-qty">{{.quantity}}{{if (ne .unit "")}} {{.unit}}{{end}}</b> <span class="ticket-item">{{.text}}{{if (ne .optional 0)}} <em>(optional)</em>{{end}}</span></li>
+          {{end}}
+          {{if (gt .phone_hidden 0)}}<li class="ticket-more">… {{.phone_hidden}} more</li>{{end}}
+        </ul>
+        {{end}}
+        {{if (ne .added "")}}<p class="ticket-added"><time datetime="{{.created_at}}">{{.added}}</time></p>{{end}}
+      </div>
+    </article>
+  {{end}}
+  </div>
+  {{end}}
+  </div>
+</section>
+{{end}}

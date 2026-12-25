@@ -1,0 +1,497 @@
+namespace views
+
+priv fn read_test(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Askama emits decimal entities and raw NUL; the engine emits named entities
+/// and U+FFFD. Browsers treat both spellings/NUL the same, and a raw `&` that
+/// is not an entity is the same as `&amp;` in HTML. Compare after these
+/// browser-equivalent canonicalisations; `<`, `>`, `"`, `'` and real
+/// entities still differ when unescaped.
+priv fn norm_html(s: str) -> str {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    let out: str = ""
+    let i: u64 = 0u64
+    let at: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if b != 0u8 && b != 38u8 {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push(s[at..i]) }
+        if b == 0u8 {
+            out.push("\u{FFFD}")
+            i += 1u64
+            at = i
+            continue
+        }
+        let rest: view str = s[i..]
+        if rest.starts_with("&amp;") || rest.starts_with("&#38;") {
+            out.push("&amp;")
+            i += 5u64
+        } else if rest.starts_with("&#60;") {
+            out.push("&lt;")
+            i += 5u64
+        } else if rest.starts_with("&lt;") {
+            out.push("&lt;")
+            i += 4u64
+        } else if rest.starts_with("&#62;") {
+            out.push("&gt;")
+            i += 5u64
+        } else if rest.starts_with("&gt;") {
+            out.push("&gt;")
+            i += 4u64
+        } else if rest.starts_with("&#34;") {
+            out.push("&quot;")
+            i += 5u64
+        } else if rest.starts_with("&quot;") {
+            out.push("&quot;")
+            i += 6u64
+        } else if rest.starts_with("&#39;") {
+            out.push("&#39;")
+            i += 5u64
+        } else if rest.starts_with("&apos;") {
+            out.push("&#39;")
+            i += 6u64
+        } else if generic_entity(rest) {
+            out.push("&")
+            i += 1u64
+        } else {
+            out.push("&amp;")
+            i += 1u64
+        }
+        at = i
+    }
+    if at < n { out.push(s[at..n]) }
+    out
+}
+
+priv fn generic_entity(rest: view str) -> bool {
+    if rest.len() < 3u64 || rest.byte(0u64) != 38u8 { return false }
+    let k: u64 = 1u64
+    if k < rest.len() && rest.byte(k) == 35u8 {
+        k += 1u64
+        if k < rest.len() && (rest.byte(k) == 120u8 || rest.byte(k) == 88u8) { k += 1u64 }
+    }
+    let start: u64 = k
+    while k < rest.len() && k <= 32u64 {
+        let c: u8 = rest.byte(k)
+        if c == 59u8 { return k > start }
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        if !ok { return false }
+        k += 1u64
+    }
+    false
+}
+
+test "recipe fixture 0000 matches Askama after entity and NUL normalization" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        let expected: str = read_test("pkg/views/testdata/recipe_0000.askama.html")?
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        r.render_recipe(view.clone(), mut out)?
+        let got: str = out.to_str()?
+        assert norm_html(got) == norm_html(expected)
+    }
+}
+
+test "settings fixture 0000 matches Askama after entity and NUL normalization" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/settings_0000.json")?
+        let view: SettingsView = std.json.decode<SettingsView>(json)?
+        let expected: str = read_test("pkg/views/testdata/settings_0000.askama.html")?
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        r.render_settings(view.clone(), mut out)?
+        assert norm_html(out.to_str()?) == norm_html(expected)
+    }
+}
+
+test "renderer reuses a cleared output buffer and produces identical bytes" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        r.render_recipe(view.clone(), mut out)?
+        let first: str = out.to_str()?
+        let cap1: u64 = out.cap()
+        out.clear()
+        r.render_recipe(view.clone(), mut out)?
+        let second: str = out.to_str()?
+        assert first == second && first.len() > 20_000u64
+        assert out.cap() <= cap1
+    }
+}
+
+test "renderer options are strict with explicit output and loop limits" {
+    let opts = options()
+    assert opts.strict_vars
+    assert opts.max_output_bytes == MAX_OUTPUT_BYTES && MAX_OUTPUT_BYTES == 67_108_864u64
+    assert opts.max_loop_iterations == MAX_LOOP_ITERATIONS && MAX_LOOP_ITERATIONS == 10_000_000u64
+    assert opts.max_call_depth == MAX_CALL_DEPTH && MAX_CALL_DEPTH == 64u64
+}
+
+test "oversized output fails with the single views error and rolls back the buffer" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        view.recipe.description = std.text.repeat("a", MAX_OUTPUT_BYTES + 100u64)
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(16u64)
+        out.push_str("KEEP")
+        let failed: bool = match (try r.render_recipe(view, mut out)) {
+            .Err(e) => e.kind is .Render && e.message != "",
+            .Ok(_) => false,
+        }
+        assert failed
+        assert out.to_str()? == "KEEP"
+    }
+}
+
+test "a recipe's total time never traps on extreme minutes" {
+    let max = 9_223_372_036_854_775_807i64
+    assert total_time(.Some(20), .Some(45)) == "1 h 5 min"
+    assert total_time(.Some(-5), .None) == ""
+    // Rust's release build wraps here and prints this too.
+    assert total_time(.Some(max), .Some(1)) != ""
+}
+
+// ---------------------------------------------------------------------------
+// Computed-field and arithmetic unit tests against the Rust methods
+// ---------------------------------------------------------------------------
+priv fn field(v: html_template.Value, key: str) -> html_template.Value {
+    match v {
+        .Map { entries } => {
+            for (k, val) in entries {
+                if k == key { return val.clone() }
+            }
+            html_template.Value.null()
+        }
+        _ => html_template.Value.null(),
+    }
+}
+priv fn as_str(v: html_template.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Url { value } => value.as_str().to_owned(),
+        _ => "",
+    }
+}
+priv fn as_bool(v: html_template.Value) -> bool {
+    match v { .Bool { value } => value, _ => false }
+}
+priv fn as_i64(v: html_template.Value) -> i64 {
+    match v { .Int { value } => value, .Uint { value } => value.to_i64(), _ => 0 }
+}
+priv fn as_u64(v: html_template.Value) -> u64 {
+    match v { .Uint { value } => value, .Int { value } => value.to_u64(), _ => 0u64 }
+}
+priv fn item(v: html_template.Value, index: u64) -> html_template.Value {
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if i == index { return items[i].clone() }
+            }
+            html_template.Value.null()
+        }
+        _ => html_template.Value.null(),
+    }
+}
+
+test "computed: string helpers match Rust" {
+    assert first_dash_part("") == ""
+    assert first_dash_part("abc") == "abc"
+    assert first_dash_part("abc-def-ghi") == "abc"
+    assert first_dash_part("-abc") == ""
+    assert total_time(.None, .None) == ""
+    assert total_time(.Some(-5), .None) == ""
+    assert total_time(.Some(-5), .Some(30)) == "30 min"
+    assert total_time(.Some(0), .Some(0)) == ""
+    assert total_time(.Some(45), .None) == "45 min"
+    assert total_time(.Some(60), .None) == "1 h"
+    assert total_time(.Some(70), .Some(5)) == "1 h 15 min"
+    let max = std.i64.MAX
+    assert total_time(.Some(max), .Some(max)) == "-2 min"
+    assert lower_full("") == ""
+    assert lower_full("ABC") == "abc"
+    assert lower_full("İ") == "i\u{307}"
+}
+
+test "computed: recipe plate, rim and step fields match Rust" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        view.recipe.plate_name = "Roti"
+        let v: html_template.Value = view.clone().to_value()
+        assert as_str(field(v, "plate_text")) == "Roti"
+        assert as_str(field(v, "plate_text_scale")) == "0.61"
+        assert as_bool(field(v, "read_only")) == false
+
+        view.recipe.plate_name = ""
+        view.recipe.title = "  ßoup"
+        let v2: html_template.Value = view.clone().to_value()
+        assert as_str(field(v2, "plate_text")) == "SS"
+        assert as_str(field(v2, "rim_title")) == "SSOUP"
+
+        view.recipe.plate_name = "Ab"
+        let v2b: html_template.Value = view.clone().to_value()
+        assert as_str(field(v2b, "plate_text_scale")) == "0.62"
+
+        view.recipe.title = "abcdefghijklmnopqrstuvwxyz"
+        view.recipe.plate_name = "abcdefghijklmnopqrstuvwxyz"
+        let v3: html_template.Value = view.clone().to_value()
+        assert as_str(field(v3, "plate_text")) == "abcdefghijklmnopqrstuvwxyz"
+        assert as_str(field(v3, "plate_text_scale")) == "0.24"
+        assert as_str(field(v3, "rim_title")) == "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+        view.recipe.title = "abcdefghijklmnopqrstuvwxyzA"
+        let v4: html_template.Value = view.clone().to_value()
+        assert as_str(field(v4, "rim_title")) == ""
+
+        view.recipe.title = "  Pancakes  "
+        view.recipe.plate_name = "Pancakes"
+        view.scale.serves = .Some(4)
+        view.recipe.prep_minutes = .Some(10)
+        view.recipe.cook_minutes = .Some(25)
+        view.shared_by = "bob"
+        let v5: html_template.Value = view.clone().to_value()
+        assert as_str(field(v5, "rim_facts")) == "SERVES 4  ★  35 MIN"
+        assert as_bool(field(v5, "read_only")) == true
+        // Rust gives 1.65 / (0.68 * 8) = 0.303... formatted to two places.
+        assert as_str(field(v5, "plate_text_scale")) == "0.30"
+        let steps: html_template.Value = field(v5, "steps")
+        assert as_u64(field(item(steps, 0u64), "step_number")) == 1u64
+        assert as_u64(field(item(steps, 1u64), "step_number")) == 2u64
+    }
+}
+
+test "computed: home card and stack counts match Rust" {
+    let empty: Vec<Block> = []
+    let c = LibraryCard {
+        id: "r1", title: "T", description: "", servings: .Some(4),
+        prep_minutes: .Some(45), cook_minutes: .Some(30), has_thumbnail: false,
+        created_at: "", owner: "", ingredients: empty, added: "",
+    }
+    assert as_bool(field(c.clone().to_value(), "packed")) == false
+    assert as_u64(field(c.clone().to_value(), "phone_hidden")) == 0u64
+    assert as_str(field(c.clone().to_value(), "serves")) == "Serves 4"
+    assert as_str(field(c.clone().to_value(), "total_time")) == "1 h 15 min"
+
+    let ing: Vec<Block> = []
+    for i in 0u64..8u64 {
+        ing.push(Block { id: "b", section: "ingredients", position: i.to_i64(), text: "x", quantity: "1", unit: "g", optional: 0 })
+    }
+    c.ingredients = move ing
+    assert as_bool(field(c.clone().to_value(), "packed")) == false
+    assert as_u64(field(c.clone().to_value(), "phone_hidden")) == 2u64
+    let ing2: Vec<Block> = []
+    for i in 0u64..9u64 {
+        ing2.push(Block { id: "b", section: "ingredients", position: i.to_i64(), text: "x", quantity: "1", unit: "g", optional: 0 })
+    }
+    c.ingredients = move ing2
+    assert as_bool(field(c.clone().to_value(), "packed")) == true
+    assert as_u64(field(c.clone().to_value(), "phone_hidden")) == 3u64
+    c.servings = .Some(0)
+    assert as_str(field(c.clone().to_value(), "serves")) == ""
+    c.servings = .None
+    assert as_str(field(c.clone().to_value(), "serves")) == ""
+    c.prep_minutes = .Some(-1); c.cook_minutes = .None
+    assert as_str(field(c.clone().to_value(), "total_time")) == ""
+
+    let titles: Vec<str> = []
+    let s0 = Stack { slug: "s", name: "S", count: 0u64, titles: titles.clone(), more: 0u64 }
+    assert as_u64(field(s0.clone().to_value(), "layers")) == 0u64
+    let s1 = Stack { slug: "s", name: "S", count: 1u64, titles: titles.clone(), more: 0u64 }
+    assert as_u64(field(s1.clone().to_value(), "layers")) == 0u64
+    let s2 = Stack { slug: "s", name: "S", count: 2u64, titles: titles.clone(), more: 0u64 }
+    assert as_u64(field(s2.clone().to_value(), "layers")) == 1u64
+    let s3 = Stack { slug: "s", name: "S", count: 3u64, titles: titles.clone(), more: 0u64 }
+    assert as_u64(field(s3.clone().to_value(), "layers")) == 2u64
+    let s4 = Stack { slug: "s", name: "S", count: 9u64, titles: titles.clone(), more: 0u64 }
+    assert as_u64(field(s4.to_value(), "layers")) == 2u64
+}
+
+test "computed: sharing join, short run id, scale links and filing summary match Rust" {
+    let d0 = AccountDeleteView { account_menu: .None, username: "alice", sharing: [] }
+    assert as_str(field(d0.to_value(), "sharing_text")) == ""
+    let names: Vec<str> = ["bob"]
+    let d1 = AccountDeleteView { account_menu: .None, username: "alice", sharing: names }
+    assert as_str(field(d1.to_value(), "sharing_text")) == "bob"
+    let names2: Vec<str> = ["bob", "carol"]
+    let d2 = AccountDeleteView { account_menu: .None, username: "alice", sharing: names2 }
+    assert as_str(field(d2.to_value(), "sharing_text")) == "bob, carol"
+
+    let r0 = MediaDebugRunRow { id: "abc-def", url_count: 1u64, finished: true, age_minutes: 0 }
+    assert as_str(field(r0.to_value(), "short_id")) == "abc"
+    let r1 = MediaDebugRunRow { id: "nohyphen", url_count: 2u64, finished: false, age_minutes: 5 }
+    assert as_str(field(r1.to_value(), "short_id")) == "nohyphen"
+    let r2 = MediaDebugRunRow { id: "-lead", url_count: 0u64, finished: true, age_minutes: -1 }
+    assert as_str(field(r2.to_value(), "short_id")) == ""
+
+    let opts: Vec<i64> = [6, 2]
+    let sc = Scale { original: .Some(4), serves: .Some(6), factor: 1.5, query: "&serves=6", options: opts.clone() }
+    let sv = sc.clone().to_value()
+    let links = field(sv, "links")
+    let l0 = item(links, 0u64); let l1 = item(links, 1u64); let l2 = item(links, 2u64)
+    assert as_i64(field(l0, "serves")) == 2
+    assert as_i64(field(l1, "serves")) == 4
+    assert as_i64(field(l2, "serves")) == 6
+    assert as_bool(field(l2, "active")) == true
+    assert as_bool(field(l1, "as_written")) == true
+    assert as_bool(field(sv, "is_scaled")) == true
+    assert as_str(field(sv, "page_query")) == "?serves=6"
+
+    let sc2 = Scale { original: .None, serves: .Some(4), factor: 1.0, query: "", options: opts.clone() }
+    assert as_bool(field(sc2.to_value(), "is_scaled")) == true
+    let sc3 = Scale { original: .Some(4), serves: .None, factor: 1.0, query: "", options: opts.clone() }
+    assert as_bool(field(sc3.to_value(), "is_scaled")) == true
+    let sc4 = Scale { original: .Some(4), serves: .Some(4), factor: 1.0, query: "x", options: opts }
+    let sv4 = sc4.to_value()
+    assert as_bool(field(sv4, "is_scaled")) == false
+    assert as_str(field(sv4, "page_query")) == ""
+
+    let fo: Vec<FilingOption> = [FilingOption { slug: "dinner", name: "Dinner" }, FilingOption { slug: "other", name: "Other" }]
+    let co: Vec<FilingOption> = [FilingOption { slug: "french", name: "French" }]
+    let filing = Filing {
+        folder: FilingChoice { pinned: "dinner", automatic: "Other", options: fo.clone() },
+        cuisine: FilingChoice { pinned: "", automatic: "French", options: co },
+    }
+    assert as_str(field(filing.to_value(), "summary")) == "Dinner · French"
+    let filing2 = Filing {
+        folder: FilingChoice { pinned: "", automatic: "Other", options: fo.clone() },
+        cuisine: FilingChoice { pinned: "other", automatic: "French", options: fo },
+    }
+    assert as_str(field(filing2.to_value(), "summary")) == ""
+}
+
+test "computed: version newest, step numbers, group flags, urls not SafeHtml" {
+    provide { std.sys.SystemFs } {
+        let vjson: str = read_test("parity/templates/fixtures/version/hand_0000.json")?
+        let vv: VersionView = std.json.decode<VersionView>(vjson)?
+        let vvv: html_template.Value = vv.clone().to_value()
+        assert as_bool(field(vvv, "is_newest")) == true
+        let vsteps = field(field(vvv, "snapshot"), "steps")
+        assert as_u64(field(item(vsteps, 0u64), "step_number")) == 1u64
+        assert as_u64(field(item(vsteps, 1u64), "step_number")) == 2u64
+        vv.versions = []
+        assert as_bool(field(vv.clone().to_value(), "is_newest")) == false
+        vv.versions = [VersionListRow { version: 1, label: "Old", created_at: "", created_display: "" }]
+        assert as_bool(field(vv.to_value(), "is_newest")) == false
+
+        let mjson: str = read_test("parity/templates/fixtures/media_debug_run/hand_0000.json")?
+        let mv: MediaDebugRunView = std.json.decode<MediaDebugRunView>(mjson)?
+        let mr = mv.to_value()
+        assert as_str(field(mr, "short_run_id")) == "abc123"
+        assert as_str(field(mr, "run_id")) == "abc123-def456"
+
+        let djson: str = read_test("parity/templates/fixtures/draft/hand_0000.json")?
+        let dv: DraftView = std.json.decode<DraftView>(djson)?
+        let dv_value: html_template.Value = dv.to_value()
+        let steps = field(field(dv_value, "recipe"), "steps")
+        assert as_u64(field(item(steps, 0u64), "step_number")) == 1u64
+        assert as_u64(field(item(steps, 1u64), "step_number")) == 2u64
+
+        let sjson: str = read_test("pkg/views/testdata/settings_0000.json")?
+        let sv: SettingsView = std.json.decode<SettingsView>(sjson)?
+        let gv = field(sv.clone().to_value(), "group")
+        assert as_bool(field(gv, "in_group")) == true
+        sv.group.members = []
+        sv.group.grants = []
+        let gv2 = field(sv.clone().to_value(), "group")
+        assert as_bool(field(gv2, "in_group")) == false
+        assert as_bool(field(gv2, "shows_grant_form")) == false
+        sv.group.members = [Member { id: "u1", username: "alice" }, Member { id: "u2", username: "bob" }]
+        sv.group.grants = [GrantChoice { id: "u2", username: "bob", checked: false }]
+        sv.group.can_grant = false
+        assert as_bool(field(field(sv.clone().to_value(), "group"), "shows_grant_form")) == false
+        sv.group.can_grant = true
+        assert as_bool(field(field(sv.clone().to_value(), "group"), "shows_grant_form")) == true
+        sv.group.can_grant = false
+        sv.group.grants = [GrantChoice { id: "u2", username: "bob", checked: true }]
+        assert as_bool(field(field(sv.clone().to_value(), "group"), "shows_grant_form")) == true
+
+        // URL filtering and text escaping stay distinct.
+        let js: html_template.Value = v_url_filtered("javascript:alert(1)")
+        assert as_str(js) == "#ZbloodZ"
+        let hash: html_template.Value = field(js, "x")
+        assert as_str(hash) == ""
+        let safe: html_template.Value = v_url_filtered("https://example.com/a b?q=x y")
+        assert as_str(safe) == "https://example.com/a b?q=x y"
+        let src = Source { title: "t", url: "javascript:alert(1)" }
+        let sv2 = src.to_value()
+        assert as_str(field(sv2, "url_href")) == "#ZbloodZ"
+        assert as_str(field(sv2, "url")) == "javascript:alert(1)"
+        let msgs0: Vec<ChatView> = []
+        let chat0 = ChatPanel { open: true, messages: msgs0, poll_state: "", notice: "", back: "javascript:alert(1)", poll_url: "", max_question: 500u64 }
+        let cv = chat0.to_value()
+        assert as_str(field(cv, "back_href")) == "#ZbloodZ"
+
+        let rjson: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let rv: RecipeView = std.json.decode<RecipeView>(rjson)?
+        let msgs: Vec<ChatView> = [ChatView { id: "m1", role: "user", content: "<script>alert(1)</script>", status: "done", change_state: "", change_label: "", proposal: .None, sources: [], offer: "", offer_state: "", time: "", kept: false }]
+        rv.chat = .Some(ChatPanel { open: true, messages: msgs, poll_state: "", notice: "", back: "/recipes/r1", poll_url: "", max_question: 500u64 })
+        let ns: Vec<NoteView> = [NoteView { id: "n1", body: "<img src=x onerror=alert(1)>", has_photo: false, time: "", about: "", version_link: .None, from_chat: false, choices: [] }]
+        let nc: Vec<VersionChoice> = []
+        rv.notes = .Some(NotesPanel { recipe_id: "r1", notes: ns, choices: nc, fixed_version: .None, back: "/recipes/r1", notice: "" })
+        let value: html_template.Value = rv.to_value()
+        let msg = item(field(field(value, "chat"), "messages"), 0u64)
+        let content = field(msg, "content")
+        let is_plain_str: bool = match content {
+            .Str { value } => value == "<script>alert(1)</script>",
+            _ => false,
+        }
+        assert is_plain_str
+        let note = item(field(field(value, "notes"), "notes"), 0u64)
+        let body = field(note, "body")
+        let body_plain: bool = match body {
+            .Str { value } => value == "<img src=x onerror=alert(1)>",
+            _ => false,
+        }
+        assert body_plain
+    }
+}
+
+test "funcs: extreme arithmetic wraps like Rust release and never traps" {
+    let max = std.i64.MAX
+    let min = std.i64.MIN
+    let v_max = html_template.Value.int(max)
+    let v_one = html_template.Value.int(1)
+    let v_min = html_template.Value.int(min)
+    let v_neg = html_template.Value.int(-1)
+    let v_zero = html_template.Value.int(0)
+    let add = fn_add([v_max.clone(), v_one.clone()])
+    assert as_i64(add) == min
+    let sub = fn_sub([v_min.clone(), v_one.clone()])
+    assert as_i64(sub) == max
+    let mul = fn_mul([v_max.clone(), html_template.Value.int(2)])
+    assert as_i64(mul) == -2
+    let div = fn_div([v_min.clone(), v_neg.clone()])
+    assert as_i64(div) == min
+    let rem = fn_mod([v_min.clone(), v_neg])
+    assert as_i64(rem) == 0
+    let bad = fn_div([v_max, v_zero])
+    let is_null: bool = match bad { .Null => true, _ => false }
+    assert is_null
+}
+
+test "pooled output buffers drop capacity after a large page" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        view.recipe.description = std.text.repeat("x", 300_000u64)
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(65_536u64)
+        r.render_recipe(view, mut out)?
+        assert out.len() > 300_000u64
+        assert out.cap() > MAX_KEPT_BUFFER_BYTES
+        reset_output_buffer(mut out)
+        assert out.len() == 0u64
+        assert out.cap() <= RESET_BUFFER_BYTES
+    }
+}

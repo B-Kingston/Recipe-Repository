@@ -1,0 +1,23 @@
+/// Claude authorisation page (templates/claude_authorise.html).
+namespace views
+
+@derive(std.Json)
+pub struct ClaudeAuthoriseView {
+    pub account_menu: Option<AccountMenu>
+    pub flow_id: str
+    pub url: str
+    pub expires_minutes: u64
+    pub error: str
+    pub onboarding: bool
+}
+
+pub fn ClaudeAuthoriseView.to_value(move view: ClaudeAuthoriseView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("flow_id", v_str(view.flow_id)),
+        ("url", v_url_filtered(view.url)),
+        ("expires_minutes", v_uint(view.expires_minutes)),
+        ("error", v_str(view.error)),
+        ("onboarding", v_bool(view.onboarding)),
+    ])
+}

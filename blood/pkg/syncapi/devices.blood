@@ -1,0 +1,58 @@
+/// Settings Devices block and the account device-session hook.
+namespace syncapi
+
+/// The Settings Devices block, backed by the sync tables.
+pub layer DevicesPanel: setup.DevicesPanel needs { sqlite.Db } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn panel(user_id: str, flash: str, extras: setup.DeviceExtras) -> views.DevicesPanel fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let rows: Vec<syncstore.DeviceRow> = syncstore.list_devices(user_id.clone())?
+        let devices: Vec<views.DeviceView> = Vec.with_capacity<views.DeviceView>(rows.len())
+        for i in 0..rows.len() {
+            let row: syncstore.DeviceRow = rows[i]
+            let ignored_notice: str = if row.ignored_recipes > 0i64 {
+                "Some recipes on this device belong to another account here and are not synced."
+            } else {
+                ""
+            }
+            devices.push(views.DeviceView {
+                id: row.id.clone(),
+                name: row.name.clone(),
+                created: library.display_timestamp(row.created_at.clone()),
+                last_sync: library.display_timestamp(row.last_seen_at.clone()),
+                ignored_notice,
+            })
+        }
+        let notice: str = if flash == "device_removed" { "Device removed." } else { "" }
+        let invalidated: bool = syncstore.has_pair_invalidation(user_id)?
+        let error: str = if extras.error != "" {
+            extras.error.clone()
+        } else if invalidated {
+            syncstore.PAIR_INVALIDATED_MESSAGE.clone()
+        } else {
+            ""
+        }
+        views.DevicesPanel {
+            devices,
+            pairing: extras.pairing.clone(),
+            notice,
+            error,
+        }
+
+        }}
+}
+
+/// Loads every device token hash into `web.LiveTokens` before the server listens.
+@derive(sql.Row)
+priv struct TokenHashOwnerRow {
+    priv token_hash: str,
+    priv user_id: str,
+}
+
+pub fn load_live_tokens() -> u64 needs { sql.Db, web.LiveTokens } fails { sql.Error } {
+    let rows: Vec<TokenHashOwnerRow> = sql.query_as<TokenHashOwnerRow>("SELECT token_hash,user_id FROM sync_devices", [])?
+    for i in 0..rows.len() {
+        web.LiveTokens.add_owned(.Device, rows[i].token_hash.clone(), rows[i].user_id.clone())
+    }
+    rows.len()
+}

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Display · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings" aria-current="page">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="form-intro compact-panel">
+  <p class="breadcrumb"><a href="/settings">Settings</a> / Display</p>
+  <h1>Display</h1>
+  <p class="deck">Saved in this browser only, so the Kindle in the kitchen and the laptop at the desk can each keep their own.</p>
+</div>
+<div class="compact-panel">
+  
+  
+  <form class="block" method="post" action="/settings/display" hx-boost="false">
+    <fieldset>
+      <legend class="section-label">Show recipes in</legend>
+      <label class="toggle-row"><input type="radio" name="mode" value="auto" checked><span class="choice-text"><span>Automatic</span><span class="field-help">E-ink on Kindle browsers, colour everywhere else. This browser is a Kindle, so it gets e-ink.</span></span></label>
+      <label class="toggle-row"><input type="radio" name="mode" value="colour"><span class="choice-text"><span>Colour</span><span class="field-help">Photos, soft shadows and the red card rule.</span></span></label>
+      <label class="toggle-row"><input type="radio" name="mode" value="eink"><span class="choice-text"><span>E-ink</span><span class="field-help">Black on white, larger type, grey photos, no shadows or animation.</span></span></label>
+    </fieldset>
+    <p class="actions form-actions"><a class="button quiet" href="/settings">Back to settings</a><button class="primary" type="submit">Save display</button></p>
+  </form>
+  <p class="muted">If an e-reader isn't recognised, choose E-ink on it here.</p>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

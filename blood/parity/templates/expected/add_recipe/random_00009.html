@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Add recipe · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new" aria-current="page">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<section class="add-recipe" data-add-recipe>
+  <form class="recipe-sheet add-card" method="post" action="/ai/generate" data-busy-label="Researching…" data-video-busy-label="Starting…">
+    <div class="add-card-top">
+      <p class="eyebrow">Cookbook / Add recipe</p>
+      <span class="add-card-number" aria-hidden="true">No. ___</span>
+    </div>
+    <h1><label for="recipe-prompt">What are we cooking?</label></h1>
+    <p class="deck"></p>
+    <div class="card-rule" aria-hidden="true"></div>
+    <p class="error" role="alert">&#38;lt</p>
+    <textarea id="recipe-prompt" class="ruled-input" name="prompt" required maxlength="4000" placeholder="A dish, a recipe name, a recipe link, or a reel…" aria-describedby="add-card-hint">👩‍🍳&#60;</textarea>
+    <div class="link-slips" data-link-slips data-page-note="studied &amp; cited" aria-live="polite" hidden></div>
+    <div class="video-options" data-video-options>
+      
+      <details class="advanced-options" open>
+        <summary>Video options</summary>
+        <input type="hidden" name="video_options" value="on">
+        <fieldset class="media-channels">
+          <legend>Read a reel from</legend>
+          <label class="check-row"><input type="checkbox" name="use_description" data-channel="caption"> Caption<span class="field-help">The text under the post. Quickest.</span></label>
+          <label class="check-row"><input type="checkbox" name="use_audio" data-channel="speech"> Speech<span class="field-help">A transcript of what is said. Slowest.</span></label>
+          <label class="check-row"><input type="checkbox" name="use_ocr" data-channel="on-screen text" checked> On-screen text<span class="field-help">Ingredient cards and captions read from the frames.</span></label>
+          <p class="field-help">Unticked sources are not downloaded or read. Keep at least one.</p>
+        </fieldset>
+        <p class="field-help">Used when the card links an Instagram or Facebook reel, one per recipe. Private, login-only, or region-blocked posts may not download. The video is processed on this server and deleted afterwards.</p>
+      </details>
+    </div>
+    <div class="add-card-actions">
+      <p class="add-card-hint" id="add-card-hint">Ideas, recipe names, links and reels: all on one card.</p>
+      <a class="button" href="/">Cancel</a>
+      <button class="primary" type="submit" data-add-submit data-video-label="Import recipe">Research &amp; generate</button>
+    </div>
+  </form>
+</section>
+
+    </div>
+  </main>
+</body>
+</html>

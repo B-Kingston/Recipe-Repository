@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>{{if (or (eq $.state "forgot") (eq $.state "sent"))}}Forgot password{{else if (or (or (eq $.state "verify") (eq $.state "verified")) (eq $.state "verify_expired"))}}Verify email{{else}}Set a new password{{end}} · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        {{if (eq $.state "forgot")}}
+        <h1>Forgot password</h1>
+        <p class="deck">Enter your username or recovery email. If the account has a verified recovery email, we send it a link to set a new password.</p>
+        {{else if (eq $.state "sent")}}
+        <h1>Check your email</h1>
+        <p class="deck">If an account matches and has a verified email, we've sent a link. It works once, for one hour.</p>
+        {{else if (eq $.state "reset")}}
+        <h1>Set a new password</h1>
+        <p class="deck">Every device signed in to the account signs out; this browser signs in with the new password. Linked devices are unlinked.</p>
+        {{else if (eq $.state "verify")}}
+        <h1>Verify your email</h1>
+        <p class="deck">Use this address to recover your account if you forget your password.</p>
+        {{else if (eq $.state "verified")}}
+        <h1>Email verified</h1>
+        <p class="deck">Password reset links now go to this address.</p>
+        {{else}}
+        <h1>This link has expired</h1>
+        <p class="deck">It was already used, a newer one replaced it, or it is too old.</p>
+        {{end}}
+      </div>
+      <div class="compact-panel">
+        {{if (eq $.state "forgot")}}
+        <form method="post" action="/forgot">
+          <label for="account">Username or email</label>
+          <input id="account" name="account" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="254" required autofocus>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><a class="button" href="/login">Cancel</a> <button class="button primary" type="submit">Send link</button></p>
+        </form>
+        {{else if (eq $.state "sent")}}
+        <p class="actions"><a class="button" href="/login">Back to sign in</a></p>
+        {{else if (eq $.state "reset")}}
+        <form method="post" action="{{link "/reset/" $.token}}">
+          <label for="new_password">New password</label>
+          <input id="new_password" name="new_password" type="password" autocomplete="new-password" required autofocus aria-describedby="new-password-hint">
+          <p class="muted" id="new-password-hint">At least 8 characters.</p>
+          <label for="confirm_password">Confirm new password</label>
+          <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><button class="button primary" type="submit">Set password</button></p>
+        </form>
+        {{else if (eq $.state "verify")}}
+        <form method="post" action="{{link "/email/verify/" $.token}}">
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions"><button class="button primary" type="submit">Verify email</button></p>
+        </form>
+        {{else if (eq $.state "verified")}}
+        <p class="actions"><a class="button primary" href="/">Open Recipe Repository</a></p>
+        {{else if (eq $.state "verify_expired")}}
+        <p>Send a new link from Settings, under Account.</p>
+        <p class="actions"><a class="button" href="/settings#settings-account">Open Settings</a></p>
+        {{else if (eq $.state "no_mail")}}
+        <p>This server does not send mail; ask the person who runs it for help.</p>
+        <p class="actions"><a class="button" href="/login">Back to sign in</a></p>
+        {{else}}
+        <p class="actions"><a class="button primary" href="/forgot">Ask for a new link</a></p>
+        {{end}}
+      </div>
+    </div>
+  </main>
+</body>
+</html>

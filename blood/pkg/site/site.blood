@@ -1,0 +1,313 @@
+/// Site routes and display mode, ported from `src/display.rs` and `src/main.rs`'s web router.
+namespace site
+
+priv const SITE: u32 = 14
+priv const R_HEALTH: u32 = 1
+priv const R_DISPLAY_CSS: u32 = 2
+priv const R_DISPLAY_GET: u32 = 3
+priv const R_DISPLAY_POST: u32 = 4
+priv const R_STATIC_ROOT: u32 = 5
+priv const R_STATIC_PATH: u32 = 6
+priv const R_HEALTH_BACKUP: u32 = 7
+
+/// Name of the cookie that holds the chosen mode. No cookie means Automatic.
+pub const DISPLAY_COOKIE: str = "recipe_display"
+/// A saved choice lasts a year from the last time it was saved.
+pub const DISPLAY_COOKIE_MAX_AGE: i64 = 31_536_000i64
+/// The body of `/display.css` in e-ink mode. Every page links `/display.css`
+/// after `app.css`; other modes get an empty stylesheet.
+pub const EINK_STYLESHEET: str = "@import url(\"/static/eink.css\");\n"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DisplayMode {
+    Auto,
+    Colour,
+    Eink,
+}
+
+/// Rust `DisplayMode::parse`: only the three exact words count.
+pub fn parse_mode(value: str) -> Option<DisplayMode> {
+    match value {
+        "auto" => .Some(.Auto),
+        "colour" => .Some(.Colour),
+        "eink" => .Some(.Eink),
+        _ => .None,
+    }
+}
+
+pub fn mode_str(mode: DisplayMode) -> str {
+    match mode {
+        .Auto => "auto",
+        .Colour => "colour",
+        .Eink => "eink",
+    }
+}
+
+/// The mode saved in this browser, or Auto when none was saved. `values` are the
+/// `recipe_display` cookie values in request order (first parseable one wins).
+pub fn chosen_mode_of(values: Vec<str>) -> DisplayMode {
+    for value in values {
+        match parse_mode(value) {
+            .Some(mode) => return mode,
+            .None => (),
+        }
+    }
+    .Auto
+}
+
+pub fn chosen_mode(ctx: server.Ctx) -> DisplayMode { chosen_mode_of(ctx.cookie_all(DISPLAY_COOKIE)) }
+
+/// Whether the User-Agent says this is a Kindle's built-in browser (ASCII lower-case).
+pub fn is_kindle_of(agent: Option<str>) -> bool {
+    match agent {
+        .Some(value) => std.text.ascii_lower_str(value).contains("kindle"),
+        .None => false,
+    }
+}
+
+pub fn is_kindle(ctx: server.Ctx) -> bool { is_kindle_of(ctx.header("User-Agent")) }
+
+/// Whether pages for this request should use the e-ink overrides.
+pub fn uses_eink_for(mode: DisplayMode, agent: Option<str>) -> bool {
+    match mode {
+        .Eink => true,
+        .Colour => false,
+        .Auto => is_kindle_of(agent),
+    }
+}
+
+pub fn uses_eink(ctx: server.Ctx) -> bool { uses_eink_for(chosen_mode(ctx), ctx.header("User-Agent")) }
+
+pub fn display_css_body(eink: bool) -> str {
+    if eink { EINK_STYLESHEET.clone() } else { "" }
+}
+
+/// `GET /display.css`: the e-ink overrides in e-ink mode, an empty stylesheet
+/// otherwise. It is never cached, so a new choice applies on the next page.
+pub fn display_css(ctx: server.Ctx) -> http.Response {
+    let body: str = display_css_body(uses_eink(ctx))
+    http.Response.text(200u16, move body)
+        .with_content_type("text/css; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// `GET /settings/display` page view.
+pub fn display_page(call: web.Call) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    let mode: str = mode_str(chosen_mode(call.ctx)).clone()
+    let view: views.DisplayView = views.DisplayView {
+        account_menu: .None,
+        mode,
+        kindle: is_kindle(call.ctx),
+        saved: call.ctx.flash() == "display_saved",
+    }
+    pages.Pages.display(call, move view, 200u16)?
+}
+
+/// Saves the mode in this browser's cookie. Automatic clears the cookie.
+pub fn update_display(call: web.Call) -> server.Reply fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["mode"], ["mode"])?
+    let mode_text: str = form.need("mode")?
+    let mode: DisplayMode = match parse_mode(mode_text) {
+        .Some(m) => m,
+        .None => fail web.Error.BadRequest("Choose Automatic, Colour or E-ink."),
+    }
+    let cookie: str = match mode {
+        .Auto => server.set_cookie(DISPLAY_COOKIE, "", 0i64),
+        _ => server.set_cookie(DISPLAY_COOKIE, mode_str(mode), DISPLAY_COOKIE_MAX_AGE),
+    }
+    let res: http.Response = http.Response.empty(303u16)
+        .with_header("Location", "/settings/display")
+        .with_added_header("Set-Cookie", cookie)
+        .with_added_header("Set-Cookie", server.flash_cookie("display_saved"))
+    server.Reply.Response(move res)
+}
+
+/// Public health fields: backup state and the date of the last good backup.
+@derive(Eq, Show)
+pub struct HealthStatus {
+    pub backup: str,
+    pub backup_at: str,
+}
+
+/// Backup health shown publicly by `/healthz/backup` and Settings → Library data;
+/// no error details, paths or content.
+pub shareable service HealthDetail default HealthDetail.None {
+    fn health() -> HealthStatus;
+}
+
+pub layer HealthDetail.None: HealthDetail {
+    fn health() -> HealthStatus { HealthStatus { backup: "ok", backup_at: "never" } }
+}
+
+/// `GET /healthz`, answered on the reactor thread. The exact body is always `ok`
+/// while the server can answer; backup health moved to `/healthz/backup`.
+pub fn health_reply() -> server.Reply {
+    server.Reply.text(200u16, "ok")
+}
+
+/// `GET /healthz/backup`: the backup state and date of the last good backup only.
+pub fn health_backup_reply() -> server.Reply needs { HealthDetail } {
+    let h: HealthStatus = HealthDetail.health()
+    server.Reply.text(200u16, "backup: \"${h.backup}\"\nbackup_at: ${h.backup_at}\n")
+}
+
+/// The path below `mount` for a request that matched the static files feature.
+priv fn static_relative(path: str, mount: str) -> Option<str> {
+    if path.starts_with(mount) {
+        if path.len == mount.len { return Option.Some("/") }
+        if path.byte(mount.len) == '/' { return Option.Some(path[mount.len..path.len].clone()) }
+    }
+    Option.None
+}
+
+/// Decode a raw URL sub-path into a slash-separated filesystem path relative to the static root.
+/// Returns the decoded path and the final segment's decoded name, or `None` for malformed
+/// escapes or any segment that could leave the root.
+priv fn decode_static_path(raw: str) -> Option<(str, str)> {
+    let out: str = ""
+    let leaf: str = ""
+    let rb: [u8] = raw
+    let n: u64 = rb.len
+    let i: u64 = 0u64
+    while i < n {
+        let slash: u64 = std.bytes.find_byte(rb, i, n, '/')
+        if slash > i {
+            let decoded: str = ""
+            try {
+                std.url.decode_segment(raw[i..slash], mut decoded)?
+            } catch {
+                std.Malformed { .. } => return Option.None,
+            }
+            if decoded == ".." || decoded == "." || decoded.len() == 0u64 { return Option.None }
+            let db: [u8] = decoded
+            for j in 0u64..db.len() {
+                let c: u8 = db[j]
+                if c == 0u8 || c == '/' || c == '\\' || c < 0x20u8 || c == 0x7Fu8 { return Option.None }
+            }
+            if out.len > 0u64 { out.push("/") }
+            out.push(decoded)
+            leaf = decoded
+        }
+        i = if slash < n { slash + 1u64 } else { n }
+    }
+    if out.len == 0u64 { return Option.None }
+    Option.Some((move out, leaf))
+}
+
+/// The filesystem's real modification time for `rel` beneath `root`, read with `statx(2)` so a
+/// preloaded clock shim cannot replace it with the current fake time (Linux only; other hosts
+/// fall back to the metadata the Fs layer reported).
+priv fn real_mtime(root: str, rel: str) -> Option<std.time.Timestamp> needs { std.os.Libc } {
+    if std.os.target() != .Linux { return Option.None }
+    let dir: std.os.DirFd = try {
+        std.os.DirFd.open_dir(root)?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rel.len + 1u64)
+    buf.push_str(rel)
+    buf.push_byte(0u8)
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    try {
+        dir.statx_in(buf, 0u64, rel.len, 0i32, std.os.STATX_MTIME | std.os.STATX_SIZE, mut stx)?
+    } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    let ns: i64 = stx.mtime_sec.saturating_mul(1_000_000_000i64).saturating_add(stx.mtime_nsec.to_i64())
+    Option.Some(std.time.Timestamp { ns })
+}
+
+/// The last header line value matching `name` in raw CRLF-delimited `headers`, trimmed.
+priv fn raw_header_value(headers: str, name: str) -> Option<str> {
+    let at: u64 = 0u64
+    while at < headers.len {
+        let eol: u64 = http.line_end_of(headers, at, headers.len)
+        if eol >= headers.len { break }
+        let colon: u64 = http.token_end(headers, at, eol)
+        if colon > at && colon < eol && headers.byte(colon) == ':' && std.bytes.eq_ignore_ascii_case(headers, at, colon, name) {
+            let line: str = headers[colon + 1u64..eol].clone()
+            let trimmed: str = line.trim()
+            return Option.Some(trimmed)
+        }
+        at = eol + 2u64
+    }
+    Option.None
+}
+
+/// Bare media type without a `; charset=...` parameter. `http.serve_file` adds UTF-8 charset to
+/// `text/*`; Rust's tower-http `ServeDir` sends the bare `mime_guess` type.
+priv fn bare_content_type(kind: str) -> str {
+    let kb: [u8] = kind
+    let semi: u64 = std.bytes.find_byte(kb, 0u64, kb.len, ';')
+    let head: str = if semi < kb.len { kind[0u64..semi].clone() } else { kind.clone() }
+    head.trim()
+}
+
+/// `GET /static`/`GET /static/*path` matching Rust's `ServeDir::new("static")`: bare MIME type,
+/// `accept-ranges`, `last-modified` from the real file mtime, no `etag`, no
+/// `x-content-type-options`, and a bare `304` for a matching `If-Modified-Since`.
+pub fn serve_static(ctx: server.Ctx, root: str, mount: str) -> http.Response needs { std.sys.Fs, std.os.Libc } {
+    let .Some(relative) = static_relative(ctx.path(), mount) else { return http.Response.empty(404u16) }
+    let served: http.Response = server.serve_static(
+        ctx,
+        root,
+        mount,
+        http.FileOptions { nosniff: false, sniff_content_type: false },
+    )
+    if served.status == 304u16 { return http.Response.empty(304u16) }
+    if served.status != 200u16 && served.status != 206u16 { return served }
+    let destructured = served
+    let http.Response { status, content_type, headers: raw_headers, body } = move destructured
+    let bare: str = bare_content_type(content_type)
+    let content_range: Option<str> = raw_header_value(raw_headers, "Content-Range")
+    let last_modified: Option<str> = match decode_static_path(relative) {
+        .Some((rel_path, _leaf)) => match real_mtime(root, rel_path) {
+            .Some(t) => .Some(http.format_date(t)),
+            .None => raw_header_value(raw_headers, "Last-Modified"),
+        },
+        .None => raw_header_value(raw_headers, "Last-Modified"),
+    }
+    let out: http.Response = http.Response { status, content_type: bare, headers: "", body }
+        .with_header("Accept-Ranges", "bytes")
+    let out: http.Response = match last_modified {
+        .Some(lm) => out.with_header("Last-Modified", lm),
+        .None => out,
+    }
+    let out: http.Response = match content_range {
+        .Some(cr) => out.with_header("Content-Range", cr),
+        .None => out,
+    }
+    out
+}
+
+/// The site feature: `/healthz`, `/healthz/backup`, `/static`, `/display.css`,
+/// `/settings/display`.
+/// `static_root` is the folder mounted at `/static` (the app passes `"static"`, as Rust's
+/// `ServeDir::new("static")` does; tests pass the checkout's `static` folder).
+pub layer Site(static_root: str): web.Feature needs { web.Feature, pages.Pages, std.sys.Fs, std.os.Libc, HealthDetail } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        web.fast_get(mut b, "/healthz", web.id(SITE, R_HEALTH, .Public))?
+        web.fast_get(mut b, "/healthz/backup", web.id(SITE, R_HEALTH_BACKUP, .Public))?
+        web.route(mut b, .Get, "/display.css", web.id(SITE, R_DISPLAY_CSS, .Public))?
+        web.route(mut b, .Get, "/settings/display", web.id(SITE, R_DISPLAY_GET))?
+        web.route(mut b, .Post, "/settings/display", web.id(SITE, R_DISPLAY_POST))?
+        web.route(mut b, .Get, "/static", web.id(SITE, R_STATIC_ROOT, .Public))?
+        web.route(mut b, .Get, "/static/*path", web.id(SITE, R_STATIC_PATH, .Public))?
+        web.Feature.routes(mut b)?
+    }
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        if !call.is_for(SITE) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_HEALTH => health_reply(),
+            R_HEALTH_BACKUP => health_backup_reply(),
+            R_DISPLAY_CSS => server.Reply.Response(display_css(call.ctx)),
+            R_DISPLAY_GET => display_page(call)?,
+            R_DISPLAY_POST => update_display(call)?,
+            R_STATIC_ROOT | R_STATIC_PATH => server.Reply.Response(serve_static(call.ctx, static_root, "/static")),
+            _ => fail web.Error.NotFound,
+        }
+    }
+}

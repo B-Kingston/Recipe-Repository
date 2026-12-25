@@ -1,0 +1,35 @@
+/// Static-file serving through `pkg/http/server/static.blood`, matching the Rust app's
+/// `ServeDir::new("static")` mount at `/static`.
+///
+/// Safe path handling: every segment is percent-decoded once and rejected when it escapes the
+/// root (`.` / `..` / slash / backslash / NUL / control bytes); `SymlinkPolicy.Forbid` refuses
+/// symlinks under a trusted root. Dates, ranges and `HEAD` come from [[http.serve_file]].
+namespace server
+
+/// Serves one file beneath `root` for `ctx`, where `mount` is the URL prefix mounted to `root`
+/// (for example `"/static"`), with the answers of the Rust app's `ServeDir`: no charset, no
+/// `nosniff`, and nothing but the status for a missing file. It also sends an `ETag`, as `ServeDir`
+/// does not.
+///
+/// Kept differences, where `ServeDir` breaks RFC 9110 (§13.1.5, §14.2): `Range` counts only for `GET`,
+/// one that makes no sense is ignored, and `If-Range` is respected, so a download that goes on after
+/// a deployment cannot mix two versions of a file.
+pub fn serve_static(
+    ctx: Ctx,
+    root: str,
+    mount: str,
+    options: http.FileOptions = http.FileOptions { redirect_trailing_slash: false, nosniff: false, sniff_content_type: false },
+) -> http.Response needs { std.sys.Fs } {
+    let path: str = ctx.path()
+    let rest: str = if path == mount { "/" } else { path[std.num.min<u64>(mount.len(), path.len())..path.len()] }
+    if mount == "" || !path.starts_with(mount) || !rest.starts_with("/") { return http.Response.empty(404u16) }
+    let res: http.Response = http.serve_file(std.path.OsPath.from_str(root), rest, ctx.req, options)
+    if res.status == 416u16 { return http.Response.empty(416u16).with_header("Content-Range", res.header("Content-Range") ?? "") }
+    if res.status == 304u16 {
+        let same: http.Response = http.Response.empty(304u16)
+        return if res.header("ETag") is .Some(tag) { same.with_header("ETag", tag) } else { same }
+    }
+    if res.status >= 300u16 { return http.Response.empty(res.status) }
+    let kind: str = res.content_type.split(";")[0]
+    res.with_content_type(kind)
+}

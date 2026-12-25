@@ -1,0 +1,146 @@
+namespace https;
+
+/// How a stubbed route matches a request URL.
+@derive(std.Eq)
+pub enum StubMatch {
+    Any,
+    Exact { url: str },
+    Prefix { prefix: str },
+}
+
+/// A canned response for the stub layer.
+pub struct StubReply {
+    pub status: u16 = 200u16,
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn StubReply.text(status: u16, body: str) -> StubReply {
+    let bytes: Vec<u8> = []
+    bytes.push_str(body)
+    StubReply { status, body: bytes }
+}
+
+pub struct StubRoute {
+    pub method: Option<Method> = Option.None,
+    pub matcher: StubMatch
+    pub reply: StubReply
+}
+
+pub fn StubRoute.reply(method: Method, move matcher: StubMatch, move reply: StubReply) -> StubRoute {
+    StubRoute { method: Option.Some(method), matcher, reply }
+}
+
+pub fn StubRoute.reply_any(method: Method, move reply: StubReply) -> StubRoute {
+    StubRoute { method: Option.Some(method), matcher: StubMatch.Any, reply }
+}
+
+pub struct StubConfig {
+    pub routes: Vec<StubRoute> = []
+    pub default_reply: Option<StubReply> = Option.None
+}
+
+pub fn StubConfig.empty() -> StubConfig { StubConfig {} }
+
+/// Control and recording service paired with `Https.Stub`.
+pub shareable service StubCtrl {
+    fn requests() -> Vec<Request>;
+    fn count() -> u64;
+    fn clear();
+    fn add_route(route: StubRoute);
+}
+
+pub fn StubCtrl.on(method: Method, move matcher: StubMatch, move reply: StubReply) needs { StubCtrl } {
+    StubCtrl.add_route(StubRoute.reply(method, move matcher, move reply))
+}
+
+pub fn StubCtrl.on_get(url: str, status: u16, body: str) needs { StubCtrl } {
+    StubCtrl.on(Method.Get, StubMatch.Exact { url: url.clone() }, StubReply.text(status, body))
+}
+
+priv struct StubState {
+    priv routes: Vec<StubRoute>,
+    priv default_reply: Option<StubReply>,
+    priv seen: Vec<Request>,
+}
+
+priv fn stub_state_new(move config: StubConfig) -> std.sync.Shared<std.sync.Mutex<StubState>> {
+    std.sync.Shared.new_mutex<StubState>(StubState {
+        routes: move config.routes,
+        default_reply: move config.default_reply,
+        seen: [],
+    })
+}
+
+priv fn stub_route_matches(route: StubRoute, req: Request) -> bool {
+    match route.method {
+        .Some(m) => if m != req.method { return false },
+        .None => (),
+    }
+    match route.matcher {
+        StubMatch.Any => true,
+        StubMatch.Exact { url } => url == req.url,
+        StubMatch.Prefix { prefix } => req.url.starts_with(prefix),
+    }
+}
+
+priv fn stub_pick(store: std.sync.Shared<std.sync.Mutex<StubState>>, req: Request) -> Option<StubReply> {
+    let out: Option<StubReply> = Option.None
+    std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+        for i in 0..st.routes.len() {
+            if stub_route_matches(st.routes[i], req) {
+                out = Option.Some(st.routes[i].reply.clone())
+                break
+            }
+        }
+        if out is .None && st.default_reply is .Some(reply) {
+            out = Option.Some(reply.clone())
+        }
+        st.seen.push(req.clone())
+    })
+    out
+}
+
+/// Deterministic in-memory `Https` layer for tests. Ignores cancellation tokens and network
+/// policy; route matching is by method plus exact URL/prefix/any.
+pub layer Https.Stub(move config: StubConfig): Https, StubCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<StubState>> = stub_state_new(move config)
+
+    fn send(req: Request, cancel: Option<std.tasks.CancelToken>) -> Response fails { Error } {
+        let _ = cancel
+        let picked: Option<StubReply> = stub_pick(store, req)
+        match picked {
+            .Some(reply) => Response {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+                url: req.url.clone(),
+            },
+            .None => fail Error.NoStubReply,
+        }
+    }
+
+    fn requests() -> Vec<Request> {
+        let out: Vec<Request> = []
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            for i in 0..st.seen.len() {
+                out.push(st.seen[i].clone())
+            }
+        })
+        out
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 { st.seen.len() })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| { st.seen.clear() })
+    }
+
+    fn add_route(route: StubRoute) {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.routes.push(route.clone())
+        })
+    }
+}

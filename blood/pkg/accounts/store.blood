@@ -1,0 +1,208 @@
+/// SQL accessors for accounts' own tables (`users`, `sessions`) and the delete-account
+/// transaction (which clears every per-account table, as `src/auth.rs::delete_user` does).
+namespace accounts
+
+@derive(sql.Row)
+pub struct AuthRow {
+    pub id: str,
+    pub password_hash: str,
+}
+
+@derive(sql.Row)
+pub struct SessionRow {
+    pub user_id: str,
+    pub expires_at: str,
+}
+
+@derive(sql.Row)
+pub struct UserNameRow {
+    pub id: str,
+    pub username: str,
+}
+
+@derive(sql.Row)
+pub struct IdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+pub struct HashRow {
+    pub token_hash: str,
+}
+
+@derive(sql.Row)
+pub struct CloudLinkRow {
+    pub hub_url: str,
+    pub token: str,
+}
+
+pub fn user_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT COUNT(*) FROM users".scalar<i64>()?
+}
+
+pub fn find_auth(username: str) -> Option<AuthRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, password_hash FROM users WHERE username = $username COLLATE NOCASE".query_opt<AuthRow>()?
+}
+
+pub fn insert_user(id: str, username: str, password_hash: str, created_at: str, first: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at)
+         SELECT ?1,?2,?3,?4 WHERE NOT EXISTS
+           (SELECT 1 FROM users WHERE ?5 OR username = ?2 COLLATE NOCASE)",
+        [sql.text(id), sql.text(username), sql.text(password_hash), sql.text(created_at), sql.int(if first { 1i64 } else { 0i64 })],
+    )?
+}
+
+pub fn username_of(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT username FROM users WHERE id = $user_id".scalar_opt<str>()?
+}
+
+pub fn password_hash_of(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT password_hash FROM users WHERE id = $user_id".scalar_opt<str>()?
+}
+
+/// Replaces `password_hash` only while `user_id`'s stored hash still equals `expected_hash`
+/// (the hash the caller checked). Returns 0 when a concurrent password change, reset or account
+/// deletion already changed it, so the caller treats it as a wrong current password.
+pub fn update_password_hash(user_id: str, password_hash: str, expected_hash: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "UPDATE users SET password_hash = ?1 WHERE id = ?2 AND password_hash = ?3",
+        [sql.text(password_hash), sql.text(user_id), sql.text(expected_hash)],
+    )?
+}
+
+pub fn insert_session(token_hash: str, user_id: str, created_at: str, expires_at: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,?2,?3,?4)",
+        [sql.text(token_hash), sql.text(user_id), sql.text(created_at), sql.text(expires_at)],
+    )?
+}
+
+/// Inserts a session only while `user_id` still exists with the `password_hash` the sign-in
+/// checked, so a concurrent password change, reset or account deletion cannot leave an old
+/// password's session behind. Returns 0 when that hash is no longer current.
+pub fn insert_session_checked(
+    token_hash: str,
+    user_id: str,
+    created_at: str,
+    expires_at: str,
+    password_hash: str,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec(
+        "INSERT INTO sessions(token_hash,user_id,created_at,expires_at)
+         SELECT ?1,?2,?3,?4
+         WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2 AND password_hash = ?5)",
+        [
+            sql.text(token_hash), sql.text(user_id), sql.text(created_at), sql.text(expires_at),
+            sql.text(password_hash),
+        ],
+    )?
+}
+
+pub fn delete_session(token_hash: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE token_hash = ?1", [sql.text(token_hash)])?
+}
+
+pub fn live_session(token_hash: str, now: str) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id, expires_at FROM sessions WHERE token_hash = $token_hash AND expires_at > $now".query_opt<SessionRow>()?
+}
+
+pub fn update_session_expiry(token_hash: str, expires_at: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2", [sql.text(expires_at), sql.text(token_hash)])?
+}
+
+pub fn all_session_hashes() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions", [])?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.token_hash.clone()) }
+    out
+}
+
+pub fn session_hashes_for_user(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions WHERE user_id = ?1", [sql.text(user_id)])?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.token_hash.clone()) }
+    out
+}
+
+pub fn expired_session_hashes(now: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions WHERE expires_at <= ?1", [sql.text(now)])?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.token_hash.clone()) }
+    out
+}
+
+pub fn delete_expired_sessions(now: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE expires_at <= ?1", [sql.text(now)])?
+}
+
+pub fn delete_sessions_for_user(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(user_id)])?
+}
+
+/// Users in `ids`, ordered by `username COLLATE NOCASE, username` (Rust `load_account_menu`).
+pub fn users_for_menu(ids: Vec<str>) -> Vec<UserNameRow> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0u64 { return [] }
+    let placeholders: str = ""
+    let params: Vec<sql.Val> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        if i > 0u64 { placeholders.push(",") }
+        placeholders.push("?")
+        placeholders.push_u64(i + 1u64)
+        params.push(sql.text(ids[i]))
+    }
+    let query: str = "SELECT id, username FROM users WHERE id IN ($placeholders) ORDER BY username COLLATE NOCASE, username"
+    sql.query_as<UserNameRow>(query, params.view_of())?
+}
+
+pub fn cloud_link(user_id: str) -> Option<CloudLinkRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT hub_url,token FROM cloud_links WHERE user_id = $user_id".query_opt<CloudLinkRow>()?
+}
+
+/// What deleting an account removed, for the handler's post-commit cleanup.
+pub struct DeletedAccount {
+    pub endpoints: Vec<str>,
+    pub recipes: Vec<str>,
+    pub session_hashes: Vec<str>,
+    pub device_hashes: Vec<str>,
+}
+
+/// Rust `auth.rs::delete_user`, in one `BEGIN IMMEDIATE` transaction over every per-account
+/// table. `GroupLeave.leave_group_in` and `DeviceSessions.revoke_devices_in` run inside the
+/// same transaction through `sql.InTx`; the removed session and device hashes are read under
+/// that write lock so none inserted just before the commit is left live.
+pub fn delete_user(user_id: str) -> DeletedAccount needs { sql.Db, GroupLeave, DeviceSessions } fails { sql.Error } {
+    let result: Result<DeletedAccount, sql.Error> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> DeletedAccount {
+            provide { sql.InTx(tx.id()) } {
+                let endpoint_rows: Vec<IdRow> = sql.query_as<IdRow>("SELECT id FROM ai_endpoints WHERE user_id = ?1", [sql.text(user_id.clone())])?
+                let recipes: Vec<str> = []
+                let recipe_rows: Vec<IdRow> = sql.query_as<IdRow>("SELECT id FROM recipes WHERE user_id = ?1", [sql.text(user_id.clone())])?
+                for r in recipe_rows { recipes.push(r.id.clone()) }
+                let session_hashes: Vec<str> = session_hashes_for_user(user_id.clone())?
+                let device_hashes: Vec<str> = DeviceSessions.revoke_devices_in(tx.id(), user_id.clone())?
+                GroupLeave.leave_group_in(tx.id(), user_id.clone())?
+                for statement in [
+                    "DELETE FROM recipe_thumbnail_candidates
+                     WHERE recipe_id IN (SELECT id FROM recipes WHERE user_id = ?1)",
+                    "DELETE FROM draft_thumbnails WHERE draft_id IN (SELECT id FROM ai_drafts WHERE user_id = ?1)",
+                    "DELETE FROM ai_drafts WHERE user_id = ?1",
+                    "DELETE FROM recipe_notes WHERE user_id = ?1",
+                    "DELETE FROM recipe_chat_messages WHERE user_id = ?1",
+                    "DELETE FROM recipes WHERE user_id = ?1",
+                    "DELETE FROM app_settings WHERE user_id = ?1",
+                    "DELETE FROM ai_endpoints WHERE user_id = ?1",
+                    "DELETE FROM pi_credentials WHERE user_id = ?1",
+                    "DELETE FROM sessions WHERE user_id = ?1",
+                    "DELETE FROM users WHERE id = ?1",
+                ] {
+                    let _ = sql.exec(statement, [sql.text(user_id.clone())])?
+                }
+                let endpoints: Vec<str> = []
+                for r in endpoint_rows { endpoints.push(r.id.clone()) }
+                DeletedAccount { endpoints, recipes, session_hashes, device_hashes }
+            }
+        })?
+    }
+    result?
+}

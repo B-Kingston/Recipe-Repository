@@ -1,0 +1,438 @@
+/// Recipe-layer pure parsing and text helpers ported from pi/recipe-worker.ts:
+/// JSON extraction, source verification, chat replies, cleaner evidence and
+/// the hosted-search prompt.
+namespace aiclient;
+
+priv const HOSTED_SEARCH_PROMPT: str = "You look things up on the web for a cooking assistant. Search the web for the request, then reply in plain text: the facts that answer it, short and specific, then the URLs of the pages you used, one per line. Do not answer from memory without searching.";
+priv const CLEANED_TEXT_MAX: u64 = 24_000u64;
+priv const CLEANER_SCALAR_MAX: u64 = 800u64;
+priv const CLEANER_LIST_MAX: u64 = 80u64;
+priv const CHAT_SOURCES_MAX: u64 = 8u64;
+
+/// The index of the brace closing the object opening at `start`, skipping
+/// braces inside JSON strings; None when it never closes.
+priv fn closing_brace(text: str, start: u64) -> Option<u64> {
+    let depth: i64 = 0i64
+    let in_string: bool = false
+    let at: u64 = start
+    while at < text.len() {
+        let b: u8 = text.byte(at)
+        if in_string {
+            if b == '\\' {
+                if at + 1u64 < text.len() { at += 2u64 } else { at += 1u64 }
+                continue
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+        } else if b == '{' {
+            depth += 1i64
+        } else if b == '}' {
+            depth -= 1i64
+            if depth == 0i64 { return Option.Some(at) }
+        }
+        at += 1u64
+    }
+    Option.None
+}
+
+/// Parses the first JSON object in a model reply, which may be fenced or have
+/// prose around it: each opening brace is tried with its closing brace.
+priv fn extract_json(text: str) -> Result<std.json.Value, llm.Error> {
+    let from: u64 = 0u64
+    while from < text.len() {
+        let found: Option<u64> = try {
+            Option.Some(text.find_from("{", from)?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        let start: u64 = match found {
+            .Some(s) => s,
+            .None => break,
+        }
+        match closing_brace(text, start) {
+            .Some(end) => {
+                let slice: str = text[start..end + 1u64].clone()
+                match aiwire.parse_json(slice) {
+                    .Some(v) => return .Ok(v),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        from = start + 1u64
+    }
+    .Err(llm.Error.output("Pi did not return the required JSON response."))
+}
+
+/// extract_json without surfacing its error (prose instead of JSON).
+priv fn try_extract_json(text: str) -> Option<std.json.Value> {
+    match extract_json(text) {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Removes the <cite ...> tags Claude's web search wraps around quotes and
+/// collapses runs of spaces/tabs, then trims.
+priv fn without_cite_tags(text: str) -> str {
+    let stripped: str = ""
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == '<' {
+            let p: u64 = i + 1u64
+            let skip: bool = p < text.len() && text.byte(p) == '/'
+            let q: u64 = if skip { p + 1u64 } else { p }
+            let is_cite: bool = q + 4u64 <= text.len()
+                && lower_byte(text.byte(q)) == 'c'
+                && lower_byte(text.byte(q + 1u64)) == 'i'
+                && lower_byte(text.byte(q + 2u64)) == 't'
+                && lower_byte(text.byte(q + 3u64)) == 'e'
+            let boundary: bool = is_cite && (q + 4u64 >= text.len()
+                || !is_word_byte(text.byte(q + 4u64)))
+            if boundary {
+                let close: Option<u64> = try {
+                    Option.Some(text.find_from(">", q + 4u64)?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                match close {
+                    .Some(j) => {
+                        if i > cursor { stripped.push(text[cursor..i].clone()) }
+                        cursor = j + 1u64
+                        i = j + 1u64
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+        }
+        i += 1u64
+    }
+    if cursor < text.len() { stripped.push(text[cursor..].clone()) }
+    let collapsed: str = ""
+    let c: u64 = 0u64
+    let k: u64 = 0u64
+    while k < stripped.len() {
+        let b: u8 = stripped.byte(k)
+        if b == ' ' || b == '\t' {
+            let start: u64 = k
+            while k < stripped.len() && (stripped.byte(k) == ' ' || stripped.byte(k) == '\t') { k += 1u64 }
+            if k - start >= 2u64 {
+                if start > c { collapsed.push(stripped[c..start].clone()) }
+                collapsed.push(" ")
+                c = k
+            }
+        } else {
+            k += 1u64
+        }
+    }
+    if c < stripped.len() { collapsed.push(stripped[c..].clone()) }
+    mediatext.uni_trim(collapsed)
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { (b.to_u64() + 32u64).to_u8() } else { b }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The recipePrompt tail for the request's search mode (pi/recipe-worker.ts).
+priv fn recipe_prompt(system_prompt: str, search_mode: prompts.SearchMode) -> str {
+    let output: str = "Return only one JSON object with this shape:\n{\n  \"recipe\": { ...the supplied recipe schema... },\n  \"sources\": [{ \"title\": \"source title\", \"url\": \"https://source.example\" }]\n}\nDo not use Markdown fences or add prose before or after the JSON."
+    let out: str = system_prompt.clone()
+    if search_mode is prompts.SearchMode.GapFill {
+        out.push("\n\nThe native web_search tool is available but not required for this request. The material you are given comes from an imported social video and can be incomplete, garbled, or misleading; use web_search when it is needed to fill gaps or resolve contradictions, then list every source that materially informed the recipe.\n\n")
+        out.push(output)
+        return out
+    }
+    if search_mode is prompts.SearchMode.Grounded {
+        out.push("\n\nThe native web_search tool is enabled for this request. Research before preparing the recipe. Use only URLs cited by the native search response in sources; list every source that materially informed the recipe.\n\n")
+        out.push(output)
+        return out
+    }
+    out.push("\n\n")
+    out.push(output)
+    out.push("\nUse an empty sources array.")
+    out
+}
+
+/// Grounded callers require citations; a gap-fill that searched but
+/// got no citations may keep the model's claimed URLs (acceptUnverifiable).
+priv fn verified_sources(claimed: std.json.Value, citations: Vec<llm.Citation>, accept_unverifiable: bool) -> Vec<recipe.Source> {
+    let seen: Vec<str> = []
+    let claims: Vec<recipe.Source> = []
+    match claimed {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry: std.json.Value = items.get(i).clone()
+                let url_raw: str = match entry {
+                    .Object { .. } => match field(entry, "url") { .Some(.Str { value }) => value.clone(), _ => "" },
+                    _ => "",
+                }
+                let norm: Option<str> = llm.normalize_source_url(url_raw)
+                let url: str = match norm { .Some(u) => u, .None => continue }
+                if seen.contains(url.clone()) { continue }
+                seen.push(url.clone())
+                let title: str = match entry {
+                    .Object { .. } => match field(entry, "title") { .Some(.Str { value }) => mediatext.uni_trim(value), _ => "" },
+                    _ => "",
+                }
+                claims.push(recipe.Source { url, title })
+            }
+        },
+        _ => (),
+    }
+    let verified: Vec<recipe.Source> = []
+    for i in 0..claims.len() {
+        let c: recipe.Source = claims[i]
+        match citation_title(citations, c.url.clone()) {
+            .Some(ct) => {
+                let title: str = if !c.title.is_empty() { c.title } else if !ct.is_empty() { ct } else { c.url.clone() }
+                verified.push(recipe.Source { url: c.url, title })
+            },
+            .None => (),
+        }
+    }
+    if verified.len() > 0u64 || citations.len() > 0u64 || !accept_unverifiable {
+        return verified
+    }
+    let out: Vec<recipe.Source> = []
+    for i in 0..claims.len() {
+        let c: recipe.Source = claims[i]
+        let title: str = if !c.title.is_empty() { c.title } else { c.url.clone() }
+        out.push(recipe.Source { url: c.url, title })
+    }
+    out
+}
+
+priv fn citation_title(citations: Vec<llm.Citation>, url: str) -> Option<str> {
+    for i in 0..citations.len() {
+        if citations[i].url == url { return Option.Some(citations[i].title.clone()) }
+    }
+    Option.None
+}
+
+/// The model's chat reply: JSON gives answer and label; prose is the answer.
+priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
+    let parsed: Option<std.json.Value> = match extract_json(text.clone()) { .Ok(v) => Option.Some(v), .Err(_) => Option.None }
+    let is_obj: bool = match parsed {
+        .Some(.Object { .. }) => true,
+        _ => false,
+    }
+    let reply: str = if is_obj {
+        let obj: std.json.Value = parsed ?? jobj([])
+        match field(obj, "reply") {
+            .Some(.List { items }) => {
+                let lines: Vec<str> = []
+                for i in 0..items.len() {
+                    match items.get(i) {
+                        .Str { value } => {
+                            let t: str = mediatext.uni_trim(value.clone())
+                            if !t.is_empty() { lines.push(t) }
+                        },
+                        _ => (),
+                    }
+                }
+                std.text.join(lines, "\n")
+            },
+            .Some(.Str { value }) => mediatext.uni_trim(value.clone()),
+            _ => mediatext.uni_trim(text.clone()),
+        }
+    } else {
+        mediatext.uni_trim(text.clone())
+    }
+    let plain: str = without_cite_tags(reply)
+    if plain.is_empty() { return .Err(llm.Error.output("The model returned an empty chat answer.")) }
+    let label: str = if is_obj {
+        let obj: std.json.Value = parsed ?? jobj([])
+        match field(obj, "label") {
+            .Some(.Str { value }) => mediatext.uni_trim(value.clone()),
+            _ => "",
+        }
+    } else { "" }
+    let offer: str = if is_obj {
+        let obj: std.json.Value = parsed ?? jobj([])
+        match field(obj, "offer") {
+            .Some(.Str { value }) => mediatext.uni_trim(value.clone()),
+            _ => "",
+        }
+    } else { "" }
+    .Ok(ChatAnswer { reply: plain, label, offer })
+}
+
+priv fn cleaner_scalar(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => {
+            let replaced: str = text.replace("\u{0000}", " ")
+            llm.utf16_take(mediatext.uni_trim(replaced), CLEANER_SCALAR_MAX)
+        },
+        _ => "",
+    }
+}
+
+priv fn scalar_of_opt(v: Option<std.json.Value>) -> str {
+    match v { .Some(x) => cleaner_scalar(x), .None => "" }
+}
+
+priv fn js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => {
+            let x: std.json.Value = v.clone()
+            match number_f64(x) { .Some(f) => f != 0.0f64, .None => false }
+        },
+        .Str { value } => !value.is_empty(),
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+priv fn nullish_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match field(v, key) {
+        .Some(.Null) | .None => Option.None,
+        .Some(x) => Option.Some(x),
+    }
+}
+
+priv fn or_nullish(a: Option<std.json.Value>, b: Option<std.json.Value>) -> Option<std.json.Value> {
+    match a {
+        .Some(x) => Option.Some(x.clone()),
+        .None => b.clone(),
+    }
+}
+
+priv fn joined_named_parts(item: std.json.Value) -> str {
+    let name: Option<std.json.Value> = or_nullish(nullish_field(item, "name"), nullish_field(item, "ingredient"))
+    let amount: Option<std.json.Value> = or_nullish(nullish_field(item, "amount"), nullish_field(item, "quantity"))
+    let unit: Option<std.json.Value> = nullish_field(item, "unit")
+    let parts: Vec<str> = []
+    let vals: [Option<std.json.Value>; 3] = [amount, unit, name]
+    for p in vals {
+        match p {
+            .Some(.Str { value }) => if !mediatext.uni_trim(value.clone()).is_empty() { parts.push(value.clone()) },
+            _ => (),
+        }
+    }
+    if parts.len() > 0u64 { std.text.join(parts, " ") } else { "" }
+}
+
+priv fn first_nullish(v: std.json.Value, keys: [str; 5], n: u64) -> Option<std.json.Value> {
+    for i in 0..n {
+        match nullish_field(v, keys[i]) {
+            .Some(x) => return Option.Some(x),
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn cleaner_list(value: std.json.Value) -> Vec<str> {
+    let values: Vec<std.json.Value> = []
+    match value {
+        .List { items } => for i in 0..items.len() { values.push(items.get(i).clone()) },
+        .Str { value: text } => values.push(.Str { value: text.clone() }),
+        _ => (),
+    }
+    let expanded: Vec<str> = []
+    for i in 0..values.len() {
+        let item: std.json.Value = values[i].clone()
+        match item {
+            .Str { value: text } => expanded.push(text.clone()),
+            .Object { .. } => {
+                let direct: Option<std.json.Value> = first_nullish(item, ["text", "step", "instruction", "fact", ""], 4u64)
+                match direct {
+                    .Some(d) => {
+                        if js_truthy(d.clone()) {
+                            match d { .Str { value } => expanded.push(value.clone()), _ => expanded.push("") }
+                        } else {
+                            let joined: str = joined_named_parts(item)
+                            if !joined.is_empty() { expanded.push(joined) }
+                        }
+                    },
+                    .None => {
+                        let joined: str = joined_named_parts(item)
+                        if !joined.is_empty() { expanded.push(joined) }
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..expanded.len() {
+        let s: str = cleaner_scalar(.Str { value: expanded[i].clone() })
+        if !s.is_empty() { out.push(s) }
+        if out.len() >= CLEANER_LIST_MAX { break }
+    }
+    out
+}
+
+/// Converts the model's constrained JSON into a small known-field-only text
+/// block. Unknown fields and prose are discarded.
+priv fn format_recipe_evidence(value: std.json.Value) -> Result<str, llm.Error> {
+    let root: std.json.Value = match value {
+        .Object { .. } => match field(value.clone(), "recipeEvidence") {
+            .Some(.Object { .. }) | .Some(.List { .. }) => field_or_null(value.clone(), "recipeEvidence"),
+            _ => value.clone(),
+        },
+        _ => value.clone(),
+    }
+    match root {
+        .Object { .. } => (),
+        _ => return .Err(llm.Error.output("The video cleaner returned an invalid object.")),
+    }
+    let title: str = scalar_of_opt(field(root, "title"))
+    let servings: str = scalar_of_opt(field(root, "servings"))
+    let ingredients: Vec<str> = cleaner_list(field_or_null(root, "ingredients"))
+    let steps: Vec<str> = cleaner_list(field_or_null(root, "steps"))
+    let timings: Vec<str> = cleaner_list(field_or_null(root, "timings"))
+    let notes_value: std.json.Value = match nullish_field(root, "relevant_notes") {
+        .Some(v) => v,
+        .None => field_or_null(root, "relevantNotes"),
+    }
+    let notes: Vec<str> = cleaner_list(notes_value)
+    if ingredients.len() == 0u64 && steps.len() == 0u64 {
+        return .Err(llm.Error.output("The video cleaner found no recipe facts in the video evidence."))
+    }
+    let lines: Vec<str> = []
+    if !title.is_empty() { lines.push("Dish: $title") }
+    if !servings.is_empty() { lines.push("Servings: $servings") }
+    if ingredients.len() > 0u64 {
+        lines.push("Ingredients:")
+        for item in ingredients { lines.push("- $item") }
+    }
+    if steps.len() > 0u64 {
+        lines.push("Method:")
+        for i in 0..steps.len() {
+            let line: str = ""
+            line.push_u64(i + 1u64)
+            line.push(". ")
+            line.push(steps[i])
+            lines.push(line)
+        }
+    }
+    if timings.len() > 0u64 {
+        lines.push("Timings and temperatures:")
+        for item in timings { lines.push("- $item") }
+    }
+    if notes.len() > 0u64 {
+        lines.push("Relevant recipe notes:")
+        for item in notes { lines.push("- $item") }
+    }
+    let text: str = mediatext.uni_trim(std.text.join(lines, "\n"))
+    if llm.utf16_len(text) > CLEANED_TEXT_MAX {
+        return .Err(llm.Error.output("The video cleaner returned too much text."))
+    }
+    .Ok(text)
+}
+
+/// The cleaner's reply reduced to the known evidence fields.
+priv fn cleaned_evidence(text: str) -> Result<str, llm.Error> {
+    let value: std.json.Value = extract_json(text)?
+    format_recipe_evidence(value)
+}

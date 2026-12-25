@@ -1,0 +1,16 @@
+namespace claude;
+
+/// The README example compiled as part of this package.
+pub fn ask(move api_key: str) -> str needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let options: claude.ApiOptions = claude.ApiOptions.new(api_key)
+    let request: llm.Request = llm.Request {
+        model: "claude-sonnet-5-5",
+        system: "Answer in one short sentence.",
+        messages: [llm.Message.user("What can I cook with chickpeas and lemon?")],
+        effort: .Low,
+    }
+    provide { claude.Api(options) } {
+        let reply: llm.Reply = llm.send(request)?
+        reply.text()
+    }
+}

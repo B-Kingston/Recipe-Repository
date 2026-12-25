@@ -1,0 +1,36 @@
+{{template "base" .}}{{define "title"}}Add recipe · Recipe Repository{{end}}{{define "nav_add"}} aria-current="page"{{end}}{{define "content"}}
+<section class="add-recipe" data-add-recipe>
+  <form class="recipe-sheet add-card" method="post" action="/ai/generate" data-busy-label="Researching…" data-video-busy-label="Starting…">
+    <div class="add-card-top">
+      <p class="eyebrow">Cookbook / Add recipe</p>
+      <span class="add-card-number" aria-hidden="true">No. ___</span>
+    </div>
+    <h1><label for="recipe-prompt">What are we cooking?</label></h1>
+    <p class="deck">{{$.guidance}}</p>
+    <div class="card-rule" aria-hidden="true"></div>
+    {{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+    <textarea id="recipe-prompt" class="ruled-input" name="prompt" required maxlength="4000" placeholder="A dish, a recipe name, a recipe link, or a reel…" aria-describedby="add-card-hint">{{$.prompt}}</textarea>
+    <div class="link-slips" data-link-slips data-page-note="{{if $.search_grounding}}studied &amp; cited{{else}}sent with your note{{end}}" aria-live="polite" hidden></div>
+    <div class="video-options" data-video-options>
+      {{if $.ai_key_needed}}<p class="error" role="alert">An API key is needed. <a href="/onboarding/api-key">Add an API key</a>.</p>{{else if (not $.cleaner_configured)}}<p class="error">Reading a video needs a connected AI provider for the video cleaner. <a href="/settings">Set one up in Settings</a> first.</p>{{end}}
+      <details class="advanced-options"{{if (or (or (not $.use_description) (not $.use_audio)) (not $.use_ocr))}} open{{end}}>
+        <summary>Video options</summary>
+        <input type="hidden" name="video_options" value="on">
+        <fieldset class="media-channels">
+          <legend>Read a reel from</legend>
+          <label class="check-row"><input type="checkbox" name="use_description" data-channel="caption"{{if $.use_description}} checked{{end}}> Caption<span class="field-help">The text under the post. Quickest.</span></label>
+          <label class="check-row"><input type="checkbox" name="use_audio" data-channel="speech"{{if $.use_audio}} checked{{end}}> Speech<span class="field-help">A transcript of what is said. Slowest.</span></label>
+          <label class="check-row"><input type="checkbox" name="use_ocr" data-channel="on-screen text"{{if $.use_ocr}} checked{{end}}> On-screen text<span class="field-help">Ingredient cards and captions read from the frames.</span></label>
+          <p class="field-help">Unticked sources are not downloaded or read. Keep at least one.</p>
+        </fieldset>
+        <p class="field-help">Used when the card links an Instagram or Facebook reel, one per recipe. Private, login-only, or region-blocked posts may not download. The video is processed on this server and deleted afterwards.</p>
+      </details>
+    </div>
+    <div class="add-card-actions">
+      <p class="add-card-hint" id="add-card-hint">Ideas, recipe names, links and reels: all on one card.</p>
+      <a class="button" href="/">Cancel</a>
+      <button class="primary" type="submit" data-add-submit data-video-label="Import recipe">Research &amp; generate</button>
+    </div>
+  </form>
+</section>
+{{end}}

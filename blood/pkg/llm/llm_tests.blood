@@ -1,0 +1,180 @@
+namespace llm;
+
+test "redact hides keys of every length and leaves an empty key alone" {
+    assert redact("bad key sk-secret-1234 here", "sk-secret-1234") == "bad key [key] here"
+    assert redact("short abc stays", "abc") == "short [key] stays"
+    assert redact("two abc and abc", "abc") == "two [key] and [key]"
+    assert redact("unchanged", "") == "unchanged"
+    assert redact("sk-12345678 twice sk-12345678", "sk-12345678") == "[key] twice [key]"
+}
+
+test "header_safe_key accepts printable ASCII keys only, up to 4096 bytes" {
+    assert header_safe_key("sk-ant-api03-abc_123")
+    assert !header_safe_key("")
+    assert !header_safe_key("sk-abc def")
+    assert !header_safe_key("sk-abc\r\nX: y")
+    assert !header_safe_key("sk-é")
+    assert !header_safe_key("sk-abc\u{7f}")
+    let max: str = ""
+    for _i in 0..4096u64 { max.push("k") }
+    assert header_safe_key(max.clone())
+    max.push("k")
+    assert !header_safe_key(max)
+}
+
+test "status_retryable matches the Node worker and 529" {
+    assert status_retryable(408u16)
+    assert status_retryable(409u16)
+    assert status_retryable(425u16)
+    assert status_retryable(429u16)
+    assert status_retryable(500u16)
+    assert status_retryable(502u16)
+    assert status_retryable(503u16)
+    assert status_retryable(529u16)
+    assert !status_retryable(400u16)
+    assert !status_retryable(401u16)
+    assert !status_retryable(404u16)
+}
+
+test "parse_retry_after reads integer seconds" {
+    assert parse_retry_after(" 2 ") == Option.Some(2_000u64)
+    assert parse_retry_after("0") == Option.Some(0u64)
+    assert parse_retry_after("-1") is .None
+    assert parse_retry_after("1.5") is .None
+    assert parse_retry_after("") is .None
+    assert parse_retry_after("99999999999999999999") is .None
+    assert parse_retry_after("18446744073709551615") == Option.Some(std.u64.MAX)
+    assert parse_retry_after("18446744073709551616") is .None
+}
+
+test "retry plan honors retry-after, attempts and the deadline" {
+    let p: RetryPolicy = RetryPolicy.default()
+    assert p.delay_ms(1u64, Option.None) == 500u64
+    assert p.delay_ms(2u64, Option.None) == 1_000u64
+    assert p.delay_ms(1u64, Option.Some(7_000u64)) == 7_000u64
+    assert p.delay_ms(1u64, Option.Some(999_000u64)) == 30_000u64
+    assert plan_retry(p, 1u64, 429u16, Option.Some(7_000u64), 60_000u64) == Option.Some(7_000u64)
+    assert plan_retry(p, 1u64, 429u16, Option.Some(7_000u64), 5_000u64) is .None
+    assert plan_retry(p, 3u64, 500u16, Option.None, 60_000u64) is .None
+    assert plan_retry(p, 1u64, 401u16, Option.None, 60_000u64) is .None
+    // A wait equal to the remaining deadline is allowed; one more is not.
+    assert plan_retry(p, 1u64, 429u16, Option.Some(5_000u64), 5_000u64) == Option.Some(5_000u64)
+    assert plan_retry(p, 1u64, 429u16, Option.Some(5_001u64), 5_000u64) is .None
+    // Exponential backoff uses shift 2 (1s) at attempt 2, saturating at max.
+    let q: RetryPolicy = RetryPolicy { max_attempts: 30u64, base_delay_ms: 1u64, max_delay_ms: std.u64.MAX }
+    assert q.delay_ms(0u64, Option.None) == 1u64
+    assert q.delay_ms(2u64, Option.None) == 2u64
+    assert q.delay_ms(21u64, Option.None) == 1_048_576u64
+    assert q.delay_ms(30u64, Option.None) == 1_048_576u64
+}
+
+test "deadline remaining doubles as a clock limit" {
+    let d: Deadline = deadline_at(1_000_000u64, 5u64)
+    assert d.at_ns == 6_000_000u64
+    assert d.remaining_ms(1_000_000u64) == Option.Some(5u64)
+    assert d.remaining_ms(5_500_000u64) == Option.Some(1u64)
+    assert d.remaining_ms(6_000_000u64) is .None
+    assert d.remaining_ms(9_000_000u64) is .None
+    assert deadline_at(std.u64.MAX, 5u64).at_ns == std.u64.MAX
+}
+
+test "parse_effort normalizes like the Node worker" {
+    assert parse_effort("") is .Ok(.Low)
+    assert parse_effort("  ") is .Ok(.Low)
+    assert parse_effort(" Medium ") is .Ok(.Medium)
+    assert parse_effort("XHIGH") is .Ok(.XHigh)
+    assert parse_effort("max") is .Ok(.Max)
+    let bad: Result<Effort, Error> = parse_effort("turbo")
+    match bad {
+        .Err(e) => {
+            assert e.kind is ErrorKind.Input
+            assert e.message == "Invalid reasoningEffort: turbo"
+        },
+        .Ok(_) => assert false,
+    }
+    match parse_effort("default") {
+        .Err(e) => assert e.kind is ErrorKind.Input,
+        .Ok(_) => assert false,
+    }
+}
+
+test "content helpers build the shared blocks" {
+    let none: std.json.Value = .Null
+    let r: Request = Request {
+        model: "m",
+        messages: [
+            Message.user("hi"),
+            Message.assistant([Content.tool_use("c1", "look", none.clone())]),
+            Message.with_tool_results([Content.tool_result("c1", "done", false)]),
+        ],
+        tools: [Tool { name: "look", description: "Look.", schema: none.clone() }],
+        effort: .Low,
+        search: Search.hosted(),
+        max_tokens: 100u64,
+    }
+    assert r.messages.len() == 3u64
+    assert r.messages[0].role is .User
+    let reply: Reply = Reply {
+        content: [
+            Content.text("a"),
+            Content.tool_use("c1", "look", none),
+            Content.text("b"),
+        ],
+        stop: .ToolUse,
+    }
+    assert reply.text() == "ab"
+    assert reply.has_tool_use()
+    assert reply.tool_calls().len() == 1u64
+    assert reply.tool_calls()[0].name == "look"
+    assert !Reply { stop: .EndTurn }.is_refusal()
+    assert Reply { stop: .Refusal }.is_refusal()
+    assert Reply { stop: .EndTurn, content: [Content.text("no"), Content.refusal("no")] }.is_refusal()
+}
+
+test "http_error maps statuses without ever adding secrets" {
+    let e: Error = http_error(529u16, "overloaded", Option.Some(1_000u64))
+    assert e.kind is .Server
+    assert e.retryable
+    assert e.status == .Some(529u16)
+    assert e.retry_after_ms == .Some(1_000u64)
+    assert e.message == "API returned HTTP 529: overloaded"
+    let auth: Error = http_error(401u16, "", Option.None)
+    assert auth.kind is .Auth
+    assert !auth.retryable
+    assert auth.message == "API returned HTTP 401"
+    assert http_error(429u16, "", Option.None).kind is .RateLimited
+    assert http_error(400u16, "bad", Option.None).kind is .Rejected
+    // 408 is a retryable Timeout; 403 permission_error is Rejected, not Auth.
+    let timeout: Error = http_error(408u16, "", Option.None)
+    assert timeout.kind is .Timeout
+    assert timeout.retryable
+    let denied: Error = http_error(403u16, "{\"type\":\"permission_error\"}", Option.None)
+    assert denied.kind is .Rejected
+    assert !denied.retryable
+    // A 400 authentication_error / invalid key body is Auth despite the status.
+    assert http_error(400u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}", Option.None).kind is .Auth
+    assert http_error(500u16, "invalid_api_key", Option.None).kind is .Auth
+    assert http_error(400u16, "invalid-x-api-key", Option.None).kind is .Auth
+    assert http_error(400u16, "invalidapikey", Option.None).kind is .Auth
+    assert http_error(400u16, "status:   401", Option.None).kind is .Auth
+    assert http_error(400u16, "401 - account unauthorized", Option.None).kind is .Auth
+    assert http_error(400u16, "account unauthorized in 401 response", Option.None).kind is .Auth
+    assert http_error(400u16, "token_expired", Option.None).kind is .Auth
+    assert http_error(400u16, "credit balance too low", Option.None).kind is .Rejected
+    assert http_error(404u16, "model not found", Option.None).kind is .Rejected
+    assert http_error(401u16, "anything", Option.None).kind is .Auth
+}
+
+test "normalize_source_url matches the Node canonicalizer" {
+    assert normalize_source_url("https://example.com/recipe/#step-1") == Option.Some("https://example.com/recipe")
+    assert normalize_source_url("https://example.com/") == Option.Some("https://example.com/")
+    assert normalize_source_url("https://example.com/a///") == Option.Some("https://example.com/a")
+    assert normalize_source_url("https://EXAMPLE.com/a?x=1#f") == Option.Some("https://example.com/a?x=1")
+    assert normalize_source_url("ftp://example.com/recipe") is .None
+    assert normalize_source_url("not a url") is .None
+    assert normalize_source_url("   ") is .None
+    assert normalize_source_url("https://user:pass@example.com/a?x=1#f") == Option.Some("https://user:pass@example.com/a?x=1")
+    assert normalize_source_url("https://example.com/a?x=1^2") == Option.Some("https://example.com/a?x=1^2")
+    assert normalize_source_url("https://example.com/a^b") == Option.Some("https://example.com/a^b")
+    assert normalize_source_url("https://example.com/a?q=<>|^") == Option.Some("https://example.com/a?q=%3C%3E|^")
+}

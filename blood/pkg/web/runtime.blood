@@ -1,0 +1,291 @@
+/// `pkg/http` layers over the seam: [[Web.Exchange]] on the reactor thread, [[Web.Worker]] on the
+/// worker pool, live events, and [[serve]], which runs until a signal and stops in order.
+namespace web
+
+priv const TOPIC_HEADER: str = "x-server-sse-topic"
+priv const FIRST_HEADER: str = "x-server-sse-first"
+priv const SINCE_HEADER: str = "x-server-sse-since"
+
+/// The longest one request (head and body) may take from the connection opening or the last
+/// answer; slow healthy uplinks (10 MiB at 50 KiB/s) fit, while the per-body rate and pause
+/// limits cut stalled or trickling clients sooner.
+pub const REQUEST_IDLE_MS: u64 = 300_000u64;
+
+/// `pkg/http` settings for this app. A whole request (head and body) must arrive within
+/// [[REQUEST_IDLE_MS]], and no 15-second pause is allowed while it is arriving; an idle
+/// kept-alive connection closes after [[REQUEST_IDLE_MS]] and an answer may take 15 minutes to
+/// go out. Bodies up to [[SMALL_BODY]] need no token, so strangers cannot hold connections by
+/// saying little; [[Peers.arm_body]] also caps each body at 2 KiB/s after a 30-second grace.
+/// Rust had no limits here.
+pub fn http_config() -> http.Config {
+    http.Config {
+        max_body: READ_BODY_CEILING, idle_ms: REQUEST_IDLE_MS, read_progress_ms: 15_000u64, write_ms: 900_000u64,
+    }
+}
+
+/// Worker pool settings: `max_in_flight` requests run or wait before the server answers 503.
+pub fn worker_config(workers: u64 = 32u64, max_in_flight: u64 = 512u64) -> http.WorkerConfig {
+    http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight }, workers, max_response_bytes: 134_217_728u64,
+    }
+}
+
+/// More topics than connections, so a subscription is never refused for want of one.
+pub fn hub_config() -> http.SseHubConfig { http.SseHubConfig { max_pending_per_conn: 4_096u64, max_topics: 65_536u64 } }
+
+/// Request bodies held in memory at once, for `server.Peers.Memory`. Each buffered 10 MiB
+/// upload also holds a bound value and SQLite binding (~3x), so 192 MiB keeps 50 concurrent
+/// 10 MiB PUTs well inside the live app's 2 GiB container instead of OOM-killing it.
+pub const MAX_BUFFERED: u64 = 201_326_592
+
+/// An SSE reply travels to `on_send` in header lines that are removed before sending. `since` is
+/// [[Live.now]] from before the handler ran.
+priv fn outcome(move r: server.Reply, since: u64) -> http.Outcome needs { std.Log } {
+    match move r {
+        .Response(res) => http.Outcome.Reply(move res),
+        .Sse { head, config, topic, first } => try {
+            let head: http.ResponseHead = head.with_header(TOPIC_HEADER, topic)?.with_header(SINCE_HEADER, "$since")?
+            if first is .Some(text) { head = head.with_header(FIRST_HEADER, text)? }
+            http.Outcome.Sse { head, config, flight: http.FlightId.new() }
+        } catch {
+            _ => {
+                std.Log.error("an event stream's topic or first event is not one line of text")
+                http.Outcome.Reply(http.Response.empty(500u16))
+            },
+        },
+    }
+}
+
+priv fn handle_owned(meta: http.RequestMeta, move req: http.Request, trust_proxy: bool) -> http.Outcome needs { Feature, Gate, ErrorPage, Live, server.Peers, std.Log } {
+    let token: u64 = meta.conn_id.raw()
+    server.Peers.disarm_body(token)
+    let since: u64 = Live.now()
+    let out: http.Outcome = outcome(answer(meta, move req, server.Peers.lookup(token), trust_proxy), since)
+    server.Peers.release(token)
+    out
+}
+
+/// Arms the arrival budget for a body that `check_body` allowed through. Bytes already read
+/// with the head count as received; a chunked body uses its route's logical limit.
+priv fn arm_request_body(meta: http.RequestMeta, req: http.Request, size: u64) needs { server.Peers } {
+    if size == 0u64 && !req.head.chunked { return }
+    let head_end: u64 = req.head.headers.off.to_u64() + req.head.headers.len.to_u64() + 2u64
+    let buffered: u64 = if req.rx.len() > head_end { req.rx.len() - head_end } else { 0u64 }
+    server.Peers.arm_body(meta.conn_id.raw(), size, buffered, REQUEST_IDLE_MS)
+}
+
+/// Refuses a large body before it is read: over [[SMALL_BODY]] it needs a live token and room in
+/// the shared body memory. A client that asks before it sends (`Expect: 100-continue`) needs the
+/// token for any size, so it is not told to go on and then turned away.
+priv fn check_body(meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Gate, ErrorPage, LiveTokens, server.Peers, std.Log } {
+    let cap: u64 = match meta.body_plan { .Worker { max_bytes } | .Buffer { max_bytes } => max_bytes ?? DEFAULT_BODY, _ => 0u64 }
+    let size: u64 = if req.head.chunked { cap } else { req.head.content_length }
+    if size <= SMALL_BODY && !req.head.expect_continue {
+        arm_request_body(meta, req, size)
+        return .None
+    }
+    let head_only: http.Request = req.clone()
+    head_only.body_span = std.bytes.Span { off: 0u32, len: 0u32 }
+    let ctx: server.Ctx = server.Ctx.new(meta, move head_only, .None, false)
+    if ctx.is_unknown_path() { return .Some(http.Response.empty(404u16)) }
+    let access: Access = access_of(meta.route_id)
+    let call: Call = Call { ctx, session: Session {} }
+    if !(access is .Raw) && !(access is .RawOpen) && !server.same_origin_allows(call.ctx) { return .Some(server.htmx_apply(server.htmx_capture(req), render_error(call, Error.CrossOrigin))) }
+    // Nobody signs in to these, so a wrong method is answered now.
+    if !(access is .Session) {
+        match call.ctx.unmatched() {
+            .Some(res) => return .Some(res),
+            .None => (),
+        }
+        match synthetic_wrong_method(meta.route_id) {
+            .Some(res) => return .Some(res),
+            .None => (),
+        }
+    }
+    // Routes before sign-in (Public and RawOpen) have a small fixed limit outside the upload pool.
+    if access is .Public || access is .RawOpen {
+        if size > SMALL_BODY { return .Some(body_limit_response()) }
+        arm_request_body(meta, req, size)
+        return .None
+    }
+    let owner: Option<str> = live_owner(req, access)
+    if owner is .None {
+        if access is .Raw { return .Some(render_error(call, Error.SyncUnauthorized)) }
+        return match move Gate.turn_away(call.ctx) { .Response(res) => .Some(res), .Sse { .. } => .Some(http.Response.empty(401u16)) }
+    }
+    // A body over the route's logical limit is refused before reading, with axum's text.
+    if size > cap { return .Some(body_limit_response()) }
+    if size <= SMALL_BODY {
+        arm_request_body(meta, req, size)
+        return .None
+    }
+    let account: str = match move owner { .Some(v) => v, .None => "" }
+    let reserved: bool = if account == "" {
+        server.Peers.reserve(meta.conn_id.raw(), size)
+    } else {
+        server.Peers.reserve_account(meta.conn_id.raw(), size, account)
+    }
+    if !reserved {
+        std.Log.warn("request body refused: the shared body memory is full")
+        return .Some(http.Response.status(503u16).with_header("Retry-After", "5"))
+    }
+    arm_request_body(meta, req, size)
+    .None
+}
+
+/// Routes, the check before a body is read, answers to [[fast_get]] routes, and live streams.
+pub layer Web.Exchange(trust_proxy: bool): http.Exchange needs { Feature, Gate, ErrorPage, LiveTokens, Live, server.Peers, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // The reactor reads `req.rx` again after this call and closes the connection when it was
+        // moved out, so this side clones. Bodies here are at most SMALL_BODY.
+        handle_owned(meta, req.clone(), trust_proxy)
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match check_body(meta, req) { .Some(res) => http.ExchangeHeadVerdict.Reply(res), .None => http.ExchangeHeadVerdict.Proceed }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let .Some(topic) = head.headers.get(TOPIC_HEADER) else { return }
+        let since: u64 = std.num.parse_u64(head.headers.get(SINCE_HEADER) ?? "") catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        if !Live.open(meta.conn_id, topic, head.headers.get(FIRST_HEADER), since) { std.Log.error("an event stream could not subscribe") }
+        for name in [TOPIC_HEADER, SINCE_HEADER, FIRST_HEADER] { head.headers.remove(name) }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { LiveTokens.unwatch(meta.conn_id) }
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut _out: std.bytes.Bytes) -> http.PullStep { http.PullStep.Done }
+    fn pipe_chunk(_meta: http.RequestMeta, _flight: http.FlightId, _chunk: [u8], _done: bool, mut _out: std.bytes.Bytes) -> http.PullStep { http.PullStep.Done }
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> { .Some(move detached) }
+}
+
+/// Every [[route]] handler, on the worker pool. The request body is moved, not copied.
+pub layer Web.Worker(trust_proxy: bool): http.WorkerHandler needs { Feature, Gate, ErrorPage, Live, server.Peers, std.Log } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rx: std.bytes.Bytes = std.mem.replace(mut req.rx, std.bytes.Bytes.new())
+        handle_owned(meta, http.Request {
+            head: req.head, body_span: req.body_span, trailers: req.trailers, params: req.params,
+            param_count: req.param_count, route_id: req.route_id, match_status: req.match_status,
+            allow: req.allow.clone(), pattern: req.pattern.clone(), rx: move rx,
+        }, trust_proxy)
+    }
+}
+
+/// Sends events to open streams, from any thread.
+///
+/// Every stream ends on the topic's last event, as Rust's `/v1/live` ends on the last revision: one
+/// published while a stream is being opened is sent when it opens, and a client that falls behind
+/// misses events in between, never the last. So an event says what is so now ("revision 7",
+/// "changed"), and comes after the change is in the database. "Last" is the order of the calls: when
+/// an event carries a value, one thread publishes the topic.
+pub shareable service Live default Live.None {
+    /// Sends `data` to every stream on `topic`; returns how many took it.
+    fn publish(topic: str, data: str) -> u64;
+    /// Open streams on `topic`.
+    fn watchers(topic: str) -> u64;
+    /// How many events were ever published. A handler takes it before it reads the state it opens a
+    /// stream with.
+    fn now() -> u64;
+    /// Subscribes `conn` to `topic`, queues `first`, then the last event published to `topic` when
+    /// that came after `since`, all as one step with [[publish]] so nothing is lost while a stream
+    /// opens.
+    fn open(conn: http.ConnId, topic: str, first: Option<str>, since: u64) -> bool;
+}
+pub layer Live.None: Live {
+    fn publish(_topic: str, _data: str) -> u64 { 0u64 }
+    fn watchers(_topic: str) -> u64 { 0u64 }
+    fn now() -> u64 { 0u64 }
+    fn open(_conn: http.ConnId, _topic: str, _first: Option<str>, _since: u64) -> bool { false }
+}
+priv struct LastEvent {
+    priv number: u64,
+    priv frame: http.SseFrame,
+}
+priv struct LiveState {
+    priv published: u64,
+    priv last: Map<str, LastEvent>,
+}
+priv fn live_publish(mut st: LiveState, handle: http.ServerHandle, topic: str, data: str) -> u64 needs { http.SseHub } {
+    st.published += 1u64
+    let frame: http.SseFrame = http.SseFrame.data(data.clone())
+    let _ = st.last.insert(topic.clone(), LastEvent { number: st.published, frame: frame.clone() })
+    let n: u64 = http.SseHub.publish(topic, frame)
+    if n > 0u64 || http.SseHub.subscriber_count(topic) > 0u64 { handle.wake() }
+    n
+}
+priv fn live_open(mut st: LiveState, conn: http.ConnId, topic: str, first: Option<str>, since: u64) -> bool needs { http.SseHub } {
+    if !http.SseHub.subscribe(conn, topic) { return false }
+    if first is .Some(text) { let _ = http.SseHub.push_to(conn, http.SseFrame.data(text.clone())) }
+    match st.last.get_view(topic) {
+        .Some(e) => if e.number > since { let _ = http.SseHub.push_to(conn, e.frame.clone()) },
+        .None => (),
+    }
+    true
+}
+pub layer Live.Hub(handle: http.ServerHandle): Live needs { http.SseHub } {
+    let state: std.sync.Mutex<LiveState> = std.sync.Mutex.new<LiveState>(LiveState { published: 0u64, last: Map.new<str, LastEvent>() })
+    fn publish(topic: str, data: str) -> u64 {
+        std.sync.Mutex.with<LiveState, u64>(state, |mut st: LiveState| -> u64 { live_publish(mut st, handle, topic, data) })
+    }
+    fn watchers(topic: str) -> u64 { http.SseHub.subscriber_count(topic) }
+    fn now() -> u64 {
+        std.sync.Mutex.with<LiveState, u64>(state, |mut st: LiveState| -> u64 { st.published })
+    }
+    fn open(conn: http.ConnId, topic: str, first: Option<str>, since: u64) -> bool {
+        std.sync.Mutex.with<LiveState, bool>(state, |mut st: LiveState| -> bool { live_open(mut st, conn, topic, first, since) })
+    }
+}
+
+/// Runs the server, its worker pool and the job runners until SIGTERM or SIGINT, then stops in
+/// order: no new connections, `drain_ms` for open requests, then every job is cancelled and waited
+/// for. Returns `""`, or what went wrong. Loops of the app itself (pruning, the revision check)
+/// are forked around this call; they must end when it returns, for nothing here ends them.
+///
+/// A handler or job still busy `grace_ms` later does not hold the server up: the process ends with
+/// status 0. That is safe in the middle of a commit. With SQLite's WAL a transaction counts from
+/// the moment its commit frame is in the log; a process that ends before that has changed nothing,
+/// and one that ends after it has lost nothing, whoever was told. Rust ends the same way, at once.
+pub fn serve(move srv: http.BoundServer, pool: http.WorkerPool, signals: std.sys.SignalWatcher, runners: Runners = Runners {}, grace_ms: u64 = 3_000u64) -> str needs { std.os.Libc, std.Log, http.Exchange, http.WorkerHandler, http.WorkerLane, http.Ticker, http.PipeLane, http.SseHub, Jobs, JobWork, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let finished: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    scope {
+        let workers = fork { pool.run() }
+        let jobs = fork { run_jobs(runners) }
+        let fault: str = try { srv.run_on_signals(signals)?; "" } catch {
+            std.sys.IoError { kind, .. } => "io: $kind",
+            http.RouteConflict.InvalidPattern { path, reason, .. } => "route $path: $reason",
+            e => "routes: $e",
+        }
+        let guard = fork {
+            if !finished.wait_timeout(grace_ms * 1_000_000u64) {
+                std.Log.warn("stopped while a request or job was still busy")
+                std.os.exit(0u8)
+            }
+        }
+        Jobs.stop()
+        pool.close()
+        jobs.join_ok()
+        workers.join_ok()
+        finished.notify_all()
+        guard.join_ok()
+        fault
+    }
+}
+
+/// [[serve]] until `http.ServerHandle.shutdown`, for tests.
+pub fn serve_until_shutdown(move srv: http.BoundServer, pool: http.WorkerPool, runners: Runners = Runners {}) -> str needs { http.Exchange, http.WorkerHandler, http.WorkerLane, http.Ticker, http.PipeLane, http.SseHub, Jobs, JobWork, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    scope {
+        let workers = fork { pool.run() }
+        let jobs = fork { run_jobs(runners) }
+        let fault: str = try { srv.run()?; "" } catch {
+            std.sys.IoError { kind, .. } => "io: $kind",
+            http.RouteConflict.InvalidPattern { path, reason, .. } => "route $path: $reason",
+            e => "routes: $e",
+        }
+        Jobs.stop()
+        pool.close()
+        jobs.join_ok()
+        workers.join_ok()
+        fault
+    }
+}

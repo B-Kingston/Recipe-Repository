@@ -1,0 +1,474 @@
+namespace mediatext;
+
+/// Longest description or transcript text kept from external sources.
+pub const DESCRIPTION_MAX_CHARS: u64 = 20_000;
+
+/// `value` trimmed (Unicode whitespace) and cut to at most `max` scalars, with an ellipsis
+/// added when something was cut. Scans at most `max + 1` scalars.
+pub fn bounded_text(value: str, max: u64) -> str {
+    let trimmed: view str = scale.trim_unicode_view(value)
+    let n: u64 = trimmed.len()
+    let tb: [u8] = trimmed
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < n && count < max {
+        let b: u8 = tb[at]
+        if b < 128u8 {
+            at += 1
+        } else {
+            at += std.text.scalar_len(b)
+        }
+        count += 1
+    }
+    if at >= n {
+        let out: str = ""
+        out.push(trimmed)
+        out
+    } else {
+        let out: str = ""
+        out.push(trimmed[0..at])
+        out.push("…")
+        out
+    }
+}
+
+/// A text field of yt-dlp's JSON. Its strings are plain text, so a caption that really says
+/// `&amp;` keeps it.
+pub fn string_field(value: std.json.Value, field: str) -> Option<str> {
+    let got: Option<view std.json.Value> = std.json.Value.get_view(value, field)
+    match got {
+        .Some(v) => match v {
+            .Str { value: text } => {
+                let bounded: str = bounded_text(text, DESCRIPTION_MAX_CHARS)
+                if scale.trim_unicode(bounded).is_empty() { .None } else { .Some(bounded) }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn value_f64(value: view std.json.Value) -> Option<f64> {
+    json_f64(value)
+}
+
+priv fn obj_field(value: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    std.json.Value.get_view(value, key)
+}
+
+priv fn arr_elem(value: view std.json.Value, i: u64) -> Option<view std.json.Value> {
+    std.json.Value.at_view(value, i)
+}
+
+/// Positive container or metadata durations round to whole seconds; zero or non-finite values
+/// mean "unknown".
+pub fn whole_seconds(seconds: f64) -> Option<u64> {
+    if std.f64.is_finite(seconds) && seconds > 0.0 {
+        .Some(std.f64.round(seconds).to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn metadata_duration(metadata: std.json.Value) -> Option<u64> {
+    match obj_field(metadata, "duration") {
+        .Some(v) => match value_f64(v) {
+            .Some(f) => whole_seconds(f),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The extractor's duration wins; the container's covers platforms whose metadata carries none.
+pub fn resolve_duration(from_metadata: Option<u64>, probed: Option<f64>) -> Option<u64> {
+    match from_metadata {
+        .Some(d) => .Some(d),
+        .None => match probed {
+            .Some(f) => whole_seconds(f),
+            .None => .None,
+        },
+    }
+}
+
+/// Swaps the stored size when the display matrix turns the picture a quarter.
+pub fn oriented_dimensions(width: u32, height: u32, rotation: i64) -> (u32, u32) {
+    let r: i64 = rotation % 180
+    let r: i64 = if r < 0 { r + 180 } else { r }
+    if r == 90 { (height, width) } else { (width, height) }
+}
+
+/// Parses an ffprobe frame-rate string such as "30/1" or "30000/1001".
+pub fn parse_frame_rate(value: str) -> Option<f64> {
+    let rate_text: view str = scale.trim_unicode_view(value)
+    let first: Option<f64> = parse_f64_opt(rate_text)
+    match first {
+        .Some(rate) => {
+            if rate > 0.0 && std.f64.is_finite(rate) { return .Some(rate) }
+            return .None
+        },
+        .None => {}
+    }
+    let slash: Option<u64> = find_byte_opt(rate_text, '/')
+    let Some(idx) = slash else { return .None }
+    let num: view str = scale.trim_unicode_view(rate_text[0..idx])
+    let den: view str = scale.trim_unicode_view(rate_text[idx + 1..rate_text.len()])
+    let Some(n) = parse_f64_opt(num) else { return .None }
+    let Some(d) = parse_f64_opt(den) else { return .None }
+    if d <= 0.0 { return .None }
+    let rate: f64 = n / d
+    if rate > 0.0 && std.f64.is_finite(rate) { .Some(rate) } else { .None }
+}
+
+priv fn parse_f64_opt(s: view str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn find_byte_opt(s: view str, b: u8) -> Option<u64> {
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == b { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn is_mark(cp: u32) -> bool {
+    scale.char_is_whitespace(cp) || is_invisible_mark(cp)
+}
+
+/// Bounds of `s[start0..end0]` without leading or trailing whitespace/invisible marks.
+priv fn trim_marks_bounds(s: str, start0: u64, end0: u64) -> (u64, u64) {
+    let at: u64 = start0
+    while at < end0 {
+        let (cp, len) = decode_at(s, at)
+        if !is_mark(cp) { break }
+        at += len
+    }
+    let start: u64 = at
+    let end: u64 = end0
+    while end > start {
+        let prev: u64 = scalar_before(s, end)
+        let (cp, _) = decode_at(s, prev)
+        if !is_mark(cp) { break }
+        end = prev
+    }
+    (start, end)
+}
+
+/// Rust `text.split(pred).filter(!empty).join(" ").to_lowercase()` for the mark predicate.
+priv fn flatten_marks(text: str) -> str {
+    let out: str = ""
+    let n: u64 = text.len()
+    let at: u64 = 0
+    let first: bool = true
+    while at < n {
+        let (cp, len) = decode_at(text, at)
+        if is_mark(cp) { at += len; continue }
+        let start: u64 = at
+        while at < n {
+            let (c2, l2) = decode_at(text, at)
+            if is_mark(c2) { break }
+            at += l2
+        }
+        if !first { out.push(" ") }
+        first = false
+        out.push(text[start..at])
+    }
+    scale.lower_unicode(out)
+}
+
+/// Whether the flattened/lowercased `text[start0..end0]` and `caption` (already flattened and
+/// lowercased) are non-empty and one is a prefix of the other. Streams without copying all of
+/// the candidate.
+priv fn flattened_prefix_relationship(text: str, start0: u64, end0: u64, caption: str) -> bool {
+    if caption.is_empty() { return false }
+    let out_len: u64 = 0
+    let cap_at: u64 = 0
+    let cap_n: u64 = caption.len()
+    let at: u64 = start0
+    let first: bool = true
+    while at < end0 {
+        let (cp, len) = decode_at(text, at)
+        if is_mark(cp) { at += len; continue }
+        let ws: u64 = at
+        while at < end0 {
+            let (c2, l2) = decode_at(text, at)
+            if is_mark(c2) { break }
+            at += l2
+        }
+        if !first {
+            if cap_at < cap_n {
+                if caption.byte(cap_at) != 32 { return false }
+                cap_at += 1
+            } else {
+                return out_len > 0
+            }
+            out_len += 1
+        }
+        first = false
+        let word: view str = text[ws..at]
+        let lowered: str = scale.lower_unicode(word.to_owned())
+        let lb: [u8] = lowered
+        let li: u64 = 0
+        while li < lb.len {
+            if cap_at >= cap_n { return true }
+            if caption.byte(cap_at) != lb[li] { return false }
+            li += 1
+            cap_at += 1
+            out_len += 1
+        }
+    }
+    out_len > 0
+}
+
+/// Whether lowercasing `s` ends with ASCII lowercase `suffix` (checked from the end, without
+/// allocating the whole lowercase string).
+priv fn lower_ends_with_ascii(s: str, suffix: str) -> bool {
+    let sb: [u8] = suffix
+    let mut_suffix: u64 = sb.len
+    let at: u64 = s.len()
+    while mut_suffix > 0 {
+        if at == 0 { return false }
+        let prev: u64 = scalar_before(s, at)
+        let (cp, _) = decode_at(s, prev)
+        let l = scale.lower_unicode_cp(cp)
+        if l.2 >= 2u8 {
+            if l.1 > 127 || l.1 != sb[mut_suffix - 1].to_u32() { return false }
+            mut_suffix -= 1
+            if mut_suffix == 0 { return true }
+        }
+        if l.0 > 127 || l.0 != sb[mut_suffix - 1].to_u32() { return false }
+        mut_suffix -= 1
+        at = prev
+    }
+    true
+}
+
+/// Platforms whose page titles read `<account> on <Platform>: "<caption>"`.
+priv const TITLE_PLATFORM_SUFFIXES: [str; 2] = [" on instagram", " on facebook"];
+
+/// Instagram and Facebook page titles embed the whole caption; when the shape is
+/// `<account>: "<quoted text>"` and either the account names the platform or the quoted text
+/// repeats the caption, only the account part is kept. Linear in the title and description.
+pub fn account_title(title: str, description: str) -> str {
+    let (ts, te): (u64, u64) = trim_marks_bounds(title, 0, title.len())
+    let caption: str = flatten_marks(description)
+    let at: u64 = ts
+    while at < te {
+        let (cp, len) = decode_at(title, at)
+        if cp == 0x3a {
+            let (as_, ae): (u64, u64) = trim_marks_bounds(title, ts, at)
+            if as_ < ae {
+                let (qs, qe): (u64, u64) = trim_marks_bounds(title, at + len, te)
+                if qs < qe {
+                    let (open_cp, open_len) = decode_at(title, qs)
+                    if open_cp == 0x22 || open_cp == 0x201c {
+                        let last_pos: u64 = scalar_before(title, qe)
+                        let (close_cp, _) = decode_at(title, last_pos)
+                        if last_pos >= qs + open_len && (close_cp == 0x22 || close_cp == 0x201d) {
+                            let names_platform: bool = false
+                            let account: view str = title[as_..ae]
+                            let si: u64 = 0
+                            while si < TITLE_PLATFORM_SUFFIXES.len {
+                                if lower_ends_with_ascii(account, TITLE_PLATFORM_SUFFIXES[si]) {
+                                    names_platform = true
+                                    break
+                                }
+                                si += 1
+                            }
+                            let repeats: bool = if caption.is_empty() {
+                                false
+                            } else {
+                                flattened_prefix_relationship(title, qs + open_len, last_pos, caption)
+                            }
+                            if names_platform || repeats {
+                                let out: str = ""
+                                out.push(account)
+                                return out
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        at += len
+    }
+    let out: str = ""
+    if ts < te { out.push(title[ts..te]) }
+    out
+}
+
+/// Removes HTML-like tags from a title text.
+pub fn strip_tags(value: str) -> str {
+    let out: str = ""
+    let inside: bool = false
+    let at: u64 = 0
+    while at < value.len() {
+        let (cp, len) = decode_at(value, at)
+        if cp == 0x3c { inside = true } else if cp == 0x3e { inside = false }
+        else if !inside { push_cp(mut out, cp) }
+        at += len
+    }
+    out
+}
+
+/// The character a reference names, from its text between `&` and `;`.
+priv fn decode_reference(name: view str) -> Option<u32> {
+    if name == "amp" { return .Some(0x26) }
+    if name == "quot" { return .Some(0x22) }
+    if name == "apos" { return .Some(0x27) }
+    if name == "lt" { return .Some(0x3c) }
+    if name == "gt" { return .Some(0x3e) }
+    if name.len() == 0 || name.byte(0) != '#' { return .None }
+    let radix: u32 = 10
+    let start: u64 = 1
+    if name.len() > 1 && (name.byte(1) == 'x' || name.byte(1) == 'X') {
+        radix = 16
+        start = 2
+    }
+    if start >= name.len() { return .None }
+    let val: u32 = 0
+    let at: u64 = start
+    while at < name.len() {
+        let b: u8 = name.byte(at)
+        let d: u32 = if b >= 48 && b <= 57 { b.to_u32() - 48 }
+            else if radix == 16 && b >= 97 && b <= 102 { b.to_u32() - 97 + 10 }
+            else if radix == 16 && b >= 65 && b <= 70 { b.to_u32() - 65 + 10 }
+            else { return .None }
+        if d >= radix { return .None }
+        val = val * radix + d
+        if val > 0x10ffff { return .None }
+        at += 1
+    }
+    let cp: u32 = val
+    if cp >= 0xd800 && cp <= 0xdfff { return .None }
+    .Some(cp)
+}
+
+/// Decodes HTML character references in one pass, so decoded text is never decoded again.
+pub fn decode_entities(value: str) -> str {
+    let out: str = ""
+    let n: u64 = value.len()
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if value.byte(i) == '&' {
+            out.push(value[at..i])
+            let rstart: u64 = i + 1
+            let ra: u64 = rstart
+            let chars: u64 = 0
+            let found_cp: u32 = 0
+            let found_next: u64 = 0
+            let found: bool = false
+            while ra < n && chars < 10 {
+                let (cp, len) = decode_at(value, ra)
+                if cp == 0x3b {
+                    match decode_reference(value[rstart..ra]) {
+                        .Some(u) => { found_cp = u; found_next = ra + 1; found = true },
+                        .None => {},
+                    }
+                    break
+                }
+                if chars == 0 && cp != '#' && cp != 'a' && cp != 'q' && cp != 'l' && cp != 'g' {
+                    break
+                }
+                ra += len
+                chars += 1
+            }
+            if found {
+                push_cp(mut out, found_cp)
+                at = found_next
+                i = found_next
+            } else {
+                out.push("&")
+                at = i + 1
+                i = at
+            }
+        } else {
+            i += 1
+        }
+    }
+    out.push(value[at..n])
+    out
+}
+
+/// The `content` of the first non-empty `<meta>` whose `property` or `name` is `wanted`, as
+/// written: entities are left to the caller.
+pub fn page_meta(html: str, wanted: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(html)
+    let cursor: u64 = 0
+    loop {
+        let rel: Option<u64> = find_sub_from(lower, "<meta", cursor)
+        let Some(start) = rel else { return .None }
+        let gt: Option<u64> = find_sub_from(lower, ">", start)
+        let Some(end) = gt else { return .None }
+        let tag: str = html[start..end + 1].clone()
+        let property_opt: Option<str> = match html_attribute(tag, "property") {
+            .Some(v) => .Some(v),
+            .None => html_attribute(tag, "name"),
+        }
+        let property: str = match property_opt { .Some(v) => v, .None => "" }
+        if std.text.eq_ignore_ascii_case(property, wanted) {
+            if html_attribute(tag, "content") is .Some(content) {
+                if !scale.trim_unicode(content).is_empty() {
+                    return .Some(content)
+                }
+            }
+        }
+        cursor = end + 1
+    }
+    .None
+}
+
+/// The `<title>` text, decoded and bounded.
+pub fn page_title(html: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(html)
+    let start_opt: Option<u64> = find_sub_from(lower, "<title", 0)
+    let Some(start) = start_opt else { return .None }
+    let gt: Option<u64> = find_sub_from(lower, ">", start)
+    let Some(gt_at) = gt else { return .None }
+    let content_start: u64 = gt_at + 1
+    let close: Option<u64> = find_sub_from(lower, "</title>", content_start)
+    let Some(content_end) = close else { return .None }
+    let raw: view str = html[content_start..content_end]
+    let text: str = strip_tags(raw)
+    let decoded: str = decode_entities(text)
+    let bounded: str = bounded_text(decoded, DESCRIPTION_MAX_CHARS)
+    if !scale.trim_unicode(bounded).is_empty() { .Some(bounded) } else { .None }
+}
+
+priv fn find_sub_from(hay: view str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(std.text.find_from(hay, needle, from)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// The `content` of the first non-empty `<meta>` attribute, matching `html_attribute` in Rust.
+pub fn html_attribute(tag: str, wanted: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(tag)
+    let needle: str = ""
+    needle.push(wanted)
+    needle.push("=")
+    let idx_opt: Option<u64> = find_sub_from(lower, needle, 0)
+    let Some(index) = idx_opt else { return .None }
+    let after_full: view str = tag[index + needle.len()..tag.len()]
+    let after: view str = scale.trim_start_unicode_view(after_full)
+    if std.text.starts_with(after, "\"") {
+        let rest: view str = after[1..after.len()]
+        match find_sub_from(rest, "\"", 0) {
+            .Some(q) => return .Some(rest[0..q].clone()),
+            .None => { let out: str = ""; out.push(rest); return .Some(out) },
+        }
+    }
+    if std.text.starts_with(after, "'") {
+        let rest: view str = after[1..after.len()]
+        match find_sub_from(rest, "'", 0) {
+            .Some(q) => return .Some(rest[0..q].clone()),
+            .None => { let out: str = ""; out.push(rest); return .Some(out) },
+        }
+    }
+    let words: Vec<str> = scale.split_whitespace(after)
+    let word: str = if words.is_empty() { "" } else { words[0].clone() }
+    let end: u64 = word.len()
+    while end > 0 && word.byte(end - 1) == '>' { end -= 1 }
+    .Some(word[0..end].clone())
+}

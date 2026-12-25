@@ -1,0 +1,12 @@
+/// Recipe prompt texts and builders, and Add recipe prompt link routing. Pure Blood,
+/// byte-equal to the Rust prompts.
+Package {
+    name: "prompts"
+    src: "."
+    caps: []
+    deps: [Dep { name: "mediatext" }, Dep { name: "scale" }]
+    batches: [
+        Batch { name: "prompts", include: ["pkg/prompts/*.blood"], exclude: ["pkg/prompts/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/prompts/*_tests.blood"] }
+    ]
+}

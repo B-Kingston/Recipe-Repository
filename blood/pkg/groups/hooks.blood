@@ -1,0 +1,25 @@
+/// Account hooks backed by the groups tables (`accounts.GroupLeave` / `accounts.GroupInfo`).
+namespace groups
+
+/// Runs `leave_group_in_tx` inside the caller's transaction so account deletion removes the
+/// leaver's grants both ways, membership and shared flag, and dissolves a one-member group.
+pub layer GroupLeaveHook: accounts.GroupLeave needs { sqlite.Db } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn leave_group_in(tx_id: u64, user_id: str) fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx_id) } {
+            leave_group_in_tx(user_id)?
+        }
+
+        }}
+}
+
+/// The delete-account warning: usernames whose generations use this account's AI logins now.
+pub layer GroupInfoHook: accounts.GroupInfo needs { sqlite.Db } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn ai_dependents(user_id: str) -> Vec<str> fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        ai_dependents_of(user_id)?
+
+        }}
+}

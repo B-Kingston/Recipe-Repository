@@ -1,0 +1,1182 @@
+/// Review fixes: cross-account ownership, snapshot decode forms, stored chat
+/// sources, validation edges, store/device edges, and the real library adapter.
+namespace syncstore
+
+priv fn rf_parse(raw: str) -> syncmerge.Value {
+    let parsed: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(raw)? }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn rf_error(result: Result<PushOutcome, web.Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => match e {
+            .SyncInvalidRequest(m) => m.clone(),
+            .SyncConflict(_) => "conflict",
+            .SyncMissingBlob(_) => "missing_blob",
+            other => "$other",
+        },
+    }
+}
+
+priv fn rf_version_doc(
+    id: str,
+    recipe_id: str,
+    number: i64,
+    label: str,
+    snapshot: syncmerge.Value,
+    created_at: str,
+) -> syncmerge.PushDoc {
+    syncmerge.PushDoc {
+        id: id.clone(),
+        kind: "version",
+        base_rev: 0i64,
+        deleted: false,
+        blobs: Vec.new<str>(),
+        body: .Some(syncmerge.VersionBody.to_value(syncmerge.VersionBody {
+            recipe_id: recipe_id.clone(),
+            number,
+            label: label.clone(),
+            snapshot: snapshot.clone(),
+            created_at: created_at.clone(),
+        })),
+    }
+}
+
+priv fn rf_note_doc(
+    id: str,
+    recipe_id: str,
+    body: str,
+    created_at: str,
+    updated_at: str,
+) -> syncmerge.PushDoc {
+    syncmerge.PushDoc {
+        id: id.clone(),
+        kind: "note",
+        base_rev: 0i64,
+        deleted: false,
+        blobs: Vec.new<str>(),
+        body: .Some(syncmerge.NoteBody.to_value(syncmerge.NoteBody {
+            recipe_id: recipe_id.clone(),
+            version: .None,
+            body: body.clone(),
+            photo: .None,
+            chat_message_id: .None,
+            created_at: created_at.clone(),
+            updated_at: updated_at.clone(),
+        })),
+    }
+}
+
+priv fn rf_chat_doc(
+    id: str,
+    recipe_id: str,
+    role: str,
+    change_label: str,
+    sources: Vec<syncmerge.TransferSource>,
+) -> syncmerge.PushDoc {
+    syncmerge.PushDoc {
+        id: id.clone(),
+        kind: "chat",
+        base_rev: 0i64,
+        deleted: false,
+        blobs: Vec.new<str>(),
+        body: .Some(syncmerge.ChatBody.to_value(syncmerge.ChatBody {
+            recipe_id: recipe_id.clone(),
+            role: role.clone(),
+            content: "Hello",
+            status: "done",
+            change_label: change_label.clone(),
+            change_state: "applied",
+            proposal: .None,
+            proposal_base: "",
+            sources: sources.clone(),
+            created_at: "2026-01-02T00:00:00+00:00",
+        })),
+    }
+}
+
+priv fn rf_tombstone(id: str, kind: str, base_rev: i64) -> syncmerge.PushDoc {
+    syncmerge.PushDoc {
+        id: id.clone(),
+        kind: kind.clone(),
+        base_rev,
+        deleted: true,
+        blobs: Vec.new<str>(),
+        body: .None,
+    }
+}
+
+priv fn rf_result_err(move result: Result<PushOutcome, web.Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => match e {
+            .SyncInvalidRequest(m) => m.clone(),
+            .SyncConflict(_) => "conflict",
+            .SyncMissingBlob(_) => "missing_blob",
+            other => "$other",
+        },
+    }
+}
+
+priv fn rf_find(docs: [syncmerge.Envelope], id: str) -> Option<syncmerge.Envelope> {
+    for i in 0..docs.len() {
+        if docs[i].id == id { return .Some(docs[i].clone()) }
+    }
+    .None
+}
+
+priv fn rf_first_source(env: syncmerge.Envelope) -> Option<(str, str)> {
+    let .Some(v) = syncmerge.Value.get_view(env.body, "sources") else { return .None }
+    let .Some(items) = syncmerge.Value.as_array(v) else { return .None }
+    if items.len() == 0u64 { return .None }
+    let item: syncmerge.Value = items[0u64]
+    let title: str = match syncmerge.Value.get_view(item.clone(), "title") {
+        .Some(t) => syncmerge.Value.as_str(t) ?? "",
+        .None => "",
+    }
+    let url: str = match syncmerge.Value.get_view(item, "url") {
+        .Some(t) => syncmerge.Value.as_str(t) ?? "",
+        .None => "",
+    }
+    .Some((title, url))
+}
+
+priv fn rf_sources_len(env: syncmerge.Envelope) -> u64 {
+    let .Some(v) = syncmerge.Value.get_view(env.body, "sources") else { return 0u64 }
+    let .Some(items) = syncmerge.Value.as_array(v) else { return 0u64 }
+    items.len()
+}
+
+/// Test library that creates the cross-account `sync_docs` conflict after preflight, inside
+/// the apply transaction, so the upsert's own user guard is exercised directly.
+priv layer RacedLibrary: Library needs { sqlite.Db } {
+    fn apply_synced_recipe(tx: sql.Tx, _user_id: str, synced: SyncedRecipe) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx.id()) } {
+            let _ = q_exec(sql"UPDATE sync_docs SET doc_id = ${synced.id} WHERE doc_id = 'raced-other'")?
+        }
+
+        }}
+    fn delete_synced_recipe(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+    fn apply_synced_version(_tx: sql.Tx, _user_id: str, _id: str, _recipe_id: str, _number: i64, _label: str, _snapshot_json: str, _created_at: str) fails { web.Error } { provide { sqlite.SqlDb } { }}
+    fn delete_synced_version(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+    fn apply_synced_note(_tx: sql.Tx, _user_id: str, _synced: SyncedNote) fails { web.Error } { provide { sqlite.SqlDb } { }}
+    fn delete_synced_note(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+    fn apply_synced_chat(_tx: sql.Tx, _user_id: str, _synced: SyncedChat) fails { web.Error } { provide { sqlite.SqlDb } { }}
+    fn delete_synced_chat(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+}
+
+test "review: the sync_docs upsert refuses a cross-account row even when preflight was raced" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, RacedLibrary } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let target: str = "88888888-8888-4888-8888-888888888888"
+        let _ = sql.exec("INSERT INTO sync_docs(doc_id,user_id,kind,recipe_id,seq,deleted) VALUES('raced-other','u2','recipe','r2',5,0)", [])?
+        let result: Result<PushOutcome, web.Error> = try {
+            push("u1", [recipe_doc(target.clone(), 0i64, "Raced", "2026-01-02T00:00:00+00:00")])?
+        }
+        assert rf_error(result) == "Document ${target}: the id is taken"
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs WHERE user_id='u2' AND doc_id='raced-other'", [])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs WHERE doc_id=?", [sql.text(target)])? == 0i64
+    }
+}
+
+test "review: cross-account ids are skipped with revs 0, listed as ignored and logged as a count" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let r2: str = "22222222-2222-4222-8222-222222222222"
+        let v1: str = "33333333-3333-4333-8333-333333333333"
+        let n1: str = "44444444-4444-4444-8444-444444444444"
+        let c1: str = "55555555-5555-4555-8555-555555555555"
+        let r4: str = "66666666-6666-4666-8666-666666666666"
+        let rnew: str = "77777777-7777-4777-8777-777777777777"
+        let _ = push("u1", [recipe_doc(r1.clone(), 0i64, "Alice Soup", "2026-01-02T00:00:00+00:00")])?
+        let _ = push("u2", [recipe_doc(r2.clone(), 0i64, "Bob Stew", "2026-01-02T00:00:00+00:00")])?
+        let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"S\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+        let _ = push("u1", [
+            rf_version_doc(v1.clone(), r1.clone(), 1i64, "One", snap.clone(), "2026-01-02T00:00:00+00:00"),
+            rf_note_doc(n1.clone(), r1.clone(), "note", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+            rf_chat_doc(c1.clone(), r1.clone(), "user", "", Vec.new<syncmerge.TransferSource>()),
+        ])?
+        let _ = push("u1", [recipe_doc(r4.clone(), 0i64, "Hidden", "2026-01-02T00:00:00+00:00")])?
+        let _ = sql.exec("DELETE FROM sync_docs WHERE doc_id=?", [sql.text(r4.clone())])?
+
+        let counter_before: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+        let r1_seq: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])?
+        let v1_seq: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(v1.clone())])?
+        let n1_seq: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(n1.clone())])?
+        let c1_seq: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(c1.clone())])?
+
+        // Every foreign live document is skipped; the rest of the batch still applies.
+        let mixed: PushOutcome = push("u2", [
+            recipe_doc(rnew.clone(), 0i64, "Legit", "2026-01-03T00:00:00+00:00"),
+            recipe_doc(r1.clone(), 0i64, "Bob Steal", "2026-01-03T00:00:00+00:00"),
+            rf_version_doc(v1.clone(), r2.clone(), 1i64, "Steal", snap.clone(), "2026-01-03T00:00:00+00:00"),
+            rf_note_doc(n1.clone(), r2.clone(), "steal", "2026-01-03T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
+            rf_chat_doc(c1.clone(), r2.clone(), "user", "", Vec.new<syncmerge.TransferSource>()),
+            recipe_doc(r4.clone(), 0i64, "Steal Hidden", "2026-01-03T00:00:00+00:00"),
+        ])?
+        assert mixed.revs.get(r1.clone())? == 0i64
+        assert mixed.revs.get(v1.clone())? == 0i64
+        assert mixed.revs.get(n1.clone())? == 0i64
+        assert mixed.revs.get(c1.clone())? == 0i64
+        assert mixed.revs.get(r4.clone())? == 0i64
+        assert mixed.revs.get(rnew.clone())? > 0i64
+        assert mixed.ignored.contains(r1.clone()) && mixed.ignored.contains(v1.clone())
+        assert mixed.ignored.contains(n1.clone()) && mixed.ignored.contains(c1.clone())
+        assert mixed.ignored.contains(r4.clone()) && mixed.ignored.len() == 5u64
+        assert mixed.next == current_rev("u2")?
+        assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r1.clone())])? == "Alice Soup"
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_versions WHERE id=?", [sql.text(v1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_notes WHERE id=?", [sql.text(n1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_chat_messages WHERE id=?", [sql.text(c1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == r1_seq
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(v1.clone())])? == v1_seq
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(n1.clone())])? == n1_seq
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(c1.clone())])? == c1_seq
+        assert sql.scalar<str>("SELECT user_id FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == "u1"
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs WHERE doc_id=? AND user_id='u2'", [sql.text(r1.clone())])? == 0i64
+        assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(rnew.clone())])? == "Legit"
+        let bob_changes: ChangesPage = changes("u2", .Some("0"), .Some("500"))?
+        assert rf_find(bob_changes.docs.view_of(), rnew.clone()) is .Some
+        assert rf_find(bob_changes.docs.view_of(), r1.clone()) is .None
+        assert rf_find(bob_changes.docs.view_of(), v1.clone()) is .None
+        assert rf_find(bob_changes.docs.view_of(), n1.clone()) is .None
+        assert rf_find(bob_changes.docs.view_of(), c1.clone()) is .None
+
+        // Foreign tombstones are skipped the same way, with no counter or row changes.
+        let counter_before2: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+        let next_before: i64 = current_rev("u2")?
+        let stale: PushOutcome = push("u2", [
+            rf_tombstone(r1.clone(), "recipe", 5i64),
+            rf_tombstone(v1.clone(), "version", 99i64),
+            rf_tombstone(n1.clone(), "note", 0i64),
+            rf_tombstone(c1.clone(), "chat", 0i64),
+        ])?
+        assert stale.revs.get(r1.clone())? == 0i64
+        assert stale.revs.get(v1.clone())? == 0i64
+        assert stale.revs.get(n1.clone())? == 0i64
+        assert stale.revs.get(c1.clone())? == 0i64
+        assert stale.ignored.len() == 4u64
+        assert stale.next == next_before
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before2
+        assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r1.clone())])? == "Alice Soup"
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_versions WHERE id=?", [sql.text(v1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_notes WHERE id=?", [sql.text(n1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_chat_messages WHERE id=?", [sql.text(c1.clone())])? == 1i64
+        assert counter_before > 0i64
+    }
+}
+
+test "review: snapshots map decode errors to Rust's fixed text and accept the 9-element array" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let _ = push("u1", [recipe_doc(r1.clone(), 0i64, "Soup", "2026-01-02T00:00:00+00:00")])?
+        let bad_cases: [str; 10] = [
+            "null",
+            "\"text\"",
+            "{\"schemaVersion\":1}",
+            "{\"schemaVersion\":256,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}",
+            "{\"schemaVersion\":257,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}",
+            "{\"schemaVersion\":2,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}",
+            "{\"schemaVersion\":1,\"title\":1,\"description\":\"d\",\"ingredients\":[],\"steps\":[]}",
+            "{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"servings\":1.0,\"ingredients\":[],\"steps\":[]}",
+            "[1,\"t\",\"d\",\"desc\",null,null,null,[],[],1]",
+            "[1,2,\"d\",\"desc\",null,null,null,[],[]]",
+        ]
+        let case_no: u64 = 0u64
+        for raw_case in bad_cases {
+            let id: str = "bad-snap-${case_no}"
+            let doc: syncmerge.PushDoc = rf_version_doc(
+                id.clone(), r1, 1i64, "Bad", rf_parse(raw_case), "2026-01-02T00:00:00+00:00"
+            )
+            let result: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+            assert rf_error(result) == "Document ${id}: Recipe 1: version 1 has a snapshot that could not be read."
+            case_no += 1u64
+        }
+        // Wrong lengths and field types in the array form get the same fixed text.
+        let bad_arrays: [str; 4] = [
+            "[1,\"t\",\"d\",\"desc\",null,null,null,[]]",
+            "[1,\"t\",\"d\",\"desc\",null,null,null,[],[],1]",
+            "[1,\"t\",\"d\",\"desc\",null,null,null,[],false]",
+            "[1,\"t\",9,\"desc\",null,null,null,[],[]]",
+        ]
+        let arr_no: u64 = 0u64
+        for raw_case in bad_arrays {
+            let id: str = "bad-arr-${arr_no}"
+            let doc: syncmerge.PushDoc = rf_version_doc(
+                id.clone(), r1, 1i64, "Bad", rf_parse(raw_case), "2026-01-02T00:00:00+00:00"
+            )
+            let result: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+            assert rf_error(result) == "Document ${id}: Recipe 1: version 1 has a snapshot that could not be read."
+            arr_no += 1u64
+        }
+        let array_doc: syncmerge.PushDoc = rf_version_doc(
+            "arr-ok", r1.clone(), 1i64, "Arr",
+            rf_parse("[1,\"t\",\"d\",\"desc\",null,null,null,[],[]]"), "2026-01-02T00:00:00+00:00"
+        )
+        let _ = push("u1", [array_doc])?
+        let stored: str = sql.scalar<str>("SELECT snapshot FROM recipe_versions WHERE id='arr-ok'", [])?
+        assert stored == "{\"schemaVersion\":1,\"title\":\"t\",\"plateName\":\"d\",\"description\":\"desc\",\"servings\":null,\"prepMinutes\":null,\"cookMinutes\":null,\"ingredients\":[],\"steps\":[]}"
+        let nested_doc: syncmerge.PushDoc = rf_version_doc(
+            "arr-nested", r1.clone(), 2i64, "Nested",
+            rf_parse("[1,\"t\",null,\"d\",2,3,4,[[\"eggs\",\"2\",\"\",false]],[ [\"Cook\",[\"2 eggs\"]] ]]"), "2026-01-02T00:00:00+00:00"
+        )
+        let _ = push("u1", [nested_doc])?
+        let nested: str = sql.scalar<str>("SELECT snapshot FROM recipe_versions WHERE id='arr-nested'", [])?
+        assert nested == "{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"servings\":2,\"prepMinutes\":3,\"cookMinutes\":4,\"ingredients\":[{\"name\":\"eggs\",\"quantity\":\"2\",\"unit\":\"\",\"optional\":false}],\"steps\":[{\"text\":\"Cook\",\"ingredients\":[\"2 eggs\"]}]}"
+        // The object form accepts nested array items too (serde's sequence struct form).
+        let object_nested: syncmerge.PushDoc = rf_version_doc(
+            "obj-nested", r1.clone(), 3i64, "ObjNested",
+            rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"servings\":2,\"ingredients\":[[\"eggs\",\"2\",\"\",false]],\"steps\":[[\"Cook\",[\"2 eggs\"]]]}"),
+            "2026-01-02T00:00:00+00:00"
+        )
+        let _ = push("u1", [object_nested])?
+        let skipped_nested: str = sql.scalar<str>("SELECT snapshot FROM recipe_versions WHERE id='obj-nested'", [])?
+        assert skipped_nested.contains("eggs") && skipped_nested.contains("Cook")
+    }
+}
+
+test "review: stored chat sources default missing fields and reject bad arrays whole" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let _ = sql.exec("INSERT INTO recipes(id,title,created_at,updated_at,user_id) VALUES(?,'Soup','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','u1')", [sql.text(r1.clone())])?
+        let rows: [(str, str); 5] = [
+            ("s1", "[{\"url\":\"https://example.com\"}]"),
+            ("s2", "[{\"title\":\"Only title\"}]"),
+            ("s3", "[{\"title\":\"T\",\"url\":1}]"),
+            ("s4", "not json"),
+            ("s5", "[{\"title\":\"T\",\"url\":\"https://example.com\"},{\"url\":\"https://two.test\"}]"),
+        ]
+        for row in rows {
+            let (id, raw): (str, str) = row
+            let _ = sql.exec(
+                "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at) VALUES(?,'u1',?,'user','Hi','done','','applied','','',?, '2026-01-02T00:00:00+00:00')",
+                [sql.text(id), sql.text(r1), sql.text(raw)],
+            )?
+        }
+        let page: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let docs: [syncmerge.Envelope] = page.docs.view_of()
+        let e1 = rf_find(docs, "s1") ?? fail web.Error.Internal("missing s1")
+        let e2 = rf_find(docs, "s2") ?? fail web.Error.Internal("missing s2")
+        let e3 = rf_find(docs, "s3") ?? fail web.Error.Internal("missing s3")
+        let e4 = rf_find(docs, "s4") ?? fail web.Error.Internal("missing s4")
+        let e5 = rf_find(docs, "s5") ?? fail web.Error.Internal("missing s5")
+        let (t1, u1): (str, str) = rf_first_source(e1) ?? fail web.Error.Internal("missing source")
+        assert t1 == "" && u1 == "https://example.com"
+        let (t2, u2): (str, str) = rf_first_source(e2) ?? fail web.Error.Internal("missing source")
+        assert t2 == "Only title" && u2 == ""
+        assert rf_sources_len(e3) == 0u64
+        assert rf_sources_len(e4) == 0u64
+        assert rf_sources_len(e5) == 2u64
+    }
+}
+
+test "review: recipe, note, chat validation and source trimming cover the prepared breaks" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let r2: str = "22222222-2222-4222-8222-222222222222"
+        let _ = push("u1", [recipe_doc(r1.clone(), 0i64, "Soup", "2026-01-02T00:00:00+00:00")])?
+        let _ = push("u2", [recipe_doc(r2.clone(), 0i64, "Bob", "2026-01-02T00:00:00+00:00")])?
+
+        // Recipe checks: blank title, ingredient, step, source web, unknown folder, source trim/dedup.
+        let bad_title = recipe_doc("bad-title", 0i64, "   ", "2026-01-02T00:00:00+00:00")
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [bad_title])? }
+        assert rf_error(e) == "Document bad-title: Recipe 1: the title is required."
+        let body = recipe_body_for("bad-ing", "T", "2026-01-02T00:00:00+00:00")
+        body.ingredients[0u64].name = "  "
+        let doc = syncmerge.PushDoc { id: "bad-ing", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+        assert rf_error(e) == "Document bad-ing: Recipe 1: ingredient 1 has no name."
+        let body = recipe_body_for("bad-step", "T", "2026-01-02T00:00:00+00:00")
+        body.steps[0u64].text = ""
+        let doc = syncmerge.PushDoc { id: "bad-step", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+        assert rf_error(e) == "Document bad-step: Recipe 1: step 1 has no text."
+        let body = recipe_body_for("bad-src", "T", "2026-01-02T00:00:00+00:00")
+        body.sources = [syncmerge.TransferSource { title: "x", url: "ftp://example.com" }]
+        let doc = syncmerge.PushDoc { id: "bad-src", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+        assert rf_error(e) == "Document bad-src: Recipe 1: source 1 is not a web link."
+
+        let body = recipe_body_for("rule-src", "T", "2026-01-02T00:00:00+00:00")
+        body.folder = "not-a-folder"
+        body.sources = [
+            syncmerge.TransferSource { title: "  First  ", url: "https://example.com/a" },
+            syncmerge.TransferSource { title: "Second", url: "https://example.com/a" },
+        ]
+        let doc = syncmerge.PushDoc { id: "rule-src", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let _ = push("u1", [doc])?
+        assert sql.scalar<str>("SELECT folder FROM recipes WHERE id='rule-src'", [])? == ""
+        let page: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let rule_env = rf_find(page.docs.view_of(), "rule-src") ?? fail web.Error.Internal("missing rule-src")
+        let (st, su) = rf_first_source(rule_env) ?? fail web.Error.Internal("missing source")
+        assert st == "First" && su == "https://example.com/a"
+        assert rf_sources_len(rule_env) == 1u64
+
+        // Note CRLF folding, empty note, invalid updated date.
+        let _ = push("u1", [rf_note_doc("crlf", r1.clone(), "a\r\nb", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00")])?
+        assert sql.scalar<str>("SELECT body FROM recipe_notes WHERE id='crlf'", [])? == "a\nb"
+        let e: Result<PushOutcome, web.Error> = try {
+            push("u1", [rf_note_doc("empty-note", r1.clone(), "", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00")])?
+        }
+        assert rf_error(e) == "Document empty-note: Recipe 1: note 1 has no text and no photo."
+        let e: Result<PushOutcome, web.Error> = try {
+            push("u1", [rf_note_doc("bad-date", r1.clone(), "note", "2026-01-02T00:00:00+00:00", "not-a-date")])?
+        }
+        assert rf_error(e) == "Document bad-date: Recipe 1: note 1 has no valid date."
+
+        // Chat checks: role, source web, label trim, sources kept.
+        let e: Result<PushOutcome, web.Error> = try {
+            push("u1", [rf_chat_doc("bad-role", r1.clone(), "tool", "", Vec.new<syncmerge.TransferSource>())])?
+        }
+        assert rf_error(e) == "Document bad-role: Recipe 1: chat message 1 has an unknown role."
+        let e: Result<PushOutcome, web.Error> = try {
+            push("u1", [rf_chat_doc("bad-csrc", r1.clone(), "user", "", [
+                syncmerge.TransferSource { title: "W", url: "file://x" },
+            ])])?
+        }
+        assert rf_error(e) == "Document bad-csrc: Recipe 1: chat message 1 has a source that is not a web link."
+        let _ = push("u1", [rf_chat_doc("chat-src", r1.clone(), "user", "  Spicy  ", [
+            syncmerge.TransferSource { title: "  Web  ", url: "https://example.com/chat" },
+        ])])?
+        assert sql.scalar<str>("SELECT change_label FROM recipe_chat_messages WHERE id='chat-src'", [])? == "Spicy"
+        let saved_sources: str = sql.scalar<str>("SELECT sources_json FROM recipe_chat_messages WHERE id='chat-src'", [])?
+        assert saved_sources.contains("https://example.com/chat") && saved_sources.contains("Web")
+        let page2: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let chat_env = rf_find(page2.docs.view_of(), "chat-src") ?? fail web.Error.Internal("missing chat-src")
+        assert rf_sources_len(chat_env) == 1u64
+        // Duplicate chat source URLs collapse to one kept source.
+        let _ = push("u1", [rf_chat_doc("chat-dup", r1.clone(), "user", "", [
+            syncmerge.TransferSource { title: "First", url: "https://example.com/same" },
+            syncmerge.TransferSource { title: "Second", url: "https://example.com/same" },
+            syncmerge.TransferSource { title: "Other", url: "https://example.com/other" },
+        ])])?
+        let dup_json: str = sql.scalar<str>("SELECT sources_json FROM recipe_chat_messages WHERE id='chat-dup'", [])?
+        assert dup_json.contains("First") && !dup_json.contains("Second")
+        assert dup_json.contains("https://example.com/other")
+        let dup_count: i64 = sql.scalar<i64>("SELECT (length(sources_json) - length(replace(sources_json, '\"url\"', ''))) / 5 FROM recipe_chat_messages WHERE id='chat-dup'", [])?
+        assert dup_count == 2i64
+
+        // Version label trim and library owner/chat-link/step-clash refusals.
+        let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+        let _ = push("u1", [rf_version_doc("vtrim", r1.clone(), 1i64, "  One  ", snap.clone(), "2026-01-02T00:00:00+00:00")])?
+        assert sql.scalar<str>("SELECT label FROM recipe_versions WHERE id='vtrim'", [])? == "One"
+        // A new document under another account's live recipe is ignored, not refused.
+        let steal: PushOutcome = push("u2", [rf_version_doc("v-steal", r1.clone(), 1i64, "Steal", snap.clone(), "2026-01-02T00:00:00+00:00")])?
+        assert steal.revs.get("v-steal")? == 0i64 && steal.ignored.contains("v-steal")
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_versions WHERE id='v-steal'", [])? == 0i64
+        let note_body = syncmerge.NoteBody {
+            recipe_id: r2.clone(), version: .None, body: "n", photo: .None,
+            chat_message_id: .Some("missing-chat"),
+            created_at: "2026-01-02T00:00:00+00:00", updated_at: "2026-01-02T00:00:00+00:00",
+        }
+        let note_doc = syncmerge.PushDoc { id: "n-badlink", kind: "note", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.NoteBody.to_value(note_body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u2", [note_doc])? }
+        assert rf_error(e) == "A note points at a chat message that is not there."
+        let body = recipe_body_for("step-clash", "Steal", "2026-01-02T00:00:00+00:00")
+        body.steps[0u64].id = "b-${r1}".clone()
+        let doc = syncmerge.PushDoc { id: "step-clash", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u2", [doc])? }
+        assert rf_error(e) == "A block id belongs to another recipe."
+
+        // Library.Test tombstone deletes must respect the owner.
+        let r = tx_write_web<bool, web.Error>(|mut tx: sql.Tx| -> bool {
+            Library.delete_synced_version(tx, "u2", "vtrim")?
+        })?
+        assert !r
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_versions WHERE id='vtrim'", [])? == 1i64
+        let r = tx_write_web<bool, web.Error>(|mut tx: sql.Tx| -> bool {
+            Library.delete_synced_note(tx, "u2", "crlf")?
+        })?
+        assert !r
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_notes WHERE id='crlf'", [])? == 1i64
+    }
+}
+
+test "review: changes edges, revival, photo index and blob limits" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let neg: Result<ChangesPage, web.Error> = try { changes("u1", .Some("-1"), .None)? }
+        match neg {
+            .Ok(_) => assert false,
+            .Err(e) => assert match e { .SyncInvalidRequest(m) => m == "since must be a whole number.", _ => false },
+        }
+        let p: PushOutcome = push("u1", [recipe_doc(r1.clone(), 0i64, "One", "2026-01-02T00:00:00+00:00")])?
+        let rev: i64 = p.revs.get(r1.clone())?
+        let tomb: PushOutcome = push("u1", [rf_tombstone(r1.clone(), "recipe", rev)])?
+        let tomb_rev: i64 = tomb.revs.get(r1.clone())?
+        let page: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let env = rf_find(page.docs.view_of(), r1.clone()) ?? fail web.Error.Internal("missing tomb")
+        assert env.deleted && env.rev == tomb_rev && env.blobs.len() == 0u64
+        assert env.body is .Null
+        // Revive from a tombstone with baseRev 0.
+        let revived: PushOutcome = push("u1", [recipe_doc(r1.clone(), 0i64, "Back", "2026-01-03T00:00:00+00:00")])?
+        assert revived.revs.get(r1.clone())? > tomb_rev
+        assert sql.scalar<i64>("SELECT deleted FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == 0i64
+        assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r1.clone())])? == "Back"
+
+        // The stored tombstone flag alone decides the envelope even while a live row remains.
+        let flag_id: str = "66666666-6666-4666-8666-666666666666"
+        let _ = push("u1", [recipe_doc(flag_id.clone(), 0i64, "Flag", "2026-01-03T00:00:00+00:00")])?
+        let _ = sql.exec("UPDATE sync_docs SET deleted=1 WHERE doc_id=?", [sql.text(flag_id.clone())])?
+        let flag_page: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let flag_env = rf_find(flag_page.docs.view_of(), flag_id.clone()) ?? fail web.Error.Internal("missing flag tomb")
+        assert flag_env.deleted && flag_env.rev > 0i64 && flag_env.blobs.len() == 0u64 && flag_env.body is .Null
+        let _ = sql.exec("UPDATE sync_docs SET deleted=0 WHERE doc_id=?", [sql.text(flag_id)])?
+
+        // Empty photo bytes are not hashed into a blob id.
+        let _ = sql.exec("INSERT INTO recipes(id,title,created_at,updated_at,user_id,thumbnail_jpeg) VALUES('empty-photo','E','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','u1',?)", [sql.bytes(Vec.new<u8>().view_of())])?
+        let ep_page: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let ep = rf_find(ep_page.docs.view_of(), "empty-photo") ?? fail web.Error.Internal("missing empty-photo")
+        assert ep.blobs.len() == 0u64
+        assert match syncmerge.Value.get_view(ep.body.clone(), "photo") {
+            .None => true, .Some(v) => v is .Null,
+        }
+
+        // Indexed blob must match the stored photo hash.
+        let fake_id: str = std.text.repeat("a", 64u64)
+        let photo: Vec<u8> = [0xffu8, 0xd8u8, 1u8, 2u8, 3u8]
+        let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=? WHERE id=?", [sql.bytes(photo.view_of()), sql.text(r1.clone())])?
+        let _ = sql.exec("INSERT INTO sync_photo_index(user_id,blob_id,kind,doc_id) VALUES('u1',?,'recipe',?)", [sql.text(fake_id.clone()), sql.text(r1.clone())])?
+        assert find_blob("u1", fake_id.clone())? is .None
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_photo_index WHERE blob_id=?", [sql.text(fake_id.clone())])? == 0i64
+
+        // Replacing an indexed document's photo removes the old index row.
+        let id_a: str = std.text.repeat("b", 64u64)
+        let id_b: str = std.text.repeat("c", 64u64)
+        set_photo_index("u1", "recipe", "index-doc", .Some(id_a.clone()))?
+        set_photo_index("u1", "recipe", "index-doc", .Some(id_b.clone()))?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_photo_index WHERE doc_id='index-doc' AND blob_id=?", [sql.text(id_a.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_photo_index WHERE doc_id='index-doc' AND blob_id=?", [sql.text(id_b.clone())])? == 1i64
+
+        // Exactly 100 documents and exactly 10 MiB are accepted.
+        let batch: Vec<syncmerge.PushDoc> = Vec.with_capacity<syncmerge.PushDoc>(100u64)
+        for i in 0..100u64 {
+            batch.push(rf_tombstone("bulk-${i}".clone(), "recipe", 0i64))
+        }
+        let bulk: PushOutcome = push("u1", batch)?
+        assert bulk.revs.len() == 100u64
+        let big: Vec<u8> = Vec.filled(MAX_BLOB_BYTES, 0u8)
+        big[0u64] = 0xFFu8
+        big[1u64] = 0xD8u8
+        big[2u64] = 0xFFu8
+        let big_id: str = jpeg_blob_id(big.view_of())
+        put_blob("u1", big_id.clone(), big.clone())?
+        assert get_blob("u1", big_id)?.len() == MAX_BLOB_BYTES
+    }
+}
+
+test "review: prune boundaries, upload age and horizon max" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let cutoff: str = "2025-12-03T12:00:00+00:00"
+        let older: str = "2025-12-02T12:00:00+00:00"
+        let rows: [(str, i64, str); 3] = [
+            ("t-boundary", 250i64, cutoff),
+            ("t-old-max", 200i64, older.clone()),
+            ("t-old-min", 150i64, older),
+        ]
+        for i in 0..rows.len() {
+            let (id, seq, at): (str, i64, str) = rows[i]
+            let _ = sql.exec("INSERT INTO sync_docs(doc_id,user_id,kind,recipe_id,seq,deleted,deleted_at) VALUES(?,'u1','recipe',?,?,1,?)", [
+                sql.text(id.clone()), sql.text(id.clone()), sql.int(seq), sql.text(at.clone()),
+            ])?
+        }
+        let old_bytes: Vec<u8> = [0xffu8, 0xd8u8]
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1','old25',?,'2026-05-31T10:00:00+00:00')", [sql.bytes(old_bytes.view_of())])?
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1','fresh23',?,'2026-05-31T13:00:00+00:00')", [sql.bytes(old_bytes.view_of())])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('expired','u1','2026-06-01T11:59:59+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('live','u1','2026-06-01T12:00:01+00:00')", [])?
+        let removed: u64 = prune("2026-06-01T12:00:00+00:00")?
+        assert removed == 2u64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs WHERE doc_id='t-boundary'", [])? == 1i64
+        let horizon: i64 = sql.scalar_opt<i64>("SELECT seq FROM sync_tombstone_horizon WHERE user_id='u1'", [])? ?? 0i64
+        assert horizon == 200i64
+        let uploads: Vec<UploadIdRow> = sql.query_as<UploadIdRow>("SELECT id FROM sync_blobs WHERE user_id='u1'", [])?
+        assert uploads.len() == 1u64 && uploads[0].id == "fresh23"
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE code_hash='expired'", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE code_hash='live'", [])? == 1i64
+    }
+}
+
+test "review: device name controls and char count" {
+    let tab: Result<(), web.Error> = try { let _ = device_name("a\tb")?; () }
+    assert device_err_text(tab) == "The device name must be on one line."
+    let c1: Result<(), web.Error> = try { let _ = device_name("a\u{85}b")?; () }
+    assert device_err_text(c1) == "The device name must be on one line."
+    let emoji: str = std.text.repeat("😀", 80u64)
+    assert device_name(emoji.clone())? == emoji
+}
+
+test "review: real library adapter applies and deletes every synchronised document kind" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+        let v1: str = "33333333-3333-4333-8333-333333333333"
+        let n1: str = "44444444-4444-4444-8444-444444444444"
+        let c1: str = "55555555-5555-4555-8555-555555555555"
+        let p1: Result<PushOutcome, web.Error> = try { push("u1", [recipe_doc(r1.clone(), 0i64, "Real", "2026-01-02T00:00:00+00:00")])? }
+        assert rf_result_err(p1) == ""
+        let p2: Result<PushOutcome, web.Error> = try { push("u1", [
+            rf_version_doc(v1.clone(), r1.clone(), 1i64, "V", snap.clone(), "2026-01-02T00:00:00+00:00"),
+            rf_note_doc(n1.clone(), r1.clone(), "N", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+            rf_chat_doc(c1.clone(), r1.clone(), "user", "L", [syncmerge.TransferSource { title: "W", url: "https://example.com" }]),
+        ])? }
+        assert rf_result_err(p2) == ""
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id=?", [sql.text(r1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_versions WHERE id=?", [sql.text(v1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_notes WHERE id=?", [sql.text(n1.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_chat_messages WHERE id=?", [sql.text(c1.clone())])? == 1i64
+        assert sql.scalar<str>("SELECT sources_json FROM recipe_chat_messages WHERE id=?", [sql.text(c1.clone())])?.contains("https://example.com")
+        let candidate: Vec<u8> = [0xffu8, 0xd8u8]
+        let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES(?,0,1,?)", [sql.text(r1.clone()), sql.bytes(candidate.view_of())])?
+        let v1_rev: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(v1.clone())])?
+        let n1_rev: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(n1.clone())])?
+        let c1_rev: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(c1.clone())])?
+        let p3: Result<PushOutcome, web.Error> = try { push("u1", [
+            rf_tombstone(n1.clone(), "note", n1_rev),
+            rf_tombstone(c1.clone(), "chat", c1_rev),
+            rf_tombstone(v1.clone(), "version", v1_rev),
+        ])? }
+        assert rf_result_err(p3) == ""
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_notes WHERE id=?", [sql.text(n1.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_chat_messages WHERE id=?", [sql.text(c1.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_versions WHERE id=?", [sql.text(v1.clone())])? == 0i64
+        let r1_rev: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])?
+        let p4: Result<PushOutcome, web.Error> = try { push("u1", [rf_tombstone(r1.clone(), "recipe", r1_rev)])? }
+        assert rf_result_err(p4) == ""
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id=?", [sql.text(r1.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(r1.clone())])? == 0i64
+    }
+}
+
+test "review: sync-prefixed ids are refused for documents, tombstones and references" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let counter_before: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+        let bad_doc: syncmerge.PushDoc = recipe_doc("sync:job", 0i64, "X", "2026-01-02T00:00:00+00:00")
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [bad_doc])? }
+        assert rf_error(e) == "A document id cannot start with sync:."
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [rf_tombstone("sync:jobu", "recipe", 0i64)])? }
+        assert rf_error(e) == "A document id cannot start with sync:."
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [rf_tombstone("  sync:other  ", "note", 0i64)])? }
+        assert rf_error(e) == "A document id cannot start with sync:."
+
+        let body = recipe_body_for("r-bad-block", "T", "2026-01-02T00:00:00+00:00")
+        body.ingredients[0u64].id = "sync:block"
+        let doc = syncmerge.PushDoc { id: "r-bad-block", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+        assert rf_error(e) == "Document r-bad-block: a block id cannot start with sync:."
+        let body = recipe_body_for("r-bad-step", "T", "2026-01-02T00:00:00+00:00")
+        body.steps[0u64].id = "  sync:step"
+        let doc = syncmerge.PushDoc { id: "r-bad-step", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
+        assert rf_error(e) == "Document r-bad-step: a block id cannot start with sync:."
+
+        let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+        let vdoc: syncmerge.PushDoc = rf_version_doc("v-ok", "sync:recipe", 1i64, "V", snap.clone(), "2026-01-02T00:00:00+00:00")
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [vdoc])? }
+        assert rf_error(e) == "Document v-ok: a recipeId cannot start with sync:."
+        let ndoc: syncmerge.PushDoc = rf_note_doc("n-ok", "sync:recipe", "note", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00")
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [ndoc])? }
+        assert rf_error(e) == "Document n-ok: a recipeId cannot start with sync:."
+        let cdoc: syncmerge.PushDoc = rf_chat_doc("c-ok", "sync:recipe", "user", "", Vec.new<syncmerge.TransferSource>())
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [cdoc])? }
+        assert rf_error(e) == "Document c-ok: a recipeId cannot start with sync:."
+        let link_doc: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "n-badlink",
+            kind: "note",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.NoteBody.to_value(syncmerge.NoteBody {
+                recipe_id: "r-any",
+                version: .None,
+                body: "note",
+                photo: .None,
+                chat_message_id: .Some("sync:chat"),
+                created_at: "2026-01-02T00:00:00+00:00",
+                updated_at: "2026-01-02T00:00:00+00:00",
+            })),
+        }
+        let e: Result<PushOutcome, web.Error> = try { push("u1", [link_doc])? }
+        assert rf_error(e) == "Document n-badlink: chatMessageId cannot start with sync:."
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs", [])? == 0i64
+    }
+}
+
+test "review: a foreign tombstone is not foreign and a live push takes over its row" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let created: PushOutcome = push("u1", [recipe_doc(r1.clone(), 0i64, "Alice Soup", "2026-01-02T00:00:00+00:00")])?
+        let rev: i64 = created.revs.get(r1.clone())?
+        let gone: PushOutcome = push("u1", [rf_tombstone(r1.clone(), "recipe", rev)])?
+        assert gone.revs.get(r1.clone())? > rev
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id=?", [sql.text(r1.clone())])? == 0i64
+        let taken: PushOutcome = push("u2", [recipe_doc(r1.clone(), 0i64, "Bob Keeps", "2026-01-03T00:00:00+00:00")])?
+        let bob_rev: i64 = taken.revs.get(r1.clone())?
+        assert bob_rev > 0i64 && taken.ignored.len() == 0u64
+        assert sql.scalar<str>("SELECT user_id FROM recipes WHERE id=?", [sql.text(r1.clone())])? == "u2"
+        assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r1.clone())])? == "Bob Keeps"
+        assert sql.scalar<str>("SELECT user_id FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == "u2"
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == bob_rev
+        let page: ChangesPage = changes("u2", .Some("0"), .Some("500"))?
+        assert rf_find(page.docs.view_of(), r1.clone()) is .Some
+    }
+}
+
+test "review: ignoring follows a foreign recipe through 20 batches of edits, notes, chat and deletes" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let r: str = "11111111-1111-4111-8111-111111111111"
+        let _ = push("u1", [recipe_doc(r.clone(), 0i64, "Alice Soup", "2026-01-02T00:00:00+00:00")])?
+        let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+        for round in 0..20u64 {
+            let mine: str = "aaaaaaaa-aaaa-4aaa-8aaa-${round}"
+            let vid: str = "bbbbbbbb-bbbb-4bbb-8bbb-${round}"
+            let nid: str = "cccccccc-cccc-4ccc-8ccc-${round}"
+            let cid: str = "dddddddd-dddd-4ddd-8ddd-${round}"
+            let edit: syncmerge.PushDoc = if round % 2u64 == 0u64 {
+                recipe_doc(r, 0i64, "Bob Edit", "2026-01-03T00:00:00+00:00")
+            } else {
+                rf_tombstone(r, "recipe", 0i64)
+            }
+            let ignored_ids: Vec<str> = [edit.id.clone(), vid.clone(), nid.clone(), cid.clone()]
+            let out: PushOutcome = push("u2", [
+                recipe_doc(mine.clone(), 0i64, "Bob Own", "2026-01-03T00:00:00+00:00"),
+                edit,
+                rf_version_doc(vid.clone(), r, 1i64, "Edit", snap, "2026-01-03T00:00:00+00:00"),
+                rf_note_doc(nid.clone(), r, "note", "2026-01-03T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
+                rf_chat_doc(cid.clone(), r, "user", "", Vec.new<syncmerge.TransferSource>()),
+            ])?
+            assert out.revs.get(mine.clone())? > 0i64
+            assert out.ignored_recipe_count == 1u64
+            for id in ignored_ids {
+                assert out.revs.get(id.clone())? == 0i64 && out.ignored.contains(id)
+            }
+            assert sql.scalar<str>("SELECT user_id FROM recipes WHERE id=?", [sql.text(mine.clone())])? == "u2"
+            assert sql.scalar<str>("SELECT user_id FROM recipes WHERE id=?", [sql.text(r)])? == "u1"
+            assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r)])? == "Alice Soup"
+        }
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE user_id='u2'", [])? == 20i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs WHERE user_id='u2' AND doc_id NOT LIKE 'aaaaaaaa-%'", [])? == 0i64
+    }
+}
+
+test "review: a device keeps the highest ignored recipe count since it was linked" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        add_device_row("u2", "d-bob", "Bob phone", "tokB")?
+        add_device_row("u2", "d-new", "Bob new phone", "tokB2")?
+        let r: str = "11111111-1111-4111-8111-111111111111"
+        let r2: str = "33333333-3333-4333-8333-333333333333"
+        let own: str = "22222222-2222-4222-8222-222222222222"
+        let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+        let _ = push("u1", [
+            recipe_doc(r.clone(), 0i64, "Alice Soup", "2026-01-02T00:00:00+00:00"),
+            recipe_doc(r2.clone(), 0i64, "Alice Stew", "2026-01-02T00:00:00+00:00"),
+        ])?
+        let first: PushOutcome = push_for_device("d-bob", "u2", [
+            recipe_doc(r.clone(), 0i64, "Steal", "2026-01-03T00:00:00+00:00"),
+            rf_version_doc("v-one", r.clone(), 1i64, "Edit", snap.clone(), "2026-01-03T00:00:00+00:00"),
+            rf_note_doc("n-one", r.clone(), "note", "2026-01-03T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
+        ])?
+        assert first.ignored.len() == 3u64 && first.ignored_recipe_count == 1u64
+        assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-bob'", [])? == 1i64
+        let second: PushOutcome = push_for_device("d-bob", "u2", [recipe_doc(own, 0i64, "Own", "2026-01-03T00:00:00+00:00")])?
+        assert second.ignored.len() == 0u64 && second.ignored_recipe_count == 0u64
+        assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-bob'", [])? == 1i64
+        let more: PushOutcome = push_for_device("d-bob", "u2", [
+            recipe_doc(r.clone(), 0i64, "Steal again", "2026-01-04T00:00:00+00:00"),
+            recipe_doc(r2.clone(), 0i64, "Steal stew", "2026-01-04T00:00:00+00:00"),
+        ])?
+        assert more.ignored_recipe_count == 2u64
+        assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-bob'", [])? == 2i64
+        set_device_ignored_recipes("d-bob", 1u64)?
+        assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-bob'", [])? == 2i64
+        assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-new'", [])? == 0i64
+    }
+}
+
+priv fn rf_table_doc(kind: str, doc_id: str, parent: str, base_rev: i64, live: bool, number: i64) -> syncmerge.PushDoc {
+    if !live { return rf_tombstone(doc_id, kind, base_rev) }
+    if kind == "recipe" { return recipe_doc(doc_id, base_rev, "Pushed", "2026-01-03T00:00:00+00:00") }
+    let snap: syncmerge.Value = rf_parse("{\"schemaVersion\":1,\"title\":\"t\",\"description\":\"d\",\"ingredients\":[],\"steps\":[]}")
+    if kind == "version" {
+        let d: syncmerge.PushDoc = rf_version_doc(doc_id, parent, number, "Pushed", snap, "2026-01-03T00:00:00+00:00")
+        d.base_rev = base_rev
+        return d
+    }
+    if kind == "note" {
+        let d: syncmerge.PushDoc = rf_note_doc(doc_id, parent, "Pushed note", "2026-01-03T00:00:00+00:00", "2026-01-03T00:00:00+00:00")
+        d.base_rev = base_rev
+        return d
+    }
+    let d: syncmerge.PushDoc = rf_chat_doc(doc_id, parent, "user", "", Vec.new<syncmerge.TransferSource>())
+    d.base_rev = base_rev
+    d
+}
+
+priv fn rf_row_count(kind: str, doc_id: str) -> i64 needs { sql.Db } fails { web.Error } {
+    if kind == "recipe" {
+        return q_scalar<i64>(sql"SELECT count(*) FROM recipes WHERE id=${doc_id}")?
+    }
+    if kind == "version" {
+        return q_scalar<i64>(sql"SELECT count(*) FROM recipe_versions WHERE id=${doc_id}")?
+    }
+    if kind == "note" {
+        return q_scalar<i64>(sql"SELECT count(*) FROM recipe_notes WHERE id=${doc_id}")?
+    }
+    q_scalar<i64>(sql"SELECT count(*) FROM recipe_chat_messages WHERE id=${doc_id}")?
+}
+
+test "review: every existing and pushed document combination matches Rust except foreign live recipes" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let kinds: [str; 4] = ["recipe", "version", "note", "chat"]
+        let states: [str; 5] = ["none", "mine-live", "mine-tomb", "other-live", "other-tomb"]
+        let pushes: [bool; 2] = [true, false]
+        let case_no: u64 = 0u64
+        let failed_case: str = ""
+        for kind in kinds {
+            for state in states {
+                for pushed_live in pushes {
+                    case_no += 1u64
+                    let doc_id: str = "table-${kind}-${case_no}"
+                    let parent1: str = "p1-${case_no}"
+                    let parent2: str = "p2-${case_no}"
+                    if kind != "recipe" {
+                        let _ = push("u1", [recipe_doc(parent1.clone(), 0i64, "Parent one", "2026-01-02T00:00:00+00:00")])?
+                        let _ = push("u2", [recipe_doc(parent2.clone(), 0i64, "Parent two", "2026-01-02T00:00:00+00:00")])?
+                    }
+                    let other: bool = state == "other-live" || state == "other-tomb"
+                    if state != "none" {
+                        let owner: str = if other { "u2" } else { "u1" }
+                        let parent: str = if other { parent2.clone() } else { parent1.clone() }
+                        let existing: syncmerge.PushDoc = rf_table_doc(kind, doc_id.clone(), parent, 0i64, true, 1i64)
+                        let created: PushOutcome = push(owner, [existing])?
+                        let rev: i64 = created.revs.get(doc_id.clone())?
+                        if state == "mine-tomb" || state == "other-tomb" {
+                            let _ = push(owner, [rf_tombstone(doc_id.clone(), kind, rev)])?
+                        }
+                    }
+                    let base_rev: i64 = if state == "mine-live" || state == "mine-tomb" {
+                        sql.scalar_opt<i64>("SELECT seq FROM sync_docs WHERE doc_id=? AND user_id='u1'", [sql.text(doc_id.clone())])? ?? 0i64
+                    } else { 0i64 }
+                    let pushed: syncmerge.PushDoc = rf_table_doc(kind, doc_id.clone(), parent1, base_rev, pushed_live, 1i64)
+                    let result: Result<PushOutcome, web.Error> = try { push("u1", [pushed])? }
+                    let expected_ignored: bool = state == "other-live"
+                    match result {
+                        .Ok(out) => {
+                            if expected_ignored {
+                                assert out.revs.get(doc_id.clone())? == 0i64
+                                assert out.ignored.contains(doc_id.clone())
+                                assert out.ignored_recipe_count == 1u64
+                                assert sql.scalar<str>("SELECT user_id FROM sync_docs WHERE doc_id=?", [sql.text(doc_id.clone())])? == "u2"
+                                assert rf_row_count(kind, doc_id.clone())? == 1i64
+                            } else {
+                                assert out.revs.get(doc_id.clone())? > 0i64
+                                assert !out.ignored.contains(doc_id.clone())
+                                assert sql.scalar<str>("SELECT user_id FROM sync_docs WHERE doc_id=?", [sql.text(doc_id.clone())])? == "u1"
+                                let deleted: i64 = sql.scalar<i64>("SELECT deleted FROM sync_docs WHERE doc_id=?", [sql.text(doc_id.clone())])?
+                                assert (deleted == 1i64) == !pushed_live
+                                if pushed_live {
+                                    assert rf_row_count(kind, doc_id.clone())? == 1i64
+                                } else {
+                                    assert rf_row_count(kind, doc_id.clone())? == 0i64
+                                }
+                            }
+                        },
+                        .Err(e) => {
+                            let err_result: Result<PushOutcome, web.Error> = .Err(e)
+                            failed_case = "${kind}/${state}/${pushed_live}/${rf_error(err_result)}"
+                        },
+                    }
+                }
+            }
+        }
+        assert failed_case == ""
+        assert case_no == 40u64
+    }
+}
+
+priv fn rf_photo_doc(
+    kind: str,
+    doc_id: str,
+    container: str,
+    base_rev: i64,
+    photo: str,
+) -> syncmerge.PushDoc {
+    if kind == "recipe" {
+        let body: syncmerge.RecipeBody = recipe_body_for(doc_id.clone(), "Photo T", "2026-01-02T00:00:00+00:00")
+        if photo != "" { body.photo = .Some(photo.clone()) } else { body.photo = .None }
+        return syncmerge.PushDoc {
+            id: doc_id.clone(),
+            kind: "recipe",
+            base_rev,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.RecipeBody.to_value(body)),
+        }
+    }
+    let p: Option<str> = if photo == "" { .None } else { .Some(photo.clone()) }
+    let body: syncmerge.NoteBody = syncmerge.NoteBody {
+        recipe_id: container.clone(),
+        version: .None,
+        body: "Photo note",
+        photo: p,
+        chat_message_id: .None,
+        created_at: "2026-01-02T00:00:00+00:00",
+        updated_at: "2026-01-02T00:00:00+00:00",
+    }
+    syncmerge.PushDoc {
+        id: doc_id.clone(),
+        kind: "note",
+        base_rev,
+        deleted: false,
+        blobs: Vec.new<str>(),
+        body: .Some(syncmerge.NoteBody.to_value(body)),
+    }
+}
+
+priv fn rf_photo_label(
+    kind: str,
+    doc_id: str,
+    container: str,
+    p_id: str,
+    q_id: str,
+) -> str needs { sql.Db } fails { web.Error } {
+    let present: i64 = if kind == "recipe" {
+        q_scalar(sql"SELECT count(*) FROM recipes WHERE id = $doc_id AND user_id = 'u1'")?
+    } else {
+        q_scalar(sql"SELECT count(*) FROM recipe_notes WHERE id = $doc_id AND user_id = 'u1' AND recipe_id = $container")?
+    }
+    if present == 0i64 { return "absent" }
+    let photo: Option<Vec<u8>> = if kind == "recipe" {
+        q_scalar_opt(sql"SELECT thumbnail_jpeg FROM recipes WHERE id = $doc_id AND user_id = 'u1'")?
+    } else {
+        q_scalar_opt(sql"SELECT photo_jpeg FROM recipe_notes WHERE id = $doc_id AND user_id = 'u1'")?
+    }
+    match photo {
+        .Some(bytes) => {
+            let actual: str = jpeg_blob_id(bytes.view_of())
+            if actual == p_id { return "P" }
+            if actual == q_id { return "Q" }
+            "other"
+        },
+        .None => "none",
+    }
+}
+
+priv fn rf_photo_ref(name: str, p_id: str, q_id: str) -> str {
+    if name == "P" { p_id.clone() } else if name == "Q" { q_id.clone() } else { "" }
+}
+
+test "review: photo moves, swaps, copies, replacements and deletions match Rust in a table" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let initial_x: [str; 6] = ["P", "P", "P", "P", "P", "P"]
+        let initial_y: [str; 6] = ["", "Q", "", "", "", ""]
+        let final_x: [str; 6] = ["", "Q", "P", "Q", "Q", ""]
+        let final_y: [str; 6] = ["P", "P", "P", "", "P", ""]
+        // Two pushes: first only X changes, then only Y (xy), or Y then X (yx).
+        // Missing blobs happen exactly where the first push removes the last copy.
+        let two_xy_ok: [bool; 6] = [false, false, true, true, false, true]
+        let two_xy_x: [str; 6] = ["", "Q", "P", "Q", "Q", ""]
+        let two_xy_y: [str; 6] = ["", "Q", "P", "", "", ""]
+        let two_yx_ok: [bool; 6] = [true, false, true, true, true, true]
+        let two_yx_x: [str; 6] = ["", "P", "P", "Q", "Q", ""]
+        let two_yx_y: [str; 6] = ["P", "P", "P", "", "P", ""]
+        let kinds: [str; 2] = ["recipe", "note"]
+
+        let case_no: u64 = 0u64
+        for op in 0..6u64 {
+            let ix: str = initial_x[op].clone()
+            let iy: str = initial_y[op].clone()
+            let fx: str = final_x[op].clone()
+            let fy: str = final_y[op].clone()
+            let two_xy_ok_op: bool = two_xy_ok[op]
+            let two_xy_x_op: str = two_xy_x[op].clone()
+            let two_xy_y_op: str = two_xy_y[op].clone()
+            let two_yx_ok_op: bool = two_yx_ok[op]
+            let two_yx_x_op: str = two_yx_x[op].clone()
+            let two_yx_y_op: str = two_yx_y[op].clone()
+            for kx_i in 0..2u64 {
+                let kx: str = kinds[kx_i].clone()
+                for ky_i in 0..2u64 {
+                    let ky: str = kinds[ky_i].clone()
+                    for mode in 0..2u64 {
+                        for order in 0..2u64 {
+                            let xid: str = "x-${case_no}"
+                            let yid: str = "y-${case_no}"
+                            let cid: str = "c-${case_no}"
+                            let p_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 1u8, case_no.to_u8()]
+                            let q_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 2u8, case_no.to_u8()]
+                            let p_id: str = jpeg_blob_id(p_bytes.view_of())
+                            let q_id: str = jpeg_blob_id(q_bytes.view_of())
+                            let need_container: bool = kx == "note" || ky == "note"
+                            let container: str = if need_container { cid.clone() } else { "" }
+
+                            if ix == "P" || iy == "P" { put_blob("u1", p_id.clone(), p_bytes.clone())? }
+                            if ix == "Q" || iy == "Q" { put_blob("u1", q_id.clone(), q_bytes.clone())? }
+                            let init_docs: Vec<syncmerge.PushDoc> = []
+                            if need_container {
+                                init_docs.push(recipe_doc(cid.clone(), 0i64, "Container", "2026-01-02T00:00:00+00:00"))
+                            }
+                            init_docs.push(rf_photo_doc(kx, xid.clone(), container.clone(), 0i64, rf_photo_ref(ix, p_id, q_id)))
+                            init_docs.push(rf_photo_doc(ky, yid.clone(), container.clone(), 0i64, rf_photo_ref(iy, p_id, q_id)))
+                            let init_outcome: PushOutcome = push("u1", init_docs)?
+                            let x_rev: i64 = init_outcome.revs.get(xid.clone())?
+                            let y_rev: i64 = init_outcome.revs.get(yid.clone())?
+
+                            let x_final: syncmerge.PushDoc = rf_photo_doc(kx, xid.clone(), container.clone(), x_rev, rf_photo_ref(fx, p_id, q_id))
+                            let y_final: syncmerge.PushDoc = rf_photo_doc(ky, yid.clone(), container.clone(), y_rev, rf_photo_ref(fy, p_id, q_id))
+                            let q_was_initial: bool = ix == "Q" || iy == "Q"
+                            let q_final_used: bool = fx == "Q" || fy == "Q"
+                            if q_final_used && !q_was_initial { put_blob("u1", q_id.clone(), q_bytes.clone())? }
+
+                            let expect_x: str = fx.clone()
+                            let expect_y: str = fy.clone()
+                            if mode == 0u64 {
+                                let docs: Vec<syncmerge.PushDoc> = if order == 0u64 { [x_final.clone(), y_final.clone()] } else { [y_final.clone(), x_final.clone()] }
+                                let result: Result<PushOutcome, web.Error> = try { push("u1", docs)? }
+                                assert rf_error(result) == ""
+                            } else {
+                                let first: syncmerge.PushDoc = if order == 0u64 { x_final.clone() } else { y_final.clone() }
+                                let second: syncmerge.PushDoc = if order == 0u64 { y_final.clone() } else { x_final.clone() }
+                                let first_result: Result<PushOutcome, web.Error> = try { push("u1", [first])? }
+                                assert rf_error(first_result) == ""
+                                let second_ok: bool = if order == 0u64 { two_xy_ok_op } else { two_yx_ok_op }
+                                let second_result: Result<PushOutcome, web.Error> = try { push("u1", [second])? }
+                                let expected_error: str = if second_ok { "" } else { "missing_blob" }
+                                assert rf_error(second_result) == expected_error
+                                expect_x = if order == 0u64 { two_xy_x_op.clone() } else { two_yx_x_op.clone() }
+                                expect_y = if order == 0u64 { two_xy_y_op.clone() } else { two_yx_y_op.clone() }
+                            }
+                            let expect_x_label: str = if expect_x == "" { "none" } else { expect_x.clone() }
+                            let expect_y_label: str = if expect_y == "" { "none" } else { expect_y.clone() }
+                            let got_x: str = rf_photo_label(kx, xid.clone(), container.clone(), p_id.clone(), q_id.clone())?
+                            let got_y: str = rf_photo_label(ky, yid.clone(), container.clone(), p_id.clone(), q_id.clone())?
+                            assert got_x == expect_x_label
+                            assert got_y == expect_y_label
+                            case_no += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        assert case_no == 96u64
+    }
+}
+
+test "review: materialized moved photo blobs are deleted after apply" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let p_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 7u8, 1u8]
+        let p_id: str = jpeg_blob_id(p_bytes.view_of())
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let r2: str = "22222222-2222-4222-8222-222222222222"
+        let n1: str = "33333333-3333-4333-8333-333333333333"
+        put_blob("u1", p_id.clone(), p_bytes.clone())?
+        let _ = push("u1", [rf_photo_doc("recipe", r1.clone(), "", 0i64, p_id.clone())])?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_blobs WHERE user_id='u1' AND id=?", [sql.text(p_id.clone())])? == 0i64
+        // The moved photo is materialized from r1's indexed photo, then the temporary row deleted.
+        let _ = push("u1", [
+            rf_photo_doc("recipe", r2.clone(), "", 0i64, p_id.clone()),
+            rf_photo_doc("note", n1.clone(), r1.clone(), 0i64, p_id.clone()),
+        ])?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_blobs WHERE user_id='u1' AND id=?", [sql.text(p_id.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_blobs WHERE user_id='u1'", [])? == 0i64
+        let none: str = std.text.repeat("0", 64u64)
+        assert rf_photo_label("recipe", r2, "", p_id.clone(), none.clone())? == "P"
+        assert rf_photo_label("note", n1, r1, p_id, none)? == "P"
+    }
+}
+
+test "review: clocks more than a day ahead are stored as now" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r: str = "11111111-1111-4111-8111-111111111111"
+        let _ = push("u1", [recipe_doc(r.clone(), 0i64, "Future", "2099-01-01T00:00:00+00:00")])?
+        let stored: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id=?", [sql.text(r.clone())])?
+        assert stored != "2099-01-01T00:00:00+00:00" && stored.starts_with("20")
+        let _ = push("u1", [rf_note_doc("n-future", r.clone(), "note", "2099-01-01T00:00:00+00:00", "2099-01-02T00:00:00+00:00")])?
+        let nstored: str = sql.scalar<str>("SELECT updated_at FROM recipe_notes WHERE id='n-future'", [])?
+        assert nstored != "2099-01-02T00:00:00+00:00" && nstored.starts_with("20")
+    }
+}
+
+priv fn rf_hold_write_lock(ready: std.sync.WaitFlag, release: std.sync.WaitFlag) -> Result<(), sql.Error> needs { sql.Db } {
+    try {
+        sql.tx_write(|mut _tx: sql.Tx| -> () {
+            ready.notify_all()
+            let _ = release.wait_timeout(5_000_000_000u64)
+            ()
+        })?
+    }
+}
+
+test "review: a pull reads from WAL readers without waiting on an open write transaction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, SeqRandom, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("syncstore-pull-reader")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "pull.db")?
+        provide { sqlite.Open(path, .{ readers: 1u64, busy_ms: 100u64 }), sqlite.SqlDb } {
+            let _ = sqlite.migrate_embedded()?
+            add_user("u1", "alice")?
+            let ready: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let release: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let got: Result<ChangesPage, web.Error> = .Err(web.Error.Internal("not run"))
+            let holder_ok: bool = false
+            scope {
+                let holder = fork { rf_hold_write_lock(ready, release) }
+                assert ready.wait_timeout(5_000_000_000u64)
+                got = try { changes("u1", .Some("0"), .Some("500"))? }
+                release.notify_all()
+                let held: Result<(), sql.Error> = holder.join_ok()
+                holder_ok = held is .Ok(())
+            }
+            assert holder_ok
+            match got {
+                .Ok(page) => assert page.docs.len() == 0u64,
+                .Err(e) => { assert false; let _ = e },
+            }
+        }
+    }
+}

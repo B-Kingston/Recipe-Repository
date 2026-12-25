@@ -1,0 +1,41 @@
+{{template "base" .}}{{define "title"}}Authorise Codex · Recipe Repository{{end}}{{define "content"}}
+
+<div class="auth-flow" id="auth-flow">
+{{if $.onboarding}}
+<div class="onboarding-cue" role="group" aria-label="Step 2 of 3, connect your AI provider">
+  <span class="onboarding-cue-label">Step 2 of 3 · Connect</span>
+  <span class="onboarding-dots" aria-hidden="true"><span class="is-done"></span><span class="is-current"></span><span></span></span>
+</div>
+{{end}}
+<div class="form-intro">
+  <p class="eyebrow">{{if $.onboarding}}Connect your AI · ChatGPT (Codex){{else}}Configuration / AI{{end}}</p>
+  <h1>Authorise Codex</h1>
+  <p class="deck">Sign in with your ChatGPT Plus or Pro account so Recipe Repository can generate recipes with Codex.</p>
+</div>
+<div class="compact-panel" data-codex-flow="{{$.flow_id}}" data-codex-interval="{{$.interval_seconds}}"{{if $.onboarding}} data-auth-finish="/onboarding"{{end}}>
+  <div class="block" id="codex-flow-waiting"{{if $.failed}} hidden{{end}}>
+    <h2>1. Open the sign-in page</h2>
+    <p class="muted">Open <a href="{{$.verification_uri}}" target="_blank" rel="noopener">chatgpt.com/codex/device</a> (it opens in a new tab) and sign in to ChatGPT. Then come back here.</p>
+    <h2>2. Enter this code</h2>
+    <p class="codex-user-code">{{$.user_code}}</p>
+    <p class="muted">This checks automatically and finishes as soon as your account is connected. The code expires in {{$.expires_seconds}} seconds.</p>
+    {{if (not (not $.notice))}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+    <div class="actions">
+      <form class="inline" method="post" action="{{$.check_action}}" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" data-busy-label="Checking…">
+        <button class="primary" type="submit">I’ve approved — check now</button>
+      </form>
+      <a class="button" href="{{if $.onboarding}}/onboarding{{else}}/settings{{end}}" data-auth-close>Cancel</a>
+    </div>
+  </div>
+  <div class="block" id="codex-flow-done" hidden>
+    <h2>Connected</h2>
+    <p class="muted">Your Codex account is connected. Returning to {{if $.onboarding}}AI setup{{else}}Settings{{end}}…</p>
+  </div>
+  <div class="block" id="codex-flow-failed"{{if (not $.failed)}} hidden{{end}}>
+    <h2>Authorisation incomplete</h2>
+    <p class="error" role="alert" id="codex-flow-failed-message">{{$.message}}</p>
+    <p class="actions"><a class="button primary" href="/settings/authorise-codex{{if $.onboarding}}?onboarding=1{{end}}" hx-get="/settings/authorise-codex{{if $.onboarding}}?onboarding=1{{end}}" hx-target="#auth-flow" hx-select="#auth-flow" hx-swap="outerHTML" hx-push-url="false">Try again</a><a class="button" href="{{if $.onboarding}}/onboarding{{else}}/settings{{end}}" data-auth-close>{{if $.onboarding}}Back to AI setup{{else}}Back to Settings{{end}}</a></p>
+  </div>
+</div>
+</div>
+{{end}}

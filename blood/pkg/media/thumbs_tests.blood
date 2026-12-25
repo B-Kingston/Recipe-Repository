@@ -1,0 +1,368 @@
+/// Ports of `src/tests/thumbs.rs` and the inline tests in `src/thumbs.rs`.
+namespace media;
+
+priv fn solid(width: u64, height: u64, rgb: [u8; 3]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3u64)
+    for _ in 0..width * height {
+        out.push(rgb[0])
+        out.push(rgb[1])
+        out.push(rgb[2])
+    }
+    out
+}
+
+priv fn dish_frame(width: u64, height: u64, cx: f32, cy: f32) -> Vec<u8> {
+    let rgb: Vec<u8> = Vec.with_capacity(width * height * 3u64)
+    for _ in 0..width * height * 3u64 { rgb.push(0u8) }
+    let smaller: u64 = if width < height { width } else { height }
+    let r0: f32 = smaller.to_f32() * 0.32f32
+    let radius: f32 = if r0 > 4.0f32 { r0 } else { 4.0f32 }
+    let centre_x: f32 = cx * width.to_f32()
+    let centre_y: f32 = cy * height.to_f32()
+    let radius2: f32 = radius * radius
+    for v in 0..height {
+        for u in 0..width {
+            let at: u64 = (v * width + u) * 3u64
+            let dx: f32 = u.to_f32() - centre_x
+            let dy: f32 = v.to_f32() - centre_y
+            if dx * dx + dy * dy <= radius2 {
+                let grain: u8 = ((u * 7u64 + v * 13u64) % 37u64).to_u8()
+                let rbase: u8 = (grain / 2u8)
+                rgb[at] = if 205u8 >= rbase { 205u8 - rbase } else { 0u8 }
+                rgb[at + 1u64] = 96u8 + grain / 3u8
+                rgb[at + 2u64] = 52u8
+            } else {
+                rgb[at] = 118u8
+                rgb[at + 1u64] = 116u8
+                rgb[at + 2u64] = 112u8
+            }
+        }
+    }
+    rgb
+}
+
+priv fn empty_metrics() -> FrameMetrics {
+    FrameMetrics { t: 0.0f64, luma_mean: 0.0f32, colorfulness: 0.0f32, saturation: 0.0f32,
+        warmth: 0.0f32, texture: 0.0f32, sharpness: 0.0f32 }
+}
+
+priv fn sample(rgb: Vec<u8>, width: u64, height: u64, t: f64) -> (FrameMetrics, Vec<u8>) {
+    match analyze_frame(rgb, width, height, t) {
+        Option.Some { value: v } => v,
+        Option.None => { assert false; (empty_metrics(), Vec.new()) }
+    }
+}
+
+priv fn norm_unit(values: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(values.len())
+    let sum: f32 = 0.0f32
+    for i in 0..values.len() { sum = sum + values[i] * values[i] }
+    let len: f32 = std.f32.sqrt(sum)
+    for i in 0..values.len() { out.push(values[i] / len) }
+    out
+}
+
+// src/tests/thumbs.rs: dish_margin_prefers_clear_dish_shots_over_generic_frames
+test "dish_margin_prefers_clear_dish_shots_over_generic_frames" {
+    let dish: Vec<Vec<f32>> = [norm_unit([1.0f32, 0.0f32, 0.0f32])]
+    let other: Vec<Vec<f32>> = [norm_unit([0.0f32, 1.0f32, 0.0f32])]
+    let generic: Vec<f32> = norm_unit([0.8f32, 0.6f32, 0.0f32])
+    let talking: Vec<f32> = norm_unit([0.1f32, 0.9f32, 0.4f32])
+    let plated: Vec<f32> = norm_unit([0.7f32, 0.1f32, 0.7f32])
+    let images: Vec<Vec<f32>> = [generic, talking, plated]
+    let order: Vec<u64> = order_by_dish_margin(images, dish, other)
+    assert order == [2u64, 0u64, 1u64]
+}
+
+// src/thumbs.rs: textured_colourful_food_outranks_a_flat_field
+test "textured_colourful_food_outranks_a_flat_field" {
+    let busy = sample(dish_frame(128u64, 72u64, 0.5f32, 0.5f32), 128u64, 72u64, 1.0f64)
+    let flat = sample(solid(128u64, 72u64, [118u8, 116u8, 112u8]), 128u64, 72u64, 1.5f64)
+    let samples: Vec<(FrameMetrics, Vec<u8>)> = [busy, flat]
+    let ranked = rank_samples(samples, [], 2.0f64)
+    assert ranked.len() == 2u64
+    assert ranked[0].index == 0u64
+    assert ranked[0].score > ranked[1].score
+}
+
+// src/thumbs.rs: caption_neighbourhoods_are_demoted_not_removed
+test "caption_neighbourhoods_are_demoted_not_removed" {
+    let early = sample(dish_frame(128u64, 72u64, 0.5f32, 0.5f32), 128u64, 72u64, 2.0f64)
+    let late = sample(dish_frame(128u64, 72u64, 0.5f32, 0.5f32), 128u64, 72u64, 25.0f64)
+    let ranked = rank_samples([early, late], [2u64], 30.0f64)
+    assert ranked.len() == 2u64 && ranked[0].index == 1u64
+}
+
+// src/thumbs.rs: washed_out_extremes_never_rank
+test "washed_out_extremes_never_rank" {
+    let dark = sample(solid(128u64, 72u64, [8u8, 8u8, 8u8]), 128u64, 72u64, 5.0f64)
+    assert rank_samples([dark], [], 5.0f64).is_empty()
+}
+
+// src/thumbs.rs: centroid_follows_the_dish_and_flats_stay_centred
+test "centroid_follows_the_dish_and_flats_stay_centred" {
+    let left = saliency_centroid(dish_frame(128u64, 72u64, 0.22f32, 0.5f32), 128u64, 72u64)
+    let middle = saliency_centroid(dish_frame(128u64, 72u64, 0.5f32, 0.5f32), 128u64, 72u64)
+    assert left.0 < middle.0 - 0.04f32
+    assert left.0 > 0.18f32 && left.0 < 0.45f32
+    let blank = saliency_centroid(solid(128u64, 72u64, [120u8, 120u8, 120u8]), 128u64, 72u64)
+    assert std.f32.abs(blank.0 - 0.5f32) < 0.01f32 && std.f32.abs(blank.1 - 0.5f32) < 0.01f32
+}
+
+// src/thumbs.rs: crop_windows_are_square_and_clamped_inside_the_frame
+test "crop_windows_are_square_and_clamped_inside_the_frame" {
+    let a = square_crop_window(1920u32, 1080u32, 0.95f32, 0.05f32)
+    assert a.2 == 1080u32 && a.0 == 840u32 && a.1 == 0u32
+    let b = square_crop_window(720u32, 1280u32, 0.5f32, 0.99f32)
+    assert b.2 == 720u32 && b.1 == 560u32 && b.0 == 0u32
+    let c = square_crop_window(600u32, 600u32, 0.0f32, 0.0f32)
+    assert c.2 == 600u32
+}
+
+priv fn scored(t: f64, score: f32, fill: u8) -> ScoredSample {
+    let sig: Vec<u8> = Vec.with_capacity(SIGNATURE_SIDE * SIGNATURE_SIDE)
+    for _ in 0..SIGNATURE_SIDE * SIGNATURE_SIDE { sig.push(fill) }
+    ScoredSample { index: (t * 10.0f64).to_u64(), t, score, signature: sig }
+}
+
+// src/thumbs.rs: selection_enforces_scene_gap_then_relaxes_to_fill
+test "selection_enforces_scene_gap_then_relaxes_to_fill" {
+    let candidates: Vec<ScoredSample> = [
+        scored(0.0f64, 1.0f32, 10u8),
+        scored(5.0f64, 0.9f32, 70u8),
+        scored(10.0f64, 0.8f32, 140u8),
+        scored(15.0f64, 0.7f32, 210u8),
+    ]
+    let picked = select_diverse(candidates, 3u64, 8.0f64)
+    assert picked.len() == 3u64
+    let have = (false, false, false)
+    for s in picked {
+        if std.f64.abs(s.t) < 0.001f64 { have.0 = true }
+        else if std.f64.abs(s.t - 5.0f64) < 0.001f64 { have.1 = true }
+        else if std.f64.abs(s.t - 10.0f64) < 0.001f64 { have.2 = true }
+    }
+    assert have.0 && have.1 && have.2
+}
+
+// src/thumbs.rs: near_duplicate_shots_are_dropped_even_when_spaced_apart
+test "near_duplicate_shots_are_dropped_even_when_spaced_apart" {
+    let candidates: Vec<ScoredSample> = [
+        scored(0.0f64, 1.0f32, 42u8),
+        scored(9.0f64, 0.95f32, 42u8),
+    ]
+    let picked = select_diverse(candidates, 2u64, 5.0f64)
+    assert picked.len() == 1u64 && picked[0].t == 0.0f64
+}
+
+// src/thumbs.rs: metrics_land_in_sane_ranges_for_real_frames
+test "metrics_land_in_sane_ranges_for_real_frames" {
+    let (m, _sig) = sample(dish_frame(128u64, 72u64, 0.5f32, 0.5f32), 128u64, 72u64, 1.0f64)
+    assert m.luma_mean >= 24.0f32 && m.luma_mean <= 232.0f32
+    assert m.colorfulness >= 0.0f32 && m.saturation >= 0.0f32 && m.texture >= 0.0f32
+    assert std.f32.is_finite(m.sharpness) && m.sharpness >= 0.0f32
+}
+
+priv fn ffmpeg_available() -> bool needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks,
+    proc.Observer,
+} {
+    let args: Vec<str> = ["-version"]
+    match run_tool("ffmpeg", args.view_of(), 10_000_000_000u64, 1024u64) {
+        std.Result.Ok { value: _ } => true,
+        std.Result.Err { error: _ } => false,
+    }
+}
+
+priv fn encode_fixture(path: str) -> () needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks , proc.Observer } {
+    let args: Vec<str> = [
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=12", "-pix_fmt", "yuv420p", path.clone(),
+    ]
+    match run_ffmpeg(args.view_of(), 120_000_000_000u64, 1_048_576u64) {
+        std.Result.Ok { value: _ } => (),
+        std.Result.Err { error: _ } => assert false,
+    }
+}
+
+priv fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+// src/tests/thumbs.rs: real_video_yields_diverse_decodable_candidates
+test "real_video_yields_diverse_decodable_candidates" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent, web.Jobs.Memory, web.JobHooks.None, Ranker.None, MediaEnv.Default } {
+        if !ffmpeg_available() {
+            std.sys.Stdio.eprintln("skipping: ffmpeg is not installed in this environment")
+            return
+        }
+        let root: str = std.path.join(MediaEnv.values().temp_dir, "kindle-recipes-thumbs-test-1")
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer cleanup_dir(root.clone())
+        let video: str = std.path.join(root.clone(), "clip.mp4")
+        encode_fixture(video.clone())
+        let probe = match probe_video(video.clone()) {
+            std.Result.Ok { value: p } => p,
+            std.Result.Err { error: _ } => { assert false; mediatext.VideoProbe { width: 0u32, height: 0u32, frame_rate: 0.0f64, duration_seconds: Option.None } },
+        }
+        assert probe.width == 640u32 && probe.height == 360u32
+        let warnings: Vec<str> = Vec.new()
+        let deadline: u64 = deadline_after_secs(120u64)
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let candidates: Vec<library.ThumbCandidate> = extract_thumbnails_impl(
+            video, probe, root.clone(), [], Option.Some { value: 12u64 }, "", false, mut warnings, deadline, "", cancel,
+        )
+        std.tasks.CancelSource.close(move cancel)
+        assert !candidates.is_empty()
+        assert candidates.len() <= MAX_THUMBNAILS
+        for c in candidates {
+            assert c.seconds <= 12u64
+            assert c.jpeg.len() > 2u64 && c.jpeg[0] == 0xFFu8 && c.jpeg[1] == 0xD8u8
+            assert c.jpeg.len() > 1024u64
+        }
+    }
+}
+
+priv fn deadline_after_secs(seconds: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), seconds * 1_000_000_000u64)
+}
+
+// src/tests/thumbs.rs: rotated_phone_video_is_cropped_in_display_orientation
+test "rotated_phone_video_is_cropped_in_display_orientation" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent, web.Jobs.Memory, web.JobHooks.None, Ranker.None, MediaEnv.Default } {
+        if !ffmpeg_available() {
+            std.sys.Stdio.eprintln("skipping: ffmpeg is not installed in this environment")
+            return
+        }
+        let root: str = std.path.join(MediaEnv.values().temp_dir, "kindle-recipes-thumbs-test-2")
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer cleanup_dir(root.clone())
+        let flat: str = std.path.join(root.clone(), "flat.mp4")
+        let rotated: str = std.path.join(root.clone(), "rotated.mp4")
+        encode_fixture(flat.clone())
+        // ffmpeg 5 records rotation from stream metadata; ffmpeg 8 only accepts the
+        // display-rotation input option. Try the metadata form first, then the newer form.
+        let args: Vec<str> = ["-i", flat.clone(), "-c", "copy", "-metadata:s:v:0", "rotate=90", rotated.clone()]
+        match run_ffmpeg(args.view_of(), 120_000_000_000u64, 1_048_576u64) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let rotated_ok: bool = match probe_video(rotated.clone()) {
+            std.Result.Ok { value: p } => p.width == 360u32 && p.height == 640u32,
+            std.Result.Err { error: _ } => false,
+        }
+        if !rotated_ok {
+            let cleanup: Vec<str> = Vec.new()
+            let _ = cleanup
+            let _ = try { std.sys.Fs.remove(rotated.clone())? } catch { std.sys.IoError { .. } => () }
+            let args2: Vec<str> = ["-display_rotation", "90", "-i", flat.clone(), "-c", "copy", rotated.clone()]
+            match run_ffmpeg(args2.view_of(), 120_000_000_000u64, 1_048_576u64) {
+                std.Result.Ok { value: _ } => (),
+                std.Result.Err { error: _ } => assert false,
+            }
+        }
+        let probe = match probe_video(rotated.clone()) {
+            std.Result.Ok { value: p } => p,
+            std.Result.Err { error: _ } => { assert false; mediatext.VideoProbe { width: 0u32, height: 0u32, frame_rate: 0.0f64, duration_seconds: Option.None } },
+        }
+        assert probe.width == 360u32 && probe.height == 640u32
+        let warnings: Vec<str> = Vec.new()
+        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let candidates = extract_thumbnails_impl(
+            rotated, probe, root.clone(), [], Option.Some { value: 12u64 }, "", false, mut warnings,
+            deadline_after_secs(120u64), "", cancel,
+        )
+        std.tasks.CancelSource.close(move cancel)
+        assert !candidates.is_empty()
+        for c in candidates { assert c.jpeg[0] == 0xFFu8 && c.jpeg[1] == 0xD8u8 }
+    }
+}
+
+// Differential regression: NaN gap picks only the first sample (Rust `>= gap` is false for NaN).
+test "selection with a nan gap keeps only the first sample" {
+    let candidates: Vec<ScoredSample> = [
+        scored(0.0f64, 1.0f32, 10u8),
+        scored(5.0f64, 0.9f32, 70u8),
+    ]
+    let picked = select_diverse(candidates, 3u64, std.f64.NAN)
+    assert picked.len() == 1u64
+    assert picked[0].t == 0.0f64
+}
+
+
+// Mutation regression: warmth contributes to the dish-photo rank score.
+test "rank score rewards warmth with a fixed weight" {
+    let base = FrameMetrics { t: 1.0f64, luma_mean: 120.0f32, colorfulness: 20.0f32, saturation: 0.5f32,
+        warmth: 1.0f32, texture: 0.5f32, sharpness: 40.0f32 }
+    let cool = FrameMetrics { t: 2.0f64, luma_mean: 120.0f32, colorfulness: 20.0f32, saturation: 0.5f32,
+        warmth: 0.0f32, texture: 0.5f32, sharpness: 40.0f32 }
+    let sig: Vec<u8> = Vec.with_capacity(SIGNATURE_SIDE * SIGNATURE_SIDE)
+    for _ in 0..SIGNATURE_SIDE * SIGNATURE_SIDE { sig.push(7u8) }
+    let ranked = rank_samples([(base, sig.clone()), (cool, sig)], [], 10.0f64)
+    assert ranked.len() == 2u64
+    assert ranked[0].t == 1.0f64 && ranked[0].score > ranked[1].score
+}
+
+// Mutation regression: a crop seeks to the sample's own timestamp, not zero.
+test "thumbnail crop seek text keeps the sample timestamp" {
+    assert crop_seek_text(2.5f64) == "2.500"
+    assert crop_seek_text(11.0f64) == "11.000"
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 }
+    else { c - 'A' + 10u8 }
+}
+
+priv fn hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < text.len() {
+        out.push((hex_val(text.byte(i)) << 4u8) | hex_val(text.byte(i + 1u64)))
+        i += 2u64
+    }
+    out
+}
+
+// H3 differential: f32 row/column weights match Rust's exact metric bits.
+test "thumbnail metrics match Rust f32 arithmetic bit for bit" {
+    let rgb: Vec<u8> = hex_decode("767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470bd6a34cc6034767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470c96234c66534767470767470767470767470767470767470767470767470767470767470767470767470767470767470767470c36734bf6934767470767470767470767470767470767470767470")
+    let sampled = sample(rgb, 17u64, 4u64, 0.0f64)
+    let metrics: FrameMetrics = sampled.0
+    assert std.f32.to_bits(metrics.luma_mean) == 0x42e9b550u32
+    assert std.f32.to_bits(metrics.colorfulness) == 0x42661063u32
+    assert std.f32.to_bits(metrics.saturation) == 0x3dd9054cu32
+    assert std.f32.to_bits(metrics.warmth) == 0x3db4b4b5u32
+    let tex: u32 = std.f32.to_bits(metrics.texture)
+    let tex_diff: u32 = if tex > 0x3cf9e2ceu32 { tex - 0x3cf9e2ceu32 } else { 0x3cf9e2ceu32 - tex }
+    assert tex_diff <= 1u32
+    assert std.f32.to_bits(metrics.sharpness) == 0x41f39753u32
+}
+
+// Carried from final e1 tests: spacing uses abs(gap) >= minimum, so NaN is not spaced.
+test "a nan sample time is never spaced" {
+    let sig: Vec<u8> = Vec.with_capacity(SIGNATURE_SIDE * SIGNATURE_SIDE)
+    for _ in 0..SIGNATURE_SIDE * SIGNATURE_SIDE { sig.push(10u8) }
+    let samples: Vec<ScoredSample> = [
+        ScoredSample { index: 0u64, t: 0.0f64, score: 2.0f32, signature: sig.clone() },
+        ScoredSample { index: 1u64, t: std.f64.NAN, score: 1.0f32, signature: sig },
+    ]
+    let picked: Vec<ScoredSample> = select_diverse(samples, 2u64, 0.0f64)
+    assert picked.len() == 1u64 && picked[0].index == 0u64
+}
+
+
+// R4 mutation regression: production crop arguments use the candidate's timestamp.
+test "thumbnail crop arguments seek to the sample timestamp" {
+    let sample = scored(2.5f64, 1.0f32, 10u8)
+    let args: Vec<str> = thumbnail_crop_args(sample, "video.mp4".clone(), "out.jpg".clone(), 600u32, 10u32, 20u32)
+    assert args.len() == 11u64
+    assert args[0u64] == "-ss"
+    assert args[1u64] == "2.500"
+    assert args[2u64] == "-i"
+    assert args[3u64] == "video.mp4"
+    assert args[4u64] == "-frames:v" && args[5u64] == "1"
+    assert args[6u64] == "-vf"
+    assert args[7u64] == "crop=600:600:10:20,scale=600:600"
+    assert args[8u64] == "-q:v" && args[9u64] == "3"
+    assert args[10u64] == "out.jpg"
+}

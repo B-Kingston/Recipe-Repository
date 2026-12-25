@@ -1,0 +1,255 @@
+/// Dish photos, frame candidates and step-moment stills (feature 24), from
+/// `src/recipes.rs`: image GET, upload, choose, discard, remove, recompute and
+/// moment-capture triggers, candidate GET and still GET.
+namespace photos
+
+priv const FEATURE: u32 = 24
+priv const R_THUMB: u32 = 1
+priv const R_UPLOAD: u32 = 2
+priv const R_CHOOSE: u32 = 3
+priv const R_DISCARD: u32 = 4
+priv const R_REMOVE: u32 = 5
+priv const R_RECOMPUTE: u32 = 6
+priv const R_MOMENTS: u32 = 7
+priv const R_CANDIDATE: u32 = 8
+priv const R_STILLS: u32 = 9
+
+fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
+fn copy_bytes(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(d.len)
+    for b in d { v.push(b) }
+    v
+}
+
+fn redirect_recipe(recipe_id: str) -> server.Reply {
+    server.Reply.redirect("/recipes/$recipe_id")
+}
+
+priv fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
+    let content_type: str = ctx.header("Content-Type") ?? ""
+    match (try { multipart.boundary_of(content_type)? }) {
+        .Ok(b) => b,
+        .Err(_) => fail web.Error.Rejected { status: 400u16, message: multipart.INVALID_BOUNDARY_MESSAGE },
+    }
+}
+
+priv fn find_owned_recipe(user_id: str, recipe_id: str) needs { sql.Db } fails { web.Error } {
+    try {
+        let _ = library.find_recipe(user_id, recipe_id.clone())?
+    } catch { e => fail sql_failure(e) }
+    ()
+}
+
+pub fn recipe_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    let jpeg: Option<Vec<u8>> = try {
+        library.find_recipe_thumbnail(call.session.user_id, recipe_id)?
+    } catch { e => fail sql_failure(e) }
+    let .Some(bytes) = jpeg else { fail web.Error.NotFound }
+    image_reply(bytes)
+}
+
+pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, Images, web.Jobs } fails { web.Error } {
+    let boundary: str = boundary_for(call.ctx)?
+    let recipe_id: str = call.param("id")?
+    find_owned_recipe(call.session.user_id, recipe_id.clone())?
+    let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.defaults())
+    let uploaded: Option<Vec<u8>> = .None
+    let done: bool = false
+    while !done {
+        let part: Option<multipart.Part> = try { cursor.next_part()? } catch {
+            _ => fail web.Error.BadRequest("The uploaded image could not be read."),
+        }
+        match part {
+            .Some(p) => {
+                if p.name == .Some("image") {
+                    let data: [u8] = try { cursor.data()? } catch {
+                        _ => fail web.Error.BadRequest("Images are limited to 8 MiB."),
+                    }
+                    uploaded = .Some(copy_bytes(data))
+                    done = true
+                }
+            },
+            .None => done = true,
+        }
+    }
+    let raw: Vec<u8> = match uploaded {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => fail web.Error.BadRequest("Choose an image file to upload."),
+    }
+    if !web.Jobs.enter_slow(web.SlowWork.Photo) { fail web.busy_error() }
+    defer web.Jobs.leave_slow(web.SlowWork.Photo)
+    let jpeg: Vec<u8> = try {
+        Images.normalize(raw, DISH_PHOTO_FILTER, true)?
+    } catch {
+        ImageError.Internal(m) => fail web.Error.Internal(m),
+        ImageError.BadImage => fail web.Error.BadRequest("That file is not an image this server can process."),
+    }
+    try {
+        library.set_uploaded_thumbnail(call.session.user_id, recipe_id.clone(), jpeg)?
+    } catch { e => fail sql_failure(e) }
+    redirect_recipe(recipe_id)
+}
+
+pub fn choose_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["choice"], ["choice"])?
+    let raw_choice: str = form.need("choice")?
+    let recipe_id: str = call.param("id")?
+    let trimmed: str = scale.trim_unicode(raw_choice)
+    let idx: i64 = match base.parse_i64(trimmed) {
+        .Some(n) => n,
+        .None => fail web.Error.BadRequest("The selected dish photo was not recognised."),
+    }
+    try {
+        library.choose_thumbnail(call.session.user_id, recipe_id.clone(), idx)?
+    } catch { e => fail sql_failure(e) }
+    redirect_recipe(recipe_id)
+}
+
+pub fn discard_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    find_owned_recipe(call.session.user_id, recipe_id.clone())?
+    try {
+        library.delete_recipe_thumbnails(recipe_id.clone())?
+    } catch { e => fail sql_failure(e) }
+    redirect_recipe(recipe_id)
+}
+
+pub fn remove_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    try {
+        library.remove_recipe_thumbnail(call.session.user_id, recipe_id.clone())?
+    } catch { e => fail sql_failure(e) }
+    redirect_recipe(recipe_id)
+}
+
+pub fn start_thumbnail_recompute(call: web.Call) -> server.Reply needs { sql.Db, PhotoJobs } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    let recipe = try {
+        library.find_recipe(call.session.user_id, recipe_id.clone())?
+    } catch { e => fail sql_failure(e) }
+    if !PhotoJobs.thumbs_enabled() {
+        fail web.Error.BadRequest("Dish-photo frame picking is disabled on this server.")
+    }
+    let sources = try { library.sources(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let video_url: str = match PhotoJobs.social_source(sources) {
+        .Some(u) => u,
+        .None => fail web.Error.BadRequest("This recipe has no social-video source to re-pick frames from."),
+    }
+    if !PhotoJobs.ready() {
+        fail web.Error.Internal("Photo jobs are not provided.")
+    }
+    let _ = PhotoJobs.start_recompute(call.session.user_id, recipe_id.clone(), recipe.title, video_url)
+    redirect_recipe(recipe_id)
+}
+
+pub fn start_moment_capture(call: web.Call) -> server.Reply needs { sql.Db, PhotoJobs } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    find_owned_recipe(call.session.user_id, recipe_id.clone())?
+    if !PhotoJobs.embedder_available() {
+        fail web.Error.BadRequest("Video step moments need the embedding service (EMBEDDING_URL).")
+    }
+    let enabled: bool = try {
+        settings.step_moments_enabled(call.session.user_id.clone())?
+    } catch { e => fail sql_failure(e) }
+    if !enabled {
+        fail web.Error.BadRequest("Video step moments are turned off in Settings.")
+    }
+    let sources = try { library.sources(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let video_url: str = match PhotoJobs.social_source(sources) {
+        .Some(u) => u,
+        .None => fail web.Error.BadRequest("This recipe has no social-video source to find step moments in."),
+    }
+    if !PhotoJobs.ready() {
+        fail web.Error.Internal("Photo jobs are not provided.")
+    }
+    let _ = PhotoJobs.start_moments(call.session.user_id, recipe_id.clone(), video_url)
+    redirect_recipe(recipe_id)
+}
+
+pub fn candidate_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    let raw_idx: str = call.param("idx")?
+    let idx: u64 = match parse_usize(raw_idx) {
+        .Some(n) => n,
+        .None => fail web.Error.Rejected { status: 400u16, message: "Invalid URL: Cannot parse value at index 1 with value `$raw_idx` to a `u64`" },
+    }
+    let jpeg: Option<Vec<u8>> = try {
+        library.find_recipe_thumbnail_jpeg(call.session.user_id, recipe_id, idx.to_i64())?
+    } catch { e => fail sql_failure(e) }
+    let .Some(bytes) = jpeg else { fail web.Error.NotFound }
+    image_reply(bytes)
+}
+
+pub fn recipe_still(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    let raw_seconds: str = call.param("seconds")?
+    let seconds: i64 = match base.parse_i64(raw_seconds) {
+        .Some(n) => n,
+        .None => fail web.Error.Rejected { status: 400u16, message: "Invalid URL: Cannot parse value at index 1 with value `$raw_seconds` to a `i64`" },
+    }
+    let jpeg: Option<Vec<u8>> = try {
+        library.find_recipe_still(call.session.user_id, recipe_id, seconds)?
+    } catch { e => fail sql_failure(e) }
+    let .Some(bytes) = jpeg else { fail web.Error.NotFound }
+    image_reply(bytes)
+}
+
+/// Rust's `usize::from_str`: optional `+`, then ASCII digits, in u64 range.
+priv fn parse_usize(text: str) -> Option<u64> {
+    let digits: u64 = if text.starts_with("+") { 1u64 } else { 0u64 }
+    if text.len() == digits { return .None }
+    let n: u64 = 0u64
+    for i in digits..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return .None }
+        n = n * 10u64 + d
+    }
+    .Some(n)
+}
+
+pub layer Photos: web.Feature needs { web.Feature, sqlite.Db, std.sys.Clock, std.sys.Random, Images, PhotoJobs, web.Jobs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/recipes/{id}/thumbnail", web.id(FEATURE, R_THUMB))?
+        // Rust's body limit is 8 MiB; the transport cap leaves room so the handler
+        // answers an over-limit body with its readable refusal, memory bounded.
+        web.route(mut b, .Post, "/recipes/{id}/thumbnail/upload", web.id(FEATURE, R_UPLOAD), .Some(multipart.PHOTO_ROUTE_LIMIT))?
+        web.route(mut b, .Post, "/recipes/{id}/thumbnail/choose", web.id(FEATURE, R_CHOOSE))?
+        web.route(mut b, .Post, "/recipes/{id}/thumbnail/discard", web.id(FEATURE, R_DISCARD))?
+        web.route(mut b, .Post, "/recipes/{id}/thumbnail/remove", web.id(FEATURE, R_REMOVE))?
+        web.route(mut b, .Post, "/recipes/{id}/thumbnail/recompute", web.id(FEATURE, R_RECOMPUTE))?
+        web.route(mut b, .Post, "/recipes/{id}/moments/capture", web.id(FEATURE, R_MOMENTS))?
+        web.route(mut b, .Get, "/recipes/{id}/candidate/{idx}", web.id(FEATURE, R_CANDIDATE))?
+        web.route(mut b, .Get, "/recipes/{id}/stills/{seconds}", web.id(FEATURE, R_STILLS))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(FEATURE) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_THUMB => recipe_thumbnail(call)?,
+            R_UPLOAD => upload_thumbnail(call)?,
+            R_CHOOSE => choose_thumbnail(call)?,
+            R_DISCARD => discard_thumbnail(call)?,
+            R_REMOVE => remove_thumbnail(call)?,
+            R_RECOMPUTE => start_thumbnail_recompute(call)?,
+            R_MOMENTS => start_moment_capture(call)?,
+            R_CANDIDATE => candidate_thumbnail(call)?,
+            R_STILLS => recipe_still(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}
