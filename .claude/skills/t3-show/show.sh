@@ -8,7 +8,7 @@ set -euo pipefail
 #           (ServeDir reads them from disk, so no restart).
 #   web     web/src: app.js and htmx.js built in a throwaway node container,
 #           then copied in like static.
-#   full    anything else (src, templates, migrations, pi, Cargo, Dockerfile):
+#   full    anything else (blood, src, templates, migrations, pi, Cargo, Dockerfiles):
 #           image rebuilt and the container recreated. The live database is
 #           backed up first only when migrations changed.
 #   auto    (default) picks one of the above by comparing the tree with the
@@ -31,7 +31,7 @@ fingerprint() {
     find $part -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -c1-16
   done
 }
-server_parts() { fingerprint "src templates" migrations pi "Cargo.toml Cargo.lock Dockerfile compose.yaml package.json package-lock.json"; }
+server_parts() { fingerprint "blood src templates" migrations pi "Cargo.toml Cargo.lock Dockerfile Dockerfile.blood compose.yaml package.json package-lock.json"; }
 web_parts() { fingerprint web; }
 
 wait_healthy() {

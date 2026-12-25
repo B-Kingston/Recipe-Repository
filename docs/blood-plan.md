@@ -17,25 +17,11 @@ full port is now in scope. Those four pieces are still the first things built.
 
 ## Status
 
-Updated 2026-12-24, 11:30 UTC. Work is combined on branch `blood-int`.
+2026-12-25: the live app runs in Blood. Both steps of the switch passed with no data
+difference; offline 7.1 and 6.9 seconds.
 
-| Part | State |
-|---|---|
-| QR library | All parts done and reviewed; release `bqr` 0.1.0 being assembled |
-| S1 SQLite | Checked by Opus, `bsqlite` stays (D16); with full damage check and daily backup, being merged |
-| S2 server and `web` | Done, reviewed twice, merged |
-| S3 crypto, HTTPS | Done, reviewed twice, merged |
-| S4 processes | Done, merged |
-| S5, F5 templates | Done, reviewed twice, merged |
-| S6 uploads | Done and merged |
-| S7 comparison harness | Done, reworked by review, merged |
-| Group A logic | Built and reviewed; fixes being made. Media text still in review |
-| Groups, home, notes, photos, transfer | Built, reviewed, fixed; final check or merged into `blood-preview` |
-| Accounts, recipe pages, library, search, settings, video import | Built and reviewed; fixes being made |
-| Drafts and chat, sync and devices, OpenAI-style client | Built; in review |
-| Claude client | Built and reviewed; fixes being made; then replaces the Node worker |
-| Mail, recovery, cloud sync | After the cutover |
-| Joining everything, full comparison, load, browser and Android tests | Next |
+Still to do: sending mail, mail recovery, cloud sync, and the faults of the Android app
+listed below.
 
 Found in the Rust app, to fix after the cutover, together with Android:
 
