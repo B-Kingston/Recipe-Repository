@@ -1,0 +1,451 @@
+/// The package rules, each with a test: owner isolation, atomic pushes, duplicate
+/// base-revision prevention, i64 extremes, and no token/code in errors or logs.
+namespace syncstore
+
+priv fn rule_error_tag(e: web.Error) -> str {
+    match e {
+        .SyncInvalidRequest(m) => m.clone(),
+        .SyncNotFound(m) => m.clone(),
+        .SyncUnauthorized => "unauthorized",
+        .SyncConflict(_) => "conflict",
+        .SyncMissingBlob(_) => "missing_blob",
+        other => "$other",
+    }
+}
+
+priv fn rule_recipe_with_photo(id: str, title: str, updated: str, photo: str) -> syncmerge.PushDoc {
+    let body = recipe_body_for(id.clone(), title, updated)
+    body.photo = .Some(photo.clone())
+    syncmerge.PushDoc {
+        id: id.clone(),
+        kind: "recipe",
+        base_rev: 0i64,
+        deleted: false,
+        blobs: [photo.clone()],
+        body: .Some(syncmerge.RecipeBody.to_value(body)),
+    }
+}
+
+priv fn rule_push_error(result: Result<PushOutcome, web.Error>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => rule_error_tag(e),
+    }
+}
+
+test "rule: nothing of another account is ever read or written" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        add_device_row("u1", "d-a", "Alice phone", "tokA")?
+        add_device_row("u2", "d-b", "Bob phone", "tokB")?
+        let rid: str = "11111111-1111-4111-8111-111111111111"
+        let blob: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0x01u8]
+        let blob_id: str = jpeg_blob_id(blob.view_of())
+        put_blob("u1", blob_id.clone(), blob.clone())?
+        let doc_a: syncmerge.PushDoc = rule_recipe_with_photo(rid.clone(), "Alice Soup", "2026-01-02T00:00:00+00:00", blob_id.clone())
+        let created: PushOutcome = push("u1", [doc_a])?
+        let rev: i64 = created.revs.get(rid.clone())?
+        let counter_before: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+
+        let bob_live: syncmerge.PushDoc = recipe_doc(rid.clone(), 0i64, "Bob Stew", "2026-01-03T00:00:00+00:00")
+        let live_result: PushOutcome = push("u2", [bob_live])?
+        assert live_result.revs.get(rid.clone())? == 0i64
+        assert live_result.ignored.contains(rid.clone())
+
+        let bob_tomb: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: rid.clone(),
+            kind: "recipe",
+            base_rev: 0i64,
+            deleted: true,
+            blobs: Vec.new<str>(),
+            body: .None,
+        }
+        let tomb_result: PushOutcome = push("u2", [bob_tomb])?
+        assert tomb_result.revs.get(rid.clone())? == 0i64
+        let owner: str = sql.scalar<str>("SELECT user_id FROM recipes WHERE id=?", [sql.text(rid.clone())])?
+        assert owner == "u1"
+        let title: str = sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(rid.clone())])?
+        assert title == "Alice Soup"
+        let doc_user: str = sql.scalar<str>("SELECT user_id FROM sync_docs WHERE doc_id=?", [sql.text(rid.clone())])?
+        assert doc_user == "u1"
+        let doc_seq: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(rid.clone())])?
+        assert doc_seq == rev
+        let counter_after: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+        assert counter_after == counter_before
+
+        // Bob cannot steal Alice's block id.
+        let block_id: str = "a-${rid}"
+        let bob_steal: syncmerge.RecipeBody = recipe_body_for("new-b", "Steal", "2026-01-03T00:00:00+00:00")
+        bob_steal.ingredients[0].id = block_id
+        let steal_doc: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "new-b",
+            kind: "recipe",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.RecipeBody.to_value(bob_steal)),
+        }
+        let steal_result: Result<PushOutcome, web.Error> = try { push("u2", [steal_doc])? }
+        assert rule_push_error(steal_result) == "A block id belongs to another recipe."
+        let bob_recipes: i64 = sql.scalar<i64>("SELECT count(*) FROM recipes WHERE user_id='u2'", [])?
+        assert bob_recipes == 0i64
+
+        // Bob's note cannot cite Alice's recipe.
+        let bob_note_body: syncmerge.NoteBody = syncmerge.NoteBody {
+            recipe_id: rid.clone(),
+            version: .None,
+            body: "hello",
+            photo: .None,
+            chat_message_id: .None,
+            created_at: "2026-01-03T00:00:00+00:00",
+            updated_at: "2026-01-03T00:00:00+00:00",
+        }
+        let bob_note: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "note-b",
+            kind: "note",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.NoteBody.to_value(bob_note_body)),
+        }
+        let note_result: PushOutcome = push("u2", [bob_note])?
+        assert note_result.revs.get("note-b")? == 0i64 && note_result.ignored.contains("note-b")
+        assert sql.scalar<i64>("SELECT count(*) FROM recipe_notes WHERE id='note-b'", [])? == 0i64
+
+        // Bob cannot read Alice's blob or changes, and cannot remove her device.
+        let foreign_blob: Result<Vec<u8>, web.Error> = try { get_blob("u2", blob_id.clone())? }
+        match foreign_blob {
+            .Ok(_) => assert false,
+            .Err(e) => assert rule_error_tag(e) == "That blob was not found.",
+        }
+        assert find_blob("u2", blob_id.clone())? is .None
+        assert find_blob("u1", blob_id.clone())? is .Some
+        let bob_changes: ChangesPage = changes("u2", .Some("0"), .None)?
+        assert bob_changes.docs.len() == 0u64
+        assert !remove_device("u1", "d-b")?
+        assert lookup_device("tokA")? is .Some
+        assert list_devices("u1")?.len() == 1u64
+        assert list_devices("u2")?.len() == 1u64
+        assert remove_device("u2", "d-b")?
+        assert list_devices("u2")?.len() == 0u64
+    }
+}
+
+test "rule: a push is applied completely or not at all" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let blob1: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 1u8]
+        let blob2: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 2u8]
+        let blob1_id: str = jpeg_blob_id(blob1.view_of())
+        let blob2_id: str = jpeg_blob_id(blob2.view_of())
+        put_blob("u1", blob1_id.clone(), blob1)?
+        let p1: PushOutcome = push("u1", [rule_recipe_with_photo(r1.clone(), "One", "2026-01-02T00:00:00+00:00", blob1_id)])?
+        let rev1: i64 = p1.revs.get(r1.clone())?
+        let recipes_before: i64 = sql.scalar<i64>("SELECT count(*) FROM recipes", [])?
+        let docs_before: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_docs", [])?
+        let counter_before: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+        let index_before: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_photo_index", [])?
+        let uploads_before: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_blobs", [])?
+        assert uploads_before == 0i64
+
+        put_blob("u1", blob2_id.clone(), blob2)?
+        let missing_id: str = std.text.repeat("f", 64u64)
+        let r2: str = "22222222-2222-4222-8222-222222222222"
+        let missing_doc: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "33333333-3333-4333-8333-333333333333",
+            kind: "recipe",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: [missing_id.clone()],
+            body: .Some(syncmerge.RecipeBody.to_value(recipe_body_for("33333333-3333-4333-8333-333333333333", "Three", "2026-01-04T00:00:00+00:00"))),
+        }
+        let missing_result: Result<PushOutcome, web.Error> = try {
+            push("u1", [
+                rule_recipe_with_photo(r2.clone(), "Two", "2026-01-03T00:00:00+00:00", blob2_id.clone()),
+                missing_doc,
+            ])?
+        }
+        assert rule_push_error(missing_result) == "missing_blob"
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes", [])? == recipes_before
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs", [])? == docs_before
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_photo_index", [])? == index_before
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_blobs WHERE id=?", [sql.text(blob2_id.clone())])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id=?", [sql.text(r2.clone())])? == 0i64
+
+        // A stale base revision rejects the whole batch, including a valid new doc.
+        let r3: str = "44444444-4444-4444-8444-444444444444"
+        let conflict_result: Result<PushOutcome, web.Error> = try {
+            push("u1", [
+                recipe_doc(r3.clone(), 0i64, "Four", "2026-01-05T00:00:00+00:00"),
+                recipe_doc(r1.clone(), 0i64, "Stale", "2026-01-05T00:00:00+00:00"),
+            ])?
+        }
+        assert rule_push_error(conflict_result) == "conflict"
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id=?", [sql.text(r3.clone())])? == 0i64
+        let title: str = sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r1.clone())])?
+        assert title == "One"
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_photo_index", [])? == index_before
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == rev1
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_blobs WHERE id=?", [sql.text(blob2_id)])? == 1i64
+    }
+}
+
+test "rule: base revision check cannot be bypassed by duplicate documents in one push" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let p1: PushOutcome = push("u1", [recipe_doc(r1.clone(), 0i64, "Original", "2026-01-02T00:00:00+00:00")])?
+        let rev: i64 = p1.revs.get(r1.clone())?
+        let counter_before: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
+        let dup_result: Result<PushOutcome, web.Error> = try {
+            push("u1", [
+                recipe_doc(r1.clone(), rev, "First", "2026-01-03T00:00:00+00:00"),
+                recipe_doc(r1.clone(), rev, "Second", "2026-01-04T00:00:00+00:00"),
+            ])?
+        }
+        assert rule_push_error(dup_result) == "Document ${r1}: the same document appears twice"
+        assert sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(r1.clone())])? == "Original"
+        assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(r1.clone())])? == rev
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before
+
+        let trimmed_result: Result<PushOutcome, web.Error> = try {
+            push("u1", [
+                recipe_doc("  dup-id  ", 0i64, "A", "2026-01-03T00:00:00+00:00"),
+                recipe_doc("dup-id", 0i64, "B", "2026-01-03T00:00:00+00:00"),
+            ])?
+        }
+        assert rule_push_error(trimmed_result) == "Document dup-id: the same document appears twice"
+        assert sync_doc("dup-id")? is .None
+        assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id='dup-id'", [])? == 0i64
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before
+
+        // More than 100 documents is refused before touching the database.
+        let too_many: Vec<syncmerge.PushDoc> = []
+        for _ in 0..101u64 {
+            too_many.push(syncmerge.PushDoc { id: "over", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .None })
+        }
+        let limit_result: Result<PushOutcome, web.Error> = try { push("u1", too_many)? }
+        assert rule_push_error(limit_result) == "A push may hold at most 100 documents."
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])? == counter_before
+    }
+}
+
+test "rule: i64 extremes in revisions and numbers never trap" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let max: i64 = std.i64.MAX
+        let min: i64 = std.i64.MIN
+        let since_max: Result<i64, web.Error> = try { query_number(.Some("9223372036854775807"), "since", 0i64)? }
+        match since_max { .Ok(v) => assert v == max, .Err(_) => assert false }
+        match (try { query_number(.Some("  +3  "), "x", 0i64)? }) { .Ok(v) => assert v == 3i64, .Err(_) => assert false }
+        match (try { query_number(.None, "x", 7i64)? }) { .Ok(v) => assert v == 7i64, .Err(_) => assert false }
+        match (try { query_number(.Some("   "), "x", 7i64)? }) { .Ok(v) => assert v == 7i64, .Err(_) => assert false }
+        let since_min: Result<i64, web.Error> = try { query_number(.Some("-9223372036854775808"), "since", 0i64)? }
+        match since_min {
+            .Ok(_) => assert false,
+            .Err(e) => assert rule_error_tag(e) == "since must be a whole number.",
+        }
+        let since_big: Result<i64, web.Error> = try { query_number(.Some("9223372036854775808"), "since", 0i64)? }
+        match since_big {
+            .Ok(_) => assert false,
+            .Err(e) => assert rule_error_tag(e) == "since must be a whole number.",
+        }
+
+        let r1: str = "11111111-1111-4111-8111-111111111111"
+        let r2: str = "22222222-2222-4222-8222-222222222222"
+        let _ = debug_ok(try { push("u1", [recipe_doc(r1.clone(), 0i64, "One", "2026-01-02T00:00:00+00:00")])? })?
+        let _ = debug_ok(try { push("u1", [recipe_doc(r2, 0i64, "Two", "2026-01-02T00:00:00+00:00")])? })?
+        let empty: ChangesPage = changes("u1", .Some("9223372036854775807"), .Some("9223372036854775807"))?
+        assert empty.docs.len() == 0u64 && empty.next == max && !empty.more && !empty.reset
+        let one: ChangesPage = changes("u1", .Some("0"), .Some("0"))?
+        assert one.docs.len() == 1u64 && one.more
+        let neg_limit: Result<ChangesPage, web.Error> = try { changes("u1", .Some("0"), .Some("-1"))? }
+        match neg_limit {
+            .Ok(_) => assert false,
+            .Err(e) => assert rule_error_tag(e) == "limit must be a whole number.",
+        }
+        let huge_limit: ChangesPage = changes("u1", .Some("0"), .Some("9223372036854775807"))?
+        assert huge_limit.docs.len() == 2u64
+
+        // Base revisions at the extremes.
+        let base_max: Result<PushOutcome, web.Error> = try {
+            push("u1", [recipe_doc("33333333-3333-4333-8333-333333333333", max, "Three", "2026-01-02T00:00:00+00:00")])?
+        }
+        assert rule_push_error(base_max) == "conflict"
+        let base_min: Result<PushOutcome, web.Error> = try {
+            push("u1", [recipe_doc("33333333-3333-4333-8333-333333333333", min, "Three", "2026-01-02T00:00:00+00:00")])?
+        }
+        assert rule_push_error(base_min) == "Document 33333333-3333-4333-8333-333333333333: baseRev cannot be negative"
+
+        // Recipe numbers at i64 max/min.
+        let rmax_body: syncmerge.RecipeBody = recipe_body_for("44444444-4444-4444-8444-444444444444", "Max", "2026-01-02T00:00:00+00:00")
+        rmax_body.servings = .Some(max)
+        rmax_body.prep_minutes = .Some(max)
+        rmax_body.cook_minutes = .Some(0i64)
+        let rmax: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "44444444-4444-4444-8444-444444444444",
+            kind: "recipe",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.RecipeBody.to_value(rmax_body)),
+        }
+        let rmax_out: PushOutcome = debug_ok(try { push("u1", [rmax])? })?
+        let rmax_id: str = "44444444-4444-4444-8444-444444444444"
+        assert rmax_out.revs.get(rmax_id.clone())? > 0i64
+        assert sql.scalar<i64>("SELECT servings FROM recipes WHERE id=?", [sql.text(rmax_id.clone())])? == max
+        let rmin_body: syncmerge.RecipeBody = recipe_body_for("55555555-5555-4555-8555-555555555555", "Min", "2026-01-02T00:00:00+00:00")
+        rmin_body.servings = .Some(min)
+        let rmin: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "55555555-5555-4555-8555-555555555555",
+            kind: "recipe",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.RecipeBody.to_value(rmin_body)),
+        }
+        let rmin_result: Result<PushOutcome, web.Error> = try { push("u1", [rmin])? }
+        assert rule_push_error(rmin_result) == "Document 55555555-5555-4555-8555-555555555555: Recipe 1: servings cannot be negative."
+
+        // Version numbers and snapshot numbers at the extremes.
+        let snap_body: syncmerge.VersionBody = syncmerge.VersionBody {
+            recipe_id: r1.clone(),
+            number: 1_000_000_000i64,
+            label: "Max version",
+            snapshot: syncmerge.parse_json("{\"schemaVersion\":1,\"title\":\"S\",\"description\":\"\",\"servings\":9223372036854775807,\"prepMinutes\":-9223372036854775808,\"ingredients\":[],\"steps\":[]}")?,
+            created_at: "2026-01-02T00:00:00+00:00",
+        }
+        let vmax: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "66666666-6666-4666-8666-666666666666",
+            kind: "version",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.VersionBody.to_value(snap_body)),
+        }
+        let vmax_out: PushOutcome = debug_ok(try { push("u1", [vmax])? })?
+        assert vmax_out.revs.get("66666666-6666-4666-8666-666666666666")? > 0i64
+        assert sql.scalar<i64>("SELECT version FROM recipe_versions WHERE id='66666666-6666-4666-8666-666666666666'", [])? == 1_000_000_000i64
+        assert sql.scalar<i64>("SELECT last_version FROM recipe_version_counters WHERE recipe_id=?", [sql.text(r1.clone())])? == 1_000_000_000i64
+        let too_high_body: syncmerge.VersionBody = syncmerge.VersionBody {
+            recipe_id: r1.clone(),
+            number: 1_000_000_001i64,
+            label: "Too high",
+            snapshot: syncmerge.parse_json("{\"schemaVersion\":1,\"title\":\"S\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}")?,
+            created_at: "2026-01-02T00:00:00+00:00",
+        }
+        let too_high: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "66666666-6666-4666-8666-666666666667",
+            kind: "version",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.VersionBody.to_value(too_high_body)),
+        }
+        let over_result: Result<PushOutcome, web.Error> = try { push("u1", [too_high])? }
+        assert rule_push_error(over_result) == "Document 66666666-6666-4666-8666-666666666667: Recipe 1: saved version 1 must be numbered at most 1,000,000,000."
+        let vmin_body: syncmerge.VersionBody = syncmerge.VersionBody {
+            recipe_id: r1.clone(),
+            number: min,
+            label: "Min version",
+            snapshot: syncmerge.parse_json("{\"schemaVersion\":1,\"title\":\"S\",\"description\":\"\",\"ingredients\":[],\"steps\":[]}")?,
+            created_at: "2026-01-02T00:00:00+00:00",
+        }
+        let vmin: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "77777777-7777-4777-8777-777777777777",
+            kind: "version",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.VersionBody.to_value(vmin_body)),
+        }
+        let vmin_result: Result<PushOutcome, web.Error> = try { push("u1", [vmin])? }
+        assert rule_push_error(vmin_result) == "Document 77777777-7777-4777-8777-777777777777: Recipe 1: saved version 1 must be numbered 1 or more."
+
+        // Note version at i64 max, and prune at edge years, do not trap.
+        let note_body: syncmerge.NoteBody = syncmerge.NoteBody {
+            recipe_id: r1.clone(),
+            version: .Some(max),
+            body: "top",
+            photo: .None,
+            chat_message_id: .None,
+            created_at: "2026-01-02T00:00:00+00:00",
+            updated_at: "2026-01-02T00:00:00+00:00",
+        }
+        let nmax: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: "88888888-8888-4888-8888-888888888888",
+            kind: "note",
+            base_rev: 0i64,
+            deleted: false,
+            blobs: Vec.new<str>(),
+            body: .Some(syncmerge.NoteBody.to_value(note_body)),
+        }
+        let _ = debug_ok(try { push("u1", [nmax])? })?
+        assert sql.scalar<i64>("SELECT version FROM recipe_notes WHERE id='88888888-8888-4888-8888-888888888888'", [])? == max
+        let _ = debug_ok(try { prune("0000-01-01T00:00:00Z")? })?
+        let _ = debug_ok(try { prune("9999-12-31T23:59:59.999999999-23:59")? })?
+    }
+}
+
+test "rule: no token or code appears in a log or error text" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let token: str = new_token()?
+        assert token.len() == 43u64
+        let hash: str = token_hash(token.clone())
+        assert hash.len() == 64u64 && hash != token
+        add_device_row("u1", "d-secret", "Phone", token.clone())?
+        let stored_hash: str = sql.scalar<str>("SELECT token_hash FROM sync_devices WHERE id='d-secret'", [])?
+        assert stored_hash == hash
+        let plain_rows: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_devices WHERE token_hash=?", [sql.text(token.clone())])?
+        assert plain_rows == 0i64
+
+        let created: CreatedPairCode = create_pair_code("u1")?
+        let code: str = created.code.clone()
+        assert code.len() == 4u64 && is_pair_code(code.clone())
+        let stored_codes: Vec<CodeHashRow> = sql.query_as<CodeHashRow>("SELECT code_hash FROM sync_pair_codes WHERE user_id='u1'", [])?
+        assert stored_codes.len() == 1u64
+        assert stored_codes[0].code_hash == token_hash(code.clone())
+        assert stored_codes[0].code_hash != code
+
+        let unauthorized: str = web.Error.detail(web.Error.SyncUnauthorized)
+        assert !unauthorized.contains(token.clone())
+        assert !INVALID_PAIR_CODE_MESSAGE.contains(code.clone())
+        assert pair_code_user_at("0000", "1970-01-01T00:00:00+00:00")? is .None
+
+        let name_result: Result<str, web.Error> = try { device_name("secret-token-line\nnext")? }
+        match name_result {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let detail: str = web.Error.detail(e)
+                assert detail == "The device name must be on one line."
+                assert !detail.contains("secret-token-line")
+            },
+        }
+        let tail: str = std.text.repeat("x", 80u64)
+        let long_secret: str = "tok-SECRET-$tail"
+        let long_result: Result<str, web.Error> = try { device_name(long_secret.clone())? }
+        match long_result {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let detail: str = web.Error.detail(e)
+                assert detail == "Keep the device name under 80 characters."
+                assert !detail.contains("tok-SECRET-")
+            },
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct CodeHashRow {
+    priv code_hash: str,
+}

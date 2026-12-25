@@ -1,0 +1,818 @@
+namespace https
+
+@derive(std.Json, Copy)
+priv struct ServerInfo {
+    pid: u64,
+    plain: u64,
+    good: u64,
+    strict: u64,
+    wrong: u64,
+    expired: u64,
+    untrusted: u64,
+    tarpit: u64,
+}
+
+priv fn data_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let a: str = std.path.join("pkg/https/testdata", name)
+    if std.sys.Fs.exists(a)? { return a }
+    let b: str = std.path.join("testdata", name)
+    if std.sys.Fs.exists(b)? { return b }
+    fail std.NotFound {}
+}
+
+priv fn start_server(dir: str) -> ServerInfo needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    let ready: str = std.path.join(dir, "ready.json")
+    let pidfile: str = std.path.join(dir, "server.pid")
+    let script: str = data_path("https_test_server.py")?
+    let cmd: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, r#"python3 "$1" "$2" >/dev/null 2>&1 & echo $! > "$3""#)
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, ready)
+    std.sys.arg(mut cmd, pidfile)
+    let _ = std.sys.Process.run_status(cmd)?
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    let text: str = ""
+    let found: bool = false
+    while std.sys.Clock.now() < deadline {
+        let got: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(ready)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+        }
+        if got is .Some(t) {
+            text = t
+            found = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert found
+    let info: ServerInfo = std.json.decode<ServerInfo>(text)?
+    info
+}
+
+priv fn stop_server(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let pidfile: str = std.path.join(dir, "server.pid")
+    let pid_text: Option<str> = try { Option.Some(std.sys.Fs.read_text(pidfile)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+    }
+    if pid_text is .Some(t) {
+        let pid: str = t.trim()
+        if pid.len > 0u64 {
+            let cmd: std.sys.Command = std.sys.command("sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, r#"kill "$1" 2>/dev/null || true"#)
+            std.sys.arg(mut cmd, "sh")
+            std.sys.arg(mut cmd, pid)
+            let _ = try { let _ = std.sys.Process.run_status(cmd)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+priv fn url_with_port(scheme: str, host: str, port: u64, path: str) -> str {
+    let out: str = ""
+    out.push(scheme)
+    out.push("://")
+    out.push(host)
+    out.push(":")
+    out.push_u64(port)
+    out.push(path)
+    out
+}
+
+test "live local plain HTTP and HTTPS with test CA work; private refused by default" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(https.strict_client_config()),
+        http.tls.Live,
+        https.Https.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+        std.sys.TlsRoots.Test.set_pem(ca.view_of())
+        let info: ServerInfo = start_server(dir)?
+        defer stop_server(dir)
+
+        // Plain HTTP localhost requires explicit private opt-in.
+        let refused_plain: bool = try {
+            let _ = send(Request.get(url_with_port("http", "127.0.0.1", info.plain, "/ok")))?; false
+        } catch { Error.PrivateAddress => true, e => { assert false; let _ = e; false } }
+        assert refused_plain
+
+        let plain_req: Request = Request.get(url_with_port("http", "127.0.0.1", info.plain, "/ok")).allow_private()
+        let plain_resp: Response = send(plain_req)?
+        assert plain_resp.status == 200u16
+        assert plain_resp.text()? == "ok"
+        assert plain_resp.header("x-test") == .Some("one")
+        assert plain_resp.header_all("x-multi") == ["a", "b"]
+
+        // HTTPS localhost with our test CA works only when private opt-in is set.
+        let refused_tls: bool = try {
+            let _ = send(Request.get(url_with_port("https", "localhost", info.good, "/ok")))?; false
+        } catch { Error.PrivateAddress => true, e => { assert false; let _ = e; false } }
+        assert refused_tls
+
+        let tls_req: Request = Request.get(url_with_port("https", "localhost", info.good, "/ok")).allow_private()
+        let tls_resp: Response = send(tls_req)?
+        assert tls_resp.status == 200u16
+        assert tls_resp.text()? == "ok"
+
+        // Wrong hostname, expired certificate, and untrusted certificate fail.
+        let wrong: bool = try {
+            let _ = send(Request.get(url_with_port("https", "localhost", info.wrong, "/ok")).allow_private())?; false
+        } catch {
+            Error.Tls { kind: TlsFailure.HostnameMismatch } => true,
+            e => { assert false; let _ = e; false },
+        }
+        assert wrong
+        let expired: bool = try {
+            let _ = send(Request.get(url_with_port("https", "localhost", info.expired, "/ok")).allow_private())?; false
+        } catch {
+            Error.Tls { kind: TlsFailure.Expired } => true,
+            e => { assert false; let _ = e; false },
+        }
+        assert expired
+        let untrusted: bool = try {
+            let _ = send(Request.get(url_with_port("https", "localhost", info.untrusted, "/ok")).allow_private())?; false
+        } catch {
+            Error.Tls { kind: TlsFailure.UnknownCa | TlsFailure.BadCert } => true,
+            e => { assert false; let _ = e; false },
+        }
+        assert untrusted
+    }
+}
+
+test "live strict public host TLS pool redirects limits and timeouts" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide {
+                    TestLookup,
+                    http.Client.Reactor(https.strict_client_config()),
+                    http.tls.Live,
+                    https.Https.Live,
+                } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-strict")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+                    std.sys.TlsRoots.Test.set_pem(ca.view_of())
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let base: str = url_with_port("https", "public.test", info.strict, "")
+                    let dials_before: u64 = http.ClientReactorCtrl.dials()
+                    let reuses_before: u64 = http.ClientReactorCtrl.reuses()
+
+                    let r1: Response = send(Request.get("$base/ok"))?
+                    assert r1.status == 200u16
+                    assert r1.url == "$base/ok"
+                    assert r1.text()? == "ok"
+                    assert r1.header("x-test") == .Some("one")
+                    let r2: Response = send(Request.get("$base/ok"))?
+                    assert r2.status == 200u16
+                    let r3: Response = send(Request.get("$base/ok"))?
+                    assert r3.status == 200u16
+                    assert http.ClientReactorCtrl.dials() - dials_before == 3u64
+                    assert http.ClientReactorCtrl.reuses() - reuses_before == 0u64
+
+                    let post: Request = Request.post("$base/echo", [])
+                        .with_header("X-Custom", "hdr")
+                        .with_text_body("payload")
+                    let pr: Response = send(post)?
+                    assert pr.text()? == "POST|hdr|payload"
+                    assert pr.header("x-echo-method") == .Some("POST")
+
+                    let hr: Response = send(Request.head("$base/head"))?
+                    assert hr.status == 200u16
+                    assert hr.body.len() == 0u64
+                    assert hr.header("x-head") == .Some("yes")
+
+                    // Redirect chain with approval callback stopping at the second hop.
+                    let stopped: Response = send_approved(
+                        Request.get("$base/redir1"),
+                        5u32,
+                        { hop => hop.to_url == "$base/redir2" },
+                    )?
+                    assert stopped.status == 302u16
+                    assert stopped.url == "$base/redir2"
+                    let followed: Response = send_following(Request.get("$base/redir1"), 5u32)?
+                    assert followed.status == 200u16
+                    assert followed.url == "$base/ok"
+
+                    let looped: bool = try {
+                        let _ = send_following(Request.get("$base/loop"), 3u32)?; false
+                    } catch { Error.TooManyRedirects { max: 3u32 } => true, e => { assert false; let _ = e; false } }
+                    assert looped
+
+                    let downgraded: bool = try {
+                        let _ = send_following(Request.get("$base/redirect-http"), 3u32)?; false
+                    } catch { Error.Downgrade => true, e => { assert false; let _ = e; false } }
+                    assert downgraded
+
+                    let file_refused: bool = try {
+                        let _ = send_following(Request.get("$base/redirect-file"), 3u32)?; false
+                    } catch {
+                        Error.UnsupportedScheme | Error.BadRedirect => true,
+                        e => { assert false; let _ = e; false },
+                    }
+                    assert file_refused
+
+                    let private_refused: bool = try {
+                        let _ = send_following(Request.get("$base/redirect-private"), 3u32)?; false
+                    } catch { Error.PrivateAddress => true, e => { assert false; let _ = e; false } }
+                    assert private_refused
+
+                    let private_host_refused: bool = try {
+                        let _ = send(Request.get(url_with_port("https", "private.test", info.strict, "/ok")))?; false
+                    } catch { Error.PrivateAddress => true, e => { assert false; let _ = e; false } }
+                    assert private_host_refused
+
+                    let bad_scheme: bool = try {
+                        let _ = send(Request.get("file:///etc/passwd"))?; false
+                    } catch { Error.InvalidUrl | Error.UnsupportedScheme => true, e => { assert false; let _ = e; false } }
+                    assert bad_scheme
+
+                    // Cap enforced while reading a slow chunked stream (full body would take ~4 s).
+                    let cap_start: u64 = std.sys.Clock.now()
+                    let capped: bool = try {
+                        let _ = send(Request.get("$base/huge-stream").with_max_response_bytes(4096u64))?; false
+                    } catch {
+                        Error.BodyTooLarge { seen, max } => seen > 4096u64 && seen <= 65536u64 && max == 4096u64,
+                        e => { assert false; let _ = e; false },
+                    }
+                    assert capped
+                    assert std.sys.Clock.now() - cap_start < 1_500_000_000u64
+
+                    // Slow headers and slow body time out under a total budget.
+                    let t0: u64 = std.sys.Clock.now()
+                    let slow_h: bool = try {
+                        let _ = send(Request.get("$base/slow-headers").with_timeouts(1_000u64, 400u64))?; false
+                    } catch { Error.Timeout { .. } => true, e => { assert false; let _ = e; false } }
+                    assert slow_h
+                    let slow_b: bool = try {
+                        let _ = send(Request.get("$base/slow-body").with_timeouts(1_000u64, 400u64))?; false
+                    } catch { Error.Timeout { .. } => true, e => { assert false; let _ = e; false } }
+                    assert slow_b
+                    assert std.sys.Clock.now() - t0 < 2_500_000_000u64
+
+                    // Connection reset is a clean failure, never a trap.
+                    let reset_failed: bool = try {
+                        let _ = send(Request.get("$base/reset"))?; false
+                    } catch {
+                        Error.Transport | Error.BodyRead | Error.Tls { .. } | Error.Timeout { .. } => true,
+                        e => { assert false; let _ = e; false },
+                    }
+                    assert reset_failed
+                }
+            }
+        }
+    }
+}
+
+test "live local allow_private path enforces cap and handles cancellation from another thread" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(https.strict_client_config()),
+        http.tls.Live,
+        https.Https.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-cancel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+        std.sys.TlsRoots.Test.set_pem(ca.view_of())
+        let info: ServerInfo = start_server(dir)?
+        defer stop_server(dir)
+
+        let local_ok: str = url_with_port("https", "localhost", info.good, "/ok")
+        let huge: str = url_with_port("https", "localhost", info.good, "/huge-stream")
+        let slow: str = url_with_port("https", "localhost", info.good, "/slow-body")
+
+        let cap_start: u64 = std.sys.Clock.now()
+        let capped: bool = try {
+            let _ = send(Request.get(huge).allow_private().with_max_response_bytes(2048u64))?; false
+        } catch {
+            Error.BodyTooLarge { seen, max } => seen > 2048u64 && max == 2048u64,
+            e => { assert false; let _ = e; false },
+        }
+        assert capped
+        assert std.sys.Clock.now() - cap_start < 1_500_000_000u64
+
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let peer: std.tasks.CancelSource = src.share()
+        let tok: std.tasks.CancelToken = src.token()
+        let started: u64 = std.sys.Clock.now()
+        let server_pid: u64 = info.pid
+        let outcome: Result<Response, Error> = scope {
+            let canceller: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let marker: str = "/tmp/blood-s3-slow-$server_pid.ready"
+                let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+                while std.sys.Clock.now() < deadline {
+                    let ready: bool = try {
+                        std.sys.Fs.exists(marker)?
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if ready { break }
+                }
+                std.tasks.CancelSource.cancel(peer)
+            }
+            let res: Result<Response, Error> = try {
+                let r: Response = send_with_cancel(Request.get(slow).allow_private(), tok)?
+                Result.Ok(r)
+            } catch {
+                err => Result.Err(err)
+            }
+            let joined: Result<(), std.tasks.NoError> = std.tasks.Task.join<(), std.tasks.NoError>(move canceller)
+            assert joined is .Ok
+            res
+        }
+        let elapsed: u64 = std.sys.Clock.now() - started
+        assert outcome is .Err(.Cancelled)
+        assert elapsed < 1_800_000_000u64
+        std.tasks.CancelSource.close(move src)
+        std.tasks.CancelSource.close(move peer)
+
+        // A silent TCP listener stalls the TLS handshake; connect_ms (250 ms) fires long before
+        // the 5 s total budget.
+        let tarpit_url: str = url_with_port("https", "localhost", info.tarpit, "/")
+        let t_connect: u64 = std.sys.Clock.now()
+        let connect_tag: u64 = try {
+            let _ = send(Request.get(tarpit_url).allow_private().with_timeouts(250u64, 5_000u64))?; 0u64
+        } catch {
+            Error.Timeout { phase: TimeoutPhase.Connect } => 1u64,
+            Error.Timeout { phase: TimeoutPhase.Headers } => 2u64,
+            Error.Timeout { phase: TimeoutPhase.Idle } => 3u64,
+            Error.Timeout { phase: TimeoutPhase.Total } => 4u64,
+            Error.Tls { kind: TlsFailure.Closed } => 5u64,
+            Error.Tls { kind: TlsFailure.Handshake } => 6u64,
+            Error.Connect => 7u64,
+            Error.Transport => 8u64,
+            Error.Dns => 9u64,
+            Error.PrivateAddress | Error.InvalidUrl | Error.InvalidHeader | Error.InsecureHttp
+                | Error.Downgrade | Error.BadRedirect | Error.TooManyRedirects { .. } | Error.Cancelled
+                | Error.BodyRead | Error.BodyTooLarge { .. } | Error.MalformedResponse
+                | Error.HttpStatus { .. } | Error.NoStubReply | Error.UnsupportedScheme => 10u64,
+            Error.Tls { .. } | Error.Timeout { .. } => 11u64,
+        }
+        assert connect_tag == 1u64
+        let connect_elapsed: u64 = std.sys.Clock.now() - t_connect
+        assert connect_elapsed >= 200_000_000u64 && connect_elapsed < 2_000_000_000u64
+
+        // Local plain HTTP also reaches the allow_private ClientFetch path quickly.
+        let plain: Response = send(Request.get(url_with_port("http", "127.0.0.1", info.plain, "/ok")).allow_private())?
+        assert plain.text()? == "ok"
+        let local_good: Response = send(Request.get(local_ok).allow_private())?
+        assert local_good.text()? == "ok"
+    }
+}
+
+priv fn conc_ok(url: str) -> bool needs { Https } {
+    try {
+        let r: Response = send(Request.get(url.clone()))?
+        r.status == 200u16 && r.text()? == "ok"
+    } catch {
+        e => { assert false; let _ = e; false }
+    }
+}
+
+test "live 50 concurrent HTTPS requests from worker threads" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide {
+                    TestLookup,
+                    http.Client.Reactor(https.strict_client_config()),
+                    http.tls.Live,
+                    https.Https.Live,
+                } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-conc")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+                    std.sys.TlsRoots.Test.set_pem(ca.view_of())
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let url: str = url_with_port("https", "public.test", info.strict, "/ok")
+                    let ids: Vec<u64> = Vec.with_capacity(50u64)
+                    for i in 0..50u64 { ids.push(i) }
+                    let results: Vec<bool> = std.tasks.par_map<u64, bool>(ids.view_of(), { _i => conc_ok(url) })
+                    assert results.len() == 50u64
+                    for ok in results { assert ok }
+                }
+            }
+        }
+    }
+}
+
+priv fn stale_gap() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(240))
+}
+
+test "live stale idle connections are never reused for writing methods" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide {
+                    TestLookup,
+                    http.Client.Reactor(https.strict_client_config()),
+                    http.tls.Live,
+                    https.Https.Live,
+                } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-stale")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let base: str = url_with_port("http", "public.test", info.plain, "")
+                    for m in [Method.Post, Method.Put, Method.Delete] {
+                        for i in 0..3u64 {
+                            let req: Request = Request { method: m, url: "$base/close-after", body: [] }
+                            let with_body: Request = if m is Method.Delete { req } else { req.with_text_body("B") }
+                            let r: Response = send(with_body)?
+                            assert r.status == 200u16
+                            assert r.text()? == "hi"
+                            if i < 2u64 { stale_gap() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live normalises URLs resolves redirects and one total deadline covers hops" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide {
+                    TestLookup,
+                    http.Client.Reactor(https.strict_client_config()),
+                    http.tls.Live,
+                    https.Https.Live,
+                } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-url")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+                    std.sys.TlsRoots.Test.set_pem(ca.view_of())
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let base: str = url_with_port("https", "public.test", info.strict, "")
+                    let spaced: Response = send(Request.get("$base/url/a b"))?
+                    assert spaced.url == "$base/url/a%20b"
+                    assert spaced.text()? == "/url/a%20b"
+                    let utf: Response = send(Request.get("$base/url/é"))?
+                    assert utf.url == "$base/url/%C3%A9"
+                    assert utf.text()? == "/url/%C3%A9"
+                    let quoted: Response = send(Request.get("$base/url/x\"y"))?
+                    assert quoted.text()? == "/url/x%22y"
+                    let piped: Response = send(Request.get("$base/url/x|y"))?
+                    assert piped.text()? == "/url/x%7Cy"
+                    let dots: Response = send(Request.get("$base/url/x/../ok"))?
+                    assert dots.url == "$base/url/ok"
+                    assert dots.text()? == "/url/ok"
+
+                    let red_sp: Response = send_following(Request.get("$base/redirect-space"), 3u32)?
+                    assert red_sp.url == "$base/url/a%20b"
+                    assert red_sp.text()? == "/url/a%20b"
+                    let red_utf: Response = send_following(Request.get("$base/redirect-utf"), 3u32)?
+                    assert red_utf.url == "$base/url/%C3%A9"
+                    assert red_utf.text()? == "/url/%C3%A9"
+                    let red_q: Response = send_following(Request.get("$base/redirect-quote"), 3u32)?
+                    assert red_q.text()? == "/url/x%22y"
+                    let red_p: Response = send_following(Request.get("$base/redirect-pipe"), 3u32)?
+                    assert red_p.text()? == "/url/x%7Cy"
+
+                    let t0: u64 = std.sys.Clock.now()
+                    let timed_out: bool = try {
+                        let _ = send_following(Request.get("$base/slow-redir").with_timeouts(500u64, 600u64), 12u32)?; false
+                    } catch {
+                        Error.Timeout { phase: TimeoutPhase.Total } => true,
+                        Error.Timeout { .. } => true,
+                        Error.TooManyRedirects { .. } => false,
+                        e => { assert false; let _ = e; false },
+                    }
+                    assert timed_out
+                    assert std.sys.Clock.now() - t0 < 1_500_000_000u64
+
+                    // Total deadline spans phases that are each individually under the phase caps.
+                    let paced_ok: bool = try {
+                        let _ = send(Request.get("$base/paced-body").with_timeouts(1_000u64, 300u64))?; false
+                    } catch { Error.Timeout { .. } => true, e => { assert false; let _ = e; false } }
+                    assert paced_ok
+
+                    // A later hop gets only the deadline left, not a fresh full timeout.
+                    let t_hop: u64 = std.sys.Clock.now()
+                    let hop_timed_out: bool = try {
+                        let _ = send_following(Request.get("$base/hop-slow-start").with_timeouts(1_000u64, 500u64), 3u32)?; false
+                    } catch {
+                        Error.Timeout { .. } => true,
+                        e => { assert false; let _ = e; false },
+                    }
+                    assert hop_timed_out
+                    assert std.sys.Clock.now() - t_hop < 1_000_000_000u64
+                }
+            }
+        }
+    }
+}
+
+test "live slow DNS is resolved once inside the total deadline" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide {
+                    SlowTestLookup,
+                    http.Client.Reactor(https.strict_client_config()),
+                    http.tls.Live,
+                    https.Https.Live,
+                } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-slow-dns")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+                    std.sys.TlsRoots.Test.set_pem(ca.view_of())
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let url: str = url_with_port("https", "public.test", info.strict, "/ok")
+                    let t0: u64 = std.sys.Clock.now()
+                    let r: Response = send(Request.get(url).with_timeouts(2_500u64, 2_500u64))?
+                    let elapsed: u64 = std.sys.Clock.now() - t0
+                    assert r.status == 200u16
+                    assert r.text()? == "ok"
+                    assert elapsed >= 1_100_000_000u64
+                    assert elapsed < 2_000_000_000u64
+                }
+            }
+        }
+    }
+}
+
+test "live cancellation path refuses private addresses enforces cap and cancels body" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Test,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(https.strict_client_config()),
+        http.tls.Live,
+        https.Https.Live,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-cancel-checks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+        std.sys.TlsRoots.Test.set_pem(ca.view_of())
+        let info: ServerInfo = start_server(dir)?
+        defer stop_server(dir)
+        let plain: str = url_with_port("http", "127.0.0.1", info.plain, "")
+
+        let src1: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let tok1: std.tasks.CancelToken = src1.token()
+        let refused: bool = try {
+            let _ = send_with_cancel(Request.get("$plain/ok"), tok1)?; false
+        } catch {
+            Error.PrivateAddress => true,
+            e => { assert false; let _ = e; false },
+        }
+        std.tasks.CancelSource.close(move src1)
+        assert refused
+
+        let src2: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let tok2: std.tasks.CancelToken = src2.token()
+        let cap_start: u64 = std.sys.Clock.now()
+        let capped: bool = try {
+            let _ = send_with_cancel(Request.get("$plain/huge-stream").allow_private().with_max_response_bytes(2048u64), tok2)?; false
+        } catch {
+            Error.BodyTooLarge { seen, max } => seen > 2048u64 && max == 2048u64,
+            e => { assert false; let _ = e; false },
+        }
+        std.tasks.CancelSource.close(move src2)
+        assert capped
+        assert std.sys.Clock.now() - cap_start < 1_500_000_000u64
+
+        let src3: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let peer3: std.tasks.CancelSource = src3.share()
+        let tok3: std.tasks.CancelToken = src3.token()
+        let started: u64 = std.sys.Clock.now()
+        let server_pid: u64 = info.pid
+        let outcome: Result<Response, Error> = scope {
+            let canceller: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let marker: str = "/tmp/blood-s3-slow-$server_pid.ready"
+                let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+                while std.sys.Clock.now() < deadline {
+                    let ready: bool = try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => false }
+                    if ready { break }
+                }
+                std.tasks.CancelSource.cancel(peer3)
+            }
+            let res: Result<Response, Error> = try {
+                let r: Response = send_with_cancel(Request.get("$plain/slow-body").allow_private(), tok3)?
+                Result.Ok(r)
+            } catch {
+                err => Result.Err(err)
+            }
+            let joined: Result<(), std.tasks.NoError> = std.tasks.Task.join<(), std.tasks.NoError>(move canceller)
+            assert joined is .Ok
+            res
+        }
+        let elapsed: u64 = std.sys.Clock.now() - started
+        assert outcome is .Err(.Cancelled)
+        assert elapsed < 1_500_000_000u64
+        std.tasks.CancelSource.close(move src3)
+        std.tasks.CancelSource.close(move peer3)
+    }
+}
+
+test "live missing TLS roots is a distinct error and StrictLive owns strict client" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide { TestLookup, std.sys.TlsRoots.Empty } {
+                    provide {
+                        http.Client.Reactor(https.strict_client_config()),
+                        http.tls.Live,
+                        https.Https.Live,
+                    } {
+                        let no_roots: bool = try {
+                            let _ = send(Request.get("https://public.test/ok"))?; false
+                        } catch {
+                            Error.Tls { kind: TlsFailure.NoRoots } => true,
+                            e => { assert false; let _ = e; false },
+                        }
+                        assert no_roots
+                    }
+                }
+                provide { std.sys.TlsRoots.Test, TestLookup, https.Https.StrictLive } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-strict-live")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+                    std.sys.TlsRoots.Test.set_error(std.sys.IoKind.NotFound, "ca")
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let base: str = url_with_port("https", "public.test", info.strict, "")
+                    let first_missing: bool = try {
+                        let _ = send(Request.get("$base/ok"))?; false
+                    } catch { Error.Tls { kind: TlsFailure.NoRoots } => true, e => { assert false; let _ = e; false } }
+                    assert first_missing
+                    std.sys.TlsRoots.Test.set_pem(ca.view_of())
+                    let ok: Response = send(Request.get("$base/ok"))?
+                    assert ok.status == 200u16
+                    assert ok.text()? == "ok"
+                    let private_refused: bool = try {
+                        let _ = send(Request.get(url_with_port("https", "private.test", info.strict, "/ok")))?; false
+                    } catch { Error.PrivateAddress => true, e => { assert false; let _ = e; false } }
+                    assert private_refused
+                }
+            }
+        }
+    }
+}
+
+
+test "live TLS roots failure is retried after repair (success only cached)" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.tasks.PoolTasks,
+    } {
+        provide { RawNet.Live } {
+            provide { TestNet } {
+                provide {
+                    std.sys.TlsRoots.Test,
+                    TestLookup,
+                    http.Client.Reactor(https.strict_client_config()),
+                    http.tls.Live,
+                    https.Https.Live,
+                } {
+                    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("https-roots-retry")?
+                    defer std.r#test.TempDir.close_quiet(move td)
+                    let dir: str = std.r#test.TempDir.path(td)
+                    let ca: Vec<u8> = std.sys.Fs.read(data_path("ca.pem")?)?
+                    let info: ServerInfo = start_server(dir)?
+                    defer stop_server(dir)
+                    let url: str = url_with_port("https", "public.test", info.strict, "/ok")
+                    std.sys.TlsRoots.Test.set_error(std.sys.IoKind.NotFound, "ca")
+                    let first: bool = try {
+                        let _ = send(Request.get(url.clone()))?; false
+                    } catch { Error.Tls { kind: TlsFailure.NoRoots } => true, e => { assert false; let _ = e; false } }
+                    assert first
+                    std.sys.TlsRoots.Test.set_pem(ca.view_of())
+                    let ok: Response = send(Request.get(url.clone()))?
+                    assert ok.status == 200u16
+                    assert ok.text()? == "ok"
+                    // Success is remembered; a later TlsRoots read error no longer blocks.
+                    std.sys.TlsRoots.Test.set_error(std.sys.IoKind.Denied, "ca")
+                    let still: Response = send(Request.get(url.clone()))?
+                    assert still.status == 200u16
+                }
+            }
+        }
+    }
+}

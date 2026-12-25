@@ -1,0 +1,161 @@
+/// Deterministic in-memory HTTPS layer for the openai package tests: scripted replies,
+/// failures, recorded requests and an optional delayed response or simulated cancel.
+namespace openai;
+
+priv enum FakeOutcome {
+    Reply {
+        status: u16
+        headers: Vec<https.Header>
+        body: Vec<u8>
+        delay_ms: u64
+    }
+    Fail {
+        error: https.Error
+    }
+}
+
+priv fn fake_reply(status: u16, body: str) -> FakeOutcome {
+    let bytes: Vec<u8> = []
+    bytes.push_str(body)
+    FakeOutcome.Reply { status, headers: [], body: bytes, delay_ms: 0u64 }
+}
+
+priv fn fake_reply_headers(status: u16, headers: Vec<https.Header>, body: str) -> FakeOutcome {
+    let bytes: Vec<u8> = []
+    bytes.push_str(body)
+    FakeOutcome.Reply { status, headers: headers.clone(), body: bytes, delay_ms: 0u64 }
+}
+
+priv fn fake_delayed_reply(status: u16, body: str, delay_ms: u64) -> FakeOutcome {
+    let bytes: Vec<u8> = []
+    bytes.push_str(body)
+    FakeOutcome.Reply { status, headers: [], body: bytes, delay_ms }
+}
+
+priv fn fake_failure(error: https.Error) -> FakeOutcome {
+    FakeOutcome.Fail { error }
+}
+
+priv fn fake_json_reply(body: str) -> FakeOutcome {
+    fake_reply(200u16, body)
+}
+
+priv fn fake_huge_body(total: u64) -> Vec<u8> {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    for _ in 0..65_536u64 { chunk.push_byte('a') }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let written: u64 = 0u64
+    while written < total {
+        let remaining: u64 = total - written
+        if remaining >= 65_536u64 {
+            out.push_bytes(chunk.view_of())
+            written += 65_536u64
+        } else {
+            let rest: [u8] = chunk.view_of()[0..remaining]
+            out.push_bytes(rest)
+            written += remaining
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct FakeState {
+    priv queue: Vec<FakeOutcome>
+    priv seen: Vec<https.Request>
+    priv index: u64
+    priv cancel_sim: bool
+}
+
+priv fn fake_state_new(move outcomes: Vec<FakeOutcome>) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    std.sync.Shared.new_mutex<FakeState>(FakeState {
+        queue: move outcomes,
+        seen: [],
+        index: 0u64,
+        cancel_sim: false,
+    })
+}
+
+priv shareable service FakeCtrl {
+    fn add(outcome: FakeOutcome);
+    fn requests() -> Vec<https.Request>;
+    fn count() -> u64;
+    fn clear();
+    fn simulate_cancel(value: bool);
+}
+
+priv layer FakeHttps(move outcomes: Vec<FakeOutcome>): https.Https, FakeCtrl needs { std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<FakeState>> = fake_state_new(move outcomes)
+
+    fn send(req: https.Request, cancel: Option<std.tasks.CancelToken>) -> https.Response fails { https.Error } {
+        let simulate: bool = false
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            simulate = st.cancel_sim
+            st.seen.push(req.clone())
+        })
+        if simulate && cancel is .Some(_) { fail https.Error.Cancelled }
+        let picked: Option<FakeOutcome> = .None
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            if st.index < st.queue.len() {
+                picked = .Some(st.queue[st.index].clone())
+                st.index += 1u64
+            }
+        })
+        match picked {
+            .Some(outcome) => match outcome {
+                .Fail { error } => fail error,
+                .Reply { status, headers, body, delay_ms } => {
+                    if delay_ms > 0u64 {
+                        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+                    }
+                    https.Response { status, headers, body, url: req.url.clone() }
+                },
+            },
+            .None => fail https.Error.NoStubReply,
+        }
+    }
+
+    fn add(outcome: FakeOutcome) {
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.queue.push(outcome.clone())
+        })
+    }
+
+    fn requests() -> Vec<https.Request> {
+        let out: Vec<https.Request> = []
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            for i in 0..st.seen.len() { out.push(st.seen[i].clone()) }
+        })
+        out
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<FakeState, u64>(store, |mut st: FakeState| -> u64 { st.seen.len() })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.queue.clear()
+            st.seen.clear()
+            st.index = 0u64
+        })
+    }
+
+    fn simulate_cancel(value: bool) {
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.cancel_sim = value
+        })
+    }
+}
+
+priv fn fake_request_body(req: https.Request) -> str {
+    std.text.from_utf8_slice(req.body.view_of()) ?? ""
+}
+
+priv fn fake_header(req: https.Request, name: str) -> str {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return std.text.from_utf8_slice(req.headers[i].value.view_of()) ?? ""
+        }
+    }
+    ""
+}

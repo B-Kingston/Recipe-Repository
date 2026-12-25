@@ -1,0 +1,121 @@
+PASS  control-relay: nothing changed
+    no difference reported
+PASS  control-rewrite: the answer parsed and written again unchanged
+    no difference reported
+FOUND row-ids-swapped: two recipes keep their rows but swap ids
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND new-row-wrong-parent: a new note is stored under another note's recipe
+    step 2 of 17, POST /recipes/32649259-67d7-4863-bffc-a396d028df23/notes as alice: database rows differ
+FOUND session-wrong-user: the new session belongs to another account
+    step 1 of 9, POST /login as alice: database rows differ
+FOUND id-reused: a deleted block's id is given to the block after it
+    step 16 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23/blocks/6eff392e-ac57-4723-b1fb-486a19bc017b/delete as alice: database rows differ
+FOUND form-posts-to-other-id: one form on the page posts to another recipe
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: body differs
+FOUND redirect-to-other-new-id: copying redirects to the original, not the copy
+    step 6 of 10, POST /recipes/32649259-67d7-4863-bffc-a396d028df23/copy as bob: headers differ
+FOUND null-vs-empty: a missing value stored as empty text
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND int-vs-real: servings stored as 4.0 instead of 4
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database schema, database rows differ
+FOUND text-as-blob: a text stored as a blob
+    step 1 of 9, POST /login as alice: database rows differ
+FOUND hour-off: updated_at an hour late
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND time-format-z: Z instead of +00:00
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND time-format-fraction: microseconds added to a timestamp
+    step 1 of 9, POST /login as alice: database rows differ
+FOUND session-too-long: a session that lasts 31 days
+    step 1 of 9, POST /login as alice: database rows differ
+FOUND one-seq-off: one sync sequence number too high
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND sync-owner-wrong: a sync document filed under another account
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND photo-other-bytes: one byte of the stored photo differs
+    step 9 of 17, POST /recipes/32649259-67d7-4863-bffc-a396d028df23/thumbnail/upload as alice: database rows differ
+FOUND trailing-space: a stored text not trimmed
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND extra-row: an extra version row
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND session-not-ended: a password change leaves an old session alive
+    step 5 of 9, POST /settings/password as alice: database rows differ
+FOUND reset-link-left: a password change leaves the reset link
+    step 8 of 12, POST /reset/{{resetToken}} as reset: database rows differ
+FOUND tombstone-missing: a deleted recipe leaves no sync tombstone
+    step 4 of 7, POST /recipes/f029c55b-db5f-47fa-b9cf-cc205a6722b1/delete as bob: database rows differ
+FOUND index-row-missing: the search index misses one recipe at start
+    step 1 of 7, POST /login as bob: database rows differ
+FOUND index-dropped: an index is missing
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database schema differs
+FOUND trigger-dropped: a sync trigger is missing
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database schema differs
+FOUND index-other-columns: an index over other columns
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database schema differs
+FOUND extra-table: a table of its own
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database schema differs
+FOUND user-version: PRAGMA user_version set
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database schema differs
+FOUND migration-row: another checksum in _sqlx_migrations
+    step 2 of 22, POST /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: database rows differ
+FOUND weak-hash: a password hash with weaker Argon2 parameters
+    step 5 of 9, POST /settings/password as alice: database rows differ
+FOUND hash-of-other-password: the hash does not belong to the new password
+    step 5 of 9, POST /settings/password as alice: database rows differ
+FOUND password-not-changed: the old password stays
+    step 5 of 9, POST /settings/password as alice: database rows differ
+FOUND token-not-hashed: the raw session token is stored
+    step 1 of 9, POST /login as alice: headers, database rows differ
+FOUND log-leaks-token: a device token in the server log
+    after both servers stopped
+FOUND log-leaks-password: a password in the server log
+    after both servers stopped
+FOUND file-left: a temporary file left in the data directory
+    after both servers stopped
+FOUND mail-sent-twice: the same mail sent twice
+    step 5 of 12, POST /settings/email as alice: outgoing requests differ
+FOUND mail-not-sent: a mail not sent
+    step 5 of 12, POST /settings/email as alice: outgoing requests differ
+FOUND stub-header-changed: another key in the Authorization header
+    step 5 of 12, POST /settings/email as alice: outgoing requests differ
+FOUND stub-header-missing: no User-Agent on an outgoing request
+    step 5 of 12, POST /settings/email as alice: outgoing requests differ
+FOUND mail-to-other-address: a mail to another address
+    step 5 of 12, POST /settings/email as alice: outgoing requests differ
+FOUND mail-link-other-host: the mailed link uses another host
+    step 5 of 12, POST /settings/email as alice: outgoing requests differ
+FOUND cookie-path: a cookie path of /settings
+    step 1 of 9, POST /login as alice: headers differ
+FOUND second-cookie-dropped: the second Set-Cookie is lost
+    step 8 of 16, POST /logout as alice: headers differ
+FOUND header-order: two headers in another order
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: headers differ
+FOUND header-case: Content-Type instead of content-type
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: headers differ
+FOUND header-twice: a header sent twice
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: headers differ
+FOUND etag-of-other-bytes: an ETag that does not belong to the photo
+    step 20 of 43, HEAD /recipes/32649259-67d7-4863-bffc-a396d028df23/thumbnail as alice: headers differ
+FOUND reason-phrase: 303 Redirect instead of 303 See Other
+    step 1 of 9, POST /login as alice: status differs
+FOUND length-too-long: Content-Length larger than the body
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: HTTP framing, headers differ
+FOUND length-too-short: Content-Length smaller than the body
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: HTTP framing, body differ
+FOUND length-on-head: HEAD with a wrong Content-Length
+    step 10 of 43, HEAD /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: headers differ
+FOUND body-on-304: a 304 with a body
+    step 21 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23/thumbnail as alice: HTTP framing differs
+FOUND body-on-head: HEAD answered with a body
+    step 2 of 19, HEAD /healthz as guest: HTTP framing differs
+FOUND trailing-newline: a newline after </html>
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: body differs
+FOUND entity-style: &quot; instead of &#34;
+    step 2 of 43, GET / as alice: body differs
+FOUND bad-utf8: a broken UTF-8 byte in a page
+    step 9 of 43, GET /recipes/32649259-67d7-4863-bffc-a396d028df23 as alice: body differs
+FOUND second-event-missing: the change event never comes on the live stream
+    step 2 of 2, GET /v1/live: HTTP framing, body differ
+FOUND qr-other-code: the pairing QR code holds another code than the page
+    step 2 of 9, POST /settings/devices/pair as alice: body differs
+60 of 60 as they should be

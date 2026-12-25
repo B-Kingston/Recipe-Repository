@@ -1,0 +1,220 @@
+/// Strict JSON parsing and canonical compact encoding matching serde_json.
+namespace aiwire;
+
+priv const JSON_OPTIONS: std.json.ParseOptions = std.json.ParseOptions {
+    max_depth: 127u64,
+    surrogates: .Reject,
+}
+
+/// Parses one JSON value from bytes (UTF-8 required), or None on any error.
+pub fn parse_json_bytes(bytes: [u8]) -> Option<std.json.Value> {
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    parse_json(text)
+}
+
+/// Parses one JSON value from text, or None when invalid.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        let doc: std.json.Doc = std.json.Doc.parse_bytes_with(text, JSON_OPTIONS)?
+        .Some(doc.root().to_value())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Canonical compact JSON: object keys sorted by UTF-8 bytes, duplicates last-wins, numbers as
+/// serde_json's Value stores them.
+pub fn canonical_json(v: std.json.Value) -> str {
+    let canon: std.json.Value = canonical_value(v.clone())
+    std.json.encode(canon)
+}
+
+pub fn canonical_value(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value }
+        .Number { value } => canonical_number(value)
+        .Str { value } => .Str { value }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(canonical_value(items.get(i).clone()))
+            }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let unique: Vec<str> = Vec.with_capacity(n)
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if !unique.contains(k) { unique.push(k) }
+            }
+            unique.sort()
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for k in unique {
+                let idx: u64 = 0
+                let j: u64 = 0
+                while j < n {
+                    if keys.get(j) == k { idx = j }
+                    j += 1
+                }
+                ob.push(k, canonical_value(values.get(idx).clone()))
+            }
+            ob.finish()
+        }
+    }
+}
+
+priv fn canonical_number(num: std.json.Number) -> std.json.Value {
+    let text: str = num.text
+    let is_int: bool = text.len() > 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == '.' || c == 'e' || c == 'E' { is_int = false }
+    }
+    if is_int {
+        if text == "-0" { return std.json.Value.from_f64(-0.0) }
+        if text.starts_with("-") {
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+            match parsed {
+                .Some(n) => {
+                    if n == 0 { return std.json.Value.from_i64(0) }
+                    return std.json.Value.from_i64(n)
+                }
+                .None => (),
+            }
+        } else {
+            let signed: Option<i64> = try { Option.Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+            match signed {
+                .Some(n) => return std.json.Value.from_i64(n),
+                .None => (),
+            }
+            let unsigned: Option<u64> = try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+            match unsigned {
+                .Some(n) => return std.json.Value.from_u64(n),
+                .None => (),
+            }
+        }
+    }
+    let parsed_float: Option<f64> = try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match parsed_float {
+        .Some(x) => std.json.Value.from_f64(x),
+        .None => .Number { value: num.clone() },
+    }
+}
+
+/// `v`'s value at object key `key` (last duplicate wins), or None when absent or not an object.
+pub fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let i: u64 = n
+            while i > 0 {
+                let idx: u64 = i - 1u64
+                if keys.get(idx) == key { return .Some(values.get(idx).clone()) }
+                i -= 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Like Rust's `value[key]` on serde_json::Value: the field or Null.
+pub fn json_field_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    match json_field(v, key) {
+        .Some(x) => x,
+        .None => .Null,
+    }
+}
+
+pub fn json_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn json_is_string(v: std.json.Value) -> bool {
+    match v { .Str { .. } => true, _ => false }
+}
+
+pub fn json_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => {
+            let text: str = value.text
+            if text.len() == 0 { return .None }
+            for i in 0..text.len() {
+                let c: u8 = text.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { return .None }
+            }
+            if text.starts_with("-") {
+                try { Option.Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+            } else {
+                // Positive integers that fit i64.
+                let big: Option<u64> = try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+                match big {
+                    .Some(n) => if n <= 9223372036854775807u64 { .Some(n.to_i64()) } else { .None },
+                    .None => try { Option.Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None },
+                }
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let text: str = value.text
+            if text.len() == 0 || text.starts_with("-") { return .None }
+            for i in 0..text.len() {
+                let c: u8 = text.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { return .None }
+            }
+            try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+        }
+        _ => .None,
+    }
+}
+
+pub fn json_array(v: std.json.Value) -> Option<buf<std.json.Value>> {
+    match v {
+        .List { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    for e in entries { ob.push(e.0, e.1) }
+    ob.finish()
+}
+
+pub fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn j_bool(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn j_i64(n: i64) -> std.json.Value {
+    let s: str = ""
+    s.push_i64(n)
+    .Number { value: std.json.Number { text: s } }
+}
+pub fn j_u64(n: u64) -> std.json.Value {
+    let s: str = ""
+    s.push_u64(n)
+    .Number { value: std.json.Number { text: s } }
+}

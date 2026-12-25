@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Settings · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings" aria-current="page">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: plain text">
+            <span class="account-avatar" aria-hidden="true"></span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: plain text</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true"></span>
+                <p><span class="account-name">plain text</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="nİi">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">&#60;/textarea&#62;&#60;b&#62;javascript:alert(1)İiİip𐅊𐉬</span>
+                      <span class="account-name">]]&#62;</span>
+                    </button>
+                  </form>
+                </li>
+                
+              </ul>
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of plain text</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="form-intro settings-intro">
+  <h1>Settings</h1>
+</div>
+
+<div class="compact-panel" id="settings">
+  <div class="block" id="settings-ai">
+    <div class="ai-main">
+    <h2>AI provider <span class="codex-status codex-status--connected">&#10003; Shared by 4</span></h2>
+    <form method="post" action="/settings/onboarding/restart" data-busy-label="Opening…">
+      <p class="actions"><button class="primary" type="submit">Reopen AI setup guide</button></p>
+    </form>
+    
+    
+    <p class="muted block-note">Using 4's AI logins: <strong>`=`</strong>. Connect your own below.</p>
+    <p class="muted block-note">Chat web search: 4's İi key.</p>
+    
+    
+    <p class="notice" role="status">﻿znxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#60;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#34;</p>
+    
+    
+    
+    
+    <form method="post" action="/settings" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-provider-form>
+      <fieldset>
+        <legend class="muted">Generate recipes with</legend>
+        <div class="ai-tiles">
+          <label class="ai-tile">
+            <input type="radio" name="provider" value="pi">
+            <span class="chk" aria-hidden="true">&#10003;</span>
+            <span class="nm">Codex (ChatGPT)</span>
+            <span class="st"><span class="dot" aria-hidden="true"></span>Connected</span>
+            <span class="mdl"></span>
+          </label>
+          <label class="ai-tile">
+            <input type="radio" name="provider" value="claude">
+            <span class="chk" aria-hidden="true">&#10003;</span>
+            <span class="nm">Claude (Pro/Max)</span>
+            <span class="codex-status codex-status--missing">Sign-in expired</span>
+            
+            <span class="mdl"></span>
+          </label>
+          
+          <button type="button" class="ai-tile add" data-open-add-provider>
+            <span class="plus" aria-hidden="true">+</span>
+            <span>Add API provider</span>
+          </button>
+        </div>
+      </fieldset>
+      <div class="ai-model-row">
+        <div>
+          <div data-model-panel="pi" hidden>
+            
+            <label for="model">Model</label>
+            <select id="model" name="model">
+              
+              <option value=""></option>
+              
+            </select>
+            
+          </div>
+          <div data-model-panel="claude" hidden>
+            
+            <label for="claude_model">Model</label>
+            <select id="claude_model" name="claude_model">
+              
+              <option value=""></option>
+              
+              <option value="javascript:alert(1)">javascript:alert(1)</option>
+              
+            </select>
+            
+          </div>
+          
+        </div>
+        <fieldset>
+          <legend class="muted">Reasoning effort</legend>
+          <div class="effort-seg">
+            <label class="effort-opt"><input type="radio" name="reasoning_effort" value="  x 　" checked><span>  x 　</span></label><label class="effort-opt"><input type="radio" name="reasoning_effort" value="--&#62;" checked><span>--&#62;</span></label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="ai-actions-row">
+        <span class="autosave-status" data-autosave-status="ai" hidden></span>
+        
+        <div class="ai-actions" data-action-panel="pi" hidden>
+          <button class="compact" type="submit" form="check-codex">Refresh</button>
+          <a class="button compact" href="/settings/authorise-codex" hx-get="/settings/authorise-codex" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">Reconnect</a>
+          <button class="quiet danger compact" type="submit" form="disconnect-codex">Disconnect</button>
+        </div>
+        
+        
+        <div class="ai-actions" data-action-panel="claude" hidden>
+          <button class="compact" type="submit" form="check-claude">Refresh</button>
+          <a class="button compact primary" href="/settings/authorise-claude" hx-get="/settings/authorise-claude" hx-target="#auth-popup-body" hx-select="#auth-flow" hx-swap="innerHTML" hx-push-url="false">Reconnect</a>
+          <button class="quiet danger compact" type="submit" form="disconnect-claude">Disconnect</button>
+        </div>
+        
+        
+        <button class="primary autosave-save" type="submit">Save</button>
+      </div>
+    </form>
+    
+    
+    <form id="check-codex" method="post" action="/settings/check/codex" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…"></form>
+    <form id="disconnect-codex" method="post" action="/settings/disconnect/codex" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Disconnect Codex?"></form>
+    
+    
+    <form id="check-claude" method="post" action="/settings/check/claude" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…"></form>
+    <form id="disconnect-claude" method="post" action="/settings/disconnect/claude" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Disconnect Claude?"></form>
+    
+    
+    </div>
+    <div class="ai-side">
+    
+    
+    <details class="add-block" id="add-provider-block">
+      <summary>Add a provider with an API key</summary>
+      <form method="post" action="/settings/endpoints" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-add-provider>
+        <label for="add_provider">Provider</label>
+        <select id="add_provider" name="provider">
+          
+          <option value="cav𐃗xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;ꠙplain text" data-custom="false">𝒳</option>
+          
+          <option value="x" data-custom="false"></option>
+          
+          <option value="" data-custom="false"></option>
+          
+        </select>
+        <div data-custom-fields>
+          <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+          <input type="url" id="add_base_url" name="base_url" placeholder="http://localhost:11434/v1">
+          <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+          <input type="text" id="add_model" name="model" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <label for="add_api_key">API key</label>
+        <input type="password" id="add_api_key" name="api_key" autocomplete="off">
+        <button class="primary" type="submit">Add and use</button>
+      </form>
+    </details>
+    </div>
+  </div>
+  <div class="settings-rest">
+  <div class="block" id="settings-group">
+    <h2>Group <span class="codex-status codex-status--connected">3 members</span></h2>
+    
+    <p class="muted block-note">Read-only in Group view.</p>
+    <ul class="group-members">
+      <li>{{.x}}</li><li></li><li></li>
+    </ul>
+    
+    <p class="notice" role="status">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#34;</p>
+    
+    
+    <div class="notice invite-link" role="status">
+      <p>Invite for  — once, 7 days, shown only now:</p>
+      <input type="text" readonly value="&#38;" aria-label="Invite link">
+    </div>
+    
+    
+    <h3>Pending invites</h3>
+    <ul class="group-invites">
+      
+      <li><span>ŉ ß ﬁ <span class="muted">until &#34;&#62;&#60;img src=x onerror=alert(1)&#62;</span></span>
+        <form class="inline" method="post" action="/settings/group/invites/4/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none"><button class="compact" type="submit" aria-label="Cancel the invite for ŉ ß ﬁ">Cancel</button></form>
+      </li>
+      
+      <li><span>&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39; <span class="muted">until &#38;lt</span></span>
+        <form class="inline" method="post" action="/settings/group/invites//cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none"><button class="compact" type="submit" aria-label="Cancel the invite for &#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;">Cancel</button></form>
+      </li>
+      
+    </ul>
+    
+    <details class="add-block">
+      <summary>Invite someone</summary>
+      <form method="post" action="/settings/group/invite" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Inviting…">
+        <label for="invite_email">Email address</label>
+        <input type="email" id="invite_email" name="email" autocomplete="off" maxlength="254" required>
+        <p class="muted">No email sent: you send the link.</p>
+        <button class="primary" type="submit">Invite</button>
+      </form>
+    </details>
+    
+    <h3>AI sharing</h3>
+    
+    <p class="muted">Connect a provider above.</p>
+    
+    
+    <p class="muted">a b shares logins.</p>
+    
+    <form method="post" action="/settings/group/leave" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Leave group? Shared recipes and AI sharing end.">
+      <p class="actions"><button class="danger" type="submit">Leave group</button></p>
+    </form>
+    
+  </div>
+  <div class="block" id="settings-units">
+    <h2>Units <span class="codex-status codex-status--connected">Metric</span></h2>
+    <p class="notice" role="status">x&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;&#39;𐋵`=`é ß(GȚ&#39; onmouseover=&#39;x{% if %}</p>
+    <form method="post" action="/settings/measurements" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="radio" name="system" value="metric" checked> Metric (g, ml, °C)</label>
+      <label><input type="radio" name="system" value="imperial"> Imperial (cups, oz, °F)</label>
+      <label><input type="radio" name="system" value="source"> As written</label>
+      <button class="primary" type="submit">Save units</button>
+    </form>
+  </div>
+  <div class="block" id="settings-moments">
+    <h2>Video step moments <span class="codex-status codex-status--missing">Off</span></h2>
+    <p class="notice" role="status">ᾳ</p>
+    <form method="post" action="/settings/step-moments" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="checkbox" name="enabled" value="on"> Capture and show video step moments</label>
+      <button class="primary" type="submit">Save step moments</button>
+    </form>
+  </div>
+  <div class="block" id="settings-chat">
+    <h2>Recipe chat <span class="codex-status codex-status--connected">&#10003; On</span></h2>
+    <p class="notice" role="status">&#39; onmouseover=&#39;x</p>
+    <form method="post" action="/settings/recipe-chat" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <label><input type="checkbox" name="enabled" value="on" checked> Show the recipe chat</label>
+      <button class="primary" type="submit">Save recipe chat</button>
+    </form>
+  </div>
+  <div class="block" id="settings-display">
+    <h2>Display</h2>
+    <p class="actions"><a class="button" href="/settings/display">Display settings</a></p>
+  </div>
+  <div class="block" id="settings-library-data">
+    <h2>Library data</h2>
+    <p class="actions"><a class="button" href="/settings/library-data">Import or export</a></p>
+  </div>
+  <div class="block" id="devices">
+    <h2>Devices</h2>
+    <p class="notice" role="status">簄javascript:alert(1)|&#60;/title&#62;&#60;svg/onload=1&#62;鑹4墌簦</p>
+    <p class="error" role="alert">w&#38;#38;a b</p>
+    
+    <div class="pairing-panel" role="status">
+      <svg class="pairing-qr" viewBox="0 0 10 10" role="img" aria-label="Pairing QR code">
+        <title></title>
+        <rect width="100%" height="100%" fill="#ffffff"/>
+        <path d="𝒳" fill="#000000"/>
+      </svg>
+      <div class="pairing-copy">
+        <p class="muted">Enter on phone, or scan:</p>
+        <p class="pairing-address"><span class="muted">Server address</span><br><code></code></p>
+        <p class="pairing-code"><code>	 
+</code></p>
+        <p class="muted">Works once, 10 minutes.</p>
+      </div>
+    </div>
+    
+    <form method="post" action="/settings/devices/pair" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="primary" type="submit">Link a device</button>
+    </form>
+    
+    <ul class="device-list">
+      
+      <li class="device-row">
+        <span class="device-name"></span>
+        <span class="muted">Last synced  · linked xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;</span>
+        <form class="inline" method="post" action="/settings/devices/ᅃ/remove" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove ? It stops syncing on that device.">
+          <button class="compact" type="submit" aria-label="Remove ">Remove</button>
+        </form>
+      </li>
+      
+      <li class="device-row">
+        <span class="device-name">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;灳{% if %}𐎉👩‍🍳&#60;𐋘</span>
+        <span class="muted">Last synced ᾳ</span>
+        <form class="inline" method="post" action="/settings/devices/  x 　/remove" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-confirm="Remove xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;灳{% if %}𐎉👩‍🍳&#60;𐋘? It stops syncing on that device.">
+          <button class="compact" type="submit" aria-label="Remove xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;灳{% if %}𐎉👩‍🍳&#60;𐋘">Remove</button>
+        </form>
+      </li>
+      
+    </ul>
+    
+  </div>
+  
+  <div class="block" id="cloud">
+    <h2>Cloud sync</h2>
+    <p class="notice" role="status">&#39; onmouseover=&#39;x</p>
+    <p class="error" role="alert">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx </p>
+    
+    <p class="muted block-note">Code sent to <strong>ࢂa
+b∰譹xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx &#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;&#60;}</strong> — 10 minutes, once.</p>
+    <form method="post" action="/settings/cloud/verify" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none" data-busy-label="Checking…">
+      <label for="cloud_code">Code from the email</label>
+      <input type="text" id="cloud_code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required>
+      <button class="primary" type="submit">Continue</button>
+    </form>
+    <form method="post" action="/settings/cloud/cancel" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <button class="quiet compact" type="submit">Use a different email</button>
+    </form>
+    
+  </div>
+  
+  <div class="block" id="settings-account">
+    <h2>Account</h2>
+    <p class="notice" role="status">轱&#60;!--蔇챛𐎺뷞穑&#38;amp;</p>
+    <p class="muted">Requires current password; signs out other devices.</p>
+    
+    <div class="actions">
+      <a class="button" href="/settings/password">Reset password</a>
+      
+      <form class="inline" method="post" action="/logout" hx-boost="false">
+        <button type="submit">Sign out</button>
+      </form>
+      <a class="button danger" href="/settings/delete-account">Delete account</a>
+    </div>
+  </div>
+  <details class="block developer-tools" open>
+    <summary>Developer tools</summary>
+    <h3>Media extraction debugger</h3>
+    <p class="actions"><a class="button" href="/settings/media-debug">Open debugger</a></p>
+    <h3 id="settings-search">Library search</h3>
+    <p class="notice" role="status">a b+c</p>
+    <form method="post" action="/settings/search-engine" hx-target="#settings" hx-select="#settings" hx-swap="outerHTML show:none">
+      <fieldset>
+        <legend class="muted">Search the library with</legend>
+        <label class="toggle-row"><input type="radio" name="engine" value="shared" checked><span>Same as 4</span><span class="muted">Word search</span></label>
+        <label class="toggle-row"><input type="radio" name="engine" value="embeddings"><span>Search by meaning (EmbeddingGemma)</span></label>
+        <label class="toggle-row"><input type="radio" name="engine" value="bm25"><span>Word search (BM25)</span></label>
+      </fieldset>
+      <button class="primary" type="submit">Save search</button>
+    </form>
+  </details>
+  </div>
+</div>
+
+<div class="auth-popup" data-auth-popup role="dialog" aria-modal="true" aria-label="Sign in" hidden>
+  <div class="auth-popup-card">
+    <button class="auth-popup-close" type="button" data-auth-close aria-label="Close">&times;</button>
+    <div id="auth-popup-body"></div>
+  </div>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

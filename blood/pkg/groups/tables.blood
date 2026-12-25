@@ -1,0 +1,300 @@
+/// Group tables (`account_groups`, `group_members`, `group_invites`, `group_invite_sends`),
+/// membership, invites, leaving and the Group block data for Settings.
+namespace groups
+
+/// An invite link works for this many days.
+pub const INVITE_DAYS: i64 = 7i64
+/// Most invites one account may send in 24 hours.
+pub const MAX_INVITES_PER_DAY: i64 = 20i64
+
+/// An invite's stored `email_hash`: the SHA-256 of the address with Rust
+/// `str::to_lowercase` (full Unicode lowercase), letter case ignored.
+pub fn email_hash(address: str) -> str { accounts.token_hash(scale.lower_unicode(address)) }
+
+/// The group `user_id` belongs to, if any.
+pub fn group_of(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT group_id FROM group_members WHERE user_id = $user_id".scalar_opt<str>()?
+}
+
+/// The members of a group, by username (SQLite NOCASE, then exact).
+pub fn members(group_id: str) -> Vec<views.Member> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<MemberRow> = sql"SELECT u.id, u.username FROM group_members m JOIN users u ON u.id = m.user_id
+         WHERE m.group_id = $group_id ORDER BY u.username COLLATE NOCASE, u.username".query_as<MemberRow>()?
+    let out: Vec<views.Member> = Vec.with_capacity(rows.len())
+    for r in move rows { out.push(views.Member { id: r.id, username: r.username }) }
+    out
+}
+
+@derive(sql.Row)
+priv struct MemberRow {
+    priv id: str,
+    priv username: str,
+}
+
+/// One invite the inviter sent and nobody has answered yet.
+pub fn pending_invites(inviter_id: str) -> Vec<views.PendingInvite> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = base.stamp()
+    let rows: Vec<InviteListRow> = sql"SELECT id, email_masked, expires_at FROM group_invites
+         WHERE inviter_id = $inviter_id AND expires_at > $now ORDER BY created_at".query_as<InviteListRow>()?
+    let out: Vec<views.PendingInvite> = Vec.with_capacity(rows.len())
+    for r in move rows {
+        out.push(views.PendingInvite {
+            id: r.id,
+            email: r.email_masked,
+            expires: library.display_timestamp(r.expires_at),
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct InviteListRow {
+    priv id: str,
+    priv email_masked: str,
+    priv expires_at: str,
+}
+
+/// A live invite found by its token.
+@derive(Eq, Show)
+pub struct Invite {
+    pub id: str,
+    pub inviter_id: str,
+    pub inviter: str,
+    pub email_hash: str,
+}
+
+@derive(sql.Row)
+priv struct InviteRow {
+    priv id: str,
+    priv inviter_id: str,
+    priv inviter: str,
+    priv email_hash: str,
+}
+
+/// A live invite found by its token (unknown, used or expired is `None`).
+pub fn find_invite(token: str) -> Option<Invite> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let token_hash: str = accounts.token_hash(token)
+    let now: str = base.stamp()
+    let row: Option<InviteRow> = sql"SELECT i.id, i.inviter_id, u.username AS inviter, i.email_hash FROM group_invites i
+         JOIN users u ON u.id = i.inviter_id
+         WHERE i.token_hash = $token_hash AND i.expires_at > $now".query_opt<InviteRow>()?
+    match row {
+        .Some(r) => Option.Some(Invite { id: r.id, inviter_id: r.inviter_id, inviter: r.inviter, email_hash: r.email_hash }),
+        .None => Option.None,
+    }
+}
+
+/// Deletes expired invites and send-log rows older than a day; answers how
+/// many invites were removed.
+pub fn prune_invites() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_text: str = base.stamp_of(now)
+    let removed: i64 = sql.exec("DELETE FROM group_invites WHERE expires_at <= ?1", [sql.text(now_text.clone())])?
+    let cutoff_ns: i64 = now.ns.saturating_sub(86_400_000_000_000i64)
+    let cutoff: str = base.stamp_of(std.time.Timestamp { ns: cutoff_ns })
+    let _ = sql.exec("DELETE FROM group_invite_sends WHERE sent_at <= ?1", [sql.text(cutoff)])?
+    if removed < 0i64 { 0u64 } else { removed.to_u64() }
+}
+
+/// Takes `user_id` out of its group inside the caller's transaction: its AI grants both
+/// ways go, its recipes stop being shared, and a group left with one member is dissolved
+/// (the last member's recipes stop being shared too). SQL on all tables uses the current
+/// transaction (call under `provide { sql.InTx(tx_id) }`).
+pub fn leave_group_in_tx(user_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let group_opt: Option<str> = group_of(user_id)?
+    let .Some(group_id) = group_opt else { return }
+    let _ = sql.exec("DELETE FROM ai_grants WHERE granter_id = ?1 OR grantee_id = ?1", [sql.text(user_id.clone())])?
+    let _ = sql.exec("DELETE FROM group_members WHERE user_id = ?1", [sql.text(user_id.clone())])?
+    let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE user_id = ?1 AND shared <> 0", [sql.text(user_id.clone())])?
+    let left: i64 = sql"SELECT COUNT(*) FROM group_members WHERE group_id = $group_id".scalar<i64>()?
+    if left <= 1i64 {
+        let _ = sql.exec(
+            "UPDATE recipes SET shared = 0
+             WHERE shared <> 0 AND user_id IN (SELECT user_id FROM group_members WHERE group_id = ?1)",
+            [sql.text(group_id.clone())],
+        )?
+        let _ = sql.exec("DELETE FROM account_groups WHERE id = ?1", [sql.text(group_id)])?
+    }
+    ()
+}
+
+/// What accepting an invite did.
+@derive(Copy, std.Eq, Show)
+pub enum Acceptance {
+    /// The account joined the inviter's group (created now if needed).
+    Joined,
+    /// The account was already in the inviter's group; the invite is used up.
+    AlreadyMember,
+    /// The invite is unknown, used, or expired.
+    Gone,
+    /// The account sent this invite itself.
+    OwnInvite,
+    /// The account is in another group and must leave it first.
+    OtherGroup,
+}
+
+pub fn acceptance_label(a: Acceptance) -> str {
+    match a {
+        .Joined => "Joined",
+        .AlreadyMember => "AlreadyMember",
+        .Gone => "Gone",
+        .OwnInvite => "OwnInvite",
+        .OtherGroup => "OtherGroup",
+    }
+}
+
+/// Accepts the invite behind `token` for `user_id` in one transaction: the account
+/// joins the inviter's group (created with the inviter on the first accepted invite)
+/// and the invite is consumed.
+pub fn accept(token: str, user_id: str) -> Acceptance needs { sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { sql.Error } {
+    let tx_result: Result<(Acceptance, str), sql.Error> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> (Acceptance, str) {
+            provide { sql.InTx(tx.id()) } {
+                accept_in_tx(token.clone(), user_id.clone())?
+            }
+        })?
+    }
+    let pair: (Acceptance, str) = match tx_result {
+        .Ok(a) => a,
+        .Err(e) => fail e,
+    }
+    let result: Acceptance = pair.0
+    let inviter: str = pair.1
+    match result {
+        .Joined | .AlreadyMember => {
+            std.Log.info("Group invite accepted", [
+                std.log.Field.Str("user_id", user_id),
+                std.log.Field.Str("inviter", inviter),
+                std.log.Field.Str("outcome", acceptance_label(result)),
+            ])
+        },
+        _ => (),
+    }
+    result
+}
+
+/// Runs inside the transaction bound by `sql.InTx`; returns the outcome and the inviter id.
+priv fn accept_in_tx(token: str, user_id: str) -> (Acceptance, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let invite_opt: Option<Invite> = find_invite(token)?
+    let .Some(invite) = invite_opt else { return (Acceptance.Gone, "") }
+    if invite.inviter_id == user_id { return (Acceptance.OwnInvite, "") }
+    let theirs: Option<str> = group_of(invite.inviter_id.clone())?
+    let mine: Option<str> = group_of(user_id.clone())?
+    let same_group: bool = match (mine.clone(), theirs.clone()) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    let outcome: Acceptance = if same_group {
+        Acceptance.AlreadyMember
+    } else if mine is .Some(_) {
+        return (Acceptance.OtherGroup, "")
+    } else {
+        Acceptance.Joined
+    }
+    if outcome is .Joined {
+        let now: str = base.stamp()
+        let group_id: str = match theirs {
+            .Some(g) => g,
+            .None => {
+                let g: str = library.fresh_id()?
+                let _ = sql.exec("INSERT INTO account_groups (id, created_at) VALUES (?1, ?2)", [sql.text(g.clone()), sql.text(now.clone())])?
+                let _ = sql.exec(
+                    "INSERT INTO group_members (user_id, group_id, joined_at) VALUES (?1, ?2, ?3)",
+                    [sql.text(invite.inviter_id.clone()), sql.text(g.clone()), sql.text(now.clone())],
+                )?
+                g
+            },
+        }
+        let _ = sql.exec(
+            "INSERT INTO group_members (user_id, group_id, joined_at) VALUES (?1, ?2, ?3)",
+            [sql.text(user_id.clone()), sql.text(group_id), sql.text(now)],
+        )?
+    }
+    let _ = sql.exec("DELETE FROM group_invites WHERE id = ?1", [sql.text(invite.id)])?
+    (outcome, invite.inviter_id)
+}
+
+/// The members of `user_id`'s group whose generations run on its AI logins right now,
+/// by username.
+pub fn ai_dependents_of(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let group_opt: Option<str> = group_of(user_id)?
+    let .Some(group_id) = group_opt else { return [] }
+    let out: Vec<str> = []
+    for member in members(group_id)? {
+        if member.id != user_id && settings.ai_account(member.id.clone())? == user_id {
+            out.push(member.username.clone())
+        }
+    }
+    out
+}
+
+/// The default Group block extras.
+pub fn extras_default() -> views.GroupExtras {
+    views.GroupExtras { invite_link: "", invite_to: "", error: "" }
+}
+
+/// Builds the Group block for `user_id` for the Settings page.
+pub fn panel(user_id: str, flash: str, extras: views.GroupExtras) -> views.GroupPanel needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let group_members: Vec<views.Member> = match group_of(user_id)? {
+        .Some(group_id) => members(group_id)?,
+        .None => [],
+    }
+    let granted: Vec<str> = settings.ai_grantees(user_id.clone())?
+    let grants: Vec<views.GrantChoice> = Vec.with_capacity(group_members.len())
+    for member in group_members {
+        if member.id != user_id {
+            let check: bool = false
+            for g in granted { if g == member.id { check = true; break } }
+            grants.push(views.GrantChoice { id: member.id.clone(), username: member.username.clone(), checked: check })
+        }
+    }
+    let ai_user: str = settings.ai_account(user_id.clone())?
+    let granters: Vec<(str, str)> = settings.ai_grants_received(user_id.clone())?
+    let picked: Option<str> = settings.app_setting(user_id.clone(), settings.AI_SOURCE_SETTING)?
+    let marked: str = choose_marked(ai_user.clone(), picked, granters.clone())
+    let received: Vec<views.GrantChoice> = Vec.with_capacity(granters.len())
+    for pair in granters {
+        received.push(views.GrantChoice {
+            id: pair.0.clone(),
+            username: pair.1.clone(),
+            checked: pair.0 == marked,
+        })
+    }
+    let notice: str = match flash {
+        "group_joined" => "You joined the group.",
+        "group_already" => "You are already in this group.",
+        "group_left" => "You left the group.",
+        "invite_cancelled" => "Invite cancelled.",
+        "grants_saved" => "AI sharing saved.",
+        "ai_source_saved" => "Saved.",
+        "account_created" => "Account created.",
+        _ => "",
+    }
+    views.GroupPanel {
+        members: group_members,
+        user_id: user_id.clone(),
+        invites: pending_invites(user_id.clone())?,
+        mail_enabled: false,
+        notice: notice,
+        extras: extras.clone(),
+        can_grant: settings.own_ai_configured(user_id.clone())?,
+        grants: grants,
+        received: received,
+        uses_own_ai: ai_user == user_id,
+    }
+}
+
+priv fn contains_granter(granters: Vec<(str, str)>, id: str) -> bool {
+    for pair in granters { if pair.0 == id { return true } }
+    false
+}
+
+priv fn choose_marked(ai_user: str, picked: Option<str>, granters: Vec<(str, str)>) -> str {
+    if granters.len() == 0u64 { return "" }
+    if contains_granter(granters.clone(), ai_user.clone()) { return ai_user.clone() }
+    match picked {
+        .Some(p) => if contains_granter(granters.clone(), p.clone()) { return p.clone() },
+        .None => (),
+    }
+    granters[0u64].0.clone()
+}

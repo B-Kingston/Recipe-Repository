@@ -1,0 +1,1315 @@
+/// Ported `src/tests/sync.rs` route tests, plus hostile input, recorded Android
+/// wire sessions, live streams and pairing guess bounds.
+namespace syncapi
+
+priv const NOW: str = "2026-01-01T00:00:00+00:00"
+
+priv layer TestQr: syncstore.Qr {
+    fn svg(text: str) -> (u64, str) fails { syncstore.QrError } {
+        (text.len() + 8u64, "M4 4h1v1h-1z")
+    }
+}
+
+priv layer SeqRandom: std.sys.Random {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let c: u64 = counter.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        std.rand.stream_bytes(c + 0x1234u64, n)
+    }
+}
+
+priv layer TestPasswords: accounts.Passwords {
+    fn hash(password: str) -> str fails { secure.CryptoError } { "test:${password}" }
+    fn verify(password: str, stored: str) -> bool { stored == "test:${password}" }
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        match stored {
+            .Some(stored) => stored == "test:${password}",
+            .None => false,
+        }
+    }
+}
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") ?? "" {
+            "u1tok" => web.Admit.Pass(web.Session { user_id: "u1", menu: .None, cookies: [] }),
+            "u2tok" => web.Admit.Pass(web.Session { user_id: "u2", menu: .None, cookies: [] }),
+            _ => web.Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+}
+
+priv layer TestErrors: web.ErrorPage {
+    fn render(_call: web.Call, err: web.Error) -> http.Response {
+        let v: web.ErrorView = err.view()
+        http.Response.text(v.status, "error: ${v.message}").with_content_type("text/html; charset=utf-8")
+    }
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
+    out
+}
+priv fn location(r: http.TestRes) -> str { header_of(r, "Location") }
+
+priv fn json_of(r: http.TestRes) -> syncmerge.Value {
+    let text: str = text_of(r)
+    let parsed: Result<syncmerge.Value, syncmerge.JsonError> = try { syncmerge.parse_json(text)? }
+    match parsed { .Ok(v) => v, .Err(_) => .Null }
+}
+priv fn jv_field(v: syncmerge.Value, key: str) -> Option<syncmerge.Value> {
+    syncmerge.Value.get_view(v, key)
+}
+priv fn jv_str(v: syncmerge.Value, key: str) -> str {
+    match jv_field(v, key) {
+        .Some(x) => syncmerge.Value.as_str(x) ?? "",
+        .None => "",
+    }
+}
+priv fn jv_int(v: syncmerge.Value, key: str) -> i64 {
+    match jv_field(v, key) {
+        .Some(x) => syncmerge.Value.as_i64(x) ?? 0i64,
+        .None => 0i64,
+    }
+}
+priv fn jv_bool(v: syncmerge.Value, key: str) -> bool {
+    match jv_field(v, key) {
+        .Some(x) => syncmerge.Value.as_bool(x) ?? false,
+        .None => false,
+    }
+}
+priv fn jv_list_field(v: syncmerge.Value, key: str, index: u64) -> Option<syncmerge.Value> {
+    let .Some(x) = jv_field(v, key) else { return .None }
+    let .Some(items) = syncmerge.Value.as_array(x) else { return .None }
+    if index < items.len() { .Some(items[index].clone()) } else { .None }
+}
+
+priv fn post_json(path: str, cookie: Option<str>, token: Option<str>, body: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path)
+        .header("Content-Type", "application/json")
+        .body_text(body)
+    match cookie { .Some(c) => if c != "" { r = r.header("Cookie", c) } else { () }, .None => () }
+    match token { .Some(t) => r = r.header("Authorization", "Bearer $t"), .None => () }
+    r
+}
+priv fn post_form(path: str, cookie: Option<str>, body: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+    match cookie { .Some(c) => if c != "" { r = r.header("Cookie", c) } else { () }, .None => () }
+    r
+}
+priv fn get_req(path: str, cookie: Option<str>) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.get(path)
+    match cookie { .Some(c) => if c != "" { r = r.header("Cookie", c) } else { () }, .None => () }
+    r
+}
+priv fn get_auth(path: str, token: str) -> http.TestReq {
+    http.TestReq.get(path).header("Authorization", "Bearer $token")
+}
+priv fn delete_auth(path: str, token: str) -> http.TestReq {
+    http.TestReq.delete(path).header("Authorization", "Bearer $token")
+}
+
+priv fn pair_request(code: str, peer: str) -> http.TestReq {
+    let r: http.TestReq = post_json("/v1/pair", .None, .None, "{\"code\":${std.json.encode<str>(code)},\"deviceName\":\"Phone\"}")
+    if peer != "" { r.header("X-Forwarded-For", peer) } else { r }
+}
+priv fn login_request(username: str, password: str, device_name: str) -> http.TestReq {
+    post_json("/v1/login", .None, .None, "{\"username\":${std.json.encode<str>(username)},\"password\":${std.json.encode<str>(password)},\"deviceName\":${std.json.encode<str>(device_name)}}")
+}
+
+priv fn find_sub(text: str, needle: str) -> Option<u64> {
+    let r: Result<u64, std.NotFound> = try { text.find(needle)? }
+    match r { .Ok(i) => .Some(i), .Err(_) => .None }
+}
+priv fn extract_pair_code(html: str, base_url: str) -> str {
+    let prefix: str = "rrhub:1:${base_url}#"
+    match find_sub(html, prefix) {
+        .Some(at) => {
+            let start: u64 = at + prefix.len
+            if start + 4u64 <= html.len { html[start..start + 4u64].clone() } else { "" }
+        },
+        .None => "",
+    }
+}
+priv fn new_pair_code_html(cookie_token: str, host: str) -> (str, str) needs { http.Exchange } fails { web.Error } {
+    let res: http.TestRes = http.call_exchange(
+        http.TestReq.post("/settings/devices/pair")
+            .header("Cookie", "recipe_session=$cookie_token")
+            .host(host)
+    )
+    if res.status != 200u16 { fail web.Error.Internal("pair settings failed: ${res.status} ${text_of(res)}") }
+    let html: str = text_of(res)
+    let code: str = extract_pair_code(html, "http://${host}")
+    (code, html)
+}
+
+@derive(sql.Row)
+priv struct TestIdRow {
+    priv id: str,
+}
+
+@derive(sql.Row)
+priv struct TestUserRow {
+    priv user_id: str,
+}
+
+priv fn add_user(id: str, username: str, password: Option<str>) needs { sql.Db, accounts.Passwords } fails { web.Error } {
+    let hash: str = match password {
+        .Some(p) => match (try { accounts.Passwords.hash(p)? }) {
+            .Ok(v) => v,
+            .Err(_) => fail web.Error.Internal("password hash failed"),
+        },
+        .None => "unused-hash",
+    }
+    let r: Result<i64, sql.Error> = try {
+        sql.exec(
+            "INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)",
+            [sql.text(id), sql.text(username), sql.text(hash), sql.text(NOW)],
+        )?
+    }
+    let _ = match r { .Ok(v) => v, .Err(e) => fail web.Error.Internal("seed user: $e") }
+    ()
+}
+
+priv fn make_token(user_id: str, name: str) -> syncstore.DeviceToken needs { sql.Db, std.sys.Random, std.sys.Clock, web.LiveTokens } fails { web.Error } {
+    let token: syncstore.DeviceToken = syncstore.insert_device(user_id.clone(), name)?
+    web.LiveTokens.add_owned(.Device, web.token_hash(token.token.clone()), user_id)
+    token
+}
+
+priv fn wrong_code_not(live: Vec<str>) -> str {
+    for i in 0..20u64 {
+        let cand: str = "000${i}"
+        if !live.contains(cand.clone()) { return cand }
+    }
+    "9999"
+}
+
+// A compact provider list for route tests.
+// Tests below provide the same layer set inline, as Blood needs `provide` at the test.
+
+// ---------------------------------------------------------------------------
+// Ported src/tests/sync.rs route tests
+// ---------------------------------------------------------------------------
+
+test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_devices" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let (code, html): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        assert html.contains("id=\"devices\"")
+        assert html.contains("class=\"pairing-qr\"")
+        assert html.contains("<path d=\"M")
+        assert html.contains("class=\"pairing-address\"")
+        assert html.contains("recipes.local:8080")
+        assert code.len() == 4u64
+        for i in 0..4u64 {
+            let b: u8 = code.byte(i)
+            assert b >= '0' && b <= '9'
+        }
+        assert html.contains("rrhub:1:http://recipes.local:8080#${code}")
+
+        let paired: http.TestRes = http.call_exchange(pair_request(code.clone(), ""))
+        assert paired.status == 200u16
+        let pj: syncmerge.Value = json_of(paired)
+        let token: str = jv_str(pj, "token")
+        assert token.len() == 43u64
+        let name: str = sql.scalar<str>("SELECT name FROM sync_devices WHERE user_id='u1'", [])?
+        let stored_hash: str = sql.scalar<str>("SELECT token_hash FROM sync_devices WHERE user_id='u1'", [])?
+        assert name == "Phone"
+        assert stored_hash == web.token_hash(token.clone()) && stored_hash != token
+        assert web.LiveTokens.has(.Device, stored_hash.clone())
+        assert web.LiveTokens.owner(.Device, stored_hash.clone()) == .Some("u1".clone())
+
+        let again: http.TestRes = http.call_exchange(pair_request(code.clone(), ""))
+        assert again.status == 401u16 && jv_str(json_of(again), "code") == "bad_code"
+        let expired_code: str = wrong_code_not([code.clone()])
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES(?,?,?)", [
+            sql.text(web.token_hash(expired_code.clone())), sql.text("u1"), sql.text("1969-12-31T23:59:59+00:00"),
+        ])?
+        let expired: http.TestRes = http.call_exchange(pair_request(expired_code, ""))
+        assert expired.status == 401u16 && jv_str(json_of(expired), "code") == "bad_code"
+
+        let settings: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u1tok")))
+        assert settings.status == 200u16
+        let settings_html: str = text_of(settings)
+        assert settings_html.contains("Phone") && settings_html.contains("Last synced")
+        assert settings_html.contains("Remove Phone")
+        assert !settings_html.contains("class=\"pairing-qr\"")
+
+        let account: http.TestRes = http.call_exchange(get_auth("/v1/account", token.clone()))
+        let aj: syncmerge.Value = json_of(account)
+        assert account.status == 200u16 && jv_int(aj, "devices") == 1i64
+        assert jv_bool(aj, "hasPassphrase") && jv_field(aj, "notice") is .Some(x) && x is .Null
+        let devices_res: http.TestRes = http.call_exchange(get_auth("/v1/devices", token.clone()))
+        let dj: syncmerge.Value = json_of(devices_res)
+        let d0: syncmerge.Value = jv_list_field(dj, "devices", 0u64) ?? fail web.Error.Internal("no device")
+        assert jv_str(d0, "name") == "Phone" && jv_bool(d0, "current")
+        let device_id: str = jv_str(d0, "id")
+        let removed: http.TestRes = http.call_exchange(post_form("/settings/devices/${device_id}/remove", .Some("recipe_session=u1tok"), ""))
+        assert removed.status == 303u16 && location(removed) == "/settings#devices"
+        let cookies: Vec<str> = headers_of(removed, "Set-Cookie")
+        assert cookies.len() > 0u64 && cookies[0].starts_with("recipe_flash=device_removed;")
+        assert !web.LiveTokens.has(.Device, stored_hash.clone())
+        assert web.LiveTokens.owner(.Device, stored_hash) is .None
+        let after: http.TestRes = http.call_exchange(get_auth("/v1/account", token))
+        assert after.status == 401u16 && jv_str(json_of(after), "code") == "unauthorized"
+        let notice_page: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u1tok; recipe_flash=device_removed")))
+        assert text_of(notice_page).contains("Device removed.")
+    }
+}
+
+test "src/tests/sync.rs pairing_codes_are_four_uniform_digits_and_regenerate_on_a_clash" {
+    provide { std.sys.Random.Fixed } {
+        for _ in 0..500u64 {
+            let code: str = syncstore.new_pair_code()?
+            assert code.len() == 4u64 && syncstore.is_pair_code(code)
+        }
+        let taken: Set<str> = Set.new<str>()
+        let _ = taken.insert(web.token_hash("1234"))
+        assert !syncstore.pair_code_available(taken.clone(), "1234")
+        assert syncstore.pair_code_available(taken.clone(), "0007")
+        let cands: [str; 4] = ["1234", "0007", "1234", "9876"]
+        let idx: u64 = 0u64
+        let chosen: str = syncstore.choose_pair_code(taken, || -> str {
+            let c: str = cands[idx].clone()
+            idx += 1u64
+            c
+        })
+        assert chosen == "0007"
+    }
+}
+
+test "src/tests/sync.rs a_new_pairing_code_replaces_the_accounts_old_code" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        add_user("u2", "bob", .None)?
+        let (first, _): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        let (bob_code, _): (str, str) = new_pair_code_html("u2tok", "recipes.local:8080")?
+        assert first != bob_code
+        let second: str = new_pair_code_html("u1tok", "recipes.local:8080")?.0
+        let rows: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])?
+        assert rows == 2i64
+        assert sql.scalar<str>("SELECT code_hash FROM sync_pair_codes WHERE user_id='u1'", [])? == web.token_hash(second.clone())
+        assert sql.scalar<str>("SELECT code_hash FROM sync_pair_codes WHERE user_id='u2'", [])? == web.token_hash(bob_code)
+        let old: http.TestRes = http.call_exchange(pair_request(first, ""))
+        assert old.status == 401u16 && jv_str(json_of(old), "code") == "bad_code"
+        let ok: http.TestRes = http.call_exchange(pair_request(second, ""))
+        assert ok.status == 200u16 && jv_str(json_of(ok), "token").len() == 43u64
+    }
+}
+
+test "src/tests/sync.rs wrong_pairing_codes_are_limited_to_five_per_address_in_ten_minutes" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let (code, _): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        let wrong: str = wrong_code_not([code.clone()])
+        let peer: str = "198.51.100.7"
+        for _ in 0..accounts.allowance(.PairAddress) {
+            let response: http.TestRes = http.call_exchange(pair_request(wrong, peer))
+            assert response.status == 401u16 && jv_str(json_of(response), "code") == "bad_code"
+        }
+        let limited: http.TestRes = http.call_exchange(pair_request(wrong, peer.clone()))
+        assert limited.status == 429u16
+        let lj: syncmerge.Value = json_of(limited)
+        assert jv_str(lj, "code") == "rate_limited" && jv_str(lj, "message").contains("Try again in")
+        let blocked_good: http.TestRes = http.call_exchange(pair_request(code.clone(), peer))
+        assert blocked_good.status == 429u16
+        let ok: http.TestRes = http.call_exchange(pair_request(code, "198.51.100.8"))
+        assert ok.status == 200u16 && jv_str(json_of(ok), "token").len() == 43u64
+    }
+}
+
+test "src/tests/sync.rs twenty_wrong_codes_server_wide_invalidate_every_live_code_and_show_the_notice" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        add_user("u2", "bob", .None)?
+        let (alice_code, _): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        let (bob_code, _): (str, str) = new_pair_code_html("u2tok", "recipes.local:8080")?
+        let wrong: str = wrong_code_not([alice_code.clone(), bob_code.clone()])
+        let attempts: i64 = 0i64
+        for subnet in 1..=4u64 {
+            let peer: str = "203.0.113.${subnet}"
+            for _ in 0..5 {
+                let response: http.TestRes = http.call_exchange(pair_request(wrong, peer))
+                assert response.status == 401u16 && jv_str(json_of(response), "code") == "bad_code"
+                attempts += 1i64
+            }
+        }
+        assert attempts == accounts.allowance(.PairGlobal).to_i64()
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])? == 0i64
+        let marked: Vec<TestUserRow> = sql.query_as<TestUserRow>("SELECT user_id FROM sync_pair_invalidations ORDER BY user_id", [])?
+        assert marked.len() == 2u64 && marked[0].user_id == "u1" && marked[1].user_id == "u2"
+        for old in [alice_code, bob_code] {
+            let response: http.TestRes = http.call_exchange(pair_request(old, "203.0.113.9"))
+            assert response.status == 401u16 && jv_str(json_of(response), "code") == "bad_code"
+        }
+        let alice_settings: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u1tok")))
+        assert text_of(alice_settings).contains("Too many wrong codes were tried. Make a new one.")
+        let (fresh, fresh_html): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        assert fresh != ""
+        assert !fresh_html.contains("Too many wrong codes were tried. Make a new one.")
+        let alice_after: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u1tok")))
+        assert !text_of(alice_after).contains("Too many wrong codes were tried. Make a new one.")
+        let bob_after: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u2tok")))
+        assert text_of(bob_after).contains("Too many wrong codes were tried. Make a new one.")
+        let ok: http.TestRes = http.call_exchange(pair_request(fresh, "203.0.113.10"))
+        assert ok.status == 200u16 && jv_str(json_of(ok), "token").len() == 43u64
+    }
+}
+
+test "src/tests/sync.rs login_uses_signin_rate_limits_and_issues_a_device_token" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .Some("password-1"))?
+        let login_request_res: http.TestReq = login_request("alice", "password-1", "Pixel")
+            .header("Origin", "http://evil.example")
+            .header("Sec-Fetch-Site", "cross-site")
+        let ok: http.TestRes = http.call_exchange(login_request_res)
+        assert ok.status == 200u16
+        let token: str = jv_str(json_of(ok), "token")
+        assert token.len() == 43u64
+        let devices: http.TestRes = http.call_exchange(get_auth("/v1/devices", token.clone()))
+        let d0: syncmerge.Value = jv_list_field(json_of(devices), "devices", 0u64) ?? fail web.Error.Internal("no device")
+        assert jv_str(d0, "name") == "Pixel" && jv_bool(d0, "current")
+        let wrong: http.TestRes = http.call_exchange(login_request("alice", "wrong", "X"))
+        assert wrong.status == 401u16 && jv_str(json_of(wrong), "code") == "bad_credentials"
+        let unknown: http.TestRes = http.call_exchange(login_request("nobody", "x", "X"))
+        assert unknown.status == 401u16
+        accounts.RateLimits.clear(accounts.username_key("alice"))
+        for _ in 0..accounts.allowance(.LoginUsername) {
+            let response: http.TestRes = http.call_exchange(login_request("alice", "wrong", "X"))
+            assert response.status == 401u16
+        }
+        let limited: http.TestRes = http.call_exchange(login_request("alice", "password-1", "X"))
+        assert limited.status == 429u16
+        let lj: syncmerge.Value = json_of(limited)
+        assert jv_str(lj, "code") == "rate_limited" && jv_str(lj, "message").contains("Try again in")
+    }
+}
+
+test "src/tests/sync.rs device_tokens_are_revoked_by_endpoints_password_change_and_logout_all" {
+    provide {
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, accounts.GroupLeave.None, accounts.GroupInfo.None, accounts.OnboardingCheck.None,
+        accounts.DeviceSessions.Database, accounts.AccountCleanup.None, syncstore.Library.Real, TestQr, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        web.Feature.End, accounts.Accounts, recipes.RecipeHooks.None, SyncRoutes, TestGate, TestErrors,
+        web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .Some("old-secret"))?
+        add_user("u2", "bob", .None)?
+        let first: syncstore.DeviceToken = make_token("u1", "Phone 1")?
+        let second: syncstore.DeviceToken = make_token("u1", "Phone 2")?
+        let bob: syncstore.DeviceToken = make_token("u2", "Bob phone")?
+
+        let removed: http.TestRes = http.call_exchange(delete_auth("/v1/device", first.token.clone()))
+        assert removed.status == 200u16
+        assert !web.LiveTokens.has(.Device, web.token_hash(first.token.clone()))
+        let gone: http.TestRes = http.call_exchange(get_auth("/v1/account", first.token.clone()))
+        assert gone.status == 401u16 && jv_str(json_of(gone), "code") == "unauthorized"
+        let alive: http.TestRes = http.call_exchange(get_auth("/v1/account", second.token.clone()))
+        assert alive.status == 200u16
+
+        let devices: http.TestRes = http.call_exchange(get_auth("/v1/devices", second.token.clone()))
+        let dj: syncmerge.Value = json_of(devices)
+        let list_res: syncmerge.Value = jv_field(dj, "devices") ?? .Null
+        let list: Vec<syncmerge.Value> = syncmerge.Value.as_array(list_res) ?? Vec.new<syncmerge.Value>()
+        let second_id: str = ""
+        for item in list {
+            if jv_str(item.clone(), "name") == "Phone 2" { second_id = jv_str(item, "id") }
+        }
+        assert second_id != ""
+        let bob_devices: http.TestRes = http.call_exchange(get_auth("/v1/devices", bob.token.clone()))
+        let bd0: syncmerge.Value = jv_list_field(json_of(bob_devices), "devices", 0u64) ?? fail web.Error.Internal("no bob device")
+        let bob_device_id: str = jv_str(bd0, "id")
+        let foreign: http.TestRes = http.call_exchange(delete_auth("/v1/devices/${bob_device_id}", second.token.clone()))
+        assert foreign.status == 200u16
+        let bob_still: http.TestRes = http.call_exchange(get_auth("/v1/account", bob.token.clone()))
+        assert bob_still.status == 200u16
+        let deleted: http.TestRes = http.call_exchange(delete_auth("/v1/devices/${second_id}", second.token.clone()))
+        assert deleted.status == 200u16
+        let second_gone: http.TestRes = http.call_exchange(get_auth("/v1/account", second.token.clone()))
+        assert second_gone.status == 401u16
+
+        // Password change revokes every device and pairing code; LiveTokens follows.
+        let third: syncstore.DeviceToken = make_token("u1", "Phone 3")?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('pair-hash','u1','2099-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES('u1',?)", [sql.text(NOW.clone())])?
+        let changed: http.TestRes = http.call_exchange(post_form(
+            "/settings/password", .Some("recipe_session=u1tok"),
+            "current_password=old-secret&new_password=new-secret&confirm_password=new-secret",
+        ))
+        assert changed.status == 303u16 && location(changed) == "/settings#settings-account"
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_devices WHERE user_id='u1'", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_invalidations WHERE user_id='u1'", [])? == 0i64
+        assert !web.LiveTokens.has(.Device, web.token_hash(third.token.clone()))
+        let third_gone: http.TestRes = http.call_exchange(get_auth("/v1/account", third.token.clone()))
+        assert third_gone.status == 401u16
+
+        // Logout all revokes device tokens of the session's account only.
+        let fourth: syncstore.DeviceToken = make_token("u1", "Phone 4")?
+        let _ = sql.exec("INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)", [
+            sql.text(web.token_hash("u1tok")), sql.text("u1"), sql.text(NOW.clone()), sql.text("2099-01-01T00:00:00+00:00"),
+        ])?
+        let logged: http.TestRes = http.call_exchange(post_form("/logout/all", .Some("recipe_session=u1tok"), ""))
+        assert logged.status == 303u16
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_devices WHERE user_id='u1'", [])? == 0i64
+        assert !web.LiveTokens.has(.Device, web.token_hash(fourth.token.clone()))
+        let fourth_gone: http.TestRes = http.call_exchange(get_auth("/v1/account", fourth.token.clone()))
+        assert fourth_gone.status == 401u16
+        let bob_alive: http.TestRes = http.call_exchange(get_auth("/v1/account", bob.token))
+        assert bob_alive.status == 200u16
+    }
+}
+
+priv fn recipe_doc_json(id: str, title: str, updated: str, photo: Option<str>) -> str {
+    let photo_json: str = match photo { .Some(p) => std.json.encode<str>(p), .None => "null" }
+    "{\"id\":${std.json.encode<str>(id)},\"kind\":\"recipe\",\"baseRev\":0,\"deleted\":false,\"blobs\":[],\"body\":{\"title\":${std.json.encode<str>(title)},\"plateName\":\"\",\"description\":\"\",\"servings\":4,\"servingChoices\":[2,4,8],\"prepMinutes\":10,\"cookMinutes\":20,\"folder\":\"soups\",\"cuisine\":\"italian\",\"ingredients\":[],\"steps\":[],\"sources\":[],\"chartJson\":\"\",\"photo\":${photo_json},\"createdAt\":\"2026-01-01T00:00:00+00:00\",\"updatedAt\":${std.json.encode<str>(updated)}}}"
+}
+priv fn tombstone_json(id: str, kind: str, base_rev: i64) -> str {
+    "{\"id\":${std.json.encode<str>(id)},\"kind\":${std.json.encode<str>(kind)},\"baseRev\":$base_rev,\"deleted\":true,\"blobs\":[],\"body\":null}"
+}
+
+test "src/tests/sync.rs pruning_old_tombstones_sets_the_horizon_and_reset_flag" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let token: str = make_token("u1", "Phone")?.token
+        let id: str = "11111111-1111-4111-8111-111111111111"
+        let pushed: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(token.clone()), "{\"docs\":[${recipe_doc_json(id.clone(), "Soup", "2026-01-01T00:00:00+00:00", .None)}]}"))
+        assert pushed.status == 200u16
+        let changes: http.TestRes = http.call_exchange(get_auth("/v1/changes?since=0", token.clone()))
+        let rev: i64 = jv_int(jv_list_field(json_of(changes), "docs", 0u64) ?? fail web.Error.Internal("no doc"), "rev")
+        let deleted: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(token.clone()), "{\"docs\":[${tombstone_json(id.clone(), "recipe", rev)}]}"))
+        assert deleted.status == 200u16
+        let tombstone_seq: i64 = jv_int(jv_field(json_of(deleted), "revs") ?? .Null, id.clone())
+        let _ = sql.exec("UPDATE sync_docs SET deleted_at='2020-01-01T00:00:00+00:00' WHERE doc_id=?", [sql.text(id.clone())])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('old','u1','2020-01-01T00:00:00+00:00')", [])?
+        let old_bytes: Vec<u8> = [0xffu8, 0xd8u8]
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1','old-upload',?,'2020-01-01T00:00:00+00:00')", [sql.bytes(old_bytes.view_of())])?
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1','fresh-upload',?,'2026-01-01T00:00:00+00:00')", [sql.bytes(old_bytes.view_of())])?
+        let removed: u64 = syncstore.prune("2026-01-01T00:00:00+00:00")?
+        assert removed == 1u64
+        assert sql.scalar_opt<i64>("SELECT seq FROM sync_docs WHERE doc_id=?", [sql.text(id.clone())])? is .None
+        let horizon: i64 = sql.scalar<i64>("SELECT seq FROM sync_tombstone_horizon WHERE user_id='u1'", [])?
+        assert horizon == tombstone_seq
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])? == 0i64
+        let uploads: Vec<TestIdRow> = sql.query_as<TestIdRow>("SELECT id FROM sync_blobs WHERE user_id='u1'", [])?
+        assert uploads.len() == 1u64 && uploads[0].id == "fresh-upload"
+        let reset: http.TestRes = http.call_exchange(get_auth("/v1/changes?since=0", token.clone()))
+        assert jv_bool(json_of(reset), "reset")
+        let not_reset: http.TestRes = http.call_exchange(get_auth("/v1/changes?since=${horizon}", token))
+        assert !jv_bool(json_of(not_reset), "reset")
+    }
+}
+
+test "src/tests/sync.rs deleting_an_account_empties_all_sync_tables" {
+    provide {
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, accounts.GroupLeave.None, accounts.GroupInfo.None, accounts.OnboardingCheck.None,
+        accounts.DeviceSessions.Database, accounts.AccountCleanup.None, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let _ = make_token("u1", "Phone")?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('h','u1','2099-01-01T00:00:00+00:00')", [])?
+        let blob_bytes: Vec<u8> = [0xffu8, 0xd8u8]
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1',?,?,?)", [
+            sql.text(std.text.repeat("b", 64u64)), sql.bytes(blob_bytes.view_of()), sql.text(NOW.clone()),
+        ])?
+        let _ = sql.exec("INSERT INTO sync_tombstone_horizon(user_id,seq) VALUES('u1',7)", [])?
+        let _ = sql.exec("INSERT INTO sync_photo_index(user_id,blob_id,kind,doc_id) VALUES('u1',?,'recipe','r-delete')", [sql.text(std.text.repeat("c", 64u64))])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES('u1',?)", [sql.text(NOW.clone())])?
+        let _ = sql.exec("INSERT INTO recipes(id,title,created_at,updated_at,user_id) VALUES('r-delete','Soup',?,?, 'u1')", [sql.text(NOW.clone()), sql.text(NOW.clone())])?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_docs WHERE doc_id='r-delete'", [])? == 1i64
+        let _ = accounts.delete_user("u1")?
+        for table in ["sync_docs", "sync_devices", "sync_pair_codes", "sync_pair_invalidations", "sync_blobs", "sync_photo_index", "sync_tombstone_horizon"] {
+            let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM ${table} WHERE user_id='u1'", [])?
+            assert count == 0i64
+        }
+    }
+}
+
+priv fn recipe_body_obj(title: str, photo: Option<str>) -> str {
+    let photo_json: str = match photo { .Some(p) => std.json.encode<str>(p), .None => "null" }
+    "{\"title\":${std.json.encode<str>(title)},\"plateName\":\"\",\"description\":\"Eggs\",\"servings\":4,\"servingChoices\":[2,4,8],\"prepMinutes\":10,\"cookMinutes\":20,\"folder\":\"soups\",\"cuisine\":\"italian\",\"ingredients\":[],\"steps\":[],\"sources\":[],\"chartJson\":\"\",\"photo\":${photo_json},\"createdAt\":\"2026-01-01T00:00:00+00:00\",\"updatedAt\":\"2026-01-02T00:00:00+00:00\"}"
+}
+priv fn push_body(id: str, kind: str, base_rev: i64, blobs: Vec<str>, body_json: str) -> str {
+    let blobs_json: str = std.json.encode<Vec<str>>(blobs)
+    "{\"docs\":[{\"id\":${std.json.encode<str>(id)},\"kind\":${std.json.encode<str>(kind)},\"baseRev\":$base_rev,\"deleted\":false,\"blobs\":${blobs_json},\"body\":${body_json}}]}"
+}
+
+test "recorded Android client session matches the self-hosted hub" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .Some("password-1"))?
+        let (code, _): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        let server: http.TestServer = http.TestServer.new()?
+
+        // SyncClientTest.selfHostedPairLoginAndDeviceRoutes:
+        let paired: http.TestRes = server.call(post_json("/v1/pair", .None, .None, "{\"code\":${std.json.encode<str>(code.clone())},\"deviceName\":\"Pixel\"}"))
+        assert paired.status == 200u16
+        let token: str = jv_str(json_of(paired), "token")
+        assert token.len() == 43u64
+        let devices_res: http.TestRes = server.call(get_auth("/v1/devices", token.clone()))
+        let dj: syncmerge.Value = json_of(devices_res)
+        let first_device: syncmerge.Value = jv_list_field(dj, "devices", 0u64) ?? fail web.Error.Internal("no paired device")
+        assert devices_res.status == 200u16 && jv_str(first_device.clone(), "name") == "Pixel"
+        assert jv_bool(first_device.clone(), "current")
+        let account: http.TestRes = server.call(get_auth("/v1/account", token.clone()))
+        assert account.status == 200u16 && jv_int(json_of(account), "devices") >= 1i64
+        assert jv_bool(json_of(account), "hasPassphrase")
+
+        // login() returns a token that can read /v1/account.
+        let login: http.TestRes = server.call(login_request("alice", "password-1", "Tablet"))
+        assert login.status == 200u16
+        let token2: str = jv_str(json_of(login), "token")
+        assert server.call(get_auth("/v1/account", token2.clone())).status == 200u16
+        let second_account: http.TestRes = server.call(get_auth("/v1/account", token2.clone()))
+        assert second_account.status == 200u16
+
+        // A wrong pairing code is 401 bad_code.
+        let wrong_pair: http.TestRes = server.call(pair_request("WRONGCODE!", ""))
+        assert wrong_pair.status == 401u16 && jv_str(json_of(wrong_pair), "code") == "bad_code"
+
+        // SyncEngine wire session: changes, blob upload/head/get, push, conflict, update.
+        let initial: http.TestRes = server.call(get_auth("/v1/changes?since=0&limit=500", token.clone()))
+        assert initial.status == 200u16
+        let ij: syncmerge.Value = json_of(initial)
+        assert jv_int(ij, "next") == 0i64 && !jv_bool(ij, "more") && !jv_bool(ij, "reset")
+        let bad_query: http.TestRes = server.call(get_auth("/v1/changes?since=nope", token.clone()))
+        assert bad_query.status == 400u16 && jv_str(json_of(bad_query), "code") == "invalid_request"
+        let empty_push: http.TestRes = server.call(post_json("/v1/push", .None, .Some(token.clone()), "{}"))
+        assert empty_push.status == 200u16 && jv_int(json_of(empty_push), "next") == 0i64
+        let bad_blob_get: http.TestRes = server.call(get_auth("/v1/blobs/not-a-blob", token.clone()))
+        assert bad_blob_get.status == 404u16 && jv_str(json_of(bad_blob_get), "code") == "not_found"
+        let jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 1u8, 2u8, 3u8]
+        let blob_id: str = syncstore.jpeg_blob_id(jpeg.view_of())
+        let missing_head: http.TestRes = server.call(http.TestReq.head("/v1/blobs/${blob_id}").header("Authorization", "Bearer $token"))
+        assert missing_head.status == 404u16
+        let put_blob_res: http.TestRes = server.call(
+            http.TestReq.put("/v1/blobs/${blob_id}")
+                .header("Authorization", "Bearer $token")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpeg.view_of())
+        )
+        assert put_blob_res.status == 200u16
+        let head: http.TestRes = server.call(http.TestReq.head("/v1/blobs/${blob_id}").header("Authorization", "Bearer $token"))
+        assert head.status == 200u16 && header_of(head, "Content-Type") == "image/jpeg"
+        let got: http.TestRes = server.call(get_auth("/v1/blobs/${blob_id}", token.clone()))
+        assert got.status == 200u16 && got.body == jpeg && header_of(got, "Content-Type") == "image/jpeg"
+
+        let missing_id: str = std.text.repeat("f", 64u64)
+        let missing_push: http.TestRes = server.call(post_json("/v1/push", .None, .Some(token.clone()), push_body("missing-doc", "recipe", 0i64, [missing_id.clone()], recipe_body_obj("Missing", .Some(missing_id.clone())))))
+        assert missing_push.status == 422u16
+        let mj: syncmerge.Value = json_of(missing_push)
+        assert jv_str(mj, "code") == "missing_blob"
+        let mblobs: Vec<syncmerge.Value> = match jv_field(mj, "blobs") { .Some(v) => syncmerge.Value.as_array(v) ?? Vec.new<syncmerge.Value>(), .None => Vec.new<syncmerge.Value>() }
+        assert mblobs.len() == 1u64 && syncmerge.Value.as_str(mblobs[0]) == .Some(missing_id)
+
+        let doc_id: str = "11111111-1111-4111-8111-111111111111"
+        let pushed: http.TestRes = server.call(post_json("/v1/push", .None, .Some(token.clone()), push_body(doc_id.clone(), "recipe", 0i64, [blob_id.clone()], recipe_body_obj("Soup", .Some(blob_id.clone())))))
+        assert pushed.status == 200u16
+        let pj: syncmerge.Value = json_of(pushed)
+        let rev1: i64 = jv_int(jv_field(pj, "revs") ?? .Null, doc_id.clone())
+        let next1: i64 = jv_int(pj, "next")
+        assert rev1 > 0i64 && next1 >= rev1
+        let changed: http.TestRes = server.call(get_auth("/v1/changes?since=0&limit=500", token.clone()))
+        let cj: syncmerge.Value = json_of(changed)
+        let doc0: syncmerge.Value = jv_list_field(cj, "docs", 0u64) ?? fail web.Error.Internal("no changed doc")
+        assert jv_str(doc0.clone(), "id") == doc_id && jv_str(doc0.clone(), "kind") == "recipe"
+        assert jv_int(doc0.clone(), "rev") == rev1 && !jv_bool(doc0.clone(), "deleted")
+        let body0: syncmerge.Value = jv_field(doc0, "body") ?? .Null
+        assert jv_str(body0.clone(), "title") == "Soup" && jv_str(body0, "photo") == blob_id
+
+        let conflict: http.TestRes = server.call(post_json("/v1/push", .None, .Some(token.clone()), push_body(doc_id.clone(), "recipe", 0i64, Vec.new<str>(), recipe_body_obj("Stew", .None))))
+        assert conflict.status == 409u16
+        let cf: syncmerge.Value = json_of(conflict)
+        assert jv_str(cf.clone(), "code") == "conflict"
+        let conflict0: syncmerge.Value = jv_list_field(cf, "conflicts", 0u64) ?? fail web.Error.Internal("no conflict")
+        assert jv_str(conflict0.clone(), "id") == doc_id && jv_int(conflict0, "rev") == rev1
+
+        let updated: http.TestRes = server.call(post_json("/v1/push", .None, .Some(token.clone()), push_body(doc_id.clone(), "recipe", rev1, Vec.new<str>(), recipe_body_obj("Stew", .None))))
+        assert updated.status == 200u16
+        let uj: syncmerge.Value = json_of(updated)
+        let rev2: i64 = jv_int(jv_field(uj, "revs") ?? .Null, doc_id.clone())
+        assert rev2 > rev1
+        let pulled2: http.TestRes = server.call(get_auth("/v1/changes?since=${rev1}&limit=500", token.clone()))
+        let body2: syncmerge.Value = jv_field(jv_list_field(json_of(pulled2), "docs", 0u64) ?? fail web.Error.Internal("no update"), "body") ?? .Null
+        assert jv_str(body2, "title") == "Stew"
+
+        // Deleting the Tablet device revokes only its token; deleting this device revokes token1.
+        let devices2: http.TestRes = server.call(get_auth("/v1/devices", token.clone()))
+        let list2: Vec<syncmerge.Value> = match jv_field(json_of(devices2), "devices") { .Some(v) => syncmerge.Value.as_array(v) ?? Vec.new<syncmerge.Value>(), .None => Vec.new<syncmerge.Value>() }
+        let tablet_id: str = ""
+        for item in list2 { if jv_str(item.clone(), "name") == "Tablet" { tablet_id = jv_str(item, "id") } }
+        assert tablet_id != ""
+        assert server.call(delete_auth("/v1/devices/${tablet_id}", token.clone())).status == 200u16
+        assert server.call(get_auth("/v1/account", token2)).status == 401u16
+        assert server.call(delete_auth("/v1/device", token.clone())).status == 200u16
+        let unauth: http.TestRes = server.call(get_auth("/v1/account", token))
+        assert unauth.status == 401u16 && jv_str(json_of(unauth), "code") == "unauthorized"
+    }
+}
+
+test "hostile input, foreign, stolen and revoked tokens are refused" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        add_user("u2", "bob", .None)?
+        let a: syncstore.DeviceToken = make_token("u1", "Alice phone")?
+        let b: syncstore.DeviceToken = make_token("u2", "Bob phone")?
+        let server: http.TestServer = http.TestServer.new()?
+        let doc_id: str = "22222222-2222-4222-8222-222222222222"
+        let pushed: http.TestRes = server.call(post_json("/v1/push", .None, .Some(a.token.clone()), push_body(doc_id, "recipe", 0i64, Vec.new<str>(), recipe_body_obj("Alice Soup", .None))))
+        assert pushed.status == 200u16
+        let jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 9u8, 8u8, 7u8]
+        let blob_id: str = syncstore.jpeg_blob_id(jpeg.view_of())
+        assert server.call(http.TestReq.put("/v1/blobs/${blob_id}").header("Authorization", "Bearer ${a.token}").body_bytes(jpeg.view_of())).status == 200u16
+
+        // No bearer, cookie-only, wrong scheme, random/tampered token: all 401 unauthorized.
+        let no_auth: http.TestRes = server.call(http.TestReq.get("/v1/account"))
+        assert no_auth.status == 401u16 && jv_str(json_of(no_auth), "code") == "unauthorized"
+        let cookie_only: http.TestRes = server.call(http.TestReq.get("/v1/account").header("Cookie", "recipe_session=u1tok"))
+        assert cookie_only.status == 401u16
+        let basic: http.TestRes = server.call(http.TestReq.get("/v1/account").header("Authorization", "Basic abc"))
+        assert basic.status == 401u16
+        let random_tok: str = std.text.repeat("A", 43u64)
+        let random_res: http.TestRes = server.call(get_auth("/v1/account", random_tok))
+        assert random_res.status == 401u16
+        let tampered: str = a.token.clone()
+        let chars: Vec<u8> = std.bytes.of_str(tampered.clone())
+        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' }
+        tampered = std.bytes.to_str(chars.view_of()) ?? ""
+        assert server.call(get_auth("/v1/account", tampered)).status == 401u16
+
+        // Malformed JSON, missing/wrong fields, bad names, bad path.
+        let bad_json: http.TestRes = server.call(http.TestReq.post("/v1/pair").header("Content-Type", "application/json").body_text("{not json"))
+        assert bad_json.status == 400u16 && text_of(bad_json) == "Failed to parse the request body as JSON: key must be a string at line 1 column 2"
+        assert header_of(bad_json, "Content-Type") == "text/plain; charset=utf-8"
+        let missing_code: http.TestRes = server.call(http.TestReq.post("/v1/pair").header("Content-Type", "application/json").body_text("{}"))
+        assert missing_code.status == 422u16 && text_of(missing_code) == "Failed to deserialize the JSON body into the target type: missing field `code` at line 1 column 2"
+        let wrong_type: http.TestRes = server.call(http.TestReq.post("/v1/pair").header("Content-Type", "application/json").body_text("{\"code\":12}"))
+        assert wrong_type.status == 422u16 && text_of(wrong_type) == "Failed to deserialize the JSON body into the target type: code: invalid type: integer `12`, expected a string at line 1 column 10"
+        let bad_name: http.TestRes = server.call(http.TestReq.post("/v1/pair").header("Content-Type", "application/json").body_text("{\"code\":\"1234\",\"deviceName\":\"bad\\nname\"}"))
+        assert bad_name.status == 400u16 && jv_str(json_of(bad_name), "code") == "invalid_request"
+        let bad_login: http.TestRes = server.call(http.TestReq.post("/v1/login").header("Content-Type", "application/json").body_text("{\"username\":\"alice\"}"))
+        assert bad_login.status == 422u16 && text_of(bad_login) == "Failed to deserialize the JSON body into the target type: missing field `password` at line 1 column 20"
+        let unknown: http.TestRes = server.call(http.TestReq.get("/v1/nope"))
+        assert unknown.status == 404u16
+        let wrong_method: http.TestRes = server.call(http.TestReq.post("/v1/account").header("Authorization", "Bearer ${a.token}"))
+        assert wrong_method.status == 405u16
+        let bad_push: http.TestRes = server.call(post_json("/v1/push", .None, .Some(a.token.clone()), "{\"docs\":\"no\"}"))
+        assert bad_push.status == 422u16 && text_of(bad_push) == "Failed to deserialize the JSON body into the target type: docs: invalid type: string \"no\", expected a sequence at line 1 column 12"
+        let many: str = "{\"docs\":["
+        for i in 0..101u64 {
+            if i > 0u64 { many.push(",") }
+            many.push(tombstone_json("bulk-${i}".clone(), "recipe", 0i64))
+        }
+        many.push("]}")
+        let too_many: http.TestRes = server.call(post_json("/v1/push", .None, .Some(a.token.clone()), many))
+        assert too_many.status == 400u16 && jv_str(json_of(too_many), "message").contains("at most 100")
+
+        // Foreign tokens cannot read or mutate the other account's rows.
+        let b_changes: http.TestRes = server.call(get_auth("/v1/changes?since=0", b.token.clone()))
+        let bj: syncmerge.Value = json_of(b_changes)
+        assert jv_field(bj, "docs") is .Some(v) && syncmerge.Value.as_array(v) is .Some(items) && items.len() == 0u64
+        let foreign_blob: http.TestRes = server.call(get_auth("/v1/blobs/${blob_id}", b.token.clone()))
+        assert foreign_blob.status == 404u16 && jv_str(json_of(foreign_blob), "code") == "not_found"
+        let foreign_head: http.TestRes = server.call(http.TestReq.head("/v1/blobs/${blob_id}").header("Authorization", "Bearer ${b.token}"))
+        assert foreign_head.status == 404u16
+        let a_devices: http.TestRes = server.call(get_auth("/v1/devices", a.token.clone()))
+        let a_first: syncmerge.Value = jv_list_field(json_of(a_devices), "devices", 0u64) ?? fail web.Error.Internal("no a device")
+        let a_device_id: str = jv_str(a_first, "id")
+        assert server.call(delete_auth("/v1/devices/${a_device_id}", b.token.clone())).status == 200u16
+        assert server.call(get_auth("/v1/account", a.token.clone())).status == 200u16
+        assert server.call(delete_auth("/v1/device", b.token.clone())).status == 200u16
+        assert server.call(get_auth("/v1/account", b.token.clone())).status == 401u16
+        assert server.call(get_auth("/v1/account", a.token.clone())).status == 200u16
+
+        // A revoked token is removed from LiveTokens and refused before a large upload body.
+        let big: Vec<u8> = Vec.filled(100_000u64, 0u8)
+        let fake_big_id: str = std.text.repeat("e", 64u64)
+        let big_put: http.TestRes = server.call(http.TestReq.put("/v1/blobs/${fake_big_id}")
+            .header("Authorization", "Bearer ${b.token}")
+            .header("Content-Type", "image/jpeg")
+            .body_bytes(big.view_of()))
+        assert big_put.status == 401u16 && jv_str(json_of(big_put), "code") == "unauthorized"
+        assert !web.LiveTokens.has(.Device, web.token_hash(b.token.clone()))
+    }
+}
+
+test "10,000 pairing-code guesses from many addresses never pair" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let code: str = syncstore.create_pair_code("u1")?.code
+        let wrong: str = wrong_code_not([code])
+        let server: http.TestServer = http.TestServer.new()?
+        let attempts: u64 = 0u64
+        for a in 0..2000u64 {
+            let ip: str = "10.${a / 256u64}.${a % 256u64}.1"
+            for _ in 0..5u64 {
+                let res: http.TestRes = server.call(pair_request(wrong, ip))
+                assert res.status == 401u16 && jv_str(json_of(res), "code") == "bad_code"
+                attempts += 1u64
+            }
+        }
+        assert attempts == 10_000u64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_devices", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])? == 0i64
+    }
+}
+
+test "blob routes enforce hash, 10 MiB and live-stream auth" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let token: syncstore.DeviceToken = make_token("u1", "Phone")?
+        let server: http.TestServer = http.TestServer.new(web.http_config())?
+        let bad_id: http.TestRes = server.call(http.TestReq.put("/v1/blobs/xyz").header("Authorization", "Bearer ${token.token}").body_bytes([1u8, 2u8]))
+        assert bad_id.status == 400u16 && jv_str(json_of(bad_id), "code") == "invalid_request"
+        let wrong_hash: http.TestRes = server.call(http.TestReq.put("/v1/blobs/${std.text.repeat("0", 64u64)}")
+            .header("Authorization", "Bearer ${token.token}").body_bytes([1u8, 2u8]))
+        assert wrong_hash.status == 400u16
+        let big: Vec<u8> = Vec.filled(syncstore.MAX_BLOB_BYTES + 1u64, 0u8)
+        let big_id: str = syncstore.jpeg_blob_id(big.view_of())
+        let too_big: http.TestRes = server.call(http.TestReq.put("/v1/blobs/${big_id}")
+            .header("Authorization", "Bearer ${token.token}").header("Content-Type", "image/jpeg").body_bytes(big.view_of()))
+        assert too_big.status == 413u16
+        let tj: syncmerge.Value = json_of(too_big)
+        assert jv_str(tj.clone(), "code") == "quota" && jv_str(tj, "message") == "A blob may be at most 10 MiB."
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_blobs WHERE user_id='u1'", [])? == 0i64
+        let no_auth_live: http.TestRes = server.call(http.TestReq.get("/v1/live"))
+        assert no_auth_live.status == 401u16 && jv_str(json_of(no_auth_live), "code") == "unauthorized"
+        let live: http.TestRes = server.call(get_auth("/v1/live", token.token.clone()))
+        assert live.status == 200u16
+        assert header_of(live, "Content-Type").contains("text/event-stream")
+        // Revoking the calling device ends live auth at once.
+        assert server.call(delete_auth("/v1/device", token.token.clone())).status == 200u16
+        let live_after: http.TestRes = server.call(get_auth("/v1/live", token.token))
+        assert live_after.status == 401u16
+    }
+}
+
+test "load_live_tokens loads every device token hash at startup" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let token: syncstore.DeviceToken = syncstore.insert_device("u1", "Phone")?
+        // The store insert alone does not populate LiveTokens; load_live_tokens does.
+        let hash: str = web.token_hash(token.token.clone())
+        assert !web.LiveTokens.has(.Device, hash.clone())
+        let n: u64 = load_live_tokens()?
+        assert n == 1u64 && web.LiveTokens.has(.Device, hash)
+    }
+}
+
+test "production QR layer follows fast_qr geometry with a quiet zone" {
+    provide { Qr.Svg } {
+        let (size, path): (u64, str) = syncstore.qr_svg_path("rrhub:1:http://recipes.local:8080#1234")?
+        assert size >= 29u64 && (size - 29u64) % 4u64 == 0u64
+        assert path.starts_with("M4 4h1v1h-1z")
+        assert path.len() > 100u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: JSON extraction, query duplicates, refresh hook, live tokens,
+// auth races and Settings pair limit reset
+// ---------------------------------------------------------------------------
+
+priv shareable service RefreshLog {
+    fn record(recipe_id: str);
+    fn all() -> Vec<str>;
+}
+
+priv layer RefreshLog.Memory: RefreshLog {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>(Vec.new<str>())
+    fn record(recipe_id: str) {
+        std.sync.Mutex.with<Vec<str>, ()>(seen, |mut v: Vec<str>| { v.push(recipe_id.clone()) })
+    }
+    fn all() -> Vec<str> {
+        std.sync.Mutex.with<Vec<str>, Vec<str>>(seen, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    }
+}
+
+priv layer RecordingHooks: recipes.RecipeHooks needs { RefreshLog } {
+    fn ready() -> bool { true }
+    fn notes(_user_id: str, _recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } { [] }
+    fn filing(_user_id: str, _recipe_id: str) -> Option<views.Filing> fails { web.Error } { .None }
+    fn in_group(_user_id: str) -> bool fails { web.Error } { false }
+    fn embedder_configured() -> bool fails { web.Error } { false }
+    fn moment_pool_present(_recipe_id: str) -> bool fails { web.Error } { false }
+    fn step_moments(_recipe_id: str) -> Vec<recipes.StepMomentEntry> fails { web.Error } { [] }
+    fn still_seconds(_recipe_id: str) -> Vec<u64> fails { web.Error } { [] }
+    fn moments_pending(_recipe_id: str) -> bool fails { web.Error } { false }
+    fn thumbnail_pending(_recipe_id: str) -> bool fails { web.Error } { false }
+    fn refresh_moments(_user_id: str, recipe_id: str) -> () fails { web.Error } { RefreshLog.record(recipe_id) }
+}
+
+priv fn post_raw(path: str, cookie: Option<str>, token: Option<str>, content_type: Option<str>, body: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path).body_text(body)
+    match content_type { .Some(ct) => r = r.header("Content-Type", ct), .None => () }
+    match cookie { .Some(c) => if c != "" { r = r.header("Cookie", c) } else { () }, .None => () }
+    match token { .Some(t) => r = r.header("Authorization", "Bearer $t"), .None => () }
+    r
+}
+
+test "JSON extraction answers Axum's 400/415/422 texts and accepts ignored edge values" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .Some("password-1"))?
+        let token: str = make_token("u1", "Phone")?.token
+        let server: http.TestServer = http.TestServer.new()?
+        let ct: str = "application/json"
+
+        let pair_bad: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some(ct.clone()), "{bad"))
+        assert pair_bad.status == 400u16 && header_of(pair_bad, "Content-Type") == "text/plain; charset=utf-8"
+        assert text_of(pair_bad) == "Failed to parse the request body as JSON: key must be a string at line 1 column 2"
+        let pair_empty: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some(ct.clone()), "{}"))
+        assert pair_empty.status == 422u16 && text_of(pair_empty) == "Failed to deserialize the JSON body into the target type: missing field `code` at line 1 column 2"
+        let pair_type: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some(ct.clone()), "{\"code\":12}"))
+        assert pair_type.status == 422u16 && text_of(pair_type) == "Failed to deserialize the JSON body into the target type: code: invalid type: integer `12`, expected a string at line 1 column 10"
+        let pair_ct: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .None, "{\"code\":\"0000\"}"))
+        assert pair_ct.status == 415u16 && text_of(pair_ct) == "Expected request with `Content-Type: application/json`"
+        let pair_plain: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some("text/plain"), "{\"code\":\"0000\"}"))
+        assert pair_plain.status == 415u16
+        let pair_array: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some(ct.clone()), "[\"0000\",\"Phone\"]"))
+        assert pair_array.status == 401u16 && jv_str(json_of(pair_array), "code") == "bad_code"
+        let pair_empty_body: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some(ct.clone()), ""))
+        assert pair_empty_body.status == 400u16 && text_of(pair_empty_body) == "Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 0"
+        let pair_bad_name: http.TestRes = server.call(post_raw("/v1/pair", .None, .None, .Some(ct.clone()), "{\"code\":\"1234\",\"deviceName\":5}"))
+        assert pair_bad_name.status == 422u16 && text_of(pair_bad_name) == "Failed to deserialize the JSON body into the target type: deviceName: invalid type: integer `5`, expected a string at line 1 column 29"
+        let login_empty: http.TestRes = server.call(post_raw("/v1/login", .None, .None, .Some(ct.clone()), "{}"))
+        assert login_empty.status == 422u16 && text_of(login_empty) == "Failed to deserialize the JSON body into the target type: missing field `username` at line 1 column 2"
+
+        let push_ct: http.TestRes = server.call(post_raw("/v1/push", .None, .Some(token.clone()), .None, "{\"docs\":[]}"))
+        assert push_ct.status == 415u16 && text_of(push_ct) == "Expected request with `Content-Type: application/json`"
+        let push_plain: http.TestRes = server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some("text/plain"), "{\"docs\":[]}"))
+        assert push_plain.status == 415u16
+        let push_dup: http.TestRes = server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some(ct.clone()), "{\"docs\":[],\"docs\":[]}"))
+        assert push_dup.status == 422u16 && text_of(push_dup) == "Failed to deserialize the JSON body into the target type: duplicate field `docs` at line 1 column 17"
+        let push_docs_type: http.TestRes = server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some(ct.clone()), "{\"docs\":\"no\"}"))
+        assert push_docs_type.status == 422u16 && text_of(push_docs_type) == "Failed to deserialize the JSON body into the target type: docs: invalid type: string \"no\", expected a sequence at line 1 column 12"
+        let deep: str = "{\"docs\":[],\"pad\":${"[".repeat(300)}${"]".repeat(300)}}"
+        assert server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some(ct.clone()), deep)).status == 200u16
+        assert server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some(ct.clone()), "{\"docs\":[],\"pad\":\"\\ud800\"}")).status == 200u16
+        assert server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some(ct.clone()), "{\"docs\":[],\"pad\":1e9999}")).status == 200u16
+        assert server.call(post_raw("/v1/push", .None, .Some(token.clone()), .Some(ct.clone()), "[[]]")).status == 200u16
+    }
+}
+
+test "changes uses sorted envelope keys and the last repeated query parameter" {
+    provide {
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        web.JobHooks.None, web.Jobs.Memory,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let token: str = make_token("u1", "Phone")?.token
+        for i in 0..3u64 {
+            let id: str = "99999999-9999-4999-8999-99999999999${i}"
+            let pushed: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(token.clone()), "{\"docs\":[${recipe_doc_json(id.clone(), "T${i}", "2026-01-02T00:00:00+00:00", .None)}]}"))
+            assert pushed.status == 200u16
+        }
+        let first: http.TestRes = http.call_exchange(get_auth("/v1/changes?since=0&limit=10", token.clone()))
+        assert first.status == 200u16
+        let body: str = text_of(first)
+        assert body.starts_with("{\"docs\":[{\"blobs\":[],\"body\":")
+        assert body.contains("\"deleted\":false,\"id\":\"99999999-9999-4999-8999-999999999990\",\"kind\":\"recipe\",\"rev\":")
+        let last_since: http.TestRes = http.call_exchange(get_auth("/v1/changes?since=0&since=999999", token.clone()))
+        assert last_since.status == 200u16 && jv_int(json_of(last_since), "next") == 999999i64
+        assert jv_field(json_of(last_since), "docs") is .Some(v) && syncmerge.Value.as_array(v) is .Some(items) && items.len() == 0u64
+        let last_limit: http.TestRes = http.call_exchange(get_auth("/v1/changes?limit=1&limit=2", token.clone()))
+        assert last_limit.status == 200u16
+        let lj: syncmerge.Value = json_of(last_limit)
+        let docs: Vec<syncmerge.Value> = match jv_field(lj, "docs") { .Some(v) => syncmerge.Value.as_array(v) ?? Vec.new<syncmerge.Value>(), .None => Vec.new<syncmerge.Value>() }
+        assert docs.len() == 2u64
+    }
+}
+
+test "over-limit push returns upstream's plain 413 text and login adds a live device hash" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .Some("password-1"))?
+        let login: http.TestRes = http.call_exchange(login_request("alice", "password-1", "Pixel"))
+        assert login.status == 200u16
+        let token: str = jv_str(json_of(login), "token")
+        let hash: str = web.token_hash(token.clone())
+        assert web.LiveTokens.has(.Device, hash.clone())
+        assert web.LiveTokens.owner(.Device, hash.clone()) == .Some("u1".clone())
+        let big: str = "{\"docs\":[]}"
+        big.push(std.text.repeat(" ", 70_000u64))
+        let upl: http.TestRes = http.call_exchange(post_raw("/v1/push", .None, .Some(token.clone()), .Some("application/json"), big))
+        assert upl.status == 200u16
+        let huge: Vec<u8> = Vec.filled(5u64 * 1024u64 * 1024u64 + 1u64, ' ')
+        let over: http.TestRes = http.call_exchange(http.TestReq.post("/v1/push")
+            .header("Authorization", "Bearer ${token}")
+            .header("Content-Type", "application/json")
+            .body_bytes(huge.view_of()))
+        assert over.status == 413u16 && text_of(over) == "Content Too Large\n"
+    }
+}
+
+test "push calls refresh_moments for every live recipe and skips ignored ids" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        RefreshLog.Memory, RecordingHooks, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        add_user("u2", "bob", .None)?
+        let token: str = make_token("u1", "Phone")?.token
+        let foreign: str = "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1"
+        let btoken: str = make_token("u2", "Bob")?.token
+        let ok: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(btoken), "{\"docs\":[${recipe_doc_json(foreign.clone(), "Bob", "2026-01-02T00:00:00+00:00", .None)}]}"))
+        assert ok.status == 200u16
+        let mine: str = "a2a2a2a2-a2a2-4a2a-8a2a-a2a2a2a2a2a2"
+        let pushed: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(token), "{\"docs\":[${recipe_doc_json(foreign.clone(), "Stolen", "2026-01-02T00:00:00+00:00", .None)},${recipe_doc_json(mine.clone(), "Mine", "2026-01-02T00:00:00+00:00", .None)}]}"))
+        assert pushed.status == 200u16
+        let called: Vec<str> = RefreshLog.all()
+        assert called.len() == 2u64 && called[1u64] == mine
+        let pj: syncmerge.Value = json_of(pushed)
+        assert jv_int(jv_field(pj.clone(), "revs") ?? .Null, foreign) == 0i64
+        assert jv_int(jv_field(pj.clone(), "revs") ?? .Null, mine) > 0i64
+        assert text_of(pushed).contains("\"ignored\":[\"${foreign}\"]")
+    }
+}
+
+test "Settings pairing clears the accumulated PairGlobal wrong-code count when no live code remains" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        let code: str = syncstore.create_pair_code("u1")?.code
+        let wrong: str = wrong_code_not([code])
+        for i in 0..19u64 {
+            let peer: str = "198.51.100.${i + 1u64}"
+            let res: http.TestRes = http.call_exchange(pair_request(wrong, peer))
+            assert res.status == 401u16
+        }
+        // The old live code disappears (expired/pruned), leaving the PairGlobal count at 19.
+        let _ = sql.exec("DELETE FROM sync_pair_codes", [])?
+        let (fresh, _): (str, str) = new_pair_code_html("u1tok", "recipes.local:8080")?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])? == 1i64
+        let fresh_wrong: str = wrong_code_not([fresh.clone()])
+        for i in 0..19u64 {
+            let peer: str = "203.0.113.${i + 1u64}"
+            let res: http.TestRes = http.call_exchange(pair_request(fresh_wrong, peer))
+            assert res.status == 401u16 && jv_str(json_of(res), "code") == "bad_code"
+        }
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])? == 1i64
+        let good: http.TestRes = http.call_exchange(pair_request(fresh, "203.0.113.200"))
+        assert good.status == 200u16 && jv_str(json_of(good), "token").len() == 43u64
+    }
+}
+
+priv layer StaleLoginPasswords: accounts.Passwords needs { sqlite.Db } {
+    fn hash(password: str) -> str fails { secure.CryptoError } { provide { sqlite.SqlDb } { "test:${password}"  }}
+    fn verify(password: str, stored: str) -> bool { provide { sqlite.SqlDb } { stored == "test:${password}"  }}
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        provide { sqlite.SqlDb } {
+        let ok: bool = match stored {
+            .Some(hash) => hash == "test:${password}",
+            .None => false,
+        }
+        if ok {
+            let changed: Result<i64, sql.Error> = try { sql.exec("UPDATE users SET password_hash='changed-hash' WHERE id='u1'", [])? }
+            match changed {
+                .Ok(_) => (),
+                .Err(_) => fail secure.CryptoError.Argon2Failed,
+            }
+        }
+        ok
+
+        }}
+}
+
+test "50 rounds: old-password /v1/login after a concurrent password change never keeps a device" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, StaleLoginPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .Some("old-password"))?
+        for _ in 0..50u64 {
+            let _ = sql.exec("UPDATE users SET password_hash='test:old-password' WHERE id='u1'", [])?
+            accounts.RateLimits.clear(accounts.username_key("alice"))
+            let res: http.TestRes = http.call_exchange(login_request("alice", "old-password", "Phone"))
+            assert res.status == 401u16 && jv_str(json_of(res), "code") == "bad_credentials"
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_devices WHERE user_id='u1'", [])? == 0i64
+            assert sql.scalar<str>("SELECT password_hash FROM users WHERE id='u1'", [])? == "changed-hash"
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_devices", [])? == 0i64
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct RaceDeviceRow { priv token_hash: str }
+
+priv fn race_revoke_hashes_in() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<RaceDeviceRow> = sql.query_as<RaceDeviceRow>("SELECT token_hash FROM sync_devices WHERE user_id='u1'", [])?
+    let out: Vec<str> = []
+    for row in rows { out.push(row.token_hash.clone()) }
+    let _ = sql.exec("DELETE FROM sync_devices WHERE user_id='u1'", [])?
+    let _ = sql.exec("DELETE FROM sync_pair_codes WHERE user_id='u1'", [])?
+    let _ = sql.exec("DELETE FROM sync_pair_invalidations WHERE user_id='u1'", [])?
+    out
+}
+
+priv fn race_change_password() -> () needs { sql.Db, web.LiveTokens } fails { web.Error } {
+    let hashes: Result<Vec<str>, sql.Error> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql.exec("UPDATE users SET password_hash='new-hash' WHERE id='u1'", [])?
+                race_revoke_hashes_in()?
+            }
+        })?
+    }
+    match hashes {
+        .Ok(list) => for h in list { web.LiveTokens.remove(.Device, h) },
+        .Err(e) => fail web.Error.Internal("$e"),
+    }
+}
+
+priv fn race_logout_all() -> () needs { sql.Db, web.LiveTokens } fails { web.Error } {
+    let hashes: Result<Vec<str>, sql.Error> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
+            provide { sql.InTx(tx.id()) } { race_revoke_hashes_in()? }
+        })?
+    }
+    match hashes {
+        .Ok(list) => for h in list { web.LiveTokens.remove(.Device, h) },
+        .Err(e) => fail web.Error.Internal("$e"),
+    }
+}
+
+priv fn race_pair_worker(code: str) -> (bool, str) needs { sql.Db, std.sys.Clock, std.sys.Random, web.LiveTokens } fails { web.Error } {
+    let paired: Option<syncstore.DeviceToken> = syncstore.pair_with_code(code, "Phone")?
+    match paired {
+        .Some(device) => {
+            syncstore.register_device_live(device.clone())?
+            (true, device.token.clone())
+        },
+        .None => (false, ""),
+    }
+}
+
+test "50 rounds each: a pair code does not survive concurrent password change or logout-all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live, std.Log.Null, web.LiveTokens.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("syncapi-pair-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "race.db")?
+        provide { sqlite.Open(path, .{ readers: 0u64, busy_ms: 5_000u64 }), sqlite.SqlDb } {
+            let _ = sqlite.migrate_embedded()?
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','hash-a','2026-01-01T00:00:00+00:00')", [])?
+            for round in 0..100u64 {
+                let _ = sql.exec("UPDATE users SET password_hash='hash-a' WHERE id='u1'", [])?
+                let _ = sql.exec("DELETE FROM sync_devices", [])?
+                let _ = sql.exec("DELETE FROM sync_pair_codes", [])?
+                let _ = sql.exec("DELETE FROM sync_pair_invalidations", [])?
+                let code: str = syncstore.create_pair_code("u1")?.code
+                let (pair_result, other_result): (Result<(bool, str), web.Error>, Result<(), web.Error>) = scope {
+                    let worker = fork { try { race_pair_worker(code.clone())? } }
+                    let other = fork {
+                        try {
+                            if round % 2u64 == 0u64 { race_change_password()? } else { race_logout_all()? }
+                        }
+                    }
+                    (worker.join_ok(), other.join_ok())
+                }
+                other_result?
+                let (paired, token): (bool, str) = pair_result?
+                assert !paired || token.len() == 43u64
+                assert sql.scalar<i64>("SELECT count(*) FROM sync_devices WHERE user_id='u1'", [])? == 0i64
+                assert sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])? == 0i64
+                if paired {
+                    assert syncstore.lookup_device(token.clone())? is .None
+                    assert !web.LiveTokens.has(.Device, web.token_hash(token))
+                }
+            }
+        }
+    }
+}
+
+
+test "Settings Devices keeps the ignored recipe notice for that device and no recipe ids or titles" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
+        accounts.RateLimits.Memory, syncstore.Library.Real, TestQr,
+        base.Settings.Fixed(base.Config {}), setup.ModelStore.Memory, DevicesPanel,
+        setup.SetupPages.Render, setup.EndpointModels.Unavailable, setup.Settings,
+        server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.Live.None,
+        recipes.RecipeHooks.None, web.Feature.End, SyncRoutes, TestGate, TestErrors, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice", .None)?
+        add_user("u2", "bob", .None)?
+        let alice: str = make_token("u1", "Alice phone")?.token
+        let bob: syncstore.DeviceToken = make_token("u2", "Bob phone")?
+        let foreign: str = "11111111-1111-4111-8111-111111111111"
+        let pushed: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(alice.clone()), "{\"docs\":[${recipe_doc_json(foreign.clone(), "Secret Dish", "2026-01-02T00:00:00+00:00", .None)}]}"))
+        assert pushed.status == 200u16
+        let ignored: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(bob.token.clone()), "{\"docs\":[${recipe_doc_json(foreign.clone(), "Steal", "2026-01-02T00:00:00+00:00", .None)}]}"))
+        assert ignored.status == 200u16
+        assert text_of(ignored).contains("\"ignored\":[\"${foreign}\"]")
+        let settings: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u2tok")))
+        assert settings.status == 200u16
+        let html: str = text_of(settings)
+        assert html.contains("Some recipes on this device belong to another account here and are not synced.")
+        assert !html.contains(foreign) && !html.contains("Secret Dish")
+        let own: str = "22222222-2222-4222-8222-222222222222"
+        let clear: http.TestRes = http.call_exchange(post_json("/v1/push", .None, .Some(bob.token), "{\"docs\":[${recipe_doc_json(own, "Bob Own", "2026-01-02T00:00:00+00:00", .None)}]}"))
+        assert clear.status == 200u16
+        let after: http.TestRes = http.call_exchange(get_req("/settings", .Some("recipe_session=u2tok")))
+        assert text_of(after).contains("Some recipes on this device belong to another account here and are not synced.")
+    }
+}

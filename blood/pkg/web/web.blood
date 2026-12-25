@@ -1,0 +1,499 @@
+/// The seam: routes with an access level, features, sign-in and errors, and the one request cycle
+/// [[answer]] that every route runs through.
+namespace web
+
+/// Who may reach a route. `Session` is the value a route gets when it says nothing.
+@derive(Copy, std.Eq, std.Show)
+pub enum Access {
+    /// Signed in: [[Gate.admit]] runs first and the handler gets the [[Session]].
+    Session,
+    /// Anyone, with the htmx, same-origin and not-modified layers.
+    Public,
+    /// The `/v1` API: none of the web layers; the feature checks its bearer token itself.
+    Raw,
+    /// `/v1` sign-in and pairing: none of the web layers, and no token before the body.
+    RawOpen,
+}
+
+/// A route id: access in bits 24 and up, feature in bits 12..24, the feature's own number below.
+pub fn id(feature: u32, n: u32, access: Access = Access.Session) -> u32 requires feature > 0u32 && feature < 4096u32 && n < 4096u32 {
+    let a: u32 = match access { .Session => 0u32, .Public => 1u32, .Raw => 2u32, .RawOpen => 3u32 }
+    (a << 24u32) | (feature << 12u32) | n
+}
+
+pub fn access_of(route: u32) -> Access {
+    match route >> 24u32 { 1u32 => .Public, 2u32 => .Raw, 3u32 => .RawOpen, _ => .Session }
+}
+
+/// Bodies up to this size are read before anyone is checked; larger ones need a live token, so a
+/// `Public` route takes no larger ones.
+pub const SMALL_BODY: u64 = 65_536
+/// The body limit of a `Session` or `Raw` route that names none (axum's default).
+pub const DEFAULT_BODY: u64 = 2_097_152
+/// The transport's hard read ceiling: the largest route's logical limit (library import).
+/// `Web.Exchange.check_head` enforces each route's logical `body_plan` limit first.
+pub const READ_BODY_CEILING: u64 = 71_303_168
+
+/// Registers a route whose handler runs on the worker pool. Without `max_body` the logical
+/// limit is [[DEFAULT_BODY]], or [[SMALL_BODY]] on a `Public` route, which may not have a
+/// higher one. The transport reads up to [[READ_BODY_CEILING]] so the handler can answer a
+/// too-large form with axum's own rejection (or ignore it, for a lenient form route).
+pub fn route(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32, max_body: Option<u64> = Option.None) fails { http.RouteConflict } {
+    let bounded: bool = access_of(id) is .Public || access_of(id) is .RawOpen
+    let cap: u64 = max_body ?? (if bounded { SMALL_BODY } else { DEFAULT_BODY })
+    if bounded && cap > SMALL_BODY { fail refused(pattern, "a Public route takes at most 64 KiB: anyone could fill the memory with larger bodies") }
+    b.add(method, pattern, id, http.RoutePolicy {
+        max_body: Option.None, encoding: .Encoded, body_plan: http.BodyPlan.Worker { max_bytes: .Some(cap) },
+    })?
+}
+
+/// Registers a form route whose Rust extractor takes `Result<Form<_>, FormRejection>`
+/// (the block move): a body over the normal 2 MiB form limit is read and ignored by the
+/// handler instead of refused before it.
+pub fn route_lenient_form(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32) fails { http.RouteConflict } {
+    b.add(method, pattern, id, http.RoutePolicy {
+        max_body: Option.None, encoding: .Encoded,
+        body_plan: http.BodyPlan.Worker { max_bytes: .Some(READ_BODY_CEILING) },
+    })?
+}
+
+/// Registers a `GET` answered on the reactor thread: only for work without any waiting, such as
+/// `/healthz`. No database, file or lock another thread holds for long. A body is ignored, as by axum.
+pub fn fast_get(mut b: http.RouterBuilder, pattern: str, id: u32) fails { http.RouteConflict } {
+    b.add(.Get, pattern, id, http.RoutePolicy {
+        max_body: .Some(SMALL_BODY), encoding: .Encoded, body_plan: http.BodyPlan.Buffer { max_bytes: .Some(SMALL_BODY) },
+    })?
+}
+
+priv fn refused(path: str, reason: str) -> http.RouteConflict { http.RouteConflict.InvalidPattern { index: 0u64, path: path.clone(), reason: reason.clone() } }
+
+/// The feature and route numbers are 12 bits each; route ids at and above this feature number
+/// are the extra routes that give a wrong method its path's layers and body policy.
+priv const SYNTHETIC_FEATURE: u32 = 1024u32
+priv const ROUTE_COUNT: u32 = 4096u32
+priv const METHOD_COUNT: u32 = 10u32
+
+/// A wrong method on a known path is answered through the layers of that path, as in Rust.
+/// Returns the 405 answer for a synthetic method route, or `None` for a real route.
+pub fn synthetic_wrong_method(route_id: u32) -> Option<http.Response> {
+    let feature: u32 = (route_id >> 12u32) & 4095u32
+    if feature < SYNTHETIC_FEATURE || feature >= SYNTHETIC_FEATURE * 2u32 { return Option.None }
+    .Some(http.Response.empty(405u16).with_header("Allow", compact_allow(feature - SYNTHETIC_FEATURE)))
+}
+
+priv fn compact_allow(mask: u32) -> str {
+    let out: str = ""
+    for i in 0..METHOD_COUNT {
+        if (mask & (1u32 << i)) != 0u32 {
+            if out.len() > 0u64 { out.push(",") }
+            out.push(http.method_name(method_at(i.to_u64())))
+        }
+    }
+    out
+}
+
+priv fn method_at(i: u64) -> http.Method {
+    match i {
+        0 => .Get,
+        1 => .Head,
+        2 => .Post,
+        3 => .Put,
+        4 => .Delete,
+        5 => .Patch,
+        6 => .Options,
+        7 => .Connect,
+        8 => .Trace,
+        _ => .Query,
+    }
+}
+
+priv fn sample_path(pattern: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for seg in pattern.split("/") {
+        if !first { out.push("/") }
+        first = false
+        let param: bool = (seg.len() >= 2u64 && seg.byte(0u64) == '{' && seg.byte(seg.len() - 1u64) == '}')
+            || (seg.len() > 0u64 && seg.byte(0u64) == '*')
+        out.push(if param { "zzq" } else { seg })
+    }
+    out
+}
+
+priv struct RouteEntry {
+    priv id: u32,
+    priv pattern: str,
+    priv policy: http.RoutePolicy,
+}
+
+priv fn collect_route(router: http.Router, id: u32, mut seen: Map<u32, bool>, mut out: Vec<RouteEntry>) {
+    if seen.contains(id) { return }
+    if router.route_pattern(id) is .Some(pat) {
+        let _ = seen.insert(id, true)
+        let policy: http.RoutePolicy = match router.policy(id) {
+            .Some(p) => http.RoutePolicy { route_kind: p.route_kind, max_body: p.max_body, encoding: p.encoding, body_plan: p.body_plan },
+            .None => http.RoutePolicy {},
+        }
+        out.push(RouteEntry { id, pattern: pat.to_owned(), policy })
+    }
+}
+
+priv fn collect_routes_in_range(router: http.Router, feature: u32, from: u32, to: u32, mut seen: Map<u32, bool>, mut out: Vec<RouteEntry>) {
+    for n in from..to {
+        for a in 0..4u32 {
+            let id: u32 = (a << 24u32) | (feature << 12u32) | n
+            collect_route(router, id, mut seen, mut out)
+        }
+    }
+}
+
+priv fn collect_routes(router: http.Router, asked: [u32]) -> Vec<RouteEntry> {
+    let out: Vec<RouteEntry> = []
+    let seen: Map<u32, bool> = Map.new<u32, bool>()
+    let total: u64 = router.len()
+    for feature in asked { collect_routes_in_range(router, feature, 0u32, 256u32, mut seen, mut out) }
+    if out.len() < total {
+        for feature in asked { collect_routes_in_range(router, feature, 256u32, ROUTE_COUNT, mut seen, mut out) }
+    }
+    if out.len() < total {
+        for feature in 1u32..4096u32 {
+            let known: bool = false
+            for f in asked { if f == feature { known = true } }
+            if known { continue }
+            collect_routes_in_range(router, feature, 0u32, 256u32, mut seen, mut out)
+            if out.len() >= total { break }
+        }
+    }
+    out
+}
+
+/// Adds every feature's routes and refuses, at start, mistakes that would send a request to the
+/// wrong handler: two features with one number, a route no feature answers, one number of a
+/// feature with two access levels, and one path with two access levels. Also adds a stand-in
+/// route for every method a path does not answer, so a wrong method runs that path's layers and
+/// answer with `405` and `Allow`.
+pub fn add_routes(mut b: http.RouterBuilder) needs { Feature } fails { http.RouteConflict } {
+    Feature.routes(mut b)?
+    let probe_b: http.RouterBuilder = http.RouterBuilder.new()
+    Feature.routes(mut probe_b)?
+    let probe_router: http.Router = try {
+        probe_b.compile()?
+    } catch {
+        http.RouteConflict.Duplicate { path, .. } => fail refused(path, "one path have two access levels (or the same route again)"),
+        e => fail e,
+    }
+    let probe: Call = Call { ctx: server.Ctx.probe(), session: Session {} }
+    let _ = Feature.handle(mut probe) catch { e => server.Reply.text(404u16, e.detail()) }
+    let asked: Vec<u32> = probe.ctx.asked()
+    let routes: Vec<RouteEntry> = collect_routes(probe_router, asked.view_of())
+    if routes.len() < probe_router.len() { fail refused("", "a route uses a feature number the chain does not answer") }
+    for i in 0u64..asked.len() {
+        if !asked.slice(0u64, i).contains(asked[i]) { continue }
+        let path: str = ""
+        for r in routes {
+            if ((r.id >> 12u32) & 4095u32) == asked[i] { path = r.pattern.clone(); break }
+        }
+        fail refused(path, "two features use the number ${asked[i]}; give one of them another")
+    }
+    for r in routes {
+        let feature: u32 = (r.id >> 12u32) & 4095u32
+        if !asked.contains(feature) { fail refused(r.pattern.clone(), "no feature in the chain answers the number $feature: its layer asks call.is_for with another one, or a layer before it does not pass other requests on") }
+        for o in routes {
+            if (o.id >> 24u32) == (r.id >> 24u32) { continue }
+            if (o.id & 16_777_215u32) == (r.id & 16_777_215u32) { fail refused(r.pattern.clone(), "the feature uses its number ${r.id & 4095u32} with two access levels, here and for ${o.pattern}") }
+            if o.pattern == r.pattern { fail refused(r.pattern.clone(), "the methods of one path have two access levels") }
+        }
+    }
+    // Group the real routes by path and add the methods no route answers.
+    let patterns: Vec<str> = []
+    let masks: Vec<u32> = []
+    let access_bits: Vec<u32> = []
+    let policies: Vec<http.RoutePolicy> = []
+    for r in routes {
+        let allowed: u32 = 0u32
+        let sample: str = sample_path(r.pattern.clone())
+        let sample_bytes: Vec<u8> = std.bytes.of_str(sample.clone())
+        let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+        for i in 0u64..METHOD_COUNT.to_u64() {
+            match probe_router.match_bytes(method_at(i), sample_bytes.view_of(), mut spans) {
+                .Found { index, .. } => if index == r.id.to_u64() { allowed |= 1u32 << i.to_u32() },
+                _ => (),
+            }
+        }
+        // A GET reply route also answers HEAD.
+        let has_get: bool = (allowed & 1u32) != 0u32
+        if has_get && r.policy.route_kind is .Reply {
+            match probe_router.match_bytes(.Head, sample_bytes.view_of(), mut spans) {
+                .Found { index, .. } => if index == r.id.to_u64() { allowed |= 2u32 },
+                _ => (),
+            }
+        }
+        let at: u64 = patterns.len()
+        let found: u64 = 0u64
+        for i in 0..patterns.len() {
+            if patterns[i] == r.pattern { found = 1u64 }
+        }
+        if found == 0u64 {
+            patterns.push(r.pattern.clone())
+            masks.push(allowed)
+            access_bits.push(r.id & 0xff00_0000u32)
+            policies.push(r.policy)
+        } else {
+            // Find the group index (patterns is short).
+            for i in 0..patterns.len() {
+                if patterns[i] == r.pattern {
+                    masks[i] = masks[i] | allowed
+                }
+            }
+        }
+        let _ = at
+    }
+    let next_n: u32 = 0u32
+    for i in 0..patterns.len() {
+        let allowed: u32 = masks[i]
+        let missing: u32 = 0x3ffu32 & (0x3ffu32 ^ allowed)
+        if missing == 0u32 { continue }
+        let feature: u32 = SYNTHETIC_FEATURE + allowed
+        let pattern: str = patterns[i].clone()
+        for m in 0u64..METHOD_COUNT.to_u64() {
+            if (missing & (1u32 << m.to_u32())) == 0u32 { continue }
+            if next_n >= ROUTE_COUNT { fail refused(pattern, "too many methods to stand in for") }
+            let id: u32 = access_bits[i] | (feature << 12u32) | next_n
+            b.add(method_at(m), pattern, id, policies[i])?
+            next_n += 1u32
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct MenuAccount { pub id: str, pub username: str, pub initial: str }
+
+/// The header's account menu, as in `src/auth.rs`.
+@derive(std.Eq, std.Show)
+pub struct AccountMenu {
+    pub username: str,
+    pub initial: str,
+    pub others: Vec<MenuAccount>,
+    pub several_signed_in: bool,
+}
+
+/// What signing in gives a handler. Empty (`user_id == ""`) on `Public` and `Raw` routes.
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub user_id: str = "",
+    pub menu: Option<AccountMenu> = Option.None,
+    /// Cookies (name, whole `Set-Cookie` value) added after the handler, unless it set that name.
+    pub cookies: Vec<(str, str)> = [],
+}
+
+/// One request: `ctx` reads it, `session` says who sent it.
+pub struct Call { pub ctx: server.Ctx, pub session: Session }
+
+/// Whether this request is for `feature`. The first line of every [[Feature.handle]]: at start a
+/// probe goes down the chain to collect these numbers, and nothing may run for it.
+pub fn Call.is_for(mut c: Call, feature: u32) -> bool { c.ctx.is_for(feature) }
+/// The feature's own number of the matched route.
+pub fn Call.route(c: Call) -> u32 { c.ctx.route_id() & 4095u32 }
+
+/// The decoded path parameter `{name}`; bytes that are not UTF-8 are refused as axum does.
+pub fn Call.param(c: Call, name: str) -> str fails { Error } {
+    c.ctx.param(name) ?? fail Error.Rejected { status: 400u16, message: "Invalid URL: Invalid UTF-8 in `$name`" }
+}
+
+/// Axum's form content-type rule: after HTTP whitespace trimming the header value
+/// starts with the exact lowercase media type. A charset or comma suffix is allowed;
+/// case changes are not.
+pub fn is_form_content_type(value: str) -> bool {
+    value.starts_with("application/x-www-form-urlencoded")
+}
+
+/// Axum's `Bytes` body-limit rejection text.
+pub const BODY_LIMIT_MESSAGE: str = "Failed to buffer the request body: length limit exceeded"
+
+/// The 413 answer Axum's body extractor gives when a request body exceeds the route limit.
+pub fn body_limit_response() -> http.Response {
+    http.Response.text(413u16, BODY_LIMIT_MESSAGE.clone())
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("Connection", "close")
+}
+
+/// Logical request-body limit carried by the matched route's body plan.
+pub fn plan_body_limit(plan: http.BodyPlan) -> Option<u64> {
+    match plan {
+        .Worker { max_bytes } | .Buffer { max_bytes } => max_bytes,
+        _ => Option.None,
+    }
+}
+
+/// The posted form. A body of another content type is refused as axum's `Form` does.
+pub fn Call.form(c: Call) -> Form fails { Error } {
+    let kind: str = c.ctx.header("Content-Type") ?? ""
+    if !is_form_content_type(kind) {
+        fail Error.Rejected { status: 415u16, message: "Form requests must have `Content-Type: application/x-www-form-urlencoded`" }
+    }
+    match plan_body_limit(c.ctx.meta().body_plan) {
+        .Some(cap) => {
+            if c.ctx.body_len() > cap {
+                fail Error.Rejected { status: 413u16, message: BODY_LIMIT_MESSAGE }
+            }
+        }
+        .None => (),
+    }
+    Form { fields: c.ctx.form_fields() }
+}
+
+pub struct Form { priv fields: server.Fields }
+
+/// Validates the form the way serde's derived struct deserializer does: known fields
+/// are checked for duplicates in wire order as they stream in, unknown fields are
+/// ignored, and required fields are then checked missing in struct order.
+pub fn Form.validate(f: Form, known: [str], required: [str]) fails { Error } {
+    validate_fields(f.fields, "form body", 422u16, known, required)?
+}
+
+/// The query-string form of [[Form.validate]] (400 on failure).
+pub fn validate_query(fields: server.Fields, known: [str], required: [str]) fails { Error } {
+    validate_fields(fields, "query string", 400u16, known, required)?
+}
+
+priv fn list_has(items: [str], name: str) -> bool {
+    for item in items { if item == name { return true } }
+    false
+}
+
+priv fn validate_fields(fields: server.Fields, what: str, status: u16, known: [str], required: [str]) fails { Error } {
+    let seen: Vec<str> = []
+    for pair in fields.pairs() {
+        let name: str = pair.0.clone()
+        if !list_has(known, name) { continue }
+        if seen.contains(name.clone()) {
+            fail Error.Rejected { status, message: "Failed to deserialize $what: duplicate field `$name`" }
+        }
+        seen.push(name)
+    }
+    for name in required {
+        if !list_has(seen.view_of(), name) {
+            fail Error.Rejected { status, message: "Failed to deserialize $what: missing field `$name`" }
+        }
+    }
+}
+
+/// A field the Rust struct marks `#[serde(default)]` or `Option`: the caller picks the default.
+pub fn Form.get(f: Form, name: str) -> Option<str> { f.fields.get(name) }
+/// Every value of a repeated field.
+pub fn Form.all(f: Form, name: str) -> Vec<str> { f.fields.all(name) }
+/// A field the Rust struct requires; a missing or repeated one is refused as axum's `Form` does.
+pub fn Form.need(f: Form, name: str) -> str fails { Error } {
+    let all: Vec<str> = f.fields.all(name)
+    if all.len() == 1u64 { return all[0].clone() }
+    let what: str = if all.len() == 0u64 { "missing" } else { "duplicate" }
+    fail Error.Rejected { status: 422u16, message: "Failed to deserialize form body: $what field `$name`" }
+}
+
+/// What [[Gate.admit]] decides: go on with this session, or answer instead (a redirect to
+/// `/setup` or `/login`).
+pub enum Admit { Pass(Session), Answer(server.Reply) }
+
+/// Sign-in for `Session` routes, provided by the accounts package.
+pub shareable service Gate {
+    /// Looks the session up. Runs on a worker, so it may use the database.
+    fn admit(ctx: server.Ctx) -> Admit fails { Error };
+    /// The last word on a signed-in handler's response (`keep_recipe_view`). `call` has no body.
+    fn finish(call: Call, move res: http.Response) -> http.Response { res }
+    /// The answer to a large upload that carries no live session. Runs on the reactor: no database.
+    fn turn_away(ctx: server.Ctx) -> server.Reply { server.full_page_redirect(ctx, "/login") }
+}
+
+/// Renders the HTML error page. `call.session` has the account menu when signed in.
+pub shareable service ErrorPage { fn render(call: Call, err: Error) -> http.Response; }
+
+/// One link of the feature chain: `pub layer Recipes: web.Feature needs { web.Feature, ... }`. It
+/// adds its routes, answers its own ids and hands every other id to the next link.
+pub shareable service Feature {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict };
+    fn handle(mut call: Call) -> server.Reply fails { Error };
+}
+
+/// The end of the chain.
+pub layer Feature.End: Feature {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _call: Call) -> server.Reply fails { Error } { fail Error.NotFound }
+}
+
+priv fn render_error(call: Call, err: Error) -> http.Response needs { ErrorPage, std.Log } {
+    std.Log.error("request failed", [std.log.Field.Str("route", call.ctx.pattern() ?? ""), std.log.Field.Str("error", err.detail())])
+    err.plain_response() ?? ErrorPage.render(call, err)
+}
+
+/// Runs the feature chain, or answers a wrong method, and renders a failure. A redirect that lost its `Location` (the target
+/// was not a valid header value) is a failure too.
+priv fn run_feature(mut call: Call) -> server.Reply needs { Feature, ErrorPage, std.Log } {
+    if synthetic_wrong_method(call.ctx.route_id()) is .Some(res) { return server.Reply.Response(res) }
+    if call.ctx.unmatched() is .Some(res) { return server.Reply.Response(res) }
+    let reply: server.Reply = try { Feature.handle(mut call)? } catch { e => server.Reply.Response(render_error(call, e)) }
+    let lost: bool = match reply {
+        .Response(res) => (res.status == 301u16 || res.status == 302u16 || res.status == 303u16 || res.status == 307u16 || res.status == 308u16) && res.header("Location") is .None,
+        .Sse { .. } => false,
+    }
+    if lost { server.Reply.Response(render_error(call, Error.Internal("a redirect had no usable target"))) } else { reply }
+}
+
+priv fn signed_in(mut call: Call) -> server.Reply needs { Feature, Gate, ErrorPage, std.Log } {
+    let admitted: Admit = try { Gate.admit(call.ctx)? } catch { e => Admit.Answer(server.Reply.Response(render_error(call, e))) }
+    match move admitted {
+        .Answer(reply) => reply,
+        .Pass(session) => {
+            call.session = session
+            match move run_feature(mut call) {
+                .Response(res) => {
+                    let out: http.Response = Gate.finish(call, move res)
+                    for c in call.session.cookies { out = server.append_cookie_unless_set(move out, c.0, c.1) }
+                    server.Reply.Response(move out)
+                },
+                .Sse { head, config, topic, first } => server.Reply.Sse { head, config, topic, first },
+            }
+        },
+    }
+}
+
+/// The one request cycle, in the Rust order: htmx( same-origin( not-modified( sign-in( feature )))),
+/// or the bare feature for a `Raw` route. The access level comes from the matched route, never from
+/// the path text. A wrong method goes through the layers of its path; an unknown path through none.
+pub fn answer(meta: http.RequestMeta, move req: http.Request, peer: Option<server.Peer>, trust_proxy: bool) -> server.Reply needs { Feature, Gate, ErrorPage, std.Log } {
+    let state: server.HtmxState = server.htmx_capture(req)
+    let wanted: Option<str> = req.header("If-None-Match")
+    let call: Call = Call { ctx: server.Ctx.new(meta, move req, peer, trust_proxy), session: Session {} }
+    let access: Access = access_of(call.ctx.route_id())
+    let bare: bool = match access { .Raw | .RawOpen => true, _ => false }
+    let reply: server.Reply = if call.ctx.is_unknown_path() {
+        server.Reply.Response(http.Response.empty(404u16))
+    } else if bare {
+        run_feature(mut call)
+    } else if !server.same_origin_allows(call.ctx) {
+        web_layers(state, .None, server.Reply.Response(render_error(call, Error.CrossOrigin)))
+    } else if access is .Public {
+        web_layers(state, wanted, run_feature(mut call))
+    } else {
+        web_layers(state, wanted, signed_in(mut call))
+    }
+    // As from axum, `Allow` is on every answer to a wrong method, also on a 403 or a redirect.
+    let wrong: Option<http.Response> = match call.ctx.unmatched() {
+        .Some(res) => .Some(res),
+        .None => synthetic_wrong_method(call.ctx.route_id()),
+    }
+    if wrong is .Some(w) && w.header("Allow") is .Some(allow) && reply is .Response(res) {
+        reply = server.Reply.Response(res.clone().with_header("Allow", allow))
+    }
+    std.Log.debug("request", [
+        std.log.Field.Str("route", call.ctx.pattern() ?? "none"),
+        std.log.Field.Uint("status", match reply { .Response(res) => res.status.to_u64(), .Sse { .. } => 200u64 }),
+    ])
+    reply
+}
+
+priv fn web_layers(state: server.HtmxState, wanted: Option<str>, move reply: server.Reply) -> server.Reply {
+    match move reply {
+        .Response(res) => server.Reply.Response(server.htmx_apply(state, server.not_modified(wanted, move res))),
+        .Sse { head, config, topic, first } => server.Reply.Sse { head, config, topic, first },
+    }
+}

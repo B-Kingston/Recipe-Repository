@@ -1,0 +1,816 @@
+/// Rendering API: typed view in, bytes appended to a caller-owned reusable
+/// `Bytes` buffer; one failure type; templates sealed once when a `Renderer`
+/// is created at startup.
+namespace views
+
+pub const MAX_OUTPUT_BYTES: u64 = 67_108_864u64
+pub const MAX_LOOP_ITERATIONS: u64 = 10_000_000u64
+pub const MAX_CALL_DEPTH: u64 = 64u64
+
+/// A pooled worker should reset and drop its output buffer after a large page
+/// so a one-off 1.8 MiB page does not stay reserved for every later request.
+pub const MAX_KEPT_BUFFER_BYTES: u64 = 262_144u64
+pub const RESET_BUFFER_BYTES: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Seal
+    Render
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub template: str
+    pub line: u32
+    pub col: u32
+    pub message: str
+}
+
+priv fn wrap(kind: ErrorKind, e: html_template.Error) -> Error {
+    Error {
+        kind,
+        template: e.template.clone(),
+        line: e.line,
+        col: e.col,
+        message: e.message.clone(),
+    }
+}
+
+pub fn Error.user_message(e: Error) -> str {
+    "Could not render this page."
+}
+
+fn base_templates(src: str) -> html_template.Templates fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    t.add("base", BASE_HTML)?
+    t.add("brand_mark", BRAND_MARK_HTML)?
+    t.add("main", src)?
+    t
+}
+
+fn standalone_templates(src: str) -> html_template.Templates fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    t.add("main", src)?
+    t
+}
+
+fn recipe_templates() -> html_template.Templates fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    t.add("base", BASE_HTML)?
+    t.add("brand_mark", BRAND_MARK_HTML)?
+    t.add("version_tabs", VERSION_TABS_HTML)?
+    t.add("recipe_sources", RECIPE_SOURCES_HTML)?
+    t.add("recipe_chat", RECIPE_CHAT_HTML)?
+    t.add("recipe_chat_change", RECIPE_CHAT_CHANGE_HTML)?
+    t.add("step_ingredients", STEP_INGREDIENTS_HTML)?
+    t.add("step_moment", STEP_MOMENT_HTML)?
+    t.add("recipe_notes", RECIPE_NOTES_HTML)?
+    t.add("main", RECIPE_HTML)?
+    t
+}
+
+fn draft_templates() -> html_template.Templates fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    t.add("base", BASE_HTML)?
+    t.add("brand_mark", BRAND_MARK_HTML)?
+    t.add("recipe_sources", RECIPE_SOURCES_HTML)?
+    t.add("ingredient_row", INGREDIENT_ROW_HTML)?
+    t.add("step_ingredients", STEP_INGREDIENTS_HTML)?
+    t.add("step_moment", STEP_MOMENT_HTML)?
+    t.add("main", DRAFT_HTML)?
+    t
+}
+
+fn version_templates() -> html_template.Templates fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    t.add("base", BASE_HTML)?
+    t.add("brand_mark", BRAND_MARK_HTML)?
+    t.add("version_tabs", VERSION_TABS_HTML)?
+    t.add("ingredient_row", INGREDIENT_ROW_HTML)?
+    t.add("step_ingredients", STEP_INGREDIENTS_HTML)?
+    t.add("recipe_notes", RECIPE_NOTES_HTML)?
+    t.add("main", VERSION_HTML)?
+    t
+}
+
+fn recipe_chat_fragment_templates() -> html_template.Templates fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    t.add("recipe_chat", RECIPE_CHAT_HTML)?
+    t.add("recipe_chat_change", RECIPE_CHAT_CHANGE_HTML)?
+    t.add("main", RECIPE_CHAT_FRAGMENT_HTML)?
+    t
+}
+
+fn seal_base(src: str) -> html_template.Sealed fails { html_template.Error } {
+    let t = base_templates(src)?
+    t.seal()?
+}
+
+fn seal_standalone(src: str) -> html_template.Sealed fails { html_template.Error } {
+    let t = standalone_templates(src)?
+    t.seal()?
+}
+
+fn seal_recipe() -> html_template.Sealed fails { html_template.Error } {
+    let t = recipe_templates()?
+    t.seal()?
+}
+
+fn seal_draft() -> html_template.Sealed fails { html_template.Error } {
+    let t = draft_templates()?
+    t.seal()?
+}
+
+fn seal_version() -> html_template.Sealed fails { html_template.Error } {
+    let t = version_templates()?
+    t.seal()?
+}
+
+fn seal_recipe_chat_fragment() -> html_template.Sealed fails { html_template.Error } {
+    let t = recipe_chat_fragment_templates()?
+    t.seal()?
+}
+
+pub fn options() -> html_template.RenderOptions {
+    html_template.RenderOptions {
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        max_loop_iterations: MAX_LOOP_ITERATIONS,
+        max_call_depth: MAX_CALL_DEPTH,
+        strict_vars: true,
+    }
+}
+
+/// Sealed templates plus one reusable scratch buffer. Create one per worker at
+/// startup, then render many views into a reusable `Bytes` output buffer.
+pub struct Renderer {
+    priv recipe: html_template.Sealed
+    priv settings: html_template.Sealed
+    priv recipe_chat_fragment: html_template.Sealed
+    priv home: html_template.Sealed
+    priv draft: html_template.Sealed
+    priv version: html_template.Sealed
+    priv media_debug: html_template.Sealed
+    priv media_debug_run: html_template.Sealed
+    priv media_import_run: html_template.Sealed
+    priv onboarding: html_template.Sealed
+    priv account_delete: html_template.Sealed
+    priv account_new: html_template.Sealed
+    priv add_recipe: html_template.Sealed
+    priv claude_authorise: html_template.Sealed
+    priv codex_authorise: html_template.Sealed
+    priv delete_page: html_template.Sealed
+    priv display: html_template.Sealed
+    priv draft_expired: html_template.Sealed
+    priv email: html_template.Sealed
+    priv error: html_template.Sealed
+    priv invite: html_template.Sealed
+    priv library_data: html_template.Sealed
+    priv login: html_template.Sealed
+    priv password_reset: html_template.Sealed
+    priv recovery: html_template.Sealed
+    priv setup: html_template.Sealed
+    priv scratch: html_template.RenderScratch
+    priv options: html_template.RenderOptions
+}
+
+pub fn Renderer.new() -> Renderer fails { Error } {
+    let recipe = seal_recipe() catch {
+        e => fail wrap(.Seal, e),
+    }
+    let settings = seal_base(SETTINGS_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let recipe_chat_fragment = seal_recipe_chat_fragment() catch {
+        e => fail wrap(.Seal, e),
+    }
+    let home = seal_base(HOME_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let draft = seal_draft() catch {
+        e => fail wrap(.Seal, e),
+    }
+    let version = seal_version() catch {
+        e => fail wrap(.Seal, e),
+    }
+    let media_debug = seal_base(MEDIA_DEBUG_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let media_debug_run = seal_base(MEDIA_DEBUG_RUN_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let media_import_run = seal_base(MEDIA_IMPORT_RUN_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let onboarding = seal_base(ONBOARDING_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let account_delete = seal_base(ACCOUNT_DELETE_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let account_new = seal_base(ACCOUNT_NEW_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let add_recipe = seal_base(ADD_RECIPE_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let claude_authorise = seal_base(CLAUDE_AUTHORISE_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let codex_authorise = seal_base(CODEX_AUTHORISE_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let delete_page = seal_base(DELETE_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let display = seal_base(DISPLAY_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let draft_expired = seal_base(DRAFT_EXPIRED_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let email = seal_base(EMAIL_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let error = seal_base(ERROR_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let invite = seal_standalone(INVITE_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let library_data = seal_base(LIBRARY_DATA_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let login = seal_standalone(LOGIN_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let password_reset = seal_base(PASSWORD_RESET_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let recovery = seal_standalone(RECOVERY_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let setup = seal_standalone(SETUP_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    Renderer {
+        recipe,
+        settings,
+        recipe_chat_fragment,
+        home,
+        draft,
+        version,
+        media_debug,
+        media_debug_run,
+        media_import_run,
+        onboarding,
+        account_delete,
+        account_new,
+        add_recipe,
+        claude_authorise,
+        codex_authorise,
+        delete_page,
+        display,
+        draft_expired,
+        email,
+        error,
+        invite,
+        library_data,
+        login,
+        password_reset,
+        recovery,
+        setup,
+        scratch: html_template.RenderScratch.new(),
+        options: options(),
+    }
+}
+
+priv fn render_sealed(s: html_template.Sealed, data: html_template.Value, options: html_template.RenderOptions, mut scratch: html_template.RenderScratch, mut out: std.bytes.Bytes) fails { Error } {
+    s.render_into_with("main", data, options, mut scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the already-converted data for page `kind` through this renderer's sealed set.
+pub fn Renderer.render_value(mut r: Renderer, kind: str, data: html_template.Value, mut out: std.bytes.Bytes) fails { Error } {
+    let opts: html_template.RenderOptions = r.options
+    match kind {
+        "recipe" => render_sealed(r.recipe, data, opts, mut r.scratch, mut out)?,
+        "settings" => render_sealed(r.settings, data, opts, mut r.scratch, mut out)?,
+        "recipe_chat_fragment" => render_sealed(r.recipe_chat_fragment, data, opts, mut r.scratch, mut out)?,
+        "home" => render_sealed(r.home, data, opts, mut r.scratch, mut out)?,
+        "draft" => render_sealed(r.draft, data, opts, mut r.scratch, mut out)?,
+        "version" => render_sealed(r.version, data, opts, mut r.scratch, mut out)?,
+        "media_debug" => render_sealed(r.media_debug, data, opts, mut r.scratch, mut out)?,
+        "media_debug_run" => render_sealed(r.media_debug_run, data, opts, mut r.scratch, mut out)?,
+        "media_import_run" => render_sealed(r.media_import_run, data, opts, mut r.scratch, mut out)?,
+        "onboarding" => render_sealed(r.onboarding, data, opts, mut r.scratch, mut out)?,
+        "account_delete" => render_sealed(r.account_delete, data, opts, mut r.scratch, mut out)?,
+        "account_new" => render_sealed(r.account_new, data, opts, mut r.scratch, mut out)?,
+        "add_recipe" => render_sealed(r.add_recipe, data, opts, mut r.scratch, mut out)?,
+        "claude_authorise" => render_sealed(r.claude_authorise, data, opts, mut r.scratch, mut out)?,
+        "codex_authorise" => render_sealed(r.codex_authorise, data, opts, mut r.scratch, mut out)?,
+        "delete_page" => render_sealed(r.delete_page, data, opts, mut r.scratch, mut out)?,
+        "display" => render_sealed(r.display, data, opts, mut r.scratch, mut out)?,
+        "draft_expired" => render_sealed(r.draft_expired, data, opts, mut r.scratch, mut out)?,
+        "email" => render_sealed(r.email, data, opts, mut r.scratch, mut out)?,
+        "error" => render_sealed(r.error, data, opts, mut r.scratch, mut out)?,
+        "invite" => render_sealed(r.invite, data, opts, mut r.scratch, mut out)?,
+        "library_data" => render_sealed(r.library_data, data, opts, mut r.scratch, mut out)?,
+        "login" => render_sealed(r.login, data, opts, mut r.scratch, mut out)?,
+        "password_reset" => render_sealed(r.password_reset, data, opts, mut r.scratch, mut out)?,
+        "recovery" => render_sealed(r.recovery, data, opts, mut r.scratch, mut out)?,
+        "setup" => render_sealed(r.setup, data, opts, mut r.scratch, mut out)?,
+        _ => fail Error { kind: .Seal, template: "", line: 0u32, col: 0u32, message: "unknown page template $kind" },
+    }
+}
+
+/// Render the recipe page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_recipe(mut r: Renderer, move view: RecipeView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.recipe.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the settings page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_settings(mut r: Renderer, move view: SettingsView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.settings.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the recipe chat fragment page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_recipe_chat_fragment(mut r: Renderer, move view: RecipeChatFragmentView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.recipe_chat_fragment.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the home page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_home(mut r: Renderer, move view: HomeView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.home.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the home page sealing only its own template (the common Library hot path).
+pub fn render_home_direct(move view: HomeView, mut out: std.bytes.Bytes) fails { Error } {
+    let home: html_template.Sealed = seal_base(HOME_HTML) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = options()
+    let scratch: html_template.RenderScratch = html_template.RenderScratch.new()
+    home.render_into_with("main", data, opts, mut scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the draft page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_draft(mut r: Renderer, move view: DraftView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.draft.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the version page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_version(mut r: Renderer, move view: VersionView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.version.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the media debug page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_media_debug(mut r: Renderer, move view: MediaDebugView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.media_debug.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the media debug run page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_media_debug_run(mut r: Renderer, move view: MediaDebugRunView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.media_debug_run.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the media import run page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_media_import_run(mut r: Renderer, move view: MediaImportRunView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.media_import_run.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the onboarding page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_onboarding(mut r: Renderer, move view: OnboardingView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.onboarding.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the account delete page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_account_delete(mut r: Renderer, move view: AccountDeleteView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.account_delete.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the account new page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_account_new(mut r: Renderer, move view: AccountNewView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.account_new.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the add recipe page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_add_recipe(mut r: Renderer, move view: AddRecipeView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.add_recipe.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the claude authorise page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_claude_authorise(mut r: Renderer, move view: ClaudeAuthoriseView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.claude_authorise.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the codex authorise page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_codex_authorise(mut r: Renderer, move view: CodexAuthoriseView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.codex_authorise.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the delete page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_delete(mut r: Renderer, move view: DeleteView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.delete_page.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the display page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_display(mut r: Renderer, move view: DisplayView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.display.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the draft expired page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_draft_expired(mut r: Renderer, move view: DraftExpiredView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.draft_expired.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the email page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_email(mut r: Renderer, move view: EmailView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.email.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the error page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_error(mut r: Renderer, move view: ErrorView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.error.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the invite page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_invite(mut r: Renderer, move view: InviteView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.invite.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the library data page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_library_data(mut r: Renderer, move view: LibraryDataView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.library_data.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the login page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_login(mut r: Renderer, move view: LoginView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.login.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the password reset page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_password_reset(mut r: Renderer, move view: PasswordResetView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.password_reset.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the recovery page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_recovery(mut r: Renderer, move view: RecoveryView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.recovery.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+/// Render the setup page, appending to `out`. On failure `out` is rolled back
+/// to its previous length by the engine.
+pub fn Renderer.render_setup(mut r: Renderer, move view: SetupView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    let opts: html_template.RenderOptions = r.options
+    r.setup.render_into_with("main", data, opts, mut r.scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+
+/// After the response that used `out` has been sent, clear it for reuse; if it
+/// grew past `MAX_KEPT_BUFFER_BYTES`, replace it with a small buffer so pooled
+/// renderers drop the memory of an occasional large page.
+pub fn reset_output_buffer(mut out: std.bytes.Bytes) {
+    if out.cap() > MAX_KEPT_BUFFER_BYTES {
+        out = move std.bytes.Bytes.with_capacity(RESET_BUFFER_BYTES)
+    } else {
+        out.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Page renderers. Upstream `Sealed` carries `Vec<Func>` (function pointers),
+// which Blood does not accept inside a shared/Mutex value, so one immutable
+// compiled set cannot be stored for all workers through the public API. Each
+// page request seals only the template it needs; `TemplateCache` remains as a
+// handle for callers but holds no state.
+
+@derive(Copy)
+pub struct TemplateCache {
+    priv used: bool,
+}
+
+pub fn TemplateCache.new() -> TemplateCache {
+    TemplateCache { used: false }
+}
+
+pub fn TemplateCache.close(move cache: TemplateCache) {
+    let _ = cache.used
+}
+
+priv fn compile_page(kind: str) -> html_template.Sealed fails { html_template.Error } {
+    match kind {
+        "recipe" => seal_recipe()?,
+        "settings" => seal_base(SETTINGS_HTML)?,
+        "recipe_chat_fragment" => seal_recipe_chat_fragment()?,
+        "home" => seal_base(HOME_HTML)?,
+        "draft" => seal_draft()?,
+        "version" => seal_version()?,
+        "media_debug" => seal_base(MEDIA_DEBUG_HTML)?,
+        "media_debug_run" => seal_base(MEDIA_DEBUG_RUN_HTML)?,
+        "media_import_run" => seal_base(MEDIA_IMPORT_RUN_HTML)?,
+        "onboarding" => seal_base(ONBOARDING_HTML)?,
+        "account_delete" => seal_base(ACCOUNT_DELETE_HTML)?,
+        "account_new" => seal_base(ACCOUNT_NEW_HTML)?,
+        "add_recipe" => seal_base(ADD_RECIPE_HTML)?,
+        "claude_authorise" => seal_base(CLAUDE_AUTHORISE_HTML)?,
+        "codex_authorise" => seal_base(CODEX_AUTHORISE_HTML)?,
+        "delete_page" => seal_base(DELETE_HTML)?,
+        "display" => seal_base(DISPLAY_HTML)?,
+        "draft_expired" => seal_base(DRAFT_EXPIRED_HTML)?,
+        "email" => seal_base(EMAIL_HTML)?,
+        "error" => seal_base(ERROR_HTML)?,
+        "invite" => seal_standalone(INVITE_HTML)?,
+        "library_data" => seal_base(LIBRARY_DATA_HTML)?,
+        "login" => seal_standalone(LOGIN_HTML)?,
+        "password_reset" => seal_base(PASSWORD_RESET_HTML)?,
+        "recovery" => seal_standalone(RECOVERY_HTML)?,
+        "setup" => seal_standalone(SETUP_HTML)?,
+        _ => fail html_template.Error { kind: .Runtime, template: "", line: 0u32, col: 0u32, message: "unknown page template $(kind)" },
+    }
+}
+
+priv fn render_cached(cache: TemplateCache, kind: str, data: html_template.Value, mut out: std.bytes.Bytes) fails { Error } {
+    let _ = cache.used
+    let item: html_template.Sealed = compile_page(kind) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let opts: html_template.RenderOptions = options()
+    let scratch = html_template.RenderScratch.new()
+    item.render_into_with("main", data, opts, mut scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}
+
+pub fn render_value_page(cache: TemplateCache, kind: str, data: html_template.Value, mut out: std.bytes.Bytes) fails { Error } {
+    render_cached(cache, kind, data, mut out)?
+}
+
+pub fn render_recipe_page(cache: TemplateCache, move view: RecipeView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "recipe", data, mut out)?
+}
+
+pub fn render_settings_page(cache: TemplateCache, move view: SettingsView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "settings", data, mut out)?
+}
+
+pub fn render_recipe_chat_fragment_page(cache: TemplateCache, move view: RecipeChatFragmentView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "recipe_chat_fragment", data, mut out)?
+}
+
+pub fn render_home_page(cache: TemplateCache, move view: HomeView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "home", data, mut out)?
+}
+
+pub fn render_draft_page(cache: TemplateCache, move view: DraftView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "draft", data, mut out)?
+}
+
+pub fn render_version_page(cache: TemplateCache, move view: VersionView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "version", data, mut out)?
+}
+
+pub fn render_media_debug_page(cache: TemplateCache, move view: MediaDebugView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "media_debug", data, mut out)?
+}
+
+pub fn render_media_debug_run_page(cache: TemplateCache, move view: MediaDebugRunView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "media_debug_run", data, mut out)?
+}
+
+pub fn render_media_import_run_page(cache: TemplateCache, move view: MediaImportRunView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "media_import_run", data, mut out)?
+}
+
+pub fn render_onboarding_page(cache: TemplateCache, move view: OnboardingView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "onboarding", data, mut out)?
+}
+
+pub fn render_account_delete_page(cache: TemplateCache, move view: AccountDeleteView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "account_delete", data, mut out)?
+}
+
+pub fn render_account_new_page(cache: TemplateCache, move view: AccountNewView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "account_new", data, mut out)?
+}
+
+pub fn render_add_recipe_page(cache: TemplateCache, move view: AddRecipeView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "add_recipe", data, mut out)?
+}
+
+pub fn render_claude_authorise_page(cache: TemplateCache, move view: ClaudeAuthoriseView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "claude_authorise", data, mut out)?
+}
+
+pub fn render_codex_authorise_page(cache: TemplateCache, move view: CodexAuthoriseView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "codex_authorise", data, mut out)?
+}
+
+pub fn render_delete_page_page(cache: TemplateCache, move view: DeleteView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "delete_page", data, mut out)?
+}
+
+pub fn render_display_page(cache: TemplateCache, move view: DisplayView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "display", data, mut out)?
+}
+
+pub fn render_draft_expired_page(cache: TemplateCache, move view: DraftExpiredView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "draft_expired", data, mut out)?
+}
+
+pub fn render_email_page(cache: TemplateCache, move view: EmailView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "email", data, mut out)?
+}
+
+pub fn render_error_page(cache: TemplateCache, move view: ErrorView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "error", data, mut out)?
+}
+
+pub fn render_invite_page(cache: TemplateCache, move view: InviteView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "invite", data, mut out)?
+}
+
+pub fn render_library_data_page(cache: TemplateCache, move view: LibraryDataView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "library_data", data, mut out)?
+}
+
+pub fn render_login_page(cache: TemplateCache, move view: LoginView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "login", data, mut out)?
+}
+
+pub fn render_password_reset_page(cache: TemplateCache, move view: PasswordResetView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "password_reset", data, mut out)?
+}
+
+pub fn render_recovery_page(cache: TemplateCache, move view: RecoveryView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "recovery", data, mut out)?
+}
+
+pub fn render_setup_page(cache: TemplateCache, move view: SetupView, mut out: std.bytes.Bytes) fails { Error } {
+    let data: html_template.Value = view.to_value()
+    render_cached(cache, "setup", data, mut out)?
+}
+

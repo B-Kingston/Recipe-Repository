@@ -1,0 +1,169 @@
+namespace library
+
+priv fn opt_text(v: Option<str>) -> sql.Val {
+    match v { .Some(s) => sql.text(s), .None => sql.null() }
+}
+
+@derive(sql.Row)
+priv struct IndexSourceRow {
+    priv id: str,
+    priv title: str,
+    priv description: str,
+}
+
+@derive(sql.Row)
+priv struct IndexBlockDbRow {
+    priv recipe_id: str,
+    priv id: str,
+    priv section: str,
+    priv position: i64,
+    priv text: str,
+    priv quantity: str,
+    priv unit: str,
+    priv optional: i64,
+}
+
+priv fn group_index_blocks(move rows: Vec<IndexBlockDbRow>) -> Map<str, Vec<recipe.Block>> {
+    let by_recipe: Map<str, Vec<recipe.Block>> = Map.new<str, Vec<recipe.Block>>()
+    for row in move rows {
+        let blk = recipe.Block { id: row.id, section: row.section, position: row.position, text: row.text, quantity: row.quantity, unit: row.unit, optional: row.optional }
+        if by_recipe.contains(row.recipe_id) {
+            let list: Vec<recipe.Block> = by_recipe.get(row.recipe_id) ?? []
+            list.push(blk)
+            by_recipe.insert(move row.recipe_id, move list)
+        } else {
+            let list: Vec<recipe.Block> = []
+            list.push(blk)
+            by_recipe.insert(move row.recipe_id, move list)
+        }
+    }
+    by_recipe
+}
+
+/// Every recipe of user_id (or all users when None) with all its blocks, newest first.
+pub fn index_sources(user_id: Option<str>) -> Vec<IndexSource> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<IndexSourceRow> = match user_id.clone() {
+        .Some(uid) => sql"SELECT id,title,description FROM recipes WHERE user_id=$uid ORDER BY updated_at DESC, id".query_as<IndexSourceRow>()?,
+        .None => sql"SELECT id,title,description FROM recipes ORDER BY updated_at DESC, id".query_as<IndexSourceRow>()?,
+    }
+    let block_rows: Vec<IndexBlockDbRow> = match user_id {
+        .Some(_) => {
+            let ids: Vec<str> = Vec.with_capacity(rows.len())
+            for i in 0..rows.len() { ids.push(rows[i].id.clone()) }
+            let jids: str = std.json.encode(ids)
+            sql"SELECT b.recipe_id AS recipe_id,b.id AS id,b.section AS section,b.position AS position,b.text AS text,b.quantity AS quantity,b.unit AS unit,b.optional AS optional FROM json_each($jids) ids JOIN recipe_blocks b ON b.recipe_id=ids.value ORDER BY b.recipe_id, b.section, b.position".query_as<IndexBlockDbRow>()?
+        },
+        .None => sql"SELECT recipe_id,id,section,position,text,quantity,unit,optional FROM recipe_blocks ORDER BY recipe_id, section, position".query_as<IndexBlockDbRow>()?,
+    }
+    let blocks_map = group_index_blocks(move block_rows)
+    let out: Vec<IndexSource> = []
+    for row in move rows {
+        let list: Vec<recipe.Block> = match blocks_map.remove(row.id.clone()) { .Some(v) => v, .None => [] }
+        out.push(IndexSource { id: row.id, title: row.title, description: row.description, blocks: list })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct IndexCandidateDbRow {
+    priv id: str,
+    priv title: str,
+    priv description: str,
+    priv updated_at: str,
+    priv stored: Option<str>,
+    priv built_from: Option<str>,
+}
+
+/// Recipes needing a new search vector, newest edit first, with their blocks.
+pub fn index_candidates(user_id: Option<str>, all: bool) -> Vec<IndexCandidate> needs { sql.Db } fails { sql.Error } {
+    let vector_bytes: i64 = (EMBEDDING_DIMENSIONS * 4u64).to_i64()
+    let rows = sql.query_as<IndexCandidateDbRow>(
+        "SELECT r.id AS id,r.title AS title,r.description AS description,r.updated_at AS updated_at, CASE WHEN length(e.vector)=? THEN e.document END AS stored, e.updated_at AS built_from FROM recipes r LEFT JOIN recipe_embeddings e ON e.recipe_id=r.id WHERE (? IS NULL OR r.user_id=?) AND (? OR e.recipe_id IS NULL OR e.updated_at<>r.updated_at OR length(e.vector)<>?) ORDER BY r.updated_at DESC, r.id",
+        [sql.int(vector_bytes), opt_text(user_id), opt_text(user_id), sql.bool(all), sql.int(vector_bytes)],
+    )?
+    if rows.is_empty() { return [] }
+    let block_rows = sql.query_as<IndexBlockDbRow>(
+        "SELECT recipe_id,id,section,position,text,quantity,unit,optional FROM recipe_blocks WHERE recipe_id IN (SELECT r.id FROM recipes r LEFT JOIN recipe_embeddings e ON e.recipe_id=r.id WHERE (? IS NULL OR r.user_id=?) AND (? OR e.recipe_id IS NULL OR e.updated_at<>r.updated_at OR length(e.vector)<>?)) ORDER BY recipe_id, section, position",
+        [opt_text(user_id), opt_text(user_id), sql.bool(all), sql.int(vector_bytes)],
+    )?
+    let blocks_map = group_index_blocks(move block_rows)
+    let out: Vec<IndexCandidate> = []
+    for row in move rows {
+        let list: Vec<recipe.Block> = match blocks_map.remove(row.id.clone()) { .Some(v) => v, .None => [] }
+        out.push(IndexCandidate {
+            source: IndexSource { id: row.id, title: row.title, description: row.description, blocks: list },
+            updated_at: row.updated_at,
+            stored: row.stored,
+            built_from: row.built_from,
+        })
+    }
+    out
+}
+
+/// Stores (or replaces) a recipe's document vector built from built_from.
+pub fn store_embedding(recipe_id: str, document: str, vector: [f32], built_from: str) -> () needs { sql.Db } fails { sql.Error } {
+    let blob: Vec<u8> = to_blob(vector)
+    let _ = sql.exec(
+        "INSERT INTO recipe_embeddings(recipe_id,document,vector,updated_at) SELECT ?1,?2,?3,?4 WHERE EXISTS (SELECT 1 FROM recipes WHERE id=?1 AND updated_at=?4) ON CONFLICT(recipe_id) DO UPDATE SET document=excluded.document, vector=excluded.vector, updated_at=excluded.updated_at",
+        [sql.text(recipe_id), sql.text(document), sql.bytes(blob.view_of()), sql.text(built_from)],
+    )?
+    ()
+}
+
+/// Marks a stored vector as matching built_from when its document is unchanged.
+pub fn confirm_embedding(recipe_id: str, document: str, built_from: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE recipe_embeddings SET updated_at=? WHERE recipe_id=? AND document=?",
+        [sql.text(built_from), sql.text(recipe_id), sql.text(document)],
+    )?
+    ()
+}
+
+@derive(sql.Row)
+priv struct EmbeddingRow {
+    priv document: str,
+    priv vector: Vec<u8>,
+}
+
+/// The document and vector of the most recently built search vector.
+pub fn newest_embedding() -> Option<(str, Vec<f32>)> needs { sql.Db } fails { sql.Error } {
+    let dims: i64 = (EMBEDDING_DIMENSIONS * 4u64).to_i64()
+    let row: Option<EmbeddingRow> = sql.query_opt<EmbeddingRow>(
+        "SELECT document,vector FROM recipe_embeddings WHERE length(vector)=? ORDER BY updated_at DESC, recipe_id LIMIT 1",
+        [sql.int(dims)],
+    )?
+    if row is .Some(r) {
+        let vec_opt: Option<Vec<f32>> = from_blob(r.vector)
+        if vec_opt is .Some(v) { return Option.Some((r.document, v)) }
+    }
+    Option.None
+}
+
+/// Drops every recipe's search vector.
+pub fn clear_embeddings() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM recipe_embeddings", [])?
+    ()
+}
+
+@derive(sql.Row)
+priv struct IndexedDbRow {
+    priv id: str,
+    priv title: str,
+    priv vector: Vec<u8>,
+}
+
+/// Id, title and vector of each of the user's indexed recipes.
+pub fn indexed_recipes(user_id: str) -> Vec<Indexed> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<IndexedDbRow>(
+        "SELECT r.id AS id, r.title AS title, e.vector AS vector FROM recipe_embeddings e JOIN recipes r ON r.id = e.recipe_id WHERE r.user_id=?",
+        [sql.text(user_id)],
+    )?
+    let out: Vec<Indexed> = []
+    for row in move rows {
+        let vec_opt: Option<Vec<f32>> = from_blob(row.vector)
+        if vec_opt is .Some(v) {
+            out.push(Indexed { id: row.id, title: row.title, vector: v })
+        }
+    }
+    out
+}

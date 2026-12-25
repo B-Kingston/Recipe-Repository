@@ -1,0 +1,123 @@
+/// The failures a handler may raise and what the reader sees, from the Rust `AppError`.
+namespace web
+
+/// One failure. `Internal` and `Template` details go to the log only.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    NotFound,
+    BadRequest(str),
+    Internal(str),
+    AiNotConfigured,
+    AiAddressNotAllowed,
+    MediaCleanerNotConfigured,
+    Ai,
+    AiLoginRefused(str),
+    CodexAuth(str),
+    ClaudeAuth(str),
+    CrossOrigin,
+    TooManyRequests(str),
+    CloudOffline,
+    SyncUnauthorized,
+    SyncGone,
+    SyncBadCredentials,
+    SyncBadCode(str),
+    SyncRateLimited(str),
+    SyncInvalidRequest(str),
+    /// The conflicts as JSON array text.
+    SyncConflict(str),
+    SyncMissingBlob(Vec<str>),
+    SyncTooLarge(str),
+    SyncNotFound(str),
+    /// A request axum itself would refuse, answered as plain text: status and message.
+    Rejected { status: u16, message: str },
+}
+
+pub const GENERIC_FAILURE: str = "Something went wrong on our side. Please try again."
+/// Plain refusal when the small pool of waiting web workers is full.
+pub const BUSY_TEXT: str = "busy, try again"
+
+pub fn busy_error() -> Error {
+    Error.Rejected { status: 503u16, message: BUSY_TEXT.clone() }
+}
+
+/// The error's own text, details included: for the log.
+pub fn Error.detail(e: Error) -> str {
+    match e {
+        .NotFound => "That page was not found.",
+        .BadRequest(m) | .Internal(m) | .AiLoginRefused(m) | .TooManyRequests(m) | .SyncBadCode(m)
+            | .SyncRateLimited(m) | .SyncInvalidRequest(m) | .SyncTooLarge(m) | .SyncNotFound(m) => m.clone(),
+        .AiNotConfigured => "The AI service is not configured. Authorise Codex, connect your Claude subscription, or add an API endpoint from the Settings page.",
+        .AiAddressNotAllowed => "The address points to the home network and is not allowed for this service.",
+        .MediaCleanerNotConfigured => "The video cleaner's AI provider is not connected. Choose one in Settings before importing a video.",
+        .Ai => "The AI service could not prepare the recipe. Please try again.",
+        .CodexAuth(m) => "Codex authorisation failed: $m",
+        .ClaudeAuth(m) => "Claude authorisation failed: $m",
+        .CrossOrigin => "This form was sent from another site, so it was refused.",
+        .CloudOffline => "Couldn't reach the cloud.",
+        .SyncUnauthorized => "That device token is no longer valid.",
+        .SyncGone => "Your cloud account was deleted.",
+        .SyncBadCredentials => "Username or password is incorrect.",
+        .SyncConflict(_) => "A pushed document is out of date.",
+        .SyncMissingBlob(_) => "A pushed document references a blob the hub does not have.",
+        .Rejected { message, .. } => message.clone(),
+    }
+}
+
+/// What the reader is told: [[Error.detail]], or [[GENERIC_FAILURE]] for a server-side failure.
+pub fn Error.user_message(e: Error) -> str {
+    match e {
+        .Internal(_) | .CodexAuth(_) | .ClaudeAuth(_) => GENERIC_FAILURE,
+        _ => e.detail(),
+    }
+}
+
+/// The contents of the HTML error page.
+@derive(std.Eq, std.Show)
+pub struct ErrorView { pub status: u16, pub heading: str, pub message: str, pub settings_link: bool }
+
+pub fn Error.view(e: Error) -> ErrorView {
+    let (status, heading, settings_link): (u16, str, bool) = match e {
+        .NotFound => (404u16, "Not found", false),
+        .BadRequest(_) => (400u16, "Something needs attention", false),
+        .AiNotConfigured => (500u16, "AI is not set up", true),
+        .AiAddressNotAllowed => (500u16, "Address not allowed", true),
+        .MediaCleanerNotConfigured => (500u16, "Video cleaner not set up", true),
+        .Ai => (500u16, "Recipe not created", false),
+        .CrossOrigin => return ErrorView { status: 403u16, heading: "Request refused", message: "${e.detail()} Open the page here and try again.", settings_link: false },
+        .TooManyRequests(_) => (429u16, "Too many attempts", false),
+        .CloudOffline => (503u16, "Offline", false),
+        .AiLoginRefused(_) => (500u16, "AI sign-in needs attention", true),
+        .CodexAuth(_) | .ClaudeAuth(_) => return ErrorView { status: 500u16, heading: "Sign-in did not work", message: e.detail(), settings_link: true },
+        _ => (500u16, "Something went wrong", false),
+    }
+    ErrorView { status, heading, message: e.user_message(), settings_link }
+}
+
+/// The response of the errors that never use the HTML page: the `/v1` JSON ones and [[Error.Rejected]].
+pub fn Error.plain_response(e: Error) -> Option<http.Response> {
+    let (status, code): (u16, str) = match e {
+        .SyncUnauthorized => (401u16, "unauthorized"),
+        .SyncGone => (410u16, "account_deleted"),
+        .SyncBadCredentials => (401u16, "bad_credentials"),
+        .SyncBadCode(_) => (401u16, "bad_code"),
+        .SyncRateLimited(_) => (429u16, "rate_limited"),
+        .SyncInvalidRequest(_) => (400u16, "invalid_request"),
+        .SyncTooLarge(_) => (413u16, "quota"),
+        .SyncNotFound(_) => (404u16, "not_found"),
+        .SyncConflict(conflicts) => return .Some(json_text(409u16, "{\"code\":\"conflict\",\"conflicts\":$conflicts}")),
+        .SyncMissingBlob(blobs) => return .Some(json_text(422u16, "{\"blobs\":${std.json.encode<Vec<str>>(blobs)},\"code\":\"missing_blob\"}")),
+        .Rejected { status, message } => {
+            let out: http.Response = http.Response.text(status, message.clone())
+                .with_content_type("text/plain; charset=utf-8")
+            if status == 413u16 { return .Some(out.with_header("Connection", "close")) }
+            return .Some(out)
+        },
+        _ => return .None,
+    }
+    .Some(json_text(status, "{\"code\":\"$code\",\"message\":${std.json.encode<str>(e.detail())}}"))
+}
+
+/// A JSON response from finished JSON text.
+pub fn json_text(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}

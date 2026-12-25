@@ -1,0 +1,369 @@
+/// Builds the typed page views from the library, hooks and request query.
+namespace recipes
+
+fn note_choices(versions: [library.VersionListRow], selected: Option<i64>) -> Vec<views.VersionChoice> {
+    let out: Vec<views.VersionChoice> = []
+    let current_version: Option<i64> = .None
+    let current_label: str = "This version"
+    if versions.len() > 0u64 {
+        let row = versions[0u64]
+        current_version = .Some(row.version)
+        current_label = "This version (v${row.version} · ${row.label})"
+    }
+    let about_current: bool = match selected {
+        .Some(v) => current_version == .Some(v),
+        .None => false,
+    }
+    out.push(views.VersionChoice { value: "", label: "The whole recipe", selected: selected is .None })
+    let current_value: str = "current"
+    if about_current {
+        match selected {
+            .Some(v) => current_value = "$v",
+            .None => (),
+        }
+    }
+    out.push(views.VersionChoice { value: current_value, label: current_label, selected: about_current })
+    let at: u64 = 1u64
+    while at < versions.len() {
+        let row = versions[at]
+        out.push(views.VersionChoice {
+            value: "${row.version}",
+            label: "v${row.version} · ${row.label} · ${row.created_display}",
+            selected: selected == .Some(row.version),
+        })
+        at += 1u64
+    }
+    match selected {
+        .Some(v) => {
+            let present: bool = false
+            for row in versions {
+                if row.version == v { present = true }
+            }
+            if !present {
+                out.push(views.VersionChoice {
+                    value: "$v",
+                    label: "v$v (deleted)",
+                    selected: true,
+                })
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+fn about_text(versions: [library.VersionListRow], version: Option<i64>) -> (str, Option<i64>) {
+    let .Some(v) = version else { return ("Whole recipe", .None) }
+    for row in versions {
+        if row.version == v { return ("About v$v · ${row.label}", .Some(v)) }
+    }
+    ("About v$v (deleted)", .None)
+}
+
+fn build_notes_panel(
+    user_id: str,
+    recipe_id: str,
+    versions: [library.VersionListRow],
+    fixed_version: Option<i64>,
+    back: str,
+    flash: str,
+) -> views.NotesPanel needs { RecipeHooks } fails { web.Error } {
+    let panel_notes: Vec<views.NoteView> = []
+    for note in RecipeHooks.notes(user_id, recipe_id)? {
+        let include: bool = match fixed_version {
+            .Some(v) => note.version == .Some(v),
+            .None => true,
+        }
+        if !include { continue }
+        let (about, version_link) = about_text(versions, note.version)
+        panel_notes.push(views.NoteView {
+            choices: note_choices(versions, note.version),
+            time: library.display_timestamp(note.created_at),
+            from_chat: note.chat_message_id is .Some(_),
+            id: note.id.clone(),
+            body: note.body.clone(),
+            has_photo: note.has_photo,
+            about,
+            version_link,
+        })
+    }
+    views.NotesPanel {
+        recipe_id: recipe_id.clone(),
+        notes: panel_notes,
+        choices: note_choices(versions, .None),
+        fixed_version,
+        back: back.clone(),
+        notice: notes_notice(flash),
+    }
+}
+
+fn build_step(
+    block: recipe.Block,
+    edit: Option<str>,
+    sc: scale.Scale,
+    stored: Vec<str>,
+    shown: Vec<str>,
+    moment: Option<library.StepMoment>,
+    still_seconds: [u64],
+    id: str,
+) -> (views.ViewStep, recipe.ViewStep) {
+    let ingredients_text: str = std.text.join(stored, "\n")
+    let scaled: Vec<str> = []
+    for line in shown {
+        scaled.push(sc.line(line))
+    }
+    let block_view: recipe.ViewBlock = recipe.ViewBlock.from_block(block, edit, sc)
+    let moment_recipe: Option<recipe.MomentView> = match moment {
+        .Some(m) => {
+            let mv: views.MomentView = moment_view(m, still_seconds, "/recipes/$id/stills")
+            .Some(recipe.MomentView { label: mv.label.clone(), source: mv.source.clone(), stills: mv.stills.clone() })
+        }
+        .None => .None,
+    }
+    let moment_views: Option<views.MomentView> = match moment {
+        .Some(m) => .Some(moment_view(m, still_seconds, "/recipes/$id/stills")),
+        .None => .None,
+    }
+    let view_step: views.ViewStep = views.ViewStep {
+        block: to_view_block(block_view.clone()),
+        ingredients: scaled.clone(),
+        ingredients_text: ingredients_text.clone(),
+        moment: moment_views,
+    }
+    let recipe_step: recipe.ViewStep = recipe.ViewStep {
+        block: block_view,
+        ingredients: scaled,
+        ingredients_text,
+        moment: moment_recipe,
+    }
+    (view_step, recipe_step)
+}
+
+pub fn build_recipe_page(
+    user_id: str,
+    id: str,
+    query: RecipeQuery,
+    flash: str,
+) -> views.RecipeView needs { sql.Db, RecipeHooks, base.Settings, std.Log } fails { web.Error } {
+    let (rec, owner) = try { library.find_readable_recipe(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
+    let read_only: bool = owner is .Some(_)
+    let owner_id: str = user_id.clone()
+    let shared_by: str = ""
+    match owner {
+        .Some(o) => {
+            owner_id = o.id.clone()
+            shared_by = o.username.clone()
+        }
+        .None => (),
+    }
+    let all_blocks: Vec<recipe.Block> = try { library.blocks(rec.id.clone())? } catch { e => fail db_error(e) }
+    let ingredient_blocks: Vec<recipe.Block> = []
+    let step_blocks: Vec<recipe.Block> = []
+    for block in move all_blocks {
+        if block.section == "ingredient" {
+            ingredient_blocks.push(block)
+        } else {
+            step_blocks.push(block)
+        }
+    }
+    let edit: Option<str> = query.edit
+    let proposed_choices: Vec<i64> = scale.parse_choices(rec.serving_choices_json.clone())
+    let sc: scale.Scale = scale.Scale.for_recipe(rec.servings, query.serves, proposed_choices.clone())
+    let view_scale: views.Scale = to_view_scale(sc.clone(), scale.serving_choices(sc.original, proposed_choices))
+    let ingredients: Vec<views.ViewBlock> = []
+    for block in ingredient_blocks {
+        let vb: recipe.ViewBlock = recipe.ViewBlock.from_block(block, edit, sc)
+        ingredients.push(to_view_block(vb))
+    }
+    let uses = try { library.step_ingredients_by_step(rec.id.clone())? } catch { e => fail db_error(e) }
+    let source_list: Vec<recipe.Source> = try { library.sources(owner_id.clone(), rec.id.clone())? } catch { e => fail db_error(e) }
+    let source_views: Vec<views.Source> = []
+    for s in source_list {
+        source_views.push(to_view_source(s.clone()))
+    }
+    let video_url: Option<str> = social_source_url(source_views)
+    let moments_shown: bool = (video_url is .Some(_)) && step_moments_enabled(owner_id.clone())?
+    let step_moments_map: Map<str, library.StepMoment> = Map.new<str, library.StepMoment>()
+    if moments_shown {
+        for entry in RecipeHooks.step_moments(rec.id.clone())? {
+            step_moments_map.insert(entry.step_id.clone(), entry.moment)
+        }
+    }
+    let moments_pending: bool = !read_only && moments_shown && RecipeHooks.moments_pending(rec.id.clone())?
+    let can_find_moments: bool = !read_only && moments_shown && RecipeHooks.embedder_configured()?
+        && !moments_pending && !RecipeHooks.moment_pool_present(rec.id.clone())?
+    let still_seconds: Vec<u64> = if step_moments_map.len() == 0u64 {
+        []
+    } else {
+        RecipeHooks.still_seconds(rec.id.clone())?
+    }
+    let prepared_ingredients: recipe.PreparedIngredients = recipe.prepare_ingredients(ingredient_blocks)
+    let steps: Vec<views.ViewStep> = []
+    let recipe_steps: Vec<recipe.ViewStep> = []
+    for block in step_blocks {
+        let stored: Vec<str> = match uses.remove(block.id.clone()) {
+            .Some(v) => v,
+            .None => [],
+        }
+        let shown: Vec<str> = if stored.is_empty() {
+            recipe.infer_step_ingredients_prepared(block.text.clone(), prepared_ingredients)
+        } else {
+            stored.clone()
+        }
+        let moment: Option<library.StepMoment> = match step_moments_map.lookup(block.id.clone()) {
+            .Some(m) => .Some(m),
+            .None => .None,
+        }
+        let moment_clone: Option<library.StepMoment> = moment
+        let (view_step, recipe_step) = build_step(block, edit, sc, stored, shown, moment_clone, still_seconds, rec.id)
+        steps.push(view_step)
+        recipe_steps.push(recipe_step)
+    }
+    let chart_view: bool = match query.view {
+        .Some(v) => v == "chart",
+        .None => false,
+    }
+    let chart = recipe.build_chart(rec, ingredient_blocks, recipe_steps, query.step, sc)
+    let chart_views: views.ChartView = to_view_chart(chart)
+    let thumb_options: Vec<views.DraftThumbView> = []
+    if !read_only {
+        for row in try { library.find_recipe_thumbnails(user_id.clone(), rec.id.clone())? } catch { e => fail db_error(e) } {
+            thumb_options.push(views.DraftThumbView {
+                index: if row.idx > 0i64 { row.idx.to_u64() } else { 0u64 },
+                seconds: if row.seconds > 0i64 { row.seconds.to_u64() } else { 0u64 },
+            })
+        }
+    }
+    let pending_frames: bool = !read_only && RecipeHooks.thumbnail_pending(rec.id.clone())?
+    let thumb_state: str = if pending_frames {
+        "pending"
+    } else if !thumb_options.is_empty() {
+        "choosing"
+    } else {
+        "idle"
+    }
+    let cfg: base.Config = base.Settings.config()
+    let can_pick_video_frames: bool = !read_only && cfg.thumbnails && video_url is .Some(_)
+    let versions_lib: Vec<library.VersionListRow> = if read_only {
+        []
+    } else {
+        try { library.recipe_versions(user_id.clone(), rec.id.clone())? } catch { e => fail db_error(e) }
+    }
+    let versions_view: Vec<views.VersionListRow> = []
+    for row in versions_lib {
+        versions_view.push(to_view_version_row(row.clone()))
+    }
+    let back: str = match (chart_view, query.step) {
+        (true, .Some(step)) => "/recipes/${rec.id}?view=chart&step=$step${sc.query}",
+        (true, .None) => "/recipes/${rec.id}?view=chart${sc.query}",
+        (false, _) => "/recipes/${rec.id}${sc.page_query()}",
+    }
+    let chat_panel: Option<views.ChatPanel> = .None
+    let notes: Option<views.NotesPanel> = .None
+    let filing: Option<views.Filing> = .None
+    let share: Option<bool> = .None
+    if !read_only {
+        chat_panel = chat.panel_for(user_id, rec, back, flash)?
+        let notes_back: str = "/recipes/${rec.id}${sc.page_query()}"
+        notes = .Some(build_notes_panel(user_id, rec.id, versions_lib, .None, notes_back, flash)?)
+        filing = RecipeHooks.filing(user_id, rec.id)?
+        if RecipeHooks.in_group(user_id)? {
+            share = .Some(rec.shared)
+        }
+    }
+    let edit_meta: bool = query.edit_meta is .Some(_)
+    views.RecipeView {
+        account_menu: .None,
+        recipe: to_view_recipe(rec.clone()),
+        ingredients,
+        steps,
+        sources: source_views,
+        chart: chart_views,
+        chart_view,
+        edit_meta,
+        has_photo: rec.has_photo,
+        thumb_state,
+        can_pick_video_frames,
+        moments_pending,
+        can_find_moments,
+        thumb_options,
+        versions: versions_view,
+        active_version: 0i64,
+        servings_value: option_number(rec.servings),
+        prep_value: option_number(rec.prep_minutes),
+        cook_value: option_number(rec.cook_minutes),
+        chat: chat_panel,
+        notes,
+        scale: view_scale,
+        filing,
+        shared_by,
+        share,
+    }
+}
+
+pub fn build_version_page(
+    user_id: str,
+    id: str,
+    version: i64,
+    flash: str,
+) -> views.VersionView needs { sql.Db, RecipeHooks } fails { web.Error } {
+    let rec: recipe.Recipe = try { library.find_recipe(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
+    let detail: library.VersionDetail = try { library.find_version_detail(user_id.clone(), id.clone(), version)? } catch { e => fail version_error(e) }
+    let versions_lib: Vec<library.VersionListRow> = try { library.recipe_versions(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
+    let notes_back: str = "/recipes/${id}/versions/${detail.version}"
+    let notes: views.NotesPanel = build_notes_panel(
+        user_id,
+        id.clone(),
+        versions_lib,
+        .Some(detail.version),
+        notes_back,
+        flash,
+    )?
+    let versions_view: Vec<views.VersionListRow> = []
+    for row in versions_lib {
+        versions_view.push(to_view_version_row(row.clone()))
+    }
+    let snapshot_view: views.RecipeSnapshot = to_view_snapshot(detail.snapshot.clone())
+    let created_display: str = library.display_timestamp(detail.created_at.clone())
+    views.VersionView {
+        account_menu: .None,
+        recipe: to_view_recipe(rec),
+        version: detail.version,
+        label: detail.label,
+        created_at: detail.created_at,
+        created_display,
+        snapshot: snapshot_view,
+        servings_value: option_number(detail.snapshot.servings),
+        prep_value: option_number(detail.snapshot.prep_minutes),
+        cook_value: option_number(detail.snapshot.cook_minutes),
+        versions: versions_view,
+        active_version: detail.version,
+        notes,
+    }
+}
+
+pub fn build_delete_page(user_id: str, id: str) -> views.DeleteView needs { sql.Db } fails { web.Error } {
+    let rec: recipe.Recipe = try { library.find_recipe(user_id, id)? } catch { e => fail db_error(e) }
+    views.DeleteView { account_menu: .None, recipe: to_view_recipe(rec) }
+}
+
+pub fn build_add_recipe_page(user_id: str, url: str) -> views.AddRecipeView needs { base.Settings, sql.Db, std.Log } {
+    let cfg: base.Config = base.Settings.config()
+    let guidance: str = if cfg.search_grounding {
+        "An idea, a recipe to recreate, recipe links, or an Instagram or Facebook reel. Links are researched, a reel is read from the video, and you review the draft before it is saved."
+    } else {
+        "An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved."
+    }
+    views.AddRecipeView {
+        account_menu: .None,
+        error: "",
+        guidance,
+        search_grounding: cfg.search_grounding,
+        prompt: url.clone(),
+        use_description: true,
+        use_audio: true,
+        use_ocr: true,
+        cleaner_configured: media_cleaner_configured(user_id),
+        ai_key_needed: !ai_ready(user_id),
+    }
+}

@@ -1,0 +1,504 @@
+namespace library
+
+// src/tests/chat.rs: two_questions_sent_at_once_start_one_answer
+test "src/tests/chat.rs two questions sent at once start one answer" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let first = start_chat_turn("u1", "r", "First?")?
+        let second = start_chat_turn("u1", "r", "Second?")?
+        let started = first.is_some() || second.is_some()
+        let both = first.is_some() && second.is_some()
+        assert started && !both
+        assert chat_thread("u1", "r")?.len() == 2u64
+    }
+}
+
+// src/tests/chat.rs: chats_are_private_to_the_account (SQL part)
+test "src/tests/chat.rs chats are private to the account" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_recipe("r2", "u2", "Dal")?
+        let _ = start_chat_turn("u1", "r", "A private question")?
+        assert chat_thread("u2", "r")?.is_empty()
+        clear_chat("u2", "r")?
+        assert chat_thread("u1", "r")?.len() == 2u64
+        clear_chat("u1", "r")?
+        assert chat_thread("u1", "r")?.is_empty()
+        assert chat_thread("u2", "r2")?.is_empty()
+    }
+}
+
+// src/tests/chat.rs: interrupted_answers_fail_at_startup
+test "src/tests/chat.rs interrupted answers fail at startup" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let pending = start_chat_turn("u1", "r", "Still there?")?
+        let pid: str = match pending { .Some(v) => v, .None => { assert false; "" } }
+        fail_interrupted_chats()?
+        let rows = sql.query_as<ChatStatusRow>("SELECT id,status,change_state FROM recipe_chat_messages WHERE role='assistant' ORDER BY rowid", [])?
+        assert rows.len() == 1u64
+        assert rows[0u64].id == pid && rows[0u64].status == "failed" && rows[0u64].change_state == ""
+    }
+}
+
+@derive(sql.Row)
+priv struct ChatStatusRow { priv id: str, priv status: str, priv change_state: str }
+
+// src/tests/chat.rs: model_labels_are_tidied_or_dropped
+test "src/tests/chat.rs model labels are tidied or dropped" {
+    assert model_label(" made vegan. ") == "Made vegan"
+    assert model_label("Serves 6") == "Serves 6"
+    assert model_label("Eggs → tofu") == "Eggs → tofu"
+    assert model_label("Swapped the eggs for tofu") == ""
+    assert model_label("Extraordinarilylongsingleword") == ""
+    assert model_label("   ") == ""
+}
+
+// src/tests/chat.rs: change_summaries_name_what_differs
+test "src/tests/chat.rs change summaries name what differs" {
+    let before = chat_snapshot()
+    let after = chat_snapshot()
+    assert change_summary(before, after) == "Recipe saved"
+    after.servings = .Some(6i64)
+    assert change_summary(before, after) == "Servings changed"
+    after.ingredients[0u64].quantity = "9"
+    assert change_summary(before, after) == "Servings and ingredients changed"
+    after.steps[0u64].text = "Crack in 9 eggs."
+    assert change_summary(before, after) == "Recipe changed"
+    assert divider_label("Serves 6", before, after) == "Serves 6"
+    assert divider_label("", before, after) == "Recipe changed"
+}
+
+// src/tests/chat.rs: an_answer_keeps_only_web_sources_once_each (pure part)
+test "src/tests/chat.rs sources json keeps only web links once each" {
+    assert sources_json([]) == ""
+    let kept = sources_json([
+        recipe.Source { title: "Serious Eats", url: "https://www.seriouseats.com/shakshuka" },
+        recipe.Source { title: "Again", url: "https://www.seriouseats.com/shakshuka" },
+        recipe.Source { title: "Script", url: "javascript:alert(1)" },
+    ])
+    assert kept == "[{\"title\":\"Serious Eats\",\"url\":\"https://www.seriouseats.com/shakshuka\"}]"
+    assert sources_json([recipe.Source { title: "  ", url: "https://example.com" }]) == "[{\"title\":\"https://example.com\",\"url\":\"https://example.com\"}]"
+}
+
+// src/tests/chat.rs: accepting_a_proposal_applies_it_in_place_and_marks_the_thread
+test "src/tests/chat.rs accepting a proposal applies it in place and marks the thread" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let answer = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+        let _ = start_chat_turn("u1", "r", "Later question")?
+        let outcome = accept_chat_proposal("u1", "r", answer)?
+        assert outcome is AcceptOutcome.Applied
+        let blocks_now = blocks("r")?
+        assert blocks_now.len() == 5u64
+        assert blocks_now[0u64].id == "i-eggs" && blocks_now[0u64].text == "firm tofu" && blocks_now[0u64].quantity == "400" && blocks_now[0u64].unit == "g"
+        assert blocks_now[1u64].section == "ingredient" && blocks_now[1u64].position == 1i64 && blocks_now[1u64].text == "salt"
+        assert blocks_now[2u64].id == "s-sauce"
+        assert blocks_now[3u64].id == "s-eggs" && blocks_now[3u64].text == "Crumble in the tofu and cover."
+        assert blocks_now[4u64].position == 2i64 && blocks_now[4u64].text == "Serve with bread."
+        let saved = recipe_snapshot("u1", "r")?
+        assert saved.servings == .Some(6i64)
+        assert saved.steps[1u64].ingredients == ["400 g firm tofu", "1 tsp salt"]
+        let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
+        assert chart == ""
+        let thread = chat_thread("u1", "r")?
+        let last = thread[thread.len() - 1u64]
+        assert last.role == "change" && last.status == "done" && last.content == "Made vegan"
+        assert change_state_of(answer)? == "applied"
+        let versions = recipe_versions("u1", "r")?
+        assert versions.len() == 2u64
+        assert versions[0u64].label == "Chat: Made vegan"
+        assert versions[1u64].label == "Original recipe"
+        let again = accept_chat_proposal("u1", "r", answer)?
+        assert again is AcceptOutcome.Gone
+        let dividers: u64 = 0u64
+        for row in chat_thread("u1", "r")? {
+            if row.role == "change" { dividers += 1u64 }
+        }
+        assert dividers == 1u64
+    }
+}
+
+// src/tests/chat.rs: a_details_only_change_keeps_the_chart_and_an_unusable_label_falls_back
+test "src/tests/chat.rs details only change keeps chart and unusable label falls back" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let after = vegan_proposal(before)
+        let ings: Vec<recipe.ProposedIngredient> = []
+        for i in 0u64..before.ingredients.len() {
+            let it = before.ingredients[i].clone()
+            ings.push(recipe.ProposedIngredient { from: Option.Some(i), name: it.name, quantity: it.quantity, unit: it.unit, optional: it.optional })
+        }
+        let sts: Vec<recipe.ProposedStep> = []
+        for i in 0u64..before.steps.len() {
+            let st = before.steps[i].clone()
+            sts.push(recipe.ProposedStep { from: Option.Some(i), text: st.text, ingredients: st.ingredients })
+        }
+        after.ingredients = ings
+        after.steps = sts
+        let answer = seed_proposal("u1", "r", "Scaled the whole recipe up for a crowd", after)?
+        let outcome = accept_chat_proposal("u1", "r", answer)?
+        assert outcome is AcceptOutcome.Applied
+        let thread = chat_thread("u1", "r")?
+        assert thread[thread.len() - 1u64].content == "Servings changed"
+        let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
+        assert chart == "{\"chart\":1}"
+    }
+}
+
+// src/tests/chat.rs: a_proposal_is_refused_once_the_recipe_changed_since
+test "src/tests/chat.rs a proposal is refused once the recipe changed since" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let answer = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+        let _ = sql.exec("UPDATE recipes SET title='Green shakshuka',updated_at='2099-01-01T00:00:00+00:00' WHERE id='r'", [])?
+        let outcome = accept_chat_proposal("u1", "r", answer)?
+        assert outcome is AcceptOutcome.Stale
+        assert change_state_of(answer)? == "ready"
+        assert recipe_snapshot("u1", "r")?.ingredients[0u64].name == "eggs"
+    }
+}
+
+// src/tests/chat.rs: denying_a_proposal_leaves_the_recipe_as_it_was
+test "src/tests/chat.rs denying a proposal leaves the recipe as it was" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let answer = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+        assert decline_chat_proposal("u1", "r", answer)?
+        assert change_state_of(answer)? == "discarded"
+        assert recipe_snapshot("u1", "r")? == before
+        assert !decline_chat_proposal("u1", "r", answer)?
+        let outcome = accept_chat_proposal("u1", "r", answer)?
+        assert outcome is AcceptOutcome.Gone
+        assert recipe_snapshot("u1", "r")? == before
+    }
+}
+
+// src/tests/chat.rs: another_account_cannot_accept_or_deny_a_proposal
+test "src/tests/chat.rs another account cannot accept or deny a proposal" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_recipe("r2", "u2", "Dal")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let answer = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+        assert accept_chat_proposal("u2", "r", answer)? is AcceptOutcome.Gone
+        assert !decline_chat_proposal("u2", "r", answer)?
+        assert accept_chat_proposal("u2", "r2", answer)? is AcceptOutcome.Gone
+        assert change_state_of(answer)? == "ready"
+    }
+}
+
+// src/tests/chat.rs: every_hand_edit_between_proposal_and_accept_makes_the_proposal_stale
+test "src/tests/chat.rs every hand edit makes a proposal stale" {
+    for edit in ["details", "add", "edit", "move", "delete", "restore"] {
+        provide { SeqClock, SeqRandom, sqlite.Memory } {
+            let _ = sqlite.migrate_embedded()?
+            seed_user("u1")?
+            seed_recipe("r", "u1", "Shakshuka")?
+            seed_chat_blocks("r")?
+            if edit == "restore" {
+                let _ = update_recipe("u1", "r", details_servings("Shakshuka", "", "Spicy", .Some(4i64)))?
+            }
+            let before = recipe_snapshot("u1", "r")?
+            let answer = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+            let proposed_over = recipe_snapshot("u1", "r")?
+            if edit == "details" {
+                let _ = update_recipe("u1", "r", details_servings("Green shakshuka", "", "", .Some(4i64)))?
+            } else if edit == "add" {
+                let _ = add_block("u1", "r", "step", "Rest for 2 minutes.", .None, .None, false, .None)?
+            } else if edit == "edit" {
+                let _ = update_block("u1", "r", "s-eggs", "Crack in 8 eggs and cover.", .None, .None, false, .Some("8 eggs"))?
+            } else if edit == "move" {
+                let _ = move_block("u1", "r", "s-eggs", "up", .Some(edit_text("")))?
+            } else if edit == "delete" {
+                delete_block("u1", "r", "i-onion")?
+            } else {
+                let _ = restore_version("u1", "r", 1i64)?
+            }
+            let edited = recipe_snapshot("u1", "r")?
+            assert edited != proposed_over
+            let outcome = accept_chat_proposal("u1", "r", answer)?
+            assert outcome is AcceptOutcome.Stale
+            assert recipe_snapshot("u1", "r")? == edited
+            assert change_state_of(answer)? == "ready"
+            let dividers: u64 = 0u64
+            for row in chat_thread("u1", "r")? { if row.role == "change" { dividers += 1u64 } }
+            assert dividers == 0u64
+        }
+    }
+}
+
+// src/tests/chat.rs: blocks_added_without_a_new_timestamp_still_make_the_proposal_stale
+test "src/tests/chat.rs blocks added without a new timestamp still make a proposal stale" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let answer = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('s-extra','r','step',2,'Garnish.')", [])?
+        assert accept_chat_proposal("u1", "r", answer)? is AcceptOutcome.Stale
+        assert recipe_snapshot("u1", "r")?.steps.len() == 3u64
+    }
+}
+
+// src/tests/chat.rs: a_thread_cleared_while_the_model_runs_drops_the_late_answer
+test "src/tests/chat.rs a thread cleared while the model runs drops the late answer" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let answer: str = match start_chat_turn("u1", "r", "Make it vegan")? { .Some(v) => v, .None => { assert false; "" } }
+        clear_chat("u1", "r")?
+        let before = chat_snapshot()
+        let json: str = std.json.encode(recipe.ChatProposal { before: before.clone(), after: proposal_over(before) })
+        finish_chat_answer("u1", "r", answer, "Done.", "", AnswerProposal.Ready(ProposalRow { label: "Made vegan", json: json, base: "x" }))?
+        assert chat_thread("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/chat.rs: a_refused_proposal_says_the_change_was_not_made
+test "src/tests/chat.rs a refused proposal says the change was not made" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let answer: str = match start_chat_turn("u1", "r", "Make it vegan")? { .Some(v) => v, .None => { assert false; "" } }
+        finish_chat_answer("u1", "r", answer, "Swapped the eggs for tofu.", "", AnswerProposal.Refused)?
+        assert change_state_of(answer)? == "failed"
+    }
+}
+
+// src/tests/chat.rs: a_ready_row_from_before_proposals_renders_and_cannot_be_accepted
+test "src/tests/chat.rs a ready row without a proposal cannot be accepted" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let answer: str = match start_chat_turn("u1", "r", "Make it vegan")? { .Some(v) => v, .None => { assert false; "" } }
+        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='I will make it vegan.',change_state='ready' WHERE id=?", [sql.text(answer)])?
+        let before = recipe_snapshot("u1", "r")?
+        assert accept_chat_proposal("u1", "r", answer)? is AcceptOutcome.Gone
+        assert decline_chat_proposal("u1", "r", answer)?
+        assert change_state_of(answer)? == "discarded"
+        assert recipe_snapshot("u1", "r")? == before
+    }
+}
+
+// src/tests/chat.rs: accepting_saves_exactly_what_the_proposal_showed
+test "src/tests/chat.rs accepting saves exactly what the proposal showed" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let _ = sql.exec("INSERT INTO recipe_step_moments(step_id,seconds,source) VALUES('s-eggs',42,'audio')", [])?
+        let before = recipe_snapshot("u1", "r")?
+        let after = proposal_over(before)
+        after.title = "  Shakshuka verte  "
+        after.ingredients[0u64].name = "œufs 🥚"
+        after.steps[1u64].text = "Cassez les œufs — couvrez."
+        after.steps[1u64].ingredients = ["½ onion", "½ onion"]
+        let expected_after = after.clone()
+        let answer = seed_proposal("u1", "r", "Œufs", after)?
+        let outcome = accept_chat_proposal("u1", "r", answer)?
+        assert outcome is AcceptOutcome.Applied
+        let seconds: i64 = sql.scalar<i64>("SELECT seconds FROM recipe_step_moments WHERE step_id='s-eggs'", [])?
+        assert seconds == 42i64
+        let expected = expected_after.snapshot()
+        expected.title = scale.trim_unicode(expected.title)
+        assert recipe_snapshot("u1", "r")? == expected
+        assert recipe_versions("u1", "r")?[0u64].label == "Chat: Œufs"
+    }
+}
+
+// src/tests/chat.rs: accepting_a_proposal_that_reorders_items_keeps_their_rows
+test "src/tests/chat.rs accepting a proposal that reorders items keeps their rows" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let after = proposal_over(before)
+        after.ingredients.reverse()
+        after.steps.reverse()
+        let answer = seed_proposal("u1", "r", "Eggs first", after)?
+        assert accept_chat_proposal("u1", "r", answer)? is AcceptOutcome.Applied
+        let rows = sql.query_as<BlockRowId>("SELECT id,section,position FROM recipe_blocks WHERE recipe_id='r' ORDER BY section,position", [])?
+        assert rows.len() == 4u64
+        assert rows[0u64].id == "i-onion" && rows[0u64].position == 0i64
+        assert rows[1u64].id == "i-eggs" && rows[1u64].position == 1i64
+        assert rows[2u64].id == "s-eggs" && rows[2u64].position == 0i64
+        assert rows[3u64].id == "s-sauce" && rows[3u64].position == 1i64
+    }
+}
+
+@derive(sql.Row)
+priv struct BlockRowId { priv id: str, priv section: str, priv position: i64 }
+
+// src/tests/chat.rs: accepting_a_step_added_at_the_start_shifts_the_others_down
+test "src/tests/chat.rs accepting a step added at the start shifts the others down" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let after = proposal_over(before)
+        let new_steps: Vec<recipe.ProposedStep> = [
+            recipe.ProposedStep { from: .None, text: "Heat the oven to 200C.", ingredients: [] },
+        ]
+        let old_steps = after.steps.clone()
+        for st in move old_steps { new_steps.push(st) }
+        after.steps = new_steps
+        let answer = seed_proposal("u1", "r", "Preheat first", after)?
+        assert accept_chat_proposal("u1", "r", answer)? is AcceptOutcome.Applied
+        let saved = recipe_snapshot("u1", "r")?
+        assert saved.steps[0u64].text == "Heat the oven to 200C."
+        assert saved.steps.len() == 3u64
+    }
+}
+
+// src/tests/chat.rs: an_answer_landing_after_an_accept_shows_its_proposal_as_stale
+test "src/tests/chat.rs an answer landing after an accept is stale" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let first = seed_proposal("u1", "r", "Made vegan", vegan_proposal(before))?
+        let read_before = recipe_snapshot("u1", "r")?
+        let base_before: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+        let second: str = match start_chat_turn("u1", "r", "Serve 8")? { .Some(v) => v, .None => { assert false; "" } }
+        assert accept_chat_proposal("u1", "r", first)? is AcceptOutcome.Applied
+        let serves8 = proposal_over(read_before)
+        serves8.servings = .Some(8i64)
+        let json: str = std.json.encode(recipe.ChatProposal { before: read_before, after: serves8 })
+        finish_chat_answer("u1", "r", second, "Serves 8 now.", "", AnswerProposal.Ready(ProposalRow { label: "Serves 8", json: json, base: base_before }))?
+        assert accept_chat_proposal("u1", "r", second)? is AcceptOutcome.Stale
+        assert recipe_snapshot("u1", "r")?.servings == .Some(6i64)
+    }
+}
+
+// Offer runs: the offer is stored on its answer, the pressed run names it, and undo
+// restores the recipe only while it is still exactly what that run saved.
+test "offer undo restores the recipe and records a version" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let updated_before: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+        let offer_id: str = match start_chat_turn("u1", "r", "Is it vegan?")? { .Some(v) => v, .None => { assert false; "" } }
+        finish_chat_answer("u1", "r", offer_id, "No.", "", AnswerProposal.Offer("Make it vegan"))?
+        let offered = chat_thread("u1", "r")?
+        assert offered[offered.len() - 1u64].offer == "Make it vegan"
+        let run_id: str = match start_offer_turn("u1", "r", "Make it vegan", offer_id)? { .Some(v) => v, .None => { assert false; "" } }
+        let run_thread = chat_thread("u1", "r")?
+        assert run_thread[run_thread.len() - 1u64].offered_by == offer_id
+        let json: str = std.json.encode(recipe.ChatProposal { before: before.clone(), after: vegan_proposal(before) })
+        finish_chat_answer("u1", "r", run_id, "Swapped the eggs for tofu.", "", AnswerProposal.Ready(ProposalRow { label: "Made vegan", json: json, base: updated_before.clone() }))?
+        assert accept_chat_proposal("u1", "r", run_id)? is AcceptOutcome.Applied
+        let saved = recipe_snapshot("u1", "r")?
+        assert saved != before
+        let updated_after: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+        assert updated_after != updated_before
+        let versions_after = recipe_versions("u1", "r")?
+        assert versions_after[0u64].label == "Chat: Made vegan"
+        assert versions_after[1u64].label == "Original recipe"
+        let applied_rows = chat_thread("u1", "r")?
+        let saved_json: str = ""
+        for row in applied_rows { if row.id == run_id { saved_json = row.saved_json.clone() } }
+        assert !saved_json.is_empty()
+        assert undo_offered_change("u1", "r", offer_id)? is AcceptOutcome.Applied
+        assert recipe_snapshot("u1", "r")? == before
+        let updated_undo: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+        assert updated_undo != updated_after && updated_undo != updated_before
+        let versions_undo = recipe_versions("u1", "r")?
+        assert versions_undo[0u64].label == "Undone: Made vegan"
+        assert versions_undo[1u64].label == "Chat: Made vegan"
+        assert versions_undo[2u64].label == "Original recipe"
+        let after_undo = chat_thread("u1", "r")?
+        assert after_undo[after_undo.len() - 1u64].role == "change"
+        assert after_undo[after_undo.len() - 1u64].content == "Undone: Made vegan"
+        assert undo_offered_change("u1", "r", offer_id)? is AcceptOutcome.Gone
+    }
+}
+
+test "offer undo is stale after later edits and another account cannot touch the thread" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_recipe("r2", "u2", "Dal")?
+        seed_chat_blocks("r")?
+        let before = recipe_snapshot("u1", "r")?
+        let base: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+        let offer_id: str = match start_chat_turn("u1", "r", "Is it vegan?")? { .Some(v) => v, .None => { assert false; "" } }
+        finish_chat_answer("u1", "r", offer_id, "No.", "", AnswerProposal.Offer("Make it vegan"))?
+        let run_id: str = match start_offer_turn("u1", "r", "Make it vegan", offer_id)? { .Some(v) => v, .None => { assert false; "" } }
+        let json: str = std.json.encode(recipe.ChatProposal { before: before.clone(), after: vegan_proposal(before) })
+        finish_chat_answer("u1", "r", run_id, "Swapped the eggs for tofu.", "", AnswerProposal.Ready(ProposalRow { label: "Made vegan", json: json, base: base }))?
+        assert accept_chat_proposal("u1", "r", run_id)? is AcceptOutcome.Applied
+        let saved = recipe_snapshot("u1", "r")?
+        // Another account cannot undo or read the owner's thread.
+        assert undo_offered_change("u2", "r", offer_id)? is AcceptOutcome.Gone
+        assert chat_thread("u2", "r")?.is_empty()
+        assert recipe_snapshot("u1", "r")? == saved
+        // A later edit makes the offer's undo stale instead of losing that edit.
+        let _ = update_recipe("u1", "r", details_servings("Changed", "", "", .Some(4i64)))?
+        let edited = recipe_snapshot("u1", "r")?
+        assert undo_offered_change("u1", "r", offer_id)? is AcceptOutcome.Stale
+        assert recipe_snapshot("u1", "r")? == edited
+        assert undo_offered_change("u1", "r", offer_id)? is AcceptOutcome.Stale
+        // A stale proposal is refused too.
+        let stale_answer = seed_proposal("u1", "r", "Stale", vegan_proposal(edited))?
+        let _ = update_recipe("u1", "r", details_servings("Changed again", "", "", .Some(4i64)))?
+        assert accept_chat_proposal("u1", "r", stale_answer)? is AcceptOutcome.Stale
+        assert change_state_of(stale_answer)? == "ready"
+    }
+}
+
+test "start_chat_turn checks the recipe belongs to the user" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "R")?
+        assert (try { start_chat_turn("u2", "r", "cross")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { start_chat_turn("u1", "missing", "cross")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert chat_thread("u1", "r")?.is_empty()
+    }
+}

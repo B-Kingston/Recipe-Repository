@@ -1,0 +1,334 @@
+/// Shared merge fixtures from sync/fixtures/merge/*.json.
+/// Ported from src/tests/cloud_sync.rs::every_shared_merge_fixture_passes.
+namespace syncmerge
+
+priv struct FixtureError {
+    pub message: str
+}
+
+priv fn fixture_require(value: Option<Value>, what: str) -> Value fails { FixtureError } {
+    match value {
+        .Some(v) => v.clone(),
+        .None => fail FixtureError { message: "missing ${what}" },
+    }
+}
+
+priv fn fixture_require_doc(value: Option<DocState>, what: str) -> DocState fails { FixtureError } {
+    match value {
+        .Some(v) => v.clone(),
+        .None => fail FixtureError { message: "missing ${what}" },
+    }
+}
+
+priv fn fixture_str(value: Value, key: str) -> str fails { FixtureError } {
+    match Value.get_view(value, key) {
+        .Some(.Str { value: s }) => s,
+        _ => fail FixtureError { message: "missing string ${key}" },
+    }
+}
+
+priv fn fixture_i64(value: Value, key: str) -> i64 fails { FixtureError } {
+    match Value.get_view(value, key) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => fail FixtureError { message: "missing integer ${key}" },
+        },
+        .None => fail FixtureError { message: "missing integer ${key}" },
+    }
+}
+
+priv fn fixture_value_list_eq(a: Vec<Value>, b: Vec<Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+priv fn expected_matches(expected: Option<Value>, state: DocState) -> bool {
+    match expected {
+        .None => state.is_deleted(),
+        .Some(.Null) => state.is_deleted(),
+        .Some(body) => match state {
+            .Live(actual) => actual == body,
+            .Tombstone => false,
+        },
+    }
+}
+
+priv fn run_fixture(path: str, filename: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JsonError, FixtureError } {
+    let root: Value = parse_json(std.sys.Fs.read_text(path)?)?
+    let name: str = match Value.get_view(root, "name") {
+        .Some(.Str { value }) => value,
+        _ => filename.clone(),
+    }
+    let kind: str = fixture_str(root, "kind")?
+    let base: Option<DocState> = doc_state_of(Value.get_view(root, "base"))
+    let local: Option<DocState> = doc_state_of(Value.get_view(root, "local"))
+    let remote: DocState = match doc_state_of(Value.get_view(root, "remote")) {
+        .Some(r) => r,
+        .None => fail FixtureError { message: "${name}: remote" },
+    }
+    let expected: Value = match Value.get_view(root, "expected") {
+        .Some(v) => v,
+        .None => fail FixtureError { message: "${name}: expected" },
+    }
+    if !(expected is .Object { .. }) {
+        fail FixtureError { message: "${name}: expected must be an object" }
+    }
+    let expected_winner: Option<Value> = Value.get_view(expected, "winner")
+    let expected_extra: Vec<Value> = match Value.get_view(expected, "extraVersions") {
+        .Some(.List { items }) => items.clone(),
+        _ => Vec.new<Value>(),
+    }
+    let local_changed: bool = !same_doc(base, local)
+    match kind {
+        "recipe" => {
+            let recipe_id: str = match Value.get_view(root, "recipeId") {
+                .Some(.Str { value }) => value,
+                _ => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            }
+            let next_version: i64 = match Value.get_view(root, "nextVersion") {
+                .Some(v) => match v.as_i64() {
+                    .Some(n) => n,
+                    .None => fail FixtureError { message: "${name}: nextVersion" },
+                },
+                .None => fail FixtureError { message: "${name}: nextVersion" },
+            }
+            let now: str = match Value.get_view(root, "now") {
+                .Some(.Str { value }) => value,
+                _ => "2026-12-17T00:00:00.000000Z",
+            }
+            let result: RecipeMergeResult = merge_recipe(local, remote, local_changed, recipe_id, next_version, now)
+            if !expected_matches(expected_winner, result.winner) {
+                fail FixtureError { message: "${name}: winner" }
+            }
+            let actual_extra: Vec<Value> = Vec.new<Value>()
+            match result.extra_version {
+                .Some(v) => actual_extra.push(v),
+                .None => (),
+            }
+            if !fixture_value_list_eq(actual_extra, expected_extra) {
+                fail FixtureError { message: "${name}: extraVersions" }
+            }
+            match Value.get_view(expected, "pushLocal") {
+                .Some(.Bool { value: push }) => {
+                    if result.push_local != push {
+                        fail FixtureError { message: "${name}: pushLocal" }
+                    }
+                },
+                _ => (),
+            }
+        },
+        "note" => {
+            let result: DocMergeResult = merge_note(local, remote, local_changed)
+            if !expected_matches(expected_winner, result.winner) {
+                fail FixtureError { message: "${name}: winner" }
+            }
+            if expected_extra.len() != 0 {
+                fail FixtureError { message: "${name}: extraVersions" }
+            }
+            match Value.get_view(expected, "pushLocal") {
+                .Some(.Bool { value: push }) => {
+                    if result.push_local != push {
+                        fail FixtureError { message: "${name}: pushLocal" }
+                    }
+                },
+                _ => (),
+            }
+        },
+        "chat" => {
+            let result: DocMergeResult = merge_chat(local, remote, local_changed)
+            if !expected_matches(expected_winner, result.winner) {
+                fail FixtureError { message: "${name}: winner" }
+            }
+            if expected_extra.len() != 0 {
+                fail FixtureError { message: "${name}: extraVersions" }
+            }
+            match Value.get_view(expected, "pushLocal") {
+                .Some(.Bool { value: push }) => {
+                    if result.push_local != push {
+                        fail FixtureError { message: "${name}: pushLocal" }
+                    }
+                },
+                _ => (),
+            }
+        },
+        "version" => {
+            let local_envelope: Value = fixture_require(Value.get_view(root, "local"), "${name}: local envelope")?
+            let local_state: DocState = fixture_require_doc(local, "${name}: local doc")?
+            let local_body: Value = fixture_require(local_state.body(), "${name}: local body")?
+            let remote_body: Value = fixture_require(remote.body(), "${name}: remote body")?
+            let local_id: str = fixture_str(local_envelope, "id")?
+            let local_number: i64 = fixture_i64(local_body, "number")?
+            let remote_number: i64 = fixture_i64(remote_body, "number")?
+            let max_version: i64 = match Value.get_view(root, "maxVersion") {
+                .Some(v) => match v.as_i64() {
+                    .Some(n) => n,
+                    .None => if local_number > remote_number { local_number } else { remote_number },
+                },
+                .None => if local_number > remote_number { local_number } else { remote_number },
+            }
+            let notes: Vec<NoteVersionRef> = Vec.new<NoteVersionRef>()
+            match Value.get_view(root, "localNotes") {
+                .Some(.List { items }) => {
+                    for i in 0..items.len() {
+                        let note: Value = items[i].clone()
+                        let id: str = fixture_str(note, "id")?
+                        let version: Option<i64> = match Value.get_view(note, "version") {
+                            .Some(v) => v.as_i64(),
+                            .None => .None,
+                        }
+                        notes.push(NoteVersionRef { id, version })
+                    }
+                },
+                _ => (),
+            }
+            let incoming: Set<i64> = Set.new<i64>()
+            incoming.insert(remote_number)
+            let local_versions: Vec<VersionRef> = Vec.new<VersionRef>()
+            let created_at: str = match Value.get_view(local_body, "createdAt") {
+                .Some(.Str { value }) => value,
+                _ => "",
+            }
+            local_versions.push(VersionRef { id: local_id, number: local_number, created_at, body: local_body.clone() })
+            let plan: VersionClashPlan = plan_version_clash(local_versions, incoming, max_version, notes)
+            let expected_winner_body: Value = fixture_require(expected_winner, "${name}: expected winner")?
+            if !(remote_body == expected_winner_body) {
+                fail FixtureError { message: "${name}: hub version stays" }
+            }
+            let actual_extra: Vec<Value> = Vec.new<Value>()
+            for i in 0..plan.renumbered.len() {
+                actual_extra.push(plan.renumbered[i].body.clone())
+            }
+            if !fixture_value_list_eq(actual_extra, expected_extra) {
+                fail FixtureError { message: "${name}: renumbered local version" }
+            }
+            let expected_updates: Vec<(str, i64)> = Vec.new<(str, i64)>()
+            match Value.get_view(expected, "noteUpdates") {
+                .Some(.List { items }) => {
+                    for i in 0..items.len() {
+                        let note: Value = items[i].clone()
+                        let id: str = fixture_str(note, "id")?
+                        let version: i64 = fixture_i64(note, "version")?
+                        expected_updates.push((id, version))
+                    }
+                },
+                _ => (),
+            }
+            let actual_updates: Vec<(str, i64)> = Vec.new<(str, i64)>()
+            for i in 0..plan.note_updates.len() {
+                let update: NoteVersionUpdate = plan.note_updates[i].clone()
+                actual_updates.push((update.id, update.version))
+            }
+            if actual_updates.len() != expected_updates.len() {
+                fail FixtureError { message: "${name}: noteUpdates" }
+            }
+            for i in 0..actual_updates.len() {
+                if actual_updates[i].0 != expected_updates[i].0 || actual_updates[i].1 != expected_updates[i].1 {
+                    fail FixtureError { message: "${name}: noteUpdates" }
+                }
+            }
+        },
+        other => fail FixtureError { message: "${name}: unknown kind ${other}" },
+    }
+}
+
+priv fn shared_fixture_dir() -> str {
+    "../sync/fixtures/merge"
+}
+
+priv fn own_fixture_dir() -> str {
+    "pkg/syncmerge/testdata"
+}
+
+priv fn json_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let files: Vec<str> = Vec.new<str>()
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort()
+    files
+}
+
+test "every_shared_merge_fixture_passes (src/tests/cloud_sync.rs)" {
+    provide { std.sys.SystemFs } {
+        for dir in [shared_fixture_dir(), own_fixture_dir()] {
+            let files: Vec<str> = json_files(dir)?
+            assert files.len() > 0u64
+            for file in files {
+                let path: str = "${dir}/${file}"
+                run_fixture(path, file)?
+            }
+        }
+    }
+}
+
+test "every shared fixture file is covered (src/tests/cloud_sync.rs)" {
+    provide { std.sys.SystemFs } {
+        let shared_files: Vec<str> = json_files(shared_fixture_dir())?
+        let shared_expected: Vec<str> = Vec.new<str>()
+        shared_expected.push("chat-applied-discarded-tie-takes-remote.json")
+        shared_expected.push("chat-failed-beats-empty.json")
+        shared_expected.push("chat-local-applied-beats-remote-ready.json")
+        shared_expected.push("chat-local-discarded-beats-remote-ready.json")
+        shared_expected.push("chat-remote-applied-beats-local-ready.json")
+        shared_expected.push("chat-remote-wins-when-unchanged.json")
+        shared_expected.push("note-both-tombstone.json")
+        shared_expected.push("note-local-edit-beats-remote-tombstone.json")
+        shared_expected.push("note-local-newer.json")
+        shared_expected.push("note-remote-edit-beats-local-tombstone.json")
+        shared_expected.push("note-remote-newer.json")
+        shared_expected.push("note-tie-remote.json")
+        shared_expected.push("recipe-both-tombstone.json")
+        shared_expected.push("recipe-local-edit-beats-remote-tombstone.json")
+        shared_expected.push("recipe-local-newer.json")
+        shared_expected.push("recipe-local-unchanged-takes-remote.json")
+        shared_expected.push("recipe-remote-edit-beats-local-tombstone.json")
+        shared_expected.push("recipe-remote-newer.json")
+        shared_expected.push("recipe-tie-takes-remote.json")
+        shared_expected.push("version-clash-local-renumbered-with-notes.json")
+        assert shared_files.len() == shared_expected.len()
+        for i in 0..shared_files.len() {
+            assert shared_files[i] == shared_expected[i]
+        }
+        let own_files: Vec<str> = json_files(own_fixture_dir())?
+        let own_expected: Vec<str> = Vec.new<str>()
+        own_expected.push("chat-discarded-applied-tie-takes-remote.json")
+        own_expected.push("chat-equal-state-takes-remote.json")
+        own_expected.push("chat-local-failed-loses-to-ready.json")
+        own_expected.push("chat-local-ready-beats-failed.json")
+        own_expected.push("chat-local-tombstone-wins.json")
+        own_expected.push("chat-only-the-state-is-local.json")
+        own_expected.push("chat-remote-tombstone-wins.json")
+        own_expected.push("chat-unknown-state-ranks-lowest.json")
+        own_expected.push("note-local-unchanged-takes-remote.json")
+        own_expected.push("note-local-unchanged-takes-tombstone.json")
+        own_expected.push("note-same-edit-on-both.json")
+        own_expected.push("note-time-offset-decides.json")
+        own_expected.push("recipe-extra-version-keeps-every-part.json")
+        own_expected.push("recipe-fraction-length.json")
+        own_expected.push("recipe-invalid-month-compares-as-text.json")
+        own_expected.push("recipe-leap-day.json")
+        own_expected.push("recipe-local-unchanged-takes-tombstone.json")
+        own_expected.push("recipe-missing-locally-takes-remote.json")
+        own_expected.push("recipe-new-on-both-sides.json")
+        own_expected.push("recipe-offset-crosses-midnight.json")
+        own_expected.push("recipe-one-microsecond.json")
+        own_expected.push("recipe-order-is-content.json")
+        own_expected.push("recipe-remote-without-time.json")
+        own_expected.push("recipe-same-edit-on-both.json")
+        own_expected.push("recipe-same-instant-other-text.json")
+        own_expected.push("recipe-time-offset-decides.json")
+        own_expected.push("recipe-unknown-field-kept.json")
+        own_expected.push("version-clash-goes-above-every-number.json")
+        own_expected.push("version-no-clash.json")
+        assert own_files.len() == own_expected.len()
+        for i in 0..own_files.len() {
+            assert own_files[i] == own_expected[i]
+        }
+    }
+}

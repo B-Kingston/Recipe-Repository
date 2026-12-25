@@ -1,0 +1,831 @@
+namespace claude;
+
+priv fn reply_text(status: u16, body: str) -> https.StubReply {
+    https.StubReply {
+        status,
+        headers: [https.Header.text("content-type", "application/json")],
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn j(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try {
+        let opts: std.json.ParseOptions = std.json.ParseOptions { max_depth: 127u64, surrogates: .Reject }
+        let doc: std.json.Doc = std.json.Doc.parse_bytes_with(text, opts)?
+        Option.Some(doc.root().to_value())
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match parsed { .Some(v) => v, .None => .Null }
+}
+
+test "api_url maps base URLs to Messages API paths" {
+    assert api_url("https://api.anthropic.com", "messages") == "https://api.anthropic.com/v1/messages"
+    assert api_url("https://api.anthropic.com/", "messages") == "https://api.anthropic.com/v1/messages"
+    assert api_url("https://api.anthropic.com/v1", "messages") == "https://api.anthropic.com/v1/messages"
+    assert api_url("https://proxy.example.com/anthropic/v1/", "messages") == "https://proxy.example.com/anthropic/v1/messages"
+    assert api_url("https://api.anthropic.com", "models") == "https://api.anthropic.com/v1/models"
+    assert api_url("", "messages") == "https://api.anthropic.com/v1/messages"
+}
+
+test "claude_generation reads both model id orders and platform prefixes" {
+    let a: Generation = claude_generation("claude-sonnet-5-5") ?? Generation { major: 0.0, minor: 0.0 }
+    assert a.major == 5.0f64 && a.minor == 5.0f64
+    let b: Generation = claude_generation("claude-opus-4-5-20251101") ?? Generation { major: 0.0, minor: 0.0 }
+    assert b.major == 4.0f64 && b.minor == 5.0f64
+    let c: Generation = claude_generation("claude-opus-4-20250514") ?? Generation { major: 0.0, minor: 0.0 }
+    assert c.major == 4.0f64 && c.minor == 0.0f64
+    let d: Generation = claude_generation("claude-3-7-sonnet-20250219") ?? Generation { major: 0.0, minor: 0.0 }
+    assert d.major == 3.0f64 && d.minor == 7.0f64
+    let e: Generation = claude_generation("anthropic.claude-sonnet-4-6") ?? Generation { major: 0.0, minor: 0.0 }
+    assert e.major == 4.0f64 && e.minor == 6.0f64
+    assert claude_generation("my-proxy-alias") is .None
+    match claude_generation("claude-sonnet-999999999999999999999999") {
+        .Some(g) => assert g.major == 999999999999999999999999.0f64 && g.minor == 0.0f64,
+        .None => assert false,
+    }
+    assert claude_generation("") is .None
+}
+
+test "thinking_plan uses adaptive effort from 4.6 and budgets before it" {
+    let a: ThinkingPlan = thinking_plan("claude-opus-5-5", .XHigh)
+    assert a.max_tokens == 21_332u64
+    assert a.mode is .Adaptive
+    assert a.effort == "xhigh"
+    let b: ThinkingPlan = thinking_plan("claude-sonnet-4-6", .XHigh)
+    assert b.effort == "max"
+    let c: ThinkingPlan = thinking_plan("proxy-model", .Default)
+    assert c.effort == "low" && c.max_tokens == 21_332u64
+    let d: ThinkingPlan = thinking_plan("claude-haiku-4-5", .Low)
+    assert d.max_tokens == 9_216u64
+    match d.mode {
+        .Enabled { budget_tokens } => assert budget_tokens == 1_024u64,
+        .Adaptive => assert false,
+    }
+    assert d.effort == ""
+    let e: ThinkingPlan = thinking_plan("claude-sonnet-4-5-20250929", .Max)
+    match e.mode {
+        .Enabled { budget_tokens } => assert budget_tokens == 8_192u64,
+        .Adaptive => assert false,
+    }
+}
+
+test "request_body matches the Node Messages body and keeps key order" {
+    let req: llm.Request = llm.Request {
+        model: "claude-sonnet-5-5",
+        system: "sys",
+        messages: [llm.Message.user("prompt")],
+        effort: .Medium,
+        search: llm.Search.hosted(),
+    }
+    let body: std.json.Value = request_body(req, [])
+    let text: str = std.json.encode(body)
+    assert text == "{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":21332,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"medium\"},\"system\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"prompt\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}"
+}
+
+test "request_body adds structured output, tools, images and tool results" {
+    let schema: std.json.Value = j("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}")
+    let tool_schema: std.json.Value = j("{\"type\":\"object\",\"properties\":{}}")
+    let req: llm.Request = llm.Request {
+        model: "claude-haiku-4-5",
+        system: "",
+        messages: [
+            llm.Message.user("look"),
+            llm.Message.assistant([
+                llm.Content.text("checking"),
+                llm.Content.tool_use("c1", "look", j("{\"q\":\"x\"}")),
+            ]),
+            llm.Message.with_tool_results([
+                llm.Content.tool_result_parts("c1", [
+                    llm.Content.text("seen"),
+                    llm.Content.image("image/jpeg", "aGVsbG8="),
+                ], false),
+            ]),
+        ],
+        tools: [llm.Tool { name: "look", description: "Look.", schema: tool_schema.clone() }],
+        output: llm.Output.json(schema.clone(), "answer"),
+        effort: .High,
+        max_tokens: 4_000u64,
+        search: llm.Search.limited(5u64),
+    }
+    let body: std.json.Value = request_body(req, [])
+    let text: str = std.json.encode(body)
+    assert text.contains("\"max_tokens\":4000")
+    assert text.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192}")
+    assert text.contains("\"output_config\":{\"format\":{\"type\":\"json_schema\"")
+    assert text.contains("\"tools\":[{\"name\":\"look\",\"description\":\"Look.\",\"input_schema\":")
+    assert text.contains("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"aGVsbG8=\"}}")
+    assert text.contains("{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"is_error\":false")
+    assert text.contains("{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":5}")
+}
+
+test "Messages layer posts exact headers and bytes and parses the reply" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("sk-ant-test").at("https://api.anthropic.com")) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            reply_text(200u16, "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"cache_read_input_tokens\":4}}"))
+        let req: llm.Request = llm.Request {
+            model: "claude-sonnet-5-5",
+            system: "sys",
+            messages: [llm.Message.user("prompt")],
+            effort: .Medium,
+            search: llm.Search.hosted(),
+        }
+        let reply: llm.Reply = llm.send(req)?
+        assert reply.text() == "hello"
+        assert reply.stop is .EndTurn
+        assert reply.usage.input_tokens == 10u64
+        assert reply.usage.output_tokens == 3u64
+        assert reply.usage.cache_read_tokens == 4u64
+        assert !reply.served_search
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].method is .Post
+        assert seen[0].url == "https://api.anthropic.com/v1/messages"
+        assert std.text.from_utf8_slice(seen[0].body.view_of())? == "{\"model\":\"claude-sonnet-5-5\",\"max_tokens\":21332,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"medium\"},\"system\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"prompt\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}"
+        assert seen[0].headers.len() == 4u64
+        assert seen[0].headers[0].name == "Content-Type" && std.text.from_utf8_slice(seen[0].headers[0].value.view_of())? == "application/json"
+        assert seen[0].headers[1].name == "x-api-key" && std.text.from_utf8_slice(seen[0].headers[1].value.view_of())? == "sk-ant-test"
+        assert seen[0].headers[2].name == "anthropic-version" && std.text.from_utf8_slice(seen[0].headers[2].value.view_of())? == "2023-06-01"
+        assert seen[0].headers[3].name == "User-Agent" && std.text.from_utf8_slice(seen[0].headers[3].value.view_of())? == "Recipe Repository/1.0"
+    }
+}
+
+test "parse_reply reads web_search_result items and text citations" {
+    let data: std.json.Value = j("{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"Here is the recipe \",\"citations\":null},{\"type\":\"text\",\"text\":\"and more.\",\"citations\":[{\"type\":\"web_search_result_location\",\"url\":\"https://example.org/cited\",\"title\":\"Cited\",\"cited_text\":\"x\",\"encrypted_index\":\"e\"}]},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://example.com/sourdough/\",\"title\":\"Sourdough basics\",\"encrypted_content\":\"e\",\"page_age\":null},{\"type\":\"web_search_result\",\"url\":\"ftp://example.com/x\",\"title\":\"bad scheme\",\"encrypted_content\":\"e\",\"page_age\":null}]}]}")
+    let parsed: ApiReply = parse_reply(data, "claude-opus-5-5")
+    assert parsed.reply.text() == "Here is the recipe and more."
+    assert parsed.reply.served_search
+    assert parsed.reply.stop is .EndTurn
+    assert parsed.reply.citations.len() == 2u64
+    assert parsed.reply.citations[0].url == "https://example.org/cited" && parsed.reply.citations[0].title == "Cited"
+    assert parsed.reply.citations[1].url == "https://example.com/sourdough" && parsed.reply.citations[1].title == "Sourdough basics"
+    assert parsed.raw_blocks.len() == 3u64
+}
+
+test "parse_reply flags refusals, tool calls and hostile shapes without trapping" {
+    let refused: ApiReply = parse_reply(j("{\"stop_reason\":\"refusal\",\"content\":[]}"), "m")
+    assert refused.reply.stop is .Refusal
+    assert refused.reply.is_refusal()
+    let no_search: ApiReply = parse_reply(j("{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"), "m")
+    assert !no_search.reply.served_search && no_search.reply.citations.len() == 0u64
+    let tool: ApiReply = parse_reply(j("{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"look\",\"input\":{\"note\":2}},{\"type\":\"tool_use\",\"id\":5,\"name\":null,\"input\":[]},{\"type\":\"text\",\"text\":7},{\"type\":\"thinking\",\"thinking\":\"hmm\",\"signature\":\"sig\"}]}"), "m")
+    assert tool.reply.stop is .ToolUse
+    let calls: Vec<llm.CalledTool> = tool.reply.tool_calls()
+    assert calls.len() == 2u64
+    assert calls[0].id == "c1" && calls[0].name == "look"
+    assert calls[1].id == "" && calls[1].name == ""
+    assert tool.reply.content.len() == 3u64 && tool.reply.content[2] is .Thinking
+    // Missing or wrong types never trap.
+    let weird: ApiReply = parse_reply(j("{\"stop_reason\":5,\"content\":\"nope\",\"usage\":{\"input_tokens\":-1,\"output_tokens\":\"x\"}}"), "m")
+    assert weird.reply.content.len() == 0u64
+    assert weird.reply.usage.input_tokens == 0u64 && weird.reply.usage.output_tokens == 0u64
+    assert weird.reply.raw_stop == ""
+    let none: ApiReply = parse_reply(j("[1,2,3]"), "m")
+    assert none.reply.content.len() == 0u64
+}
+
+test "API errors are mapped, redacted and never quote the key" {
+    let key: str = "sk-ant-secret-key-1234"
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new(key).backoff(0u64, 0u64).attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            reply_text(401u16, "bad key sk-ant-secret-key-1234 rejected"))
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.message == "API returned HTTP 401: bad key [key] rejected"
+                assert !e.message.contains("secret")
+                assert e.kind is .Auth
+                assert !e.retryable
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new(key).backoff(0u64, 0u64).attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            reply_text(400u16, "x"))
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .Rejected
+                assert !e.retryable
+                assert e.status == .Some(400u16)
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "400-character body detail is truncated to 300 characters safely" {
+    let key: str = "sk-ant-secret-key-1234"
+    let long_body: str = ""
+    for _i in 0..400 { long_body.push("é") }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new(key).backoff(0u64, 0u64).attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" }, reply_text(500u16, long_body))
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .Server
+                assert e.retryable
+                assert std.text.char_count(e.message) == 23u64 + 300u64
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "list_models follows pagination and check rejects a bad key" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("k").at("https://api.anthropic.com/").attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            reply_text(200u16, "{\"data\":[{\"id\":\"claude-opus-5-5\"},{\"id\":\"claude-sonnet-5-5\"}],\"has_more\":true,\"last_id\":\"claude-sonnet-5-5\"}"))
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000&after_id=claude-sonnet-5-5" },
+            reply_text(200u16, "{\"data\":[{\"id\":\"claude-haiku-4-5\"}],\"has_more\":false,\"last_id\":\"claude-haiku-4-5\"}"))
+        let models: Vec<str> = llm.list_models()?
+        assert models == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 2u64
+        assert seen[0].method is .Get
+        assert seen[0].url == "https://api.anthropic.com/v1/models?limit=1000"
+        assert seen[0].headers[0].name == "x-api-key"
+        assert seen[0].headers[1].name == "anthropic-version"
+        assert seen[0].headers[2].name == "User-Agent"
+        assert seen[0].body.len() == 0u64
+        llm.check()?
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("bad-key").attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            reply_text(401u16, "authentication_error"))
+        let result: Result<(), llm.Error> = try { llm.check()?; .Ok(()) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => assert e.kind is .Auth,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "config errors refuse empty and unsafe keys without quoting them" {
+    let got: Result<Vec<str>, llm.Error> = try { provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("bad key with spaces")) } { .Ok(llm.list_models()?) } } catch { e => .Err(e) }
+    match got {
+        .Err(e) => {
+            assert e.kind is .Config
+            assert e.message == "The Claude API key has spaces or characters a key never has."
+        },
+        .Ok(_) => assert false,
+    }
+    let empty: Result<Vec<str>, llm.Error> = try { provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("")) } { .Ok(llm.list_models()?) } } catch { e => .Err(e) }
+    match empty {
+        .Err(e) => assert e.message == "Missing API key for this AI provider.",
+        .Ok(_) => assert false,
+    }
+}
+
+priv struct ScriptState {
+    replies: Vec<https.StubReply>,
+    at: u64,
+    seen: Vec<https.Request>,
+    cancels: u64,
+    advance_ns: u64,
+}
+
+priv shareable service ScriptCtrl {
+    fn seen() -> Vec<https.Request>;
+    fn count() -> u64;
+    fn cancels() -> u64;
+}
+
+priv fn script_state_new(move replies: Vec<https.StubReply>, advance_ns: u64) -> std.sync.Shared<std.sync.Mutex<ScriptState>> {
+    std.sync.Shared.new_mutex<ScriptState>(ScriptState {
+        replies: move replies,
+        at: 0u64,
+        seen: [],
+        cancels: 0u64,
+        advance_ns,
+    })
+}
+
+/// A scripted stub HTTP server: replies in order, records every request byte.
+priv layer Scripted(move replies: Vec<https.StubReply>, advance_ns: u64): https.Https, ScriptCtrl
+    needs { std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<ScriptState>> = script_state_new(move replies, advance_ns)
+    fn send(req: https.Request, cancel: Option<std.tasks.CancelToken>) -> https.Response fails { https.Error } {
+        let out: Option<https.Response> = Option.None
+        std.sync.Shared.with_mutex<ScriptState, ()>(store, |mut st: ScriptState| {
+            st.seen.push(req.clone())
+            match cancel {
+                .Some(_) => st.cancels += 1u64,
+                .None => (),
+            }
+            if st.advance_ns > 0u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: st.advance_ns.to_i64() })
+            }
+            if st.at < st.replies.len() {
+                let rep: https.StubReply = st.replies[st.at].clone()
+                st.at += 1u64
+                out = Option.Some(https.Response {
+                    status: rep.status,
+                    headers: rep.headers,
+                    body: rep.body,
+                    url: req.url.clone(),
+                })
+            }
+        })
+        match out {
+            .Some(r) => r,
+            .None => fail https.Error.NoStubReply,
+        }
+    }
+    fn seen() -> Vec<https.Request> {
+        std.sync.Shared.with_mutex<ScriptState, Vec<https.Request>>(store, |mut st: ScriptState| -> Vec<https.Request> {
+            st.seen.clone()
+        })
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<ScriptState, u64>(store, |mut st: ScriptState| -> u64 {
+            st.seen.len()
+        })
+    }
+    fn cancels() -> u64 {
+        std.sync.Shared.with_mutex<ScriptState, u64>(store, |mut st: ScriptState| -> u64 {
+            st.cancels
+        })
+    }
+}
+
+priv enum SeqStep {
+    Reply(https.StubReply)
+    Fail(https.Error)
+    FailAfter {
+        error: https.Error
+        ms: u64
+    }
+}
+
+priv struct SeqState {
+    steps: Vec<SeqStep>
+    at: u64
+    seen: Vec<https.Request>
+}
+
+priv shareable service SeqCtrl {
+    fn seen() -> Vec<https.Request>;
+    fn count() -> u64;
+}
+
+priv fn seq_state_new(move steps: Vec<SeqStep>) -> std.sync.Shared<std.sync.Mutex<SeqState>> {
+    std.sync.Shared.new_mutex<SeqState>(SeqState { steps: move steps, at: 0u64, seen: [] })
+}
+
+priv layer SeqHttps(move steps: Vec<SeqStep>): https.Https, SeqCtrl needs { std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<SeqState>> = seq_state_new(move steps)
+    fn send(req: https.Request, cancel: Option<std.tasks.CancelToken>) -> https.Response fails { https.Error } {
+        let _ = cancel
+        let picked: Option<SeqStep> = Option.None
+        std.sync.Shared.with_mutex<SeqState, ()>(store, |mut st: SeqState| {
+            st.seen.push(req.clone())
+            if st.at < st.steps.len() {
+                picked = Option.Some(st.steps[st.at].clone())
+                st.at += 1u64
+            }
+        })
+        match picked {
+            .Some(.Reply(rep)) => https.Response {
+                status: rep.status,
+                headers: rep.headers,
+                body: rep.body,
+                url: req.url.clone(),
+            },
+            .Some(.Fail(e)) => fail e,
+            .Some(.FailAfter { error, ms }) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000u64).to_i64() })
+                fail error
+            },
+            .None => fail https.Error.NoStubReply,
+        }
+    }
+    fn seen() -> Vec<https.Request> {
+        std.sync.Shared.with_mutex<SeqState, Vec<https.Request>>(store, |mut st: SeqState| -> Vec<https.Request> { st.seen.clone() })
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<SeqState, u64>(store, |mut st: SeqState| -> u64 { st.seen.len() })
+    }
+}
+
+priv fn ok_reply(body: str) -> https.StubReply {
+    https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn status_reply(status: u16, headers: Vec<https.Header>, body: str) -> https.StubReply {
+    https.StubReply { status, headers: headers.clone(), body: std.bytes.of_str(body) }
+}
+
+priv fn hdr(name: str, value: str) -> https.Header {
+    https.Header.text(name, value)
+}
+
+test "retries 429, 529 and 500 with retry-after and sends identical requests" {
+    let opts: ApiOptions = ApiOptions.new("sk-ant-key-1234").attempts(3u64).backoff(1u64, 5_000u64)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        status_reply(429u16, [hdr("retry-after", "2")], "slow down"),
+        status_reply(529u16, [], "overloaded"),
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}"),
+    ], 0u64), Api(opts) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "claude-sonnet-5-5", messages: [llm.Message.user("p")] })?
+        assert reply.text() == "ok"
+        assert ScriptCtrl.count() == 3u64
+        // First delay honored retry-after (2s); second used exponential backoff (2ms).
+        assert std.sys.Clock.now() == 2_000_000_000u64 + 2_000_000u64
+        let seen: Vec<https.Request> = ScriptCtrl.seen()
+        assert seen[0].body.items.len() == seen[1].body.items.len()
+        assert std.bytes.eq(seen[0].body.view_of(), seen[1].body.view_of())
+        assert std.bytes.eq(seen[0].body.view_of(), seen[2].body.view_of())
+    }
+}
+
+test "retries stop at max attempts and fail with the last status" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        status_reply(500u16, [], "a"),
+        status_reply(500u16, [], "b"),
+        ok_reply("{}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(2u64).backoff(1u64, 10u64)) } {
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .Server
+                assert e.retryable
+                assert e.status == .Some(500u16)
+                assert e.message == "API returned HTTP 500: b"
+            },
+            .Ok(_) => assert false,
+        }
+        assert ScriptCtrl.count() == 2u64
+    }
+}
+
+test "retry-after longer than the deadline is not retried" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        status_reply(429u16, [hdr("retry-after", "5")], "slow"),
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(3u64).backoff(1u64, 60_000u64)) } {
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", deadline_ms: 1_000u64, messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .RateLimited
+                assert e.retryable
+                assert e.retry_after_ms == .Some(5_000u64)
+            },
+            .Ok(_) => assert false,
+        }
+        assert ScriptCtrl.count() == 1u64
+    }
+}
+
+test "a late reply past the deadline fails before the next continuation" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        ok_reply("{\"content\":[{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"web_search\",\"input\":{}}],\"stop_reason\":\"pause_turn\"}"),
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"never\"}],\"stop_reason\":\"end_turn\"}"),
+    ], 20_000_000u64), Api(ApiOptions.new("sk-ant-key-1234")) } {
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "claude-opus-5-5", deadline_ms: 5u64, messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .Timeout
+                assert !e.retryable
+                assert e.message == "API request exceeded its deadline."
+            },
+            .Ok(_) => assert false,
+        }
+        assert ScriptCtrl.count() == 1u64
+    }
+}
+
+test "pause_turn sends the paused assistant more back unchanged and joins content" {
+    let first: str = "{\"stop_reason\":\"pause_turn\",\"content\":[{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"web_search\",\"input\":{}},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"s1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://example.com/a/\",\"title\":\"A\",\"encrypted_content\":\"enc\",\"page_age\":null}]}]}"
+    let second: str = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}"
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([ok_reply(first), ok_reply(second)], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(1u64)) } {
+        let req: llm.Request = llm.Request {
+            model: "claude-opus-5-5",
+            system: "s",
+            messages: [llm.Message.user("p")],
+            effort: .Low,
+            search: llm.Search.hosted(),
+        }
+        let reply: llm.Reply = llm.send(req)?
+        assert reply.text() == "done"
+        assert reply.stop is .EndTurn
+        assert reply.raw_stop == "end_turn"
+        assert reply.served_search
+        assert reply.citations.len() == 1u64
+        assert reply.citations[0].url == "https://example.com/a"
+        let seen: Vec<https.Request> = ScriptCtrl.seen()
+        assert seen.len() == 2u64
+        let b1: str = std.text.from_utf8_slice(seen[0].body.view_of())?
+        let b2: str = std.text.from_utf8_slice(seen[1].body.view_of())?
+        assert b1 == "{\"model\":\"claude-opus-5-5\",\"max_tokens\":21332,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"low\"},\"system\":[{\"type\":\"text\",\"text\":\"s\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"p\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}"
+        // The second request replays the paused blocks byte-for-byte.
+        assert b2 == "{\"model\":\"claude-opus-5-5\",\"max_tokens\":21332,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"low\"},\"system\":[{\"type\":\"text\",\"text\":\"s\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"p\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"web_search\",\"input\":{}},{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"s1\",\"content\":[{\"type\":\"web_search_result\",\"url\":\"https://example.com/a/\",\"title\":\"A\",\"encrypted_content\":\"enc\",\"page_age\":null}]}]}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}"
+    }
+}
+
+test "pause_turn gives up after five continuations as a retryable failure" {
+    let paused: str = "{\"stop_reason\":\"pause_turn\",\"content\":[]}"
+    let many: Vec<https.StubReply> = [ok_reply(paused), ok_reply(paused), ok_reply(paused), ok_reply(paused), ok_reply(paused), ok_reply(paused), ok_reply(paused)]
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted(many, 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(1u64)) } {
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "claude-opus-5-5", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.retryable
+                assert e.message == "Anthropic web search did not finish its turn."
+            },
+            .Ok(_) => assert false,
+        }
+        assert ScriptCtrl.count() == 6u64
+    }
+}
+
+test "tool loop sends tool results and structured schema output" {
+    let schema: std.json.Value = j("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}")
+    let tool_schema: std.json.Value = j("{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"integer\"}},\"required\":[\"note\"],\"additionalProperties\":false}")
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        ok_reply("{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"note_photo\",\"input\":{\"note\":1}}]}"),
+        ok_reply("{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"a\\\":\\\"x\\\"}\"}]}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").at("https://proxy.example/v1/").attempts(1u64)) } {
+        let first: llm.Reply = llm.send(llm.Request {
+            model: "claude-haiku-4-5",
+            system: "sys",
+            messages: [llm.Message.user("question")],
+            tools: [llm.Tool { name: "note_photo", description: "Photo.", schema: tool_schema.clone() }],
+            output: llm.Output.json(schema.clone(), "answer"),
+            effort: .Low,
+        })?
+        assert first.stop is .ToolUse
+        let calls: Vec<llm.CalledTool> = first.tool_calls()
+        assert calls.len() == 1u64 && calls[0].name == "note_photo"
+        let second: llm.Reply = llm.send(llm.Request {
+            model: "claude-haiku-4-5",
+            system: "sys",
+            messages: [
+                llm.Message.user("question"),
+                llm.Message.assistant([
+                    llm.Content.tool_use(calls[0].id, calls[0].name, calls[0].input.clone()),
+                ]),
+                llm.Message.with_tool_results([
+                    llm.Content.tool_result_parts(calls[0].id, [llm.Content.text("image"), llm.Content.image("image/jpeg", "aGVsbG8=")], false),
+                ]),
+            ],
+            tools: [llm.Tool { name: "note_photo", description: "Photo.", schema: tool_schema.clone() }],
+            output: llm.Output.json(schema.clone(), "answer"),
+            effort: .Low,
+        })?
+        assert second.text() == "{\"a\":\"x\"}"
+        let seen: Vec<https.Request> = ScriptCtrl.seen()
+        assert seen[0].url == "https://proxy.example/v1/messages"
+        let b0: str = std.text.from_utf8_slice(seen[0].body.view_of())?
+        assert b0.contains("\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"")
+        assert b0.contains("\"tools\":[{\"name\":\"note_photo\",\"description\":\"Photo.\",\"input_schema\":")
+        assert !b0.contains("\"cache_control\":null")
+        let b1: str = std.text.from_utf8_slice(seen[1].body.view_of())?
+        assert b1.contains("\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"note_photo\",\"input\":{\"note\":1}}]")
+        assert b1.contains("\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"is_error\":false,\"content\":[{\"type\":\"text\",\"text\":\"image\"},{\"type\":\"image\"")
+    }
+}
+
+test "hostile replies: cut JSON and oversized bodies fail without trapping" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"cut"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(1u64)) } {
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .BadReply
+                assert e.message == "API returned a response that is not JSON."
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        ok_reply("{\"content\":[]}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").max_bytes(1_234_567u64).attempts(1u64)) } {
+        let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+        let seen: Vec<https.Request> = ScriptCtrl.seen()
+        assert seen[0].max_response_bytes == 1_234_567u64
+        assert seen[0].total_timeout_ms == llm.DEFAULT_DEADLINE_MS
+    }
+}
+
+test "cancel token is forwarded to the HTTPS client" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}")], 0u64), Api(ApiOptions.new("sk-ant-key-1234")) } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move src)
+        let tok: std.tasks.CancelToken = std.tasks.CancelSource.token(src)
+        let req: llm.Request = llm.Request { model: "m", cancel: Option.Some(tok), messages: [llm.Message.user("p")] }
+        let reply: llm.Reply = llm.send(req)?
+        assert reply.text() == "ok"
+        assert ScriptCtrl.cancels() == 1u64
+    }
+}
+
+test "api_url never traps on Unicode bases and accepts any /v1 case" {
+    assert api_url("https://x/éé", "messages") == "https://x/éé/v1/messages"
+    assert api_url("https://proxy/V1", "messages") == "https://proxy/V1/messages"
+    assert api_url("https://proxy/v1///", "messages") == "https://proxy/v1/messages"
+    assert has_v1_suffix("/v1") && has_v1_suffix("/V1") && !has_v1_suffix("/éé")
+}
+
+test "claude_generation prefers the named regex and uses JS Number semantics" {
+    let both: Generation = claude_generation("claude-3-7-x-claude-sonnet-5-5") ?? Generation { major: 0.0, minor: 0.0 }
+    assert both.major == 5.0f64 && both.minor == 5.0f64
+    let at_boundary: Generation = claude_generation("claude-sonnet-4-5@2025") ?? Generation { major: 0.0, minor: 0.0 }
+    assert at_boundary.major == 4.0f64 && at_boundary.minor == 5.0f64
+    let dot_boundary: Generation = claude_generation("claude-sonnet-4-5.1") ?? Generation { major: 0.0, minor: 0.0 }
+    assert dot_boundary.major == 4.0f64 && dot_boundary.minor == 5.0f64
+    let colon_boundary: Generation = claude_generation("claude-sonnet-4-6:latest") ?? Generation { major: 0.0, minor: 0.0 }
+    assert colon_boundary.major == 4.0f64 && colon_boundary.minor == 6.0f64
+    let huge: Generation = claude_generation("claude-sonnet-999999999999999999999999") ?? Generation { major: 0.0, minor: 0.0 }
+    assert huge.major == 999999999999999999999999.0f64
+    let big_int: Generation = claude_generation("claude-sonnet-18446744073709551615") ?? Generation { major: 0.0, minor: 0.0 }
+    assert big_int.major == 18446744073709552000.0f64
+    match claude_generation("claude-sonnet-999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999") {
+        .Some(g) => assert g.major == std.f64.INFINITY,
+        .None => assert false,
+    }
+}
+
+test "thinking max_tokens always stays below the non-streaming 21,333 bound" {
+    let efforts: [llm.Effort; 6] = [.Default, .Low, .Medium, .High, .XHigh, .Max]
+    let models: [str; 6] = ["claude-haiku-4-5", "claude-sonnet-5-5", "claude-opus-4-6", "claude-opus-4-7", "proxy", "claude-3-7-sonnet"]
+    for m in models {
+        for e in efforts {
+            let p: ThinkingPlan = thinking_plan(m, e)
+            assert p.max_tokens < 21_333u64
+            match p.mode {
+                .Enabled { budget_tokens } => assert p.max_tokens == budget_tokens + 8_192u64,
+                .Adaptive => assert p.max_tokens == 21_332u64,
+            }
+        }
+    }
+}
+
+test "request_body always sends system, tool result error flags and stop decoding" {
+    let empty: std.json.Value = request_body(llm.Request {
+        model: "claude-haiku-4-5",
+        system: "",
+        messages: [llm.Message.user("hi")],
+    }, [])
+    assert std.json.encode(empty).contains("\"system\":[{\"type\":\"text\",\"text\":\"\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    let errored: std.json.Value = request_body(llm.Request {
+        model: "claude-haiku-4-5",
+        system: "s",
+        messages: [llm.Message.with_tool_results([llm.Content.tool_result("c1", "no", true)])],
+    }, [])
+    assert std.json.encode(errored).contains("\"is_error\":true")
+    assert parse_stop(Option.Some(.Str { value: "model_context_window_exceeded" })).stop is .ContextLimit
+    assert parse_stop(Option.Some(.Str { value: "max_tokens" })).stop is .MaxTokens
+    assert parse_stop(Option.Some(.Str { value: "refusal" })).stop is .Refusal
+    assert parse_stop(Option.Some(.Str { value: "pause_turn" })).stop is .Pause
+    assert parse_stop(Option.Some(.Str { value: "stop_sequence" })).stop is .StopSequence
+    assert parse_stop(Option.Some(.Str { value: "weird" })).stop is .Other { raw: "weird" }
+    let data: std.json.Value = j("{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"output_tokens_details\":{\"thinking_tokens\":7}}}")
+    assert parse_usage(data).reasoning_tokens == 7u64
+}
+
+test "error status mapping: 403 permission is Rejected, 400 auth is Auth" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("sk-ant-key-1234").attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            reply_text(403u16, "{\"error\":{\"type\":\"permission_error\",\"message\":\"no access\"}}"))
+        let denied: llm.Error = try { let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?; llm.Error.config("") } catch { e => e }
+        assert denied.kind is .Rejected && !denied.retryable
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("sk-ant-key-1234").attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            reply_text(400u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}"))
+        let auth: llm.Error = try { let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?; llm.Error.config("") } catch { e => e }
+        assert auth.kind is .Auth && !auth.retryable
+    }
+}
+
+test "BodyTooLarge is not retried; transport failures are retried; expired DNS is Timeout" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, SeqHttps([SeqStep.Fail(https.Error.BodyTooLarge { seen: 2u64, max: 1u64 })]), Api(ApiOptions.new("sk-ant-key-1234").attempts(3u64).backoff(0u64, 0u64)) } {
+        let err: llm.Error = try { let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?; llm.Error.config("") } catch { e => e }
+        assert err.kind is .BadReply && !err.retryable
+        assert SeqCtrl.count() == 1u64
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, SeqHttps([
+        SeqStep.Fail(https.Error.Connect),
+        SeqStep.Reply(ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}")),
+    ]), Api(ApiOptions.new("sk-ant-key-1234").attempts(3u64).backoff(1u64, 10u64)) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+        assert reply.text() == "ok" && SeqCtrl.count() == 2u64
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, SeqHttps([
+        SeqStep.FailAfter { error: https.Error.Dns, ms: 20u64 },
+        SeqStep.Reply(ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}")),
+    ]), Api(ApiOptions.new("sk-ant-key-1234").attempts(3u64).backoff(0u64, 0u64)) } {
+        let err: llm.Error = try { let _ = llm.send(llm.Request { model: "m", deadline_ms: 5u64, messages: [llm.Message.user("p")] })?; llm.Error.config("") } catch { e => e }
+        assert err.kind is .Timeout && !err.retryable
+        assert SeqCtrl.count() == 1u64
+    }
+}
+
+priv fn test_sleep(ns: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+}
+
+test "cancel during a retry wait stops promptly without another request" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Scripted([
+        status_reply(429u16, [hdr("retry-after", "5")], "slow"),
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"never\"}]}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(3u64).backoff(1u64, 30_000u64)) } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let peer: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
+        let tok: std.tasks.CancelToken = src.token()
+        let started: u64 = std.sys.Clock.now()
+        let result: Result<llm.Reply, llm.Error> = scope {
+            let watcher = fork {
+                test_sleep(20_000_000u64)
+                std.tasks.CancelSource.cancel(peer)
+            }
+            let got: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", cancel: Option.Some(tok), messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+            let _ = std.tasks.Task.join_ok(move watcher)
+            got
+        }
+        let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), started)
+        std.tasks.CancelSource.close(move peer)
+        std.tasks.CancelSource.close(move src)
+        match result {
+            .Err(e) => assert e.kind is .Cancelled,
+            .Ok(_) => assert false,
+        }
+        assert ScriptCtrl.count() == 1u64
+        assert elapsed_ns < 2_000_000_000u64
+    }
+}
+
+test "list_models rejects blank ids, encodes after_id, and honors cancellation" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("k").attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            reply_text(200u16, "{\"data\":[{\"id\":\"a b/1\"},{\"id\":\"   \"},{\"id\":\"a b/1\"}],\"has_more\":true,\"last_id\":\"a b/1\"}"))
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000&after_id=a%20b%2F1" },
+            reply_text(200u16, "{\"data\":[{\"id\":\"c\"}],\"has_more\":false}"))
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let tok: std.tasks.CancelToken = src.token()
+        let fetched: Result<Vec<str>, llm.Error> = try { .Ok(llm.list_models_cancellable(tok)?) } catch { e => .Err(e) }
+        std.tasks.CancelSource.close(move src)
+        let models: Vec<str> = fetched?
+        assert models == ["a b/1", "c"]
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("k").attempts(1u64)) } {
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let tok: std.tasks.CancelToken = src.token()
+        std.tasks.CancelSource.cancel(src)
+        let result: Result<Vec<str>, llm.Error> = try { .Ok(llm.list_models_cancellable(tok)?) } catch { e => .Err(e) }
+        let calls: u64 = https.StubCtrl.count()
+        std.tasks.CancelSource.close(move src)
+        match result { .Err(e) => assert e.kind is .Cancelled, .Ok(_) => assert false }
+        assert calls == 0u64
+    }
+}
+
+test "allow_private is forwarded and attempts(0) means one total attempt" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(0u64).allow_private()) } {
+        let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+        let seen: Vec<https.Request> = ScriptCtrl.seen()
+        assert seen[0].allow_private_ips
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, Scripted([
+        status_reply(500u16, [], "one"),
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"never\"}]}"),
+    ], 0u64), Api(ApiOptions.new("sk-ant-key-1234").attempts(0u64).backoff(0u64, 0u64)) } {
+        let err: llm.Error = try { let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?; llm.Error.config("") } catch { e => e }
+        assert err.kind is .Server
+        assert ScriptCtrl.count() == 1u64
+    }
+}
+
+test "HTTP error detail truncates in UTF-16 and redirects are never followed" {
+    let key: str = "sk-ant-secret-key-1234"
+    let long_body: str = ""
+    for _i in 0..200 { long_body.push("😀") }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new(key).backoff(0u64, 0u64).attempts(1u64)) } {
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" }, reply_text(500u16, long_body))
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => {
+                assert e.kind is .Server && e.retryable
+                assert llm.utf16_len(e.message) == 23u64 + 300u64
+                assert std.text.char_count(e.message) == 23u64 + 150u64
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Scripted([
+        status_reply(302u16, [hdr("location", "http://127.0.0.1:80/private")], ""),
+        ok_reply("{\"content\":[{\"type\":\"text\",\"text\":\"never\"}]}"),
+    ], 0u64), Api(ApiOptions.new(key).attempts(3u64).backoff(0u64, 0u64)) } {
+        let result: Result<llm.Reply, llm.Error> = try { .Ok(llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?) } catch { e => .Err(e) }
+        match result {
+            .Err(e) => assert e.kind is .Rejected && e.message.contains("HTTP 302"),
+            .Ok(_) => assert false,
+        }
+        assert ScriptCtrl.count() == 1u64
+    }
+}

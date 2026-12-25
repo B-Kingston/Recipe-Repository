@@ -1,0 +1,64 @@
+namespace mediatext;
+
+
+test "transcript segments skip unusable entries and clamp ends" {
+    let value = jv("{\"text\":\"ignored here\",\"segments\":[{\"start\":0.5,\"end\":2.0,\"text\":\" chop the onions \"},{\"start\":2.0,\"end\":3.0,\"text\":\"   \"},{\"start\":-1.0,\"end\":3.0,\"text\":\"negative start\"},{\"end\":3.0,\"text\":\"no start\"},{\"start\":5.0,\"end\":4.0,\"text\":\"end before start\"},{\"start\":6.0,\"text\":\"no end\"}]}")
+    let segments = parse_transcript_segments(value)
+    assert segments.len() == 3
+    assert segments[0].text == "chop the onions"
+    assert segments[1].text == "end before start"
+    assert segments[2].text == "no end"
+    assert segments[0].end_seconds == 2.0
+    assert segments[1].end_seconds == 5.0
+    assert segments[2].end_seconds == 6.0
+    assert parse_transcript_segments(jv("{\"text\":\"no segments key\"}")).is_empty()
+}
+
+test "transcript segments are bounded like the flat text" {
+    let long: str = ""
+    for _ in 0..2400 { long.push("word ") }
+    let json_text: str = "{\"segments\":[{\"start\":0.0,\"end\":1.0,\"text\":\""; json_text.push(long)
+    json_text.push("\"},{\"start\":1.0,\"end\":2.0,\"text\":\""); json_text.push(long)
+    json_text.push("\"}]}")
+    let segments = parse_transcript_segments(jv(json_text))
+    let kept: u64 = 0
+    for s in segments { kept += std.text.char_count(s.text) }
+    assert kept <= TRANSCRIPT_MAX_CHARS
+}
+
+test "parse json output recovers object from noisy bytes and reports missing/incomplete" {
+    let v = parse_json_output(b"noise {\"a\":1} tail")?
+    assert v.get("a")?.as_u64() == Option.Some { value: 1 }
+    assert (try parse_json_output(b"no braces")) is .Err(.MissingObject)
+    assert (try parse_json_output(b"{\"a\":1")) is .Err(.IncompleteObject)
+}
+
+test "probe json reads geometry frame rate rotation and duration" {
+    let value = jv("{\"streams\":[{\"width\":1920,\"height\":1080,\"avg_frame_rate\":\"30000/1001\",\"side_data_list\":[{\"rotation\":-90}]}],\"format\":{\"duration\":\"12.34\"}}")
+    let probe = parse_probe_json(value)?
+    assert probe.width == 1080
+    assert probe.height == 1920
+    assert probe.duration_seconds == Option.Some { value: 12.34 }
+    assert probe.frame_rate > 29.9 && probe.frame_rate < 30.0
+    let bad = jv("{\"streams\":[]}")
+    assert (try parse_probe_json(bad)) is .Err(.NoStream)
+}
+
+test "rule eleven extremes on probe and transcript numbers" {
+    let bad_w = jv("{\"streams\":[{\"width\":18446744073709551615,\"height\":10}]}")
+    assert (try parse_probe_json(bad_w)) is .Err(.BadWidth)
+    let bad_w2 = jv("{\"streams\":[{\"width\":4294967296,\"height\":10}]}")
+    assert (try parse_probe_json(bad_w2)) is .Err(.BadWidth)
+    let bad_h = jv("{\"streams\":[{\"width\":10,\"height\":0}]}")
+    assert (try parse_probe_json(bad_h)) is .Err(.BadHeight)
+    let shadowed = jv("{\"streams\":{\"0\":{\"width\":1,\"height\":1}}}")
+    assert (try parse_probe_json(shadowed)) is .Err(.NoStream)
+    let non_array = jv("{\"segments\":\"long string ignored\"}")
+    assert parse_transcript_segments(non_array).is_empty()
+    let huge = jv("{\"segments\":[{\"start\":1e308,\"end\":1e308,\"text\":\"hi\"}]}")
+    let segs = parse_transcript_segments(huge)
+    assert segs.len() == 1
+    assert segs[0].start_seconds == 1e308
+    let nan_ish = jv("{\"segments\":[{\"start\":-1e308,\"text\":\"no\"},{\"start\":1e308,\"text\":\"yes\"}]}")
+    assert parse_transcript_segments(nan_ish).len() == 1
+}

@@ -1,0 +1,1242 @@
+/// Tests for groups, ported from `src/tests/groups.rs` and the feature's security rules.
+namespace groups
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+
+priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
+    out
+}
+
+priv fn location(r: http.TestRes) -> str { header_of(r, "Location") }
+
+priv fn set_cookies(r: http.TestRes) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in headers_of(r, "Set-Cookie") {
+        let pair: str = line.split(";")[0u64].clone()
+        out.push(pair)
+    }
+    out
+}
+
+priv fn cookie_set(r: http.TestRes, name: str) -> Option<str> {
+    let prefix: str = "${name}="
+    for line in headers_of(r, "Set-Cookie") {
+        let pair: str = line.split(";")[0u64].clone()
+        if pair.starts_with(prefix) { return Option.Some(pair[prefix.len..pair.len()].clone()) }
+    }
+    Option.None
+}
+
+priv fn get_req(path: str, cookie: Option<str>) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.get(path).host("recipes.local:3000")
+    match cookie { .Some(c) => if c != "" { r.header("Cookie", c) } else { r }, .None => r }
+}
+
+priv fn post_form(path: str, cookie: Option<str>, body: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path).host("recipes.local:3000")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+    match cookie { .Some(c) => if c != "" { r.header("Cookie", c) } else { r }, .None => r }
+}
+
+priv fn send(req: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(req) }
+
+priv fn token_of(cookie: str) -> str { cookie[15u64..cookie.len()].clone() }
+
+/// A browser-like cookie header for an active session.
+priv fn account(name: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: str = "${name}-id"
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,?2,'',?3)",
+        [sql.text(id.clone()), sql.text(name.clone()), sql.text(base.stamp_of(now))],
+    )?
+    let token: str = name.clone()
+    let pad: str = "a".repeat(43u64 - token.len)
+    token.push(pad)
+    let expires_ns: i64 = now.ns.saturating_add(30i64.saturating_mul(86_400_000_000_000i64))
+    let _ = sql.exec(
+        "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,?2,?3,?4)",
+        [
+            sql.text(accounts.token_hash(token.clone())),
+            sql.text(id),
+            sql.text(base.stamp_of(now)),
+            sql.text(base.stamp_of(std.time.Timestamp { ns: expires_ns })),
+        ],
+    )?
+    "recipe_session=${token}"
+}
+
+priv fn insert_group_members(members: [str], at: u64, group: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if at >= members.len { return }
+    let _ = sql.exec(
+        "INSERT INTO group_members(user_id,group_id,joined_at) VALUES(?1,?2,?3)",
+        [sql.text(members[at].clone()), sql.text(group.clone()), sql.text(base.stamp())],
+    )?
+    insert_group_members(members, at + 1u64, group)?
+}
+
+priv fn form_group(members: [str]) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, web.Error } {
+    let group: str = base.new_id()?
+    let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES(?1,?2)", [sql.text(group.clone()), sql.text(base.stamp())])?
+    insert_group_members(members, 0u64, group.clone())?
+    group
+}
+
+priv fn grant_ai(group: str, granter: str, grantee: str, created_at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO ai_grants(group_id,granter_id,grantee_id,created_at) VALUES(?1,?2,?3,?4)",
+        [sql.text(group), sql.text(granter), sql.text(grantee), sql.text(created_at)],
+    )?
+}
+
+priv fn connect_codex(user_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let id: str = "ai-${user_id}"
+    disconnect_ai(user_id)?
+    let _ = sql.exec(
+        "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at)
+         VALUES(?1,?2,'OpenAI','openai','https://api.openai.com/v1','sk-test','','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')",
+        [sql.text(id.clone()), sql.text(user_id.clone())],
+    )?
+    settings.set_app_setting(user_id, "ai_provider", id)?
+}
+
+priv fn disconnect_ai(user_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM ai_endpoints WHERE user_id=?1", [sql.text(user_id.clone())])?
+    let _ = sql.exec("DELETE FROM app_settings WHERE user_id=?1 AND key='ai_provider'", [sql.text(user_id)])?
+}
+
+priv fn seed_recipe(user_id: str, id: str, shared: bool) needs { sql.Db } fails { sql.Error } {
+    let now: str = "2026-05-01T00:00:00+00:00"
+    let _ = sql.exec(
+        "INSERT INTO recipes(id,title,user_id,created_at,updated_at,thumbnail_jpeg,chart_json,plate_name,servings,shared)
+         VALUES(?1,?1,?2,?3,?3,x'ffd8ff01',?1||'-chart','Bowl',2,?4)",
+        [sql.text(id), sql.text(user_id), sql.text(now), sql.int(if shared { 1i64 } else { 0i64 })],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO recipe_versions(id,recipe_id,version,snapshot,created_at) VALUES(?1||'-v1',?1,1,'{}',?2)",
+        [sql.text(id), sql.text(now)],
+    )?
+}
+
+priv fn count_one(query: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { web.Error } {
+    match (try { sql.scalar<i64>(query, params)? }) {
+        .Ok(v) => v,
+        .Err(e) => fail base.db_error("counting", e),
+    }
+}
+
+priv fn opt_str(query: str, params: [sql.Val]) -> Option<str> needs { sql.Db } fails { web.Error } {
+    match (try { sql.scalar_opt<str>(query, params)? }) {
+        .Ok(v) => v,
+        .Err(e) => fail base.db_error("reading", e),
+    }
+}
+
+priv fn str_of(query: str, params: [sql.Val]) -> str needs { sql.Db } fails { web.Error } {
+    match (try { opt_str(query, params)? }) {
+        .Ok(opt) => match opt { .Some(v) => v, .None => "" },
+        .Err(e) => fail e,
+    }
+}
+
+/// The invite token in a page that shows an invite link for `base`.
+priv fn link_token(page: str, base: str) -> str {
+    let marker: str = "${base}/invites/"
+    let at: u64 = page.find(marker) catch {
+        std.NotFound { .. } => { assert false; 0u64 },
+    }
+    let start: u64 = at + marker.len
+    page[start..start + 43u64].clone()
+}
+
+priv fn encode(value: str) -> str {
+    value.replace("@", "%40").replace("+", "%2B")
+}
+
+priv fn invite_route(cookie: str, email: str) -> http.TestRes needs { http.Exchange } {
+    send(post_form("/settings/group/invite", Option.Some(cookie.clone()), "email=${encode(email)}"))
+}
+
+priv fn group_of_route(user_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    group_of(user_id)?
+}
+
+priv layer TestSettingsPage: SettingsPage needs { sqlite.Db, std.sys.Clock } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn render(call: web.Call, move extras: views.GroupExtras) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let user_id: str = call.session.user_id.clone()
+        let flash: str = call.ctx.flash()
+        let panel_data: views.GroupPanel = match (try { panel(user_id, flash, extras)? }) {
+            .Ok(v) => v,
+            .Err(e) => fail base.db_error("building group panel", e),
+        }
+        let out: str = ""
+        out.push("<div class=\"settings\">")
+        if panel_data.extras.error != "" {
+            out.push("<p class=\"error\">${panel_data.extras.error}</p>")
+        }
+        if panel_data.extras.invite_link != "" {
+            out.push("<p>Copy this link and send it yourself.</p>")
+            out.push("<p>Invite for ${panel_data.extras.invite_to} — shown only now: <code>${panel_data.extras.invite_link}</code></p>")
+        } else if panel_data.extras.invite_to != "" {
+            out.push("<p>Invite sent to ${panel_data.extras.invite_to}.</p>")
+        }
+        if panel_data.notice != "" {
+            out.push("<p class=\"notice\">${panel_data.notice}</p>")
+        }
+        if panel_data.members.len() > 0u64 {
+            out.push("<h2>Group</h2><p>${panel_data.members.len()} members</p><button>Leave group</button>")
+            for member in panel_data.members {
+                out.push("<p>${member.username}")
+                if member.id == panel_data.user_id {
+                    out.push(" <span class=\"muted\">(you)</span>")
+                }
+                out.push("</p>")
+            }
+            if panel_data.invites.len() > 0u64 {
+                out.push("<h3>Pending invites</h3>")
+                for inv in panel_data.invites {
+                    out.push("<p>Pending invite for ${inv.email} until ${inv.expires}</p>")
+                }
+            }
+            let any_checked: bool = false
+            for g in panel_data.grants {
+                if g.checked { any_checked = true }
+            }
+            if panel_data.grants.len() > 0u64 && (panel_data.can_grant || any_checked) {
+                out.push("<fieldset><legend>Members who may use your AI logins</legend>")
+                for g in panel_data.grants {
+                    let checked: str = if g.checked { " checked" } else { "" }
+                    out.push("<label><input type=\"checkbox\" name=\"grantee\" value=\"${g.id}\"${checked}> ${g.username}</label>")
+                }
+                out.push("</fieldset>")
+            } else if panel_data.grants.len() > 0u64 && !panel_data.can_grant {
+                out.push("<p>Connect a provider above.</p>")
+            }
+            for r in panel_data.received {
+                let checked: str = if r.checked { " checked" } else { "" }
+                out.push("<p><input type=\"radio\" name=\"granter\" value=\"${r.id}\"${checked}> ${r.username}'s AI logins — ${r.username} shares logins with you</p>")
+            }
+        } else {
+            out.push("<p>Invite the people you cook with.</p>")
+        }
+        if panel_data.mail_enabled {
+            out.push("<p data-mail=\"on\"></p>")
+        }
+        out.push("</div>")
+        server.Reply.html(200u16, out)
+
+        }}
+}
+
+@derive(sql.Row)
+priv struct TestInviteRow {
+    priv token_hash: str,
+    priv email_masked: str,
+    priv inviter_id: str,
+}
+
+@derive(sql.Row)
+priv struct NameRow { priv name: str }
+
+/// Every text value in the database, for checks that a secret or full address was never stored.
+priv fn every_stored_text() -> str needs { sql.Db } fails { sql.Error } {
+    let query: str = "SELECT CAST(id AS TEXT) AS value FROM group_invites
+      UNION ALL SELECT token_hash FROM group_invites
+      UNION ALL SELECT inviter_id FROM group_invites
+      UNION ALL SELECT email_hash FROM group_invites
+      UNION ALL SELECT email_masked FROM group_invites
+      UNION ALL SELECT id FROM group_invite_sends
+      UNION ALL SELECT user_id FROM group_invite_sends
+      UNION ALL SELECT id FROM account_groups
+      UNION ALL SELECT user_id FROM group_members
+      UNION ALL SELECT group_id FROM group_members
+      UNION ALL SELECT granter_id FROM ai_grants
+      UNION ALL SELECT grantee_id FROM ai_grants
+      UNION ALL SELECT CAST(id AS TEXT) FROM users
+      UNION ALL SELECT username FROM users
+      UNION ALL SELECT password_hash FROM users
+      UNION ALL SELECT email FROM users
+      UNION ALL SELECT CAST(token_hash AS TEXT) FROM sessions
+      UNION ALL SELECT user_id FROM sessions
+      UNION ALL SELECT CAST(token_hash AS TEXT) FROM email_tokens
+      UNION ALL SELECT user_id FROM email_tokens
+      UNION ALL SELECT purpose FROM email_tokens
+      UNION ALL SELECT email FROM email_tokens"
+    let rows: Vec<SqlRowText> = sql.query_as<SqlRowText>(query, [])?
+    let all: str = ""
+    for r in move rows {
+        match r.value {
+            .Some(v) => { all.push(v); all.push("\n") },
+            .None => (),
+        }
+    }
+    all
+}
+
+@derive(sql.Row)
+priv struct SqlRowText { priv value: Option<str> }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// src/tests/groups.rs: without_mail_an_invite_shows_its_link_and_stores_only_hashes
+test "without_mail_an_invite_shows_its_link_and_stores_only_hashes" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let res: http.TestRes = invite_route(alice.clone(), "Jane.Doe@Example.com")
+        assert res.status == 200u16
+        let page: str = text_of(res)
+        assert page.contains("Copy this link and send it yourself.")
+        assert page.contains("Invite for J***@Example.com —")
+        assert !page.contains("Jane.Doe")
+        let token: str = link_token(page.clone(), "http://recipes.local:3000")
+
+        let rows: Vec<TestInviteRow> = sql.query_as<TestInviteRow>("SELECT token_hash, email_masked, inviter_id FROM group_invites", [])?
+        assert rows.len() == 1u64
+        assert rows[0u64].token_hash == accounts.token_hash(token.clone())
+        assert rows[0u64].email_masked == "J***@Example.com"
+        assert rows[0u64].inviter_id == "alice-id"
+        let stored: str = every_stored_text()?
+        assert !stored.contains(token.clone())
+        assert !scale.lower_unicode(stored).contains("jane.doe")
+
+        // The pending invite is listed by the panel, masked, never with the token.
+        let p: views.GroupPanel = panel("alice-id", "", extras_default())?
+        assert p.invites.len() == 1u64
+        assert p.invites[0u64].email == "J***@Example.com"
+        assert !p.invites[0u64].email.contains(token)
+
+        // Inviting the same address again replaces the earlier link.
+        let res2: http.TestRes = invite_route(alice.clone(), "jane.doe@example.com")
+        let page2: str = text_of(res2)
+        let second: str = link_token(page2, "http://recipes.local:3000")
+        assert second != token
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 1i64
+        let gone: http.TestRes = send(get_req("/invites/${token}", Option.None))
+        assert text_of(gone).contains("This invite has ended")
+    }
+}
+
+// src/tests/groups.rs: bad_addresses_and_too_many_invites_are_refused
+test "bad_addresses_and_too_many_invites_are_refused" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let bad: http.TestRes = invite_route(alice.clone(), "not-an-address")
+        assert bad.status == 200u16
+        assert text_of(bad).contains("Enter an email address like name@example.com.")
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
+        for n in 0i64..MAX_INVITES_PER_DAY {
+            let res: http.TestRes = invite_route(alice, "cook${n}@example.com")
+            assert text_of(res).contains("shown only now:")
+        }
+        let id: str = str_of("SELECT id FROM group_invites LIMIT 1", [])?
+        let cancel: http.TestRes = send(post_form("/settings/group/invites/${id}/cancel", Option.Some(alice.clone()), ""))
+        assert cancel.status == 303u16
+        let res: http.TestRes = invite_route(alice.clone(), "one-more@example.com")
+        let page: str = text_of(res)
+        assert page.contains("You have sent 20 invites today.")
+        assert !page.contains("recipes.local:3000/invites/")
+        // The daily limit belongs to the inviter, not the whole instance.
+        let bob: str = account("bob")?
+        let bob_res: http.TestRes = invite_route(bob, "bobfriend@example.com")
+        let bob_page: str = text_of(bob_res)
+        assert bob_res.status == 200u16
+        assert bob_page.contains("shown only now:")
+        assert !bob_page.contains("You have sent 20 invites today.")
+    }
+}
+
+// src/tests/groups.rs: accepting_an_invite_makes_a_group_and_uses_the_invite_up
+test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let bob: str = account("bob")?
+        let carol: str = account("carol")?
+        let page: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let token: str = link_token(page, "http://recipes.local:3000")
+
+        let own_page: str = text_of(send(get_req("/invites/${token}", Option.Some(alice.clone()))))
+        assert own_page.contains("You sent this invite.")
+        assert !own_page.contains("/accept")
+        let own: http.TestRes = send(post_form("/invites/${token}/accept", Option.Some(alice.clone()), ""))
+        assert own.status == 400u16
+
+        let bob_page: str = text_of(send(get_req("/invites/${token}", Option.Some(bob.clone()))))
+        assert bob_page.contains("Join alice’s group")
+        assert bob_page.contains("Join as bob")
+        let accepted: http.TestRes = send(post_form("/invites/${token}/accept", Option.Some(bob.clone()), ""))
+        assert accepted.status == 303u16 && location(accepted) == "/settings#settings-group"
+        let g: str = group_of_route("alice-id")? ?? ""
+        assert g != ""
+        assert group_of_route("bob-id")? == Option.Some(g.clone())
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
+
+        let used: http.TestRes = send(post_form("/invites/${token}/accept", Option.Some(carol.clone()), ""))
+        assert used.status == 200u16
+        assert text_of(used).contains("This invite has ended")
+        assert group_of_route("carol-id")? is .None
+
+        let page2: str = text_of(invite_route(bob.clone(), "carol@example.com"))
+        let token2: str = link_token(page2, "http://recipes.local:3000")
+        let _ = send(post_form("/invites/${token2}/accept", Option.Some(carol.clone()), ""))
+        assert group_of_route("carol-id")? == Option.Some(g.clone())
+        let p: views.GroupPanel = panel("carol-id", "", extras_default())?
+        assert p.members.len() == 3u64
+        assert count_one("SELECT COUNT(*) FROM account_groups", [])? == 1i64
+
+        // An existing member sees the member page, and accepting an invite to the
+        // group they already belong to consumes it.
+        let page_member: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let token_member: str = link_token(page_member, "http://recipes.local:3000")
+        let member_view: str = text_of(send(get_req("/invites/${token_member}", Option.Some(bob.clone()))))
+        assert member_view.contains("bob is already in alice’s group.")
+        assert !member_view.contains("Join as bob")
+        let already: http.TestRes = send(post_form("/invites/${token_member}/accept", Option.Some(bob.clone()), ""))
+        assert already.status == 303u16
+        assert set_cookies(already).contains("recipe_flash=group_already")
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
+    }
+}
+
+// src/tests/groups.rs: declining_cancelling_and_expiry_end_an_invite
+test "declining_cancelling_and_expiry_end_an_invite" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let bob: str = account("bob")?
+        let page: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let token: str = link_token(page, "http://recipes.local:3000")
+        let anon_page: str = text_of(send(get_req("/invites/${token}", Option.None)))
+        assert anon_page.contains("Create account and join")
+        assert anon_page.contains("/login?next=/invites/${token}")
+        let declined: http.TestRes = send(post_form("/invites/${token}/decline", Option.None, ""))
+        assert text_of(declined).contains("Invite declined")
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
+        assert group_of_route("alice-id")? is .None
+
+        let page2: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let token2: str = link_token(page2, "http://recipes.local:3000")
+        let id: str = str_of("SELECT id FROM group_invites", [])?
+        let wrong: http.TestRes = send(post_form("/settings/group/invites/${id}/cancel", Option.Some(bob.clone()), ""))
+        assert wrong.status == 404u16
+        let cancelled: http.TestRes = send(post_form("/settings/group/invites/${id}/cancel", Option.Some(alice.clone()), ""))
+        assert cancelled.status == 303u16
+        let gone_page: str = text_of(send(get_req("/invites/${token2}", Option.Some(bob.clone()))))
+        assert gone_page.contains("This invite has ended")
+
+        let page3: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let token3: str = link_token(page3, "http://recipes.local:3000")
+        let _ = sql.exec("UPDATE group_invites SET expires_at = '2026-01-01T00:00:00+00:00'", [])?
+        let declined_expired: http.TestRes = send(post_form("/invites/${token3}/decline", Option.None, ""))
+        assert text_of(declined_expired).contains("This invite has ended")
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 1i64
+        let expired: http.TestRes = send(post_form("/invites/${token3}/accept", Option.Some(bob.clone()), ""))
+        assert text_of(expired).contains("This invite has ended")
+        assert group_of_route("bob-id")? is .None
+        let _ = sql.exec("UPDATE group_invite_sends SET sent_at = '2026-01-01T00:00:00+00:00'", [])?
+        assert prune_invites()? == 1u64
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM group_invite_sends", [])? == 0i64
+    }
+}
+
+// src/tests/groups.rs: a_signed_out_visitor_can_create_an_account_through_an_invite
+test "a_signed_out_visitor_can_create_an_account_through_an_invite" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let page: str = text_of(invite_route(alice.clone(), "dana@example.com"))
+        let token: str = link_token(page, "http://recipes.local:3000")
+
+        let short_res: http.TestRes = send(post_form("/invites/${token}/signup", Option.None, "username=dana&password=short&confirm_password=short"))
+        let short_page: str = text_of(short_res)
+        assert short_page.contains("Password must be at least 8 characters.")
+        assert short_page.contains("value=\"dana\"")
+        assert count_one("SELECT COUNT(*) FROM users WHERE username='dana'", [])? == 0i64
+
+        let res: http.TestRes = send(post_form("/invites/${token}/signup", Option.None, "username=dana&password=dana-secret&confirm_password=dana-secret"))
+        assert res.status == 303u16 && location(res) == "/settings#settings-group"
+        let session: str = cookie_set(res.clone(), "recipe_session") ?? ""
+        assert session != ""
+        assert set_cookies(res.clone()).contains("recipe_flash=group_joined")
+        let dana_id: str = str_of("SELECT id FROM users WHERE username='dana'", [])?
+        assert dana_id != ""
+        assert group_of_route(dana_id.clone())? == group_of_route("alice-id")?
+        assert group_of_route(dana_id.clone())? is .Some(_)
+        let p: views.GroupPanel = panel(dana_id.clone(), "", extras_default())?
+        assert p.members.len() == 2u64
+
+        let used: http.TestRes = send(post_form("/invites/${token}/signup", Option.None, "username=eve&password=eve-secret1&confirm_password=eve-secret1"))
+        assert text_of(used).contains("This invite has ended")
+        assert count_one("SELECT COUNT(*) FROM users WHERE username='eve'", [])? == 0i64
+    }
+}
+
+// src/tests/groups.rs: an_account_in_another_group_must_leave_it_first
+test "an_account_in_another_group_must_leave_it_first" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let carol: str = account("carol")?
+        let _dave: str = account("dave")?
+        let _ = form_group(["carol-id", "dave-id"])?
+        let page: str = text_of(invite_route(alice.clone(), "carol@example.com"))
+        let token: str = link_token(page, "http://recipes.local:3000")
+        let invite_page: str = text_of(send(get_req("/invites/${token}", Option.Some(carol.clone()))))
+        assert invite_page.contains("carol is already in another group")
+        assert !invite_page.contains("Join as carol")
+        let refused: http.TestRes = send(post_form("/invites/${token}/accept", Option.Some(carol.clone()), ""))
+        assert refused.status == 400u16
+        assert text_of(refused).contains("Leave it in Settings first")
+        let left: http.TestRes = send(post_form("/settings/group/leave", Option.Some(carol.clone()), ""))
+        assert left.status == 303u16
+        assert group_of_route("dave-id")? is .None
+        let accepted: http.TestRes = send(post_form("/invites/${token}/accept", Option.Some(carol.clone()), ""))
+        assert accepted.status == 303u16
+        assert group_of_route("carol-id")? == group_of_route("alice-id")?
+    }
+}
+
+// src/tests/groups.rs: leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group
+test "leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let bob: str = account("bob")?
+        let _carol: str = account("carol")?
+        let group: str = form_group(["alice-id", "bob-id", "carol-id"])?
+        connect_codex("alice-id")?
+        connect_codex("bob-id")?
+        grant_ai(group.clone(), "alice-id", "carol-id", "2026-01-01T00:00:00+00:00")?
+        grant_ai(group.clone(), "bob-id", "carol-id", "2026-02-01T00:00:00+00:00")?
+        grant_ai(group.clone(), "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        seed_recipe("alice-id", "alice-soup", true)?
+        seed_recipe("bob-id", "bob-stew", true)?
+        assert settings.ai_account("carol-id")? == "alice-id"
+
+        let _ = send(post_form("/settings/group/leave", Option.Some(alice.clone()), ""))
+        assert group_of_route("alice-id")? is .None
+        assert settings.ai_account("carol-id")? == "bob-id"
+        assert count_one("SELECT COUNT(*) FROM ai_grants WHERE granter_id='alice-id' OR grantee_id='alice-id'", [])? == 0i64
+        assert count_one("SELECT shared FROM recipes WHERE id='alice-soup'", [])? == 0i64
+        assert count_one("SELECT shared FROM recipes WHERE id='bob-stew'", [])? == 1i64
+
+        let p_before: views.GroupPanel = panel("bob-id", "", extras_default())?
+        assert p_before.members.len() == 2u64
+        let _ = send(post_form("/settings/group/leave", Option.Some(bob.clone()), ""))
+        assert group_of_route("carol-id")? is .None
+        assert count_one("SELECT COUNT(*) FROM account_groups", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM ai_grants", [])? == 0i64
+        assert count_one("SELECT shared FROM recipes WHERE id='bob-stew'", [])? == 0i64
+        assert settings.ai_account("carol-id")? == "carol-id"
+        let p_after: views.GroupPanel = panel("bob-id", "", extras_default())?
+        assert p_after.members.len() == 0u64
+    }
+}
+
+// src/tests/groups.rs: leaving deletes grants both ways (service used by account deletion)
+test "leaving deletes grants both ways and unshares the leaver's recipes" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = account("alice")?
+        let _bob: str = account("bob")?
+        let group: str = form_group(["alice-id", "bob-id"])?
+        connect_codex("alice-id")?
+        connect_codex("bob-id")?
+        grant_ai(group.clone(), "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        seed_recipe("alice-id", "alice-soup", true)?
+        seed_recipe("bob-id", "bob-stew", true)?
+        // Call through the account-deletion transaction hook.
+        let tx_id: u64 = match (try { sql.Db.begin(sql.TxMode.Immediate)? }) { .Ok(v)=>v, .Err(e)=>fail base.db_error("begin", e) }
+        provide { sql.InTx(tx_id) } {
+            accounts.GroupLeave.leave_group_in(tx_id, "alice-id")?
+        }
+        let _ = match (try { sql.Db.commit(tx_id)? }) { .Ok(_)=>{}, .Err(e)=>fail base.db_error("commit", e) }
+        assert group_of_route("alice-id")? is .None
+        assert count_one("SELECT COUNT(*) FROM ai_grants WHERE granter_id='alice-id' OR grantee_id='alice-id'", [])? == 0i64
+        assert count_one("SELECT shared FROM recipes WHERE id='alice-soup'", [])? == 0i64
+        // Bob is left alone, so the group dissolves and his recipe stops being shared.
+        assert group_of_route("bob-id")? is .None
+        assert count_one("SELECT COUNT(*) FROM account_groups", [])? == 0i64
+        assert count_one("SELECT shared FROM recipes WHERE id='bob-stew'", [])? == 0i64
+    }
+}
+
+// src/tests/groups.rs: only_the_owner_in_a_group_toggles_sharing_and_it_is_not_an_edit
+test "only_the_owner_in_a_group_toggles_sharing_and_it_is_not_an_edit" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let bob: str = account("bob")?
+        seed_recipe("alice-id", "soup", false)?
+        let refused: http.TestRes = send(post_form("/recipes/soup/share", Option.Some(alice.clone()), "shared=on"))
+        assert refused.status == 400u16
+        let _ = form_group(["alice-id", "bob-id"])?
+        let res: http.TestRes = send(post_form("/recipes/soup/share", Option.Some(alice.clone()), "shared=on"))
+        assert res.status == 303u16 && location(res) == "/recipes/soup"
+        assert count_one("SELECT shared<>0 FROM recipes WHERE id='soup'", [])? == 1i64
+        assert opt_str("SELECT updated_at FROM recipes WHERE id='soup'", [])? == Option.Some("2026-05-01T00:00:00+00:00")
+        assert count_one("SELECT COUNT(*) FROM recipe_versions WHERE recipe_id='soup'", [])? == 1i64
+        let other: http.TestRes = send(post_form("/recipes/soup/share", Option.Some(bob.clone()), "shared=off"))
+        assert other.status == 404u16
+        let off: http.TestRes = send(post_form("/recipes/soup/share", Option.Some(alice.clone()), "shared=off"))
+        assert off.status == 303u16
+        assert count_one("SELECT shared FROM recipes WHERE id='soup'", [])? == 0i64
+    }
+}
+
+// src/tests/groups.rs: ai_resolution_prefers_own_then_the_chosen_or_earliest_grant
+test "ai_resolution_prefers_own_then_the_chosen_or_earliest_grant" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = account("alice")?
+        let _bob: str = account("bob")?
+        let carol: str = account("carol")?
+        let group: str = form_group(["alice-id", "bob-id", "carol-id"])?
+        connect_codex("alice-id")?
+        connect_codex("bob-id")?
+        grant_ai(group.clone(), "bob-id", "carol-id", "2026-02-01T00:00:00+00:00")?
+        grant_ai(group.clone(), "alice-id", "carol-id", "2026-03-01T00:00:00+00:00")?
+        assert settings.ai_account("carol-id")? == "bob-id"
+        let p: views.GroupPanel = panel("carol-id", "", extras_default())?
+        assert p.received.len() == 2u64
+        let bob_checked: bool = false
+        for r in p.received.clone() {
+            if r.id == "bob-id" { bob_checked = r.checked }
+        }
+        assert bob_checked
+        let chose: http.TestRes = send(post_form("/settings/group/ai-source", Option.Some(carol.clone()), "granter=alice-id"))
+        assert chose.status == 303u16
+        assert settings.ai_account("carol-id")? == "alice-id"
+        let bad: http.TestRes = send(post_form("/settings/group/ai-source", Option.Some(carol.clone()), "granter=carol-id"))
+        assert bad.status == 400u16
+        disconnect_ai("alice-id")?
+        assert settings.ai_account("carol-id")? == "bob-id"
+        connect_codex("alice-id")?
+        connect_codex("carol-id")?
+        assert settings.ai_account("carol-id")? == "carol-id"
+        disconnect_ai("carol-id")?
+        let _ = sql.exec("DELETE FROM group_members WHERE user_id='alice-id'", [])?
+        assert settings.ai_account("carol-id")? == "bob-id"
+        let _ = sql.exec("DELETE FROM group_members WHERE user_id='bob-id'", [])?
+        assert settings.ai_account("carol-id")? == "carol-id"
+    }
+}
+
+// src/tests/groups.rs: members_choose_who_may_use_their_ai_logins
+test "members_choose_who_may_use_their_ai_logins" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let bob: str = account("bob")?
+        let _carol: str = account("carol")?
+        let _mallory: str = account("mallory")?
+        let _ = form_group(["alice-id", "bob-id", "carol-id"])?
+        let p0: views.GroupPanel = panel("alice-id", "", extras_default())?
+        assert !p0.can_grant && p0.grants.len() == 2u64
+        let first: http.TestRes = send(post_form("/settings/group/ai-grants", Option.Some(alice.clone()), "grantee=bob-id"))
+        assert first.status == 400u16
+        connect_codex("alice-id")?
+        let p1: views.GroupPanel = panel("alice-id", "", extras_default())?
+        assert p1.can_grant
+        let saw_alice: bool = false
+        for g in p1.grants.clone() { if g.id == "alice-id" { saw_alice = true } }
+        assert !saw_alice
+        let saved: http.TestRes = send(post_form("/settings/group/ai-grants", Option.Some(alice.clone()), "grantee=bob-id&grantee=carol-id"))
+        assert saved.status == 303u16
+        assert settings.ai_account("bob-id")? == "alice-id"
+        assert settings.ai_account("carol-id")? == "alice-id"
+        let pb: views.GroupPanel = panel("bob-id", "", extras_default())?
+        let alice_shares: bool = false
+        for r in pb.received.clone() { if r.username == "alice" { alice_shares = true } }
+        assert alice_shares
+        let _ = send(post_form("/settings/group/ai-grants", Option.Some(alice.clone()), "grantee=carol-id"))
+        assert settings.ai_account("bob-id")? == "bob-id"
+        assert settings.ai_account("carol-id")? == "alice-id"
+        let bad: http.TestRes = send(post_form("/settings/group/ai-grants", Option.Some(alice.clone()), "grantee=mallory-id"))
+        assert bad.status == 400u16
+        let empty: http.TestRes = send(post_form("/settings/group/ai-grants", Option.Some(bob.clone()), ""))
+        assert empty.status == 303u16
+    }
+}
+
+priv shareable service Captured { fn text() -> str; }
+
+priv layer CaptureLog: std.Log, Captured {
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sync.Mutex.with<str, ()>(lines, |mut text: str| {
+            text.push("$msg")
+            for f in fields {
+                match f {
+                    .Str(k, v) => { text.push(" $k=$v") },
+                    .Uint(k, v) => { text.push(" $k=$v") },
+                    _ => (),
+                }
+            }
+            text.push("\n")
+        })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { Option.None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn text() -> str { std.sync.Mutex.with<str, str>(lines, |mut text: str| text.clone()) }
+}
+
+// src/tests/groups.rs: the_api_key_and_full_addresses_never_reach_logs_or_pages
+test "the_api_key_and_full_addresses_never_reach_logs_or_pages" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, CaptureLog, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let res: http.TestRes = invite_route(alice.clone(), "jane.doe@example.com")
+        assert res.status == 200u16
+        let page: str = text_of(res)
+        assert page.contains("Copy this link and send it yourself.")
+        let token: str = link_token(page.clone(), "http://recipes.local:3000")
+        let bad: http.TestRes = invite_route(alice.clone(), "bad address@example.com")
+        let refused: str = text_of(bad)
+        let p: views.GroupPanel = panel("alice-id", "", extras_default())?
+        let _ = p.invites.len()
+        let invite_page: str = text_of(send(get_req("/invites/${token}", Option.None)))
+        let logged: str = Captured.text()
+        assert logged.contains("Group invite created without mail")
+        assert logged.contains("j***@example.com")
+        for text in [logged.clone(), page.clone(), refused.clone(), invite_page.clone()] {
+            assert !text.contains("SECRET")
+            assert !text.contains("jane.doe")
+            assert !text.contains("bad address")
+        }
+        assert !logged.contains(token)
+    }
+}
+
+// No-mail recovery routes: `/forgot` and the recovery email form answer 404;
+// reset and verify answer the expired page, matching Rust without a Resend key.
+test "no_mail_recovery_routes_match_rust" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage, groups.NoMailRecovery,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let forgot_get: http.TestRes = send(get_req("/forgot", Option.None))
+        assert forgot_get.status == 404u16
+        let forgot_post: http.TestRes = send(post_form("/forgot", Option.None, "account=alice"))
+        assert forgot_post.status == 404u16
+        let bad_form: http.TestRes = send(http.TestReq.post("/forgot").host("recipes.local:3000")
+            .header("Content-Type", "application/json").body_text("{}"))
+        assert bad_form.status == 415u16
+        let reset_get: http.TestRes = send(get_req("/reset/not-a-token", Option.None))
+        assert reset_get.status == 200u16 && text_of(reset_get).contains("This link has expired") && !text_of(reset_get).contains("/forgot")
+        assert text_of(reset_get).contains("This server does not send mail; ask the person who runs it for help.")
+        assert text_of(reset_get).contains("href=\"/login\"")
+        let reset_post: http.TestRes = send(post_form("/reset/not-a-token", Option.None, "new_password=abcdefgh&confirm_password=abcdefgh"))
+        assert reset_post.status == 200u16 && text_of(reset_post).contains("This link has expired")
+        let reset_bad: http.TestRes = send(http.TestReq.post("/reset/not-a-token").host("recipes.local:3000")
+            .header("Content-Type", "application/json").body_text("{}"))
+        assert reset_bad.status == 415u16
+        let verify_get: http.TestRes = send(get_req("/email/verify/not-a-token", Option.None))
+        assert verify_get.status == 200u16 && text_of(verify_get).contains("This link has expired") && !text_of(verify_get).contains("/forgot")
+        assert text_of(verify_get).contains("This server does not send mail; ask the person who runs it for help.")
+        assert text_of(verify_get).contains("href=\"/login\"")
+        assert !text_of(verify_get).contains("Send a new link from Settings")
+        let verify_post: http.TestRes = send(post_form("/email/verify/not-a-token", Option.None, "x=y"))
+        assert verify_post.status == 200u16 && text_of(verify_post).contains("This link has expired")
+        let email_guest: http.TestRes = send(get_req("/settings/email", Option.None))
+        assert email_guest.status == 303u16 && location(email_guest) == "/login?next=/settings/email"
+        let email_get: http.TestRes = send(get_req("/settings/email", Option.Some(alice.clone())))
+        assert email_get.status == 404u16
+        let email_post: http.TestRes = send(post_form("/settings/email", Option.Some(alice.clone()), "email=x@example.com"))
+        assert email_post.status == 404u16
+        let email_bad: http.TestRes = send(http.TestReq.post("/settings/email").host("recipes.local:3000")
+            .header("Cookie", alice.clone())
+            .header("Content-Type", "application/json").body_text("{}"))
+        assert email_bad.status == 415u16
+    }
+}
+
+test "shown_link_uses_public_base_url_when_set_and_host_otherwise" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config { public_base_url: Option.Some("https://reciperepository.app/") }),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let page: str = text_of(invite_route(alice.clone(), "jane@example.com"))
+        assert page.contains("https://reciperepository.app/invites/")
+        assert link_base(public_base_url("ftp://wrong.example"), Option.Some("host.example:3000")) == "http://host.example:3000"
+        assert link_base(public_base_url("https://reciperepository.app///"), Option.None) == "https://reciperepository.app"
+        assert link_base(Option.None, Option.Some("bad host")) == "http://localhost"
+        assert valid_email("Jane.Doe@Example.com") && !valid_email("bad address@example.com")
+        assert mask_email("Jane.Doe@Example.com") == "J***@Example.com"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Missed-break regression tests and review findings
+// ---------------------------------------------------------------------------
+
+// Missed break 16: prune_invites must delete only expired invites and old sends.
+test "prune_invites_keeps_live_invites_and_recent_sends" {
+    provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = account("alice")?
+        let now: str = base.stamp()
+        let _ = sql.exec(
+            "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at)
+             VALUES('live','h-live','alice-id','eh','l***@example.test',?1,'2099-01-01T00:00:00+00:00')",
+            [sql.text(now.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at)
+             VALUES('dead','h-dead','alice-id','eh2','d***@example.test',?1,'2020-01-01T00:00:00+00:00')",
+            [sql.text(now.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO group_invite_sends(id,user_id,sent_at) VALUES('recent','alice-id',?1)",
+            [sql.text(now.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO group_invite_sends(id,user_id,sent_at) VALUES('old','alice-id','2020-01-01T00:00:00+00:00')",
+            [],
+        )?
+        assert prune_invites()? == 1u64
+        assert count_one("SELECT COUNT(*) FROM group_invites WHERE id='live'", [])? == 1i64
+        assert count_one("SELECT COUNT(*) FROM group_invites WHERE id='dead'", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM group_invite_sends WHERE id='recent'", [])? == 1i64
+        assert count_one("SELECT COUNT(*) FROM group_invite_sends WHERE id='old'", [])? == 0i64
+    }
+}
+
+// Missed break 17: members(group_id) must not list another group's members.
+test "members_lists_only_the_requested_group" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _b: str = account("bob")?
+        let _c: str = account("carol")?
+        let _d: str = account("dave")?
+        let g1: str = form_group(["alice-id", "bob-id"])?
+        let g2: str = form_group(["carol-id", "dave-id"])?
+        let m1: Vec<views.Member> = members(g1)?
+        let m2: Vec<views.Member> = members(g2)?
+        assert m1.len() == 2u64 && m2.len() == 2u64
+        let ids1: str = ""
+        for m in m1 { ids1.push("${m.id},") }
+        let ids2: str = ""
+        for m in m2 { ids2.push("${m.id},") }
+        assert ids1 == "alice-id,bob-id," || ids1 == "bob-id,alice-id,"
+        assert ids2 == "carol-id,dave-id," || ids2 == "dave-id,carol-id,"
+        assert !ids1.contains("carol-id") && !ids1.contains("dave-id")
+        assert !ids2.contains("alice-id") && !ids2.contains("bob-id")
+    }
+}
+
+// Missed break 19: leaving must remove grants the leaver gave and received.
+test "leave_deletes_grants_in_both_directions" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _b: str = account("bob")?
+        let _c: str = account("carol")?
+        let group: str = form_group(["alice-id", "bob-id", "carol-id"])?
+        grant_ai(group.clone(), "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        grant_ai(group.clone(), "bob-id", "alice-id", "2026-01-02T00:00:00+00:00")?
+        grant_ai(group.clone(), "carol-id", "alice-id", "2026-01-03T00:00:00+00:00")?
+        grant_ai(group.clone(), "alice-id", "carol-id", "2026-01-04T00:00:00+00:00")?
+        grant_ai(group.clone(), "bob-id", "carol-id", "2026-01-05T00:00:00+00:00")?
+        let done: Result<(), sql.Error> = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                provide { sql.InTx(tx.id()) } {
+                    leave_group_in_tx("alice-id")?
+                }
+            })?
+        }
+        assert done is .Ok(_)
+        assert count_one("SELECT COUNT(*) FROM ai_grants WHERE granter_id='alice-id' OR grantee_id='alice-id'", [])? == 0i64
+        // The grant Bob gave to Alice is gone; Bob's grant to Carol remains.
+        assert count_one("SELECT COUNT(*) FROM ai_grants WHERE granter_id='bob-id' AND grantee_id='alice-id'", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM ai_grants WHERE granter_id='bob-id' AND grantee_id='carol-id'", [])? == 1i64
+        assert group_of("alice-id")? is .None
+        assert group_of("bob-id")? == Option.Some(group)
+    }
+}
+
+// Missed break 15: pending_invites must show only that inviter's rows.
+test "pending_invites_lists_only_the_inviters_rows" {
+    provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _b: str = account("bob")?
+        let _ = sql.exec(
+            "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at)
+             VALUES('a-inv','h-a','alice-id','eh-a','a***@example.test','2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')",
+            [],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at)
+             VALUES('b-inv','h-b','bob-id','eh-b','b***@example.test','2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')",
+            [],
+        )?
+        let alice_invites: Vec<views.PendingInvite> = pending_invites("alice-id")?
+        let bob_invites: Vec<views.PendingInvite> = pending_invites("bob-id")?
+        assert alice_invites.len() == 1u64 && alice_invites[0u64].id == "a-inv"
+        assert bob_invites.len() == 1u64 && bob_invites[0u64].id == "b-inv"
+    }
+}
+
+// Missed break 18: ai_dependents must exclude the account itself and other groups.
+test "ai_dependents_excludes_self_and_other_groups" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _b: str = account("bob")?
+        let _c: str = account("carol")?
+        let _d: str = account("dave")?
+        let g1: str = form_group(["alice-id", "bob-id"])?
+        let _g2: str = form_group(["carol-id", "dave-id"])?
+        connect_codex("alice-id")?
+        grant_ai(g1, "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        assert settings.ai_account("bob-id")? == "alice-id"
+        let deps: Vec<str> = ai_dependents_of("alice-id")?
+        assert deps.len() == 1u64 && deps[0u64] == "bob"
+        assert !deps.contains("alice")
+        assert !deps.contains("carol") && !deps.contains("dave")
+        assert ai_dependents_of("bob-id")? == []
+    }
+}
+
+// F3: mixed literal carets and pre-encoded carets must match Rust's url crate.
+test "public_base_url_preserves_mixed_caret_encodings" {
+    assert public_base_url("http://example.com/%5e/a^b") == Option.Some("http://example.com/%5e/a^b")
+    assert public_base_url("http://example.com/%5E/a^b") == Option.Some("http://example.com/%5E/a^b")
+    assert public_base_url("http://u^ser@example.com/a") == Option.Some("http://u%5Eser@example.com/a")
+    assert public_base_url("http://example.com/a^b?x=^#f^") == Option.Some("http://example.com/a^b?x=^#f^")
+    assert public_base_url("http://[::1]/^") == Option.Some("http://[::1]/^")
+    assert public_base_url("http://u%5e^p@example.com/a^b") == Option.Some("http://u%5e%5Ep@example.com/a^b")
+    assert public_base_url("https://example.com/a%5E^b") == Option.Some("https://example.com/a%5E^b")
+}
+
+// F4: expired email_tokens are pruned, live ones remain.
+test "prune_email_tokens_removes_only_expired_rows" {
+    provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _ = sql.exec(
+            "INSERT INTO email_tokens(token_hash,user_id,purpose,email,created_at,expires_at)
+             VALUES('expired-h','alice-id','reset',NULL,'2020-01-01T00:00:00+00:00','2020-01-02T00:00:00+00:00')",
+            [],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO email_tokens(token_hash,user_id,purpose,email,created_at,expires_at)
+             VALUES('live-h','alice-id','reset',NULL,'2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')",
+            [],
+        )?
+        assert prune_email_tokens()? == 1u64
+        assert count_one("SELECT COUNT(*) FROM email_tokens WHERE token_hash='expired-h'", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM email_tokens WHERE token_hash='live-h'", [])? == 1i64
+    }
+}
+
+// Missed break 29: a shared group member only reads the chosen dish photo while shared.
+test "find_recipe_thumbnail_needs_the_recipe_to_be_shared" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _b: str = account("bob")?
+        let _ = form_group(["alice-id", "bob-id"])?
+        seed_recipe("alice-id", "shared-thumb", false)?
+        assert library.find_recipe_thumbnail("bob-id", "shared-thumb")? is .None
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='shared-thumb'", [])?
+        assert library.find_recipe_thumbnail("bob-id", "shared-thumb")? is .Some(_)
+        let _ = sql.exec("UPDATE recipes SET shared=0 WHERE id='shared-thumb'", [])?
+        assert library.find_recipe_thumbnail("bob-id", "shared-thumb")? is .None
+    }
+}
+
+// Finding 1: Unavailable reports not ready, and no invite row is written when it cannot render.
+test "unavailable_settings_page_is_not_ready_and_creates_no_invite" {
+    provide { SettingsPage.Unavailable } {
+        assert !SettingsPage.ready()
+        assert missing_hooks() == ["SettingsPage"]
+    }
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
+        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
+        base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, accounts.Accounts, groups.Groups, SettingsPage.Unavailable,
+        accounts.CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = account("alice")?
+        let res: http.TestRes = invite_route(alice, "jane@example.com")
+        assert res.status == 500u16
+        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM group_invite_sends", [])? == 0i64
+    }
+}
+
+// Missing breaks 30: account deletion rolls back at every failing statement.
+priv fn break_fp() -> str needs { sql.Db } fails { sql.Error } {
+    let out: str = ""
+    let queries: [str] = [
+        "SELECT 'u:'||id||':'||username AS v FROM users ORDER BY id",
+        "SELECT 'g:'||id AS v FROM account_groups ORDER BY id",
+        "SELECT 'm:'||user_id||':'||group_id AS v FROM group_members ORDER BY user_id",
+        "SELECT 'a:'||granter_id||':'||grantee_id||':'||group_id AS v FROM ai_grants ORDER BY granter_id, grantee_id",
+        "SELECT 'r:'||id||':'||user_id||':'||shared AS v FROM recipes ORDER BY id",
+        "SELECT 's:'||token_hash||':'||user_id AS v FROM sessions ORDER BY token_hash",
+        "SELECT 'st:'||user_id||':'||key||':'||value AS v FROM app_settings ORDER BY user_id,key",
+        "SELECT 'e:'||id||':'||user_id AS v FROM ai_endpoints ORDER BY id",
+        "SELECT 'p:'||user_id||':'||provider AS v FROM pi_credentials ORDER BY user_id,provider",
+        "SELECT 'd:'||id||':'||user_id AS v FROM ai_drafts ORDER BY id",
+        "SELECT 'n:'||id||':'||user_id AS v FROM recipe_notes ORDER BY id",
+        "SELECT 'c:'||id||':'||user_id AS v FROM recipe_chat_messages ORDER BY id",
+        "SELECT 'tc:'||recipe_id||':'||idx AS v FROM recipe_thumbnail_candidates ORDER BY recipe_id,idx",
+        "SELECT 'dt:'||draft_id||':'||idx AS v FROM draft_thumbnails ORDER BY draft_id,idx",
+    ]
+    for q in queries {
+        let rows: Vec<BreakStrRow> = sql.query_as<BreakStrRow>(q, [])?
+        for r in rows { out.push(r.v ?? ""); out.push("\n") }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct BreakStrRow { priv v: Option<str> }
+
+priv fn break_seed() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('alice-id','alice','','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('bob-id','bob','','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES('g1','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO group_members(user_id,group_id,joined_at) VALUES('alice-id','g1','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO group_members(user_id,group_id,joined_at) VALUES('bob-id','g1','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO ai_grants(group_id,granter_id,grantee_id,created_at) VALUES('g1','alice-id','bob-id','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO ai_grants(group_id,granter_id,grantee_id,created_at) VALUES('g1','bob-id','alice-id','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at,chart_json,plate_name,servings,shared) VALUES('ar','A','alice-id','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','','P',2,1)", [])?
+    let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at,chart_json,plate_name,servings,shared) VALUES('br','B','bob-id','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','','P',2,1)", [])?
+    let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('ar',0,1,x'ff')", [])?
+    let _ = sql.exec("INSERT INTO ai_drafts(id,user_id,recipe_json,sources_json,created_at,expires_at) VALUES('d1','alice-id','{}','[]','2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO draft_thumbnails(draft_id,idx,seconds,jpeg) VALUES('d1',0,1,x'ff')", [])?
+    let _ = sql.exec("INSERT INTO recipe_notes(id,recipe_id,user_id,body,created_at,updated_at) VALUES('n1','ar','alice-id','x','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO recipe_chat_messages(id,recipe_id,user_id,role,content,created_at) VALUES('c1','ar','alice-id','user','x','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO app_settings(user_id,key,value,updated_at) VALUES('alice-id','k','v','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at) VALUES('e1','alice-id','E','openai-compatible','http://x','k','','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('alice-id','openai-codex','{}','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec("INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES('h','alice-id','2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')", [])?
+    ()
+}
+
+test "delete_user_rolls_back_at_every_failing_statement" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory, groups.GroupLeaveHook, accounts.DeviceSessions.Database, web.LiveTokens.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        break_seed()?
+        let before: str = break_fp()?
+        let triggers: [str] = [
+            "CREATE TRIGGER gate BEFORE DELETE ON ai_grants BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON group_members BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE UPDATE ON recipes BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON account_groups BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON recipe_thumbnail_candidates BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON draft_thumbnails BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON ai_drafts BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON recipe_notes BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON recipe_chat_messages BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON recipes BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON app_settings BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON ai_endpoints BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON pi_credentials BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'x'); END",
+            "CREATE TRIGGER gate BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT, 'x'); END",
+        ]
+        for t in triggers {
+            let _ = sql.exec_script(t)?
+            let outcome: Result<accounts.DeletedAccount, sql.Error> = try { accounts.delete_user("alice-id")? }
+            assert outcome is .Err(_)
+            assert break_fp()? == before
+            let _ = sql.exec_script("DROP TRIGGER gate")?
+        }
+        let outcome2: Result<accounts.DeletedAccount, sql.Error> = try { accounts.delete_user("alice-id")? }
+        assert outcome2 is .Ok(_)
+        assert count_one("SELECT COUNT(*) FROM users WHERE id='alice-id'", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM group_members WHERE user_id='bob-id'", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM account_groups", [])? == 0i64
+        assert count_one("SELECT COUNT(*) FROM ai_grants", [])? == 0i64
+        assert count_one("SELECT shared FROM recipes WHERE id='br'", [])? == 0i64
+    }
+}
+
+priv fn card_for(id: str) -> library.LibraryCard {
+    library.LibraryCard {
+        id: id.clone(),
+        title: id.clone(),
+        description: "",
+        servings: Option.None,
+        prep_minutes: Option.None,
+        cook_minutes: Option.None,
+        has_thumbnail: false,
+        created_at: "",
+        owner: "",
+        ingredients: [],
+        added: "",
+    }
+}
+
+// Extra blind spot: attach_ingredients must only load blocks of readable recipes.
+test "attach_ingredients_hides_unreadable_recipe_blocks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let _a: str = account("alice")?
+        let _b: str = account("bob")?
+        let _ = form_group(["alice-id", "bob-id"])?
+        seed_recipe("alice-id", "attached", false)?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('ing','attached','ingredient',0,'Salt')", [])?
+        let hidden: Vec<library.LibraryCard> = [card_for("attached")]
+        library.attach_ingredients("bob-id", mut hidden)?
+        assert hidden[0u64].ingredients.len() == 0u64
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='attached'", [])?
+        let visible: Vec<library.LibraryCard> = [card_for("attached")]
+        library.attach_ingredients("bob-id", mut visible)?
+        assert visible[0u64].ingredients.len() == 1u64
+    }
+}

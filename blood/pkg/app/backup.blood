@@ -1,0 +1,518 @@
+/// Daily and pre-migration C SQLite online backups, with health reporting for `/healthz`.
+namespace app
+
+/// Default directory for online backups.
+pub const DEFAULT_BACKUP_DIR: str = "/data/backups"
+/// Daily backup interval in nanoseconds.
+pub const BACKUP_INTERVAL_NS: u64 = 86_400_000_000_000u64
+const BACKUP_POLL_NS: u64 = 3_600_000_000_000u64
+const BACKUP_SCRIPT_TIMEOUT_NS: u64 = 3_600_000_000_000u64
+
+/// Last backup state for health when the backup folder cannot hold a state file.
+pub shareable service BackupState {
+    fn set(status: str, backup_at: str);
+    fn status() -> str;
+    fn backup_at() -> str;
+    fn configure(dir: str);
+    fn directory() -> str;
+}
+
+pub layer BackupState.Memory: BackupState {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new<str>())
+    let dir_state: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(Vec.new<str>())
+    fn configure(dir: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(dir_state, |mut v: Vec<str>| {
+            v.clear()
+            v.push(dir.clone())
+        })
+    }
+    fn directory() -> str {
+        std.sync.Shared.with_mutex<Vec<str>, str>(dir_state, |mut v: Vec<str>| {
+            if v.len() > 0u64 { v[0].clone() } else { "" }
+        })
+    }
+    fn set(status: str, backup_at: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(state, |mut v: Vec<str>| {
+            v.clear()
+            v.push(status.clone())
+            v.push(backup_at.clone())
+        })
+    }
+    fn status() -> str {
+        std.sync.Shared.with_mutex<Vec<str>, str>(state, |mut v: Vec<str>| {
+            if v.len() > 0u64 { v[0].clone() } else { "ok" }
+        })
+    }
+    fn backup_at() -> str {
+        std.sync.Shared.with_mutex<Vec<str>, str>(state, |mut v: Vec<str>| {
+            if v.len() > 1u64 { v[1].clone() } else { "never" }
+        })
+    }
+}
+
+/// Reads `status=` and `backup_at=` from the folder's `.state` file.
+pub fn read_backup_state(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, ".state")
+    let loaded: Result<str, bool> = try {
+        Result.Ok { value: std.sys.Fs.read_text(path)? }
+    } catch {
+        e => Result.Err { error: true },
+    }
+    let text: str = match move loaded {
+        .Ok(v) => move v,
+        .Err(_) => return .None,
+    }
+    let status: str = "ok"
+    let at: str = "never"
+    for line in text.lines() {
+        let parts: Vec<str> = line.split("=")
+        if parts.len() >= 2u64 {
+            let key: str = parts[0u64].clone()
+            let value: str = parts[1u64].clone()
+            if key == "status" { status = value }
+            else if key == "backup_at" { at = value }
+        }
+    }
+    .Some((status, at))
+}
+
+/// Refreshes the in-memory fallback state from the folder's `.state` file.
+pub fn refresh_backup_state(dir: str) -> bool needs { std.sys.Fs, BackupState } {
+    match read_backup_state(dir) {
+        .Some(v) => {
+            BackupState.set(v.0, v.1)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Exposes the last backup failure as a named `/healthz` field.
+pub layer BackupHealth: site.HealthDetail needs { BackupState, std.sys.Fs } {
+    fn health() -> site.HealthStatus {
+        let dir: str = BackupState.directory()
+        if dir.len() > 0u64 {
+            match read_backup_state(dir) {
+                .Some(v) => return site.HealthStatus { backup: v.0, backup_at: v.1 },
+                .None => (),
+            }
+        }
+        site.HealthStatus { backup: BackupState.status(), backup_at: BackupState.backup_at() }
+    }
+}
+
+/// The configured backup directory (`BACKUP_DIR`, default `/data/backups`).
+pub fn backup_directory() -> str needs { std.sys.Env } {
+    let configured: str = std.sys.Env.var("BACKUP_DIR") ?? ""
+    if configured.len() == 0u64 { DEFAULT_BACKUP_DIR.clone() } else { configured }
+}
+
+priv fn find_backup_script() -> Option<str> needs { std.sys.Fs } {
+    for candidate in ["pi/backup-db.py", "../pi/backup-db.py", "../../pi/backup-db.py", "../../../pi/backup-db.py", "../../../../pi/backup-db.py"] {
+        match (try std.sys.Fs.exists(candidate)) {
+            .Ok(true) => return .Some(candidate.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn run_backup_script(args: Vec<str>, label: str) -> Result<proc.RunOutcome, str> needs { std.sys.Fs, proc.Runner } {
+    let script: str = match find_backup_script() {
+        .Some(p) => p,
+        .None => return .Err { error: "backup helper pi/backup-db.py is missing" },
+    }
+    let words: Vec<str> = ["-I", script]
+    let all: Vec<str> = []
+    for w in words { all.push(w.clone()) }
+    for a in args { all.push(a.clone()) }
+    let req = proc.RunRequest {
+        program: "python3",
+        args: all,
+        timeout_ns: BACKUP_SCRIPT_TIMEOUT_NS,
+        max_output_bytes: 65_536u64,
+        safe_label: label.clone(),
+    }
+    let outcome: Result<proc.RunOutcome, proc.RunError> = try {
+        provide { proc.Observer.Silent } {
+            Result.Ok { value: proc.run(req)? }
+        }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move outcome {
+        .Ok(v) => .Ok { value: move v },
+        .Err(e) => .Err { error: "python3 missing or could not start (${e.kind})" },
+    }
+}
+
+priv fn output_detail(out: proc.RunOutcome) -> str {
+    let err: str = std.text.trim(std.text.from_utf8_lossy(out.stderr.view_of()))
+    if err.len() > 0u64 { return err }
+    std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+}
+
+@derive(Eq, Show)
+pub enum BackupOutcome {
+    Done,
+    Warning(str),
+    Skipped,
+    Failed(str),
+}
+
+/// Run one online backup of `source` into `dir`; `if_older_seconds > 0` skips when the newest
+/// backup is newer than that.
+pub fn backup_database_wait(source: str, dir: str, if_older_seconds: u64, wait_seconds: u64) -> BackupOutcome needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["backup", source.clone(), dir.clone()]
+    if wait_seconds > 0u64 {
+        args.push("--wait")
+        args.push("${wait_seconds}")
+    }
+    if if_older_seconds > 0u64 {
+        args.push("--if-older")
+        args.push("${if_older_seconds}")
+    }
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => return .Failed(move e),
+    }
+    if out.timed_out { return .Failed("backup timed out") }
+    if out.cancelled { return .Failed("backup was cancelled") }
+    if out.truncated { return .Failed("backup output was too large") }
+    let stdout_text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+    let stderr_text: str = std.text.trim(std.text.from_utf8_lossy(out.stderr.view_of()))
+    match out.status {
+        .Code { code: 0 } => {
+            if stdout_text.starts_with("skip") { .Skipped }
+            else if stdout_text.starts_with("ok") {
+                if stderr_text.contains("warning:") { .Warning(move stderr_text) }
+                else { .Done }
+            } else if stdout_text.len() > 0u64 { .Failed("backup returned unexpected output: $stdout_text") }
+            else { .Failed("backup returned no report") }
+        }
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            if detail.len() > 0u64 { .Failed(detail) } else { .Failed("backup failed (exit $code)") }
+        }
+        .Signal { number } => .Failed("backup was killed by signal $number"),
+        _ => .Failed("backup failed with unknown exit status"),
+    }
+}
+
+pub fn backup_database(source: str, dir: str, if_older_seconds: u64) -> BackupOutcome needs { std.sys.Fs, proc.Runner } {
+    backup_database_wait(source, dir, if_older_seconds, 0u64)
+}
+
+/// Compare every backup whose comparison is still owed, without making a new backup.
+pub fn reconcile_backups(dir: str) -> BackupOutcome needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["reconcile", dir.clone(), "--wait", "60"]
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup reconcile")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => return .Failed(move e),
+    }
+    if out.timed_out { return .Failed("backup comparison timed out") }
+    if out.cancelled { return .Failed("backup comparison was cancelled") }
+    if out.truncated { return .Failed("backup comparison output was too large") }
+    let stdout_text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+    let stderr_text: str = std.text.trim(std.text.from_utf8_lossy(out.stderr.view_of()))
+    match out.status {
+        .Code { code: 0 } => {
+            if stdout_text.starts_with("ok") {
+                if stderr_text.contains("warning:") { .Warning(move stderr_text) }
+                else { .Done }
+            } else if stdout_text.len() > 0u64 { .Failed("backup comparison returned unexpected output: $stdout_text") }
+            else { .Failed("backup comparison returned no report") }
+        }
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            if detail.len() > 0u64 { .Failed(move detail) } else { .Failed("backup comparison failed (exit $code)") }
+        }
+        .Signal { number } => .Failed("backup comparison was killed by signal $number"),
+        _ => .Failed("backup comparison failed with unknown exit status"),
+    }
+}
+/// Whether a backup is due according to the newest backup file in `dir`.
+pub fn backup_due(dir: str, seconds: u64) -> Result<bool, str> needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["due", dir.clone(), "${seconds}"]
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup schedule")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => return .Err { error: move e },
+    }
+    if out.timed_out || out.cancelled || out.truncated {
+        return .Err { error: "backup schedule helper did not finish" }
+    }
+    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+    match out.status {
+        .Code { code: 0 } => if text == "yes" { .Ok { value: true } } else if text == "no" { .Ok { value: false } } else { .Err { error: "unexpected backup schedule report" } },
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "backup schedule check failed (exit $code)" } }
+        }
+        .Signal { number } => .Err { error: "backup schedule check was killed by signal $number" },
+        _ => .Err { error: "backup schedule check failed" },
+    }
+}
+
+/// Whether `source` has user tables and is missing any embedded migration version in `versions_csv`.
+pub fn backup_pending(source: str, versions_csv: str) -> Result<bool, str> needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["pending", source.clone(), versions_csv.clone()]
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database migration check")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => return .Err { error: move e },
+    }
+    if out.timed_out || out.cancelled || out.truncated {
+        return .Err { error: "migration pending helper did not finish" }
+    }
+    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+    match out.status {
+        .Code { code: 0 } => if text == "yes" { .Ok { value: true } } else if text == "no" { .Ok { value: false } } else { .Err { error: "unexpected migration pending report" } },
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "migration pending check failed (exit $code)" } }
+        }
+        .Signal { number } => .Err { error: "migration pending check was killed by signal $number" },
+        _ => .Err { error: "migration pending check failed" },
+    }
+}
+
+priv fn parse_script_uint(text: str, what: str) -> Result<u64, str> {
+    let parsed: Result<u64, bool> = try {
+        Result.Ok { value: std.num.parse_u64(text)? }
+    } catch {
+        _ => Result.Err { error: true },
+    }
+    match move parsed {
+        .Ok(v) => .Ok { value: v },
+        .Err(_) => .Err { error: "unexpected $what report" },
+    }
+}
+
+/// Seconds of wall age left before the newest backup has had no successor for `seconds`
+/// (zero when the newest is older, in the future, or there is no backup yet).
+pub fn backup_delay_seconds(dir: str, seconds: u64) -> Result<u64, str> needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["delay", dir.clone(), "${seconds}"]
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup schedule")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => return .Err { error: move e },
+    }
+    if out.timed_out || out.cancelled || out.truncated {
+        return .Err { error: "backup schedule helper did not finish" }
+    }
+    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+    match out.status {
+        .Code { code: 0 } => parse_script_uint(text, "backup schedule"),
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "backup schedule check failed (exit $code)" } }
+        }
+        .Signal { number } => .Err { error: "backup schedule check was killed by signal $number" },
+        _ => .Err { error: "backup schedule check failed" },
+    }
+}
+
+/// The counter in the newest backup's name (0 when the folder has no backup yet).
+pub fn backup_newest_counter(dir: str) -> Result<u64, str> needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["newest", dir.clone()]
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup counter")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => return .Err { error: move e },
+    }
+    if out.timed_out || out.cancelled || out.truncated {
+        return .Err { error: "backup counter helper did not finish" }
+    }
+    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+    match out.status {
+        .Code { code: 0 } => parse_script_uint(text, "backup counter"),
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "backup counter check failed (exit $code)" } }
+        }
+        .Signal { number } => .Err { error: "backup counter check was killed by signal $number" },
+        _ => .Err { error: "backup counter check failed" },
+    }
+}
+
+/// Record a backup failure for `/healthz` and stderr logging.
+pub fn record_backup_failure(message: str, dir: str) needs { std.sys.Fs, BackupState, std.Log } {
+    let clean: str = std.text.trim(message)
+    let shown: str = if clean.len() == 0u64 { "database backup failed" } else { clean }
+    let at: str = BackupState.backup_at()
+    let _ = refresh_backup_state(dir)
+    if BackupState.status() != "warning" { BackupState.set("failed", at) }
+    std.Log.error("database backup failed", [std.log.Field.Str("error", shown)])
+}
+
+/// Run a backup and update health state/logging (errors never stop the server).
+pub fn perform_backup(source: str, dir: str, if_older_seconds: u64) -> BackupOutcome needs { std.sys.Fs, proc.Runner, BackupState, std.Log } {
+    let outcome: BackupOutcome = backup_database(source, dir, if_older_seconds)
+    match outcome {
+        .Done => { let _ = refresh_backup_state(dir); },
+        .Warning(message) => {
+            let _ = refresh_backup_state(dir);
+            std.Log.warn("database backup warning", [std.log.Field.Str("warning", message)])
+        }
+        .Skipped => (),
+        .Failed(message) => {
+            let at: str = BackupState.backup_at()
+            if !refresh_backup_state(dir) {
+                BackupState.set("failed", at)
+            } else if BackupState.status() != "failed" {
+                BackupState.set("failed", BackupState.backup_at())
+            }
+            std.Log.error("database backup failed", [std.log.Field.Str("error", message)])
+        }
+    }
+    move outcome
+}
+
+/// Runs one backup per 24 h of uptime while the newest backup's counter has no successor.
+/// At startup a backup is due when the newest is older than 24 h, lies in the future, or is missing.
+pub fn backup_loop(source: str, dir: str) needs { Stop, std.sys.Clock, std.sys.Fs, proc.Runner, BackupState, std.Log } {
+    let interval_seconds: u64 = BACKUP_INTERVAL_NS / 1_000_000_000u64
+    let last_counter: u64 = match backup_newest_counter(dir) {
+        .Ok(v) => v,
+        .Err(e) => {
+            record_backup_failure("backup schedule: $e", dir)
+            0u64
+        }
+    }
+    let delay: u64 = match backup_delay_seconds(dir, interval_seconds) {
+        .Ok(v) => v,
+        .Err(e) => {
+            record_backup_failure("backup schedule: $e", dir)
+            0u64
+        }
+    }
+    let deadline: u64 = std.sys.Clock.now() + delay * 1_000_000_000u64
+    let next_observe: u64 = std.sys.Clock.now() + BACKUP_POLL_NS
+    while !Stop.requested() {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            let seen: u64 = match backup_newest_counter(dir) {
+                .Ok(v) => v,
+                .Err(_) => last_counter,
+            }
+            if seen > last_counter {
+                last_counter = seen
+                deadline = now + BACKUP_INTERVAL_NS
+            } else {
+                let _ = perform_backup(source, dir, 0u64)
+                let newest: u64 = match backup_newest_counter(dir) {
+                    .Ok(v) => v,
+                    .Err(_) => last_counter,
+                }
+                if newest > last_counter {
+                    last_counter = newest
+                    deadline = std.sys.Clock.now() + BACKUP_INTERVAL_NS
+                } else {
+                    deadline = std.sys.Clock.now() + BACKUP_POLL_NS
+                }
+            }
+            next_observe = std.sys.Clock.now() + BACKUP_POLL_NS
+        } else if now >= next_observe {
+            match backup_newest_counter(dir) {
+                .Ok(v) => {
+                    if v > last_counter {
+                        last_counter = v
+                        deadline = now + BACKUP_INTERVAL_NS
+                    }
+                }
+                .Err(e) => record_backup_failure("backup schedule: $e", dir),
+            }
+            next_observe = now + BACKUP_POLL_NS
+        } else {
+            std.sys.Clock.sleep(std.time.millis(1000i64))
+        }
+    }
+}
+
+/// All embedded migration versions in list order, comma separated.
+pub fn migration_versions_csv() -> str {
+    let all: Vec<sqlite.Migration> = sqlite.migrations()
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..all.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("${all[i].version}")
+    }
+    b.to_str() ?? ""
+}
+
+/// `--backup-now PATH`: one manual backup; PATH is the database file (or a directory to use as
+/// the backup directory for the configured database). Waits up to 60 s for the folder lock.
+pub fn backup_now(path: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, proc.Runner } {
+    let dir: str = backup_directory()
+    let source: str = path.clone()
+    let is_dir = match (try std.sys.Fs.stat(path)) {
+        .Ok(info) => info.kind is std.sys.FileKind.Dir,
+        .Err(_) => false,
+    }
+    if is_dir {
+        dir = path.clone()
+        source = database_path(load_config().database_url.clone())
+    }
+    match backup_database_wait(source, dir, 0u64, 60u64) {
+        .Done | .Skipped => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("backup ok\n")
+            std.sys.Stdio.write_out(out.view_of()) catch {
+                e => {
+                    std.sys.Stdio.eprintln("backup failed: $e")
+                    return 1u8
+                },
+            }
+            0u8
+        }
+        .Warning(message) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("backup ok\n")
+            std.sys.Stdio.write_out(out.view_of()) catch {
+                e => {
+                    std.sys.Stdio.eprintln("backup failed: $e")
+                    return 1u8
+                },
+            }
+            std.sys.Stdio.eprintln(message)
+            0u8
+        }
+        .Failed(message) => {
+            std.sys.Stdio.eprintln("backup failed: $message")
+            1u8
+        }
+    }
+}
+
+/// `--backup-accept`: clear the warning and pin ("this is right now").
+pub fn backup_accept() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, proc.Runner } {
+    let dir: str = backup_directory()
+    let args: Vec<str> = ["accept", dir.clone(), "--wait", "60"]
+    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup accept")
+    let out: proc.RunOutcome = match outcome {
+        .Ok(v) => move v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("backup accept failed: $e")
+            return 1u8
+        }
+    }
+    match out.status {
+        .Code { code: 0 } => {
+            let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
+            if text.len() > 0u64 { std.sys.Stdio.eprintln(text) }
+            0u8
+        }
+        .Code { code } => {
+            let detail: str = output_detail(out)
+            std.sys.Stdio.eprintln("backup accept failed: $detail")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("backup accept failed")
+            1u8
+        }
+    }
+}

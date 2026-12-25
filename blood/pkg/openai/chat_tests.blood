@@ -1,0 +1,566 @@
+namespace openai;
+
+priv fn test_reply_json(content: str) -> str {
+    std.json.encode(j_obj([
+        ("model", j_str("test-model")),
+        ("choices", j_arr([j_obj([
+            ("index", j_u64(0u64)),
+            ("finish_reason", j_str("stop")),
+            ("message", j_obj([
+                ("role", j_str("assistant")),
+                ("content", j_str(content)),
+            ])),
+        ])])),
+        ("usage", j_obj([("prompt_tokens", j_u64(10u64)), ("completion_tokens", j_u64(4u64))])),
+    ]))
+}
+
+priv fn simple_options(spec: str, base: str, key: str) -> Options {
+    Options {
+        spec: spec.clone(),
+        base_url: base.clone(),
+        api_key: key.clone(),
+        retry: llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
+    }
+}
+
+/// pi/recipe-worker.test.ts "completeViaPiAi sends the key and system prompt to a built-in provider"
+test "completeViaPiAi sends the key and system prompt to a built-in provider" {
+    let body: str = r#"{"model":"llama-3.3-70b-versatile","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"recipe\":{\"title\":\"Toast\"}}"}}]}"#
+    let replies: Vec<FakeOutcome> = [fake_json_reply(body)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("groq", "", "gsk-test")) } {
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "llama-3.3-70b-versatile",
+            system: "Cook. Use an empty sources array.",
+            messages: [llm.Message.user("Toast")],
+            effort: .Low,
+        })?
+        assert reply.text() == r#"{"recipe":{"title":"Toast"}}"#
+        assert !reply.served_search
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "https://api.groq.com/openai/v1/chat/completions"
+        assert seen[0].method is https.Method.Post
+        assert fake_header(seen[0], "authorization") == "Bearer gsk-test"
+        assert fake_header(seen[0], "content-type") == "application/json"
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        assert field_str(sent, "model") == .Some("llama-3.3-70b-versatile")
+        let messages: Vec<std.json.Value> = get_items(sent, "messages") ?? []
+        assert messages.len() == 2u64
+        assert field_str(messages[0].clone(), "role") == .Some("developer")
+        assert field_str(messages[0].clone(), "content") == .Some("Cook. Use an empty sources array.")
+        assert field_str(messages[1].clone(), "role") == .Some("user")
+        assert field_str(messages[1].clone(), "content") == .Some("Toast")
+        assert field_str(sent, "reasoning_effort") == .Some("low")
+        assert field_u64(sent, "max_completion_tokens") == .Some(32768u64)
+        assert field_bool(sent, "store") == .Some(false)
+    }
+}
+
+/// pi/recipe-worker.test.ts "completeViaPiAi reaches a keyless custom server at its own base URL"
+test "completeViaPiAi reaches a keyless custom server at its own base URL" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("Toast"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai-compatible", "http://ollama:11434/v1", "")) } {
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "llama3",
+            system: "Cook.",
+            messages: [llm.Message.user("Toast")],
+            effort: .Low,
+        })?
+        assert reply.text() == "Toast"
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "http://ollama:11434/v1/chat/completions"
+        assert seen[0].allow_private_ips
+        assert fake_header(seen[0], "authorization") == ""
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        assert field_str(sent, "reasoning_effort") is .None
+        assert field(sent, "store") is .None
+        let messages: Vec<std.json.Value> = get_items(sent, "messages") ?? []
+        assert field_str(messages[0].clone(), "role") == .Some("system")
+    }
+}
+
+/// pi/recipe-worker.test.ts "completeViaPiAi requires a model, and a key for built-in providers"
+test "completeViaPiAi requires a model, and a key for built-in providers" {
+    let replies: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("groq", "", "k")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: " ", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Config
+    }
+    let replies2: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("groq", "", "")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Config
+        assert err.message == "Missing API key for this AI provider."
+    }
+    let replies3: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies3), Chat(simple_options("openai-compatible", "", "")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Config
+        assert err.message.contains("Missing base URL")
+    }
+}
+
+/// pi/recipe-worker.test.ts "completeViaPiAi maps a provider error to a retryable WorkerError"
+test "completeViaPiAi maps a provider error to a retryable WorkerError" {
+    let replies: Vec<FakeOutcome> = [fake_reply(503u16, r#"{"error":{"message":"overloaded"}}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("groq", "", "k")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "openai/gpt-oss-120b", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Server
+        assert err.retryable
+        assert err.message.contains("overloaded")
+    }
+}
+
+/// pi/recipe-worker.test.ts "openaiResponse maps a non-2xx response to a WorkerError and marks transient failures retryable"
+test "openaiResponse maps a non-2xx response to a WorkerError and marks transient failures retryable" {
+    let replies: Vec<FakeOutcome> = [fake_reply(401u16, "bad key")]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk-test-key")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Auth
+        assert !err.retryable
+        assert err.status == .Some(401u16)
+        assert err.message == "API returned HTTP 401: bad key"
+    }
+    let replies2: Vec<FakeOutcome> = [fake_reply(503u16, "")]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openai", "", "sk-test-key")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Server
+        assert err.retryable
+        assert err.message == "API returned HTTP 503"
+    }
+}
+
+/// pi/recipe-worker.test.ts "endpoint request errors never quote the API key"
+test "endpoint request errors never quote the API key" {
+    let key: str = "sk-proj-secret\nvalue"
+    let replies: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", key)) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Config
+        assert !err.message.contains(key)
+        assert err.message.contains("API key")
+    }
+    let good_key: str = "sk-secret-key-1234"
+    let replies2: Vec<FakeOutcome> = [fake_reply(400u16, "bad key $good_key")] 
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openai", "", good_key)) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("p")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.message.contains("[key]")
+        assert !err.message.contains(good_key)
+    }
+}
+
+test "listEndpointModels sorts an OpenAI-spec list newest first" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(r#"{"data":[{"id":"old","created":1},{"id":"new","created":3},{"id":"mid","created":2},{"id":"new","created":3},{"id":" ","created":9},{}]}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "https://api.openai.com/v1", "sk")) } {
+        let models: Vec<str> = llm.list_models()?
+        assert models.len() == 3u64
+        assert models[0] == "new"
+        assert models[1] == "mid"
+        assert models[2] == "old"
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen[0].url == "https://api.openai.com/v1/models"
+        assert seen[0].method is https.Method.Get
+        assert fake_header(seen[0], "authorization") == "Bearer sk"
+    }
+}
+
+/// pi/recipe-worker.test.ts "listEndpointModels lists a keyless custom server without an Authorization header"
+test "listEndpointModels lists a keyless custom server without an Authorization header" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(r#"{"data":[{"id":"llama3"}]}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai-compatible", "http://ollama:11434/v1", "")) } {
+        let models: Vec<str> = llm.list_models()?
+        assert models == ["llama3"]
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen[0].url == "http://ollama:11434/v1/models"
+        assert fake_header(seen[0], "authorization") == ""
+    }
+}
+
+/// pi/recipe-worker.test.ts "listEndpointModels requires a base URL and key"
+test "listEndpointModels requires a base URL and key" {
+    let replies: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "")) } {
+        let err: llm.Error = try { let _ = llm.list_models()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
+        assert err.kind is .Config
+    }
+    let replies2: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openai-compatible", "", "sk")) } {
+        let err: llm.Error = try { let _ = llm.list_models()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
+        assert err.kind is .Config
+    }
+}
+
+test "model list variants: models field, name field, and the Fireworks account fallback path" {
+    let replies: Vec<FakeOutcome> = [
+        fake_reply(404u16, r#"{"error":"not found"}"#),
+        fake_json_reply(r#"{"models":[{"name":"accounts/fireworks/models/kimi-k3"},{"name":"accounts/fireworks/models/glm"},{"name":"accounts/fireworks/models/kimi-k3"}]}"#),
+    ]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("fireworks", "", "fw")) } {
+        let models: Vec<str> = llm.list_models()?
+        assert models == ["accounts/fireworks/models/glm", "accounts/fireworks/models/kimi-k3"]
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 2u64
+        assert seen[0].url == "https://api.fireworks.ai/inference/v1/models"
+        assert seen[1].url == "https://api.fireworks.ai/v1/accounts/fireworks/models?pageSize=200"
+    }
+    let replies2: Vec<FakeOutcome> = [fake_json_reply(r#"[{"id":"b","created":2},{"id":"a","created":2}]"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openai-compatible", "https://example.com/v1", "k")) } {
+        let models: Vec<str> = llm.list_models()?
+        assert models == ["a", "b"]
+    }
+}
+
+test "check proves the key through the models list" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(r#"{"data":[]}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or-test")) } {
+        llm.check()?
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen[0].url == "https://openrouter.ai/api/v1/models"
+    }
+    let replies2: Vec<FakeOutcome> = [fake_reply(401u16, "no")]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openrouter", "", "sk-or-test")) } {
+        let err: llm.Error = try { llm.check()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
+        assert err.kind is .Auth
+    }
+}
+
+test "Chat sends tools with multiple tool calls, tool choose, and replays tool calls and results" {
+    let response: str = r#"{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"look","arguments":"{\"q\":\"a\"}"}},{"id":"c2","type":"function","function":{"name":"read","arguments":{"n":2}}}]}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#
+    let replies: Vec<FakeOutcome> = [fake_json_reply(response)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk")) } {
+        let schema: std.json.Value = j_obj([("type", j_str("object"))])
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "m",
+            messages: [
+                llm.Message.user("hello"),
+                llm.Message.assistant([
+                    llm.Content.tool_use("c0", "look", j_obj([("q", j_str("x"))])),
+                ]),
+                llm.Message.with_tool_results([
+                    llm.Content.tool_result("c0", "found", false),
+                ]),
+            ],
+            tools: [
+                llm.Tool { name: "look", description: "Look.", schema: schema.clone() },
+                llm.Tool { name: "read", description: "Read.", schema: schema },
+            ],
+            tool_choice: .Required,
+            max_tokens: 100u64,
+        })?
+        assert reply.stop is .ToolUse
+        assert reply.text() == ""
+        let calls: Vec<llm.CalledTool> = reply.tool_calls()
+        assert calls.len() == 2u64
+        assert calls[0].id == "c1"
+        assert calls[0].name == "look"
+        assert field_str(calls[0].input.clone(), "q") == .Some("a")
+        assert calls[1].id == "c2"
+        assert field_u64(calls[1].input.clone(), "n") == .Some(2u64)
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        assert field_str(sent, "tool_choice") == .Some("required")
+        assert field(sent, "max_completion_tokens") is .Some { .. }
+        let tools: Vec<std.json.Value> = get_items(sent, "tools") ?? []
+        assert tools.len() == 2u64
+        let fn0: std.json.Value = field(tools[0].clone(), "function") ?? .Null
+        assert field_bool(fn0, "strict") == .Some(false)
+        let messages: Vec<std.json.Value> = get_items(sent, "messages") ?? []
+        assert messages.len() == 3u64
+        assert field_str(messages[1].clone(), "role") == .Some("assistant")
+        assert field(messages[1].clone(), "content") is .Some { .. }
+        assert messages[1].clone().get_view("content") is .Some { .. }
+        let calls_out: Vec<std.json.Value> = get_items(messages[1].clone(), "tool_calls") ?? []
+        assert calls_out.len() == 1u64
+        assert field_str(messages[2].clone(), "role") == .Some("tool")
+        assert field_str(messages[2].clone(), "tool_call_id") == .Some("c0")
+        assert field_str(messages[2].clone(), "content") == .Some("found")
+    }
+}
+
+test "Chat images, token field names, reasoning styles and structured fallbacks" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("deepseek", "", "k")) } {
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "deepseek-v4-pro",
+            messages: [llm.Message.user("hi")],
+            effort: .High,
+            max_tokens: 64u64,
+        })?
+        assert reply.text() == "ok"
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        assert field_u64(sent, "max_tokens") == .Some(64u64)
+        assert field(sent, "max_completion_tokens") is .None
+        assert field_str(sent, "reasoning_effort") == .Some("high")
+        let thinking: std.json.Value = field(sent, "thinking") ?? .Null
+        assert field_str(thinking, "type") == .Some("enabled")
+    }
+    let image_replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("seen"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(image_replies), Chat(simple_options("openai", "", "sk")) } {
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "gpt-5.6-luna",
+            messages: [llm.Message.assistant([]), llm.Message.user(""), llm.Message { role: .User, content: [
+                llm.Content.text("look"),
+                llm.Content.image("image/png", "aGVsbG8="),
+            ] }],
+        })?
+        assert reply.text() == "seen"
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        let messages: Vec<std.json.Value> = get_items(sent, "messages") ?? []
+        assert messages.len() == 2u64
+        let parts: Vec<std.json.Value> = get_items(messages[1].clone(), "content") ?? []
+        assert parts.len() == 2u64
+        assert field_str(parts[1].clone(), "type") == .Some("image_url")
+    }
+    let refused: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(refused), Chat(simple_options("deepseek", "", "k")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request {
+                model: "deepseek-v4-pro",
+                messages: [llm.Message { role: .User, content: [llm.Content.image("image/png", "aGVsbG8=")] }],
+            })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Unsupported
+    }
+    let fallback_replies: Vec<FakeOutcome> = [
+        fake_reply(400u16, r#"{"error":{"message":"response_format json_schema is not supported"}}"#),
+        fake_reply(400u16, r#"{"error":{"message":"json_object is not supported"}}"#),
+        fake_json_reply(test_reply_json("{\"ok\":true}")),
+    ]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(fallback_replies), Chat(simple_options("openai", "", "sk")) } {
+        let schema: std.json.Value = j_obj([("type", j_str("object"))])
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "gpt-5",
+            messages: [llm.Message.user("json please")],
+            output: llm.Output.Json { schema, name: "recipe" },
+        })?
+        assert reply.text() == "{\"ok\":true}"
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 3u64
+        let first: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
+        let fmt1: std.json.Value = field(first, "response_format") ?? .Null
+        assert field_str(fmt1, "type") == .Some("json_schema")
+        let second: std.json.Value = parse_json_text(fake_request_body(seen[1])) ?? .Null
+        let fmt2: std.json.Value = field(second, "response_format") ?? .Null
+        assert field_str(fmt2, "type") == .Some("json_object")
+        let third: std.json.Value = parse_json_text(fake_request_body(seen[2])) ?? .Null
+        assert field(third, "response_format") is .None
+    }
+    let prompt_only: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("{}"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(prompt_only), Chat(simple_options("openai-compatible", "https://example.com/v1", "k")) } {
+        let schema: std.json.Value = j_obj([("type", j_str("object"))])
+        let _ = llm.send(llm.Request {
+            model: "m",
+            messages: [llm.Message.user("x")],
+            output: llm.Output.Json { schema, name: "x" },
+        })?
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        assert field(sent, "response_format") is .None
+    }
+    let together_replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(together_replies), Chat(simple_options("together", "", "k")) } {
+        let _ = llm.send(llm.Request { model: "deepseek-ai/DeepSeek-V4-Pro-0813", messages: [llm.Message.user("x")], effort: .Medium })?
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        let reasoning: std.json.Value = field(sent, "reasoning") ?? .Null
+        assert field_bool(reasoning, "enabled") == .Some(true)
+        assert field_str(sent, "reasoning_effort") == .Some("high")
+    }
+    let router_replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("ok"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(router_replies), Chat(simple_options("openrouter", "", "k")) } {
+        let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")], effort: .Low })?
+        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
+        let reasoning: std.json.Value = field(sent, "reasoning") ?? .Null
+        assert field_str(reasoning, "effort") == .Some("low")
+    }
+}
+
+/// Real OpenRouter reply shape (extra fields, null content next to tool_calls, reasoning) and refusal/finish reasons.
+test "Chat parses real OpenRouter extras, usage, citations-free reasoning, refusals and finish reasons" {
+    let response: str = r#"{"id":"gen-1","provider":"DeepInfra","model":"tencent/hy4.1-flash","native_finish_reason":"stop","choices":[{"index":0,"finish_reason":"stop","native_finish_reason":"stop","message":{"role":"assistant","content":null,"reasoning":"thinking hard","reasoning_details":[{"type":"reasoning.text","text":"thinking hard"}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"look","arguments":"{}"}}],"refusal":"no"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"cached_tokens":10,"reasoning_tokens":5,"cost":0.00002,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens_details":{"reasoning_tokens":5}}}"#
+    let replies: Vec<FakeOutcome> = [fake_json_reply(response)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or")) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "tencent/hy4.1-flash", messages: [llm.Message.user("hi")] })?
+        assert reply.stop is .ToolUse || reply.stop is .Refusal
+        assert reply.is_refusal()
+        assert reply.tool_calls().len() == 1u64
+        assert reply.usage.input_tokens == 90u64
+        assert reply.usage.output_tokens == 20u64
+        assert reply.usage.cache_read_tokens == 10u64
+        assert reply.usage.reasoning_tokens == 5u64
+        assert reply.model == "tencent/hy4.1-flash"
+        let has_thinking: bool = false
+        let has_details: bool = false
+        for block in reply.content {
+            if block is .Thinking { has_thinking = true }
+            if block is .Provider { has_details = true }
+        }
+        assert has_thinking
+        assert has_details
+    }
+    let refusal: str = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"refusal":"I cannot help with that."}}]}"#
+    let r2: Vec<FakeOutcome> = [fake_json_reply(refusal)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(r2), Chat(simple_options("openai", "", "sk")) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+        assert reply.is_refusal()
+        assert reply.stop is .Refusal
+    }
+    let length: str = r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"cut"}}]}"#
+    let r3: Vec<FakeOutcome> = [fake_json_reply(length)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(r3), Chat(simple_options("openai", "", "sk")) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+        assert reply.stop is .MaxTokens
+    }
+    let weird: str = r#"{"choices":[{"finish_reason":"something_new","message":{"role":"assistant","content":"x"}}]}"#
+    let r4: Vec<FakeOutcome> = [fake_json_reply(weird)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(r4), Chat(simple_options("openai", "", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .BadReply
+        assert err.message == "Provider finish_reason: something_new"
+    }
+}
+
+test "Chat errors inside a 200 reply and the guardrail 404 message" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(r#"{"error":{"message":"upstream failed","code":502}}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Server
+        assert err.message.contains("upstream failed")
+    }
+    let guard: Vec<FakeOutcome> = [fake_reply(404u16, r#"{"error":{"message":"This model is blocked by guardrails for this account"}}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(guard), Chat(simple_options("openrouter", "", "sk-or")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "tencent/hy4.1-flash", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Rejected
+        assert err.message.contains("guardrails blocked this model")
+        assert !err.message.contains("model not found")
+    }
+    let plain: Vec<FakeOutcome> = [fake_reply(404u16, r#"{"error":{"message":"model does not exist"}}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(plain), Chat(simple_options("openai", "", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "nope", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Rejected
+        assert err.message == "API returned HTTP 404: model does not exist"
+    }
+}
+
+test "Chat hostile replies: cut, late, wrong types, deep nesting, broken tool JSON" {
+    let cut: Vec<FakeOutcome> = [fake_json_reply(r#"{"choices":[{"message":{"content":"hi"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(cut), Chat(simple_options("openai", "", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .BadReply
+    }
+    let late: Vec<FakeOutcome> = [fake_delayed_reply(200u16, test_reply_json("late"), 60u64)]
+    let opts: Options = Options {
+        spec: "openai",
+        api_key: "sk",
+        retry: llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(late), Chat(opts) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")], deadline_ms: 20u64 })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Timeout
+    }
+    let wrongs: Vec<str> = [
+        r#"{"choices":"nope"}"#,
+        r#"{"choices":[]}"#,
+        r#"{"choices":[{"message":"nope"}]}"#,
+        r#"{"choices":[{"message":{"content":12}}]}"#,
+        r#"{"choices":[{"message":{"content":"x","tool_calls":"nope"}}]}"#,
+        r#"{"choices":[{"message":{"content":"x","tool_calls":[{"type":"function","function":{"name":"f","arguments":"not json"}}]}}]}"#,
+    ]
+    for raw in wrongs {
+        let reps: Vec<FakeOutcome> = [fake_json_reply(raw)]
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(reps), Chat(simple_options("openai", "", "sk")) } {
+            let err: llm.Error = try {
+                let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+                llm.Error.new(llm.ErrorKind.Config, "", false)
+            } catch { e => e }
+            assert err.kind is .BadReply
+            assert !err.message.is_empty()
+        }
+    }
+    let deep: str = "{\"x\":"
+    deep.push("[".repeat(5000u64))
+    let deep_reps: Vec<FakeOutcome> = [fake_json_reply(deep)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(deep_reps), Chat(simple_options("openai", "", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .BadReply
+    }
+    // Too many tool calls in one reply stay bounded.
+    let many: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+    let item: str = r#"{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}},"#
+    many.push(item.repeat(300u64))
+    many.push(r#"{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}"#)
+    let many_reps: Vec<FakeOutcome> = [fake_json_reply(many)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(many_reps), Chat(simple_options("openai", "", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .BadReply
+        assert err.message.contains("too many tool calls")
+    }
+}
+
+test "Chat rejects a reply over the response cap including 100 MB" {
+    let huge: Vec<u8> = fake_huge_body(100_000_000u64)
+    let reps: Vec<FakeOutcome> = [FakeOutcome.Reply { status: 200u16, headers: [], body: huge, delay_ms: 0u64 }]
+    let opts: Options = Options {
+        spec: "openai",
+        api_key: "sk",
+        max_response_bytes: 1_000_000u64,
+        retry: llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(reps), Chat(opts) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Output
+        assert err.message.contains("size limit")
+    }
+}

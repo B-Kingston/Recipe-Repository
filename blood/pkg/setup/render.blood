@@ -1,0 +1,64 @@
+/// Renders the API-key-only Settings and onboarding pages with the embedded templates.
+namespace setup
+
+pub struct SetupRenderer {
+    priv settings: html_template.Sealed
+    priv onboarding: html_template.Sealed
+    priv opts: html_template.RenderOptions
+}
+
+fn seal_page(src: str) -> html_template.Sealed fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    t.add("base", views.BASE_HTML)?
+    t.add("brand_mark", views.BRAND_MARK_HTML)?
+    t.add("main", src)?
+    t.seal()?
+}
+
+pub fn setup_renderer_new() -> SetupRenderer fails { web.Error } {
+    let settings = seal_page(SETTINGS_HTML) catch {
+        e => fail web.Error.Internal("template error: ${e.message}"),
+    }
+    let onboarding = seal_page(ONBOARDING_HTML) catch {
+        e => fail web.Error.Internal("template error: ${e.message}"),
+    }
+    SetupRenderer {
+        settings,
+        onboarding,
+        opts: views.options(),
+    }
+}
+
+pub fn render_settings(mut r: SetupRenderer, call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error } {
+    let page: views.SettingsView = view
+    page.account_menu = pages.menu_of(call.session.menu)
+    let data: html_template.Value = page.to_value()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let scratch: html_template.RenderScratch = html_template.RenderScratch.new()
+    r.settings.render_into_with("main", data, r.opts, mut scratch, mut out) catch {
+        e => fail web.Error.Internal("template error: ${e.message}"),
+    }
+    let html: str = match (try { out.to_str()? }) {
+        .Ok(s) => s,
+        .Err(_) => fail web.Error.Internal("template output was not UTF-8"),
+    }
+    views.reset_output_buffer(mut out)
+    server.Reply.html(status, move html)
+}
+
+pub fn render_onboarding(mut r: SetupRenderer, call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error } {
+    let page: views.OnboardingView = view
+    page.account_menu = pages.menu_of(call.session.menu)
+    let data: html_template.Value = page.to_value()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch: html_template.RenderScratch = html_template.RenderScratch.new()
+    r.onboarding.render_into_with("main", data, r.opts, mut scratch, mut out) catch {
+        e => fail web.Error.Internal("template error: ${e.message}"),
+    }
+    let html: str = match (try { out.to_str()? }) {
+        .Ok(s) => s,
+        .Err(_) => fail web.Error.Internal("template output was not UTF-8"),
+    }
+    views.reset_output_buffer(mut out)
+    server.Reply.html(status, move html)
+}

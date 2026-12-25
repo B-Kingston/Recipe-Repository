@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Recipes · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/" aria-current="page">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: &#38;">
+            <span class="account-avatar" aria-hidden="true">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#60;</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: &#38;</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#60;</span>
+                <p><span class="account-name">&#38;</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of &#38;</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<section id="all-recipes">
+  <div class="library-sign">
+    <div class="library-sign-copy">
+    <div id="search-title">
+      
+      <p class="eyebrow">Search</p>
+      <h1>Results for “x”</h1>
+      
+    </div>
+    
+    
+    <form class="view-toggle library-toggle" method="post" action="/library/view" aria-label="Library view" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/">
+      <button class="view-tab" name="view" value="az" aria-pressed="false">A–Z</button>
+      <button class="view-tab" name="view" value="folders" aria-pressed="false"><svg class="toggle-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>Folders</button>
+      <button class="view-tab" name="view" value="cuisines" aria-pressed="false">Cuisines</button>
+      <button class="view-tab" name="view" value="group" aria-pressed="false">Group</button>
+    </form>
+    
+    </div>
+    
+    <form class="search-form" method="get" action="/" role="search" data-live-search hx-get="/" hx-trigger="submit" hx-target="#search-results" hx-select="#search-results" hx-select-oob="#search-title" hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:replace">
+      <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+      <label class="visually-hidden" for="search-q">Search recipes</label>
+      <input id="search-q" type="text" name="q" value="x" maxlength="200" placeholder="Dish, ingredient or cuisine" hx-get="/" hx-trigger="input changed delay:350ms" hx-sync="closest form:replace">
+      <button class="primary" type="submit">Search</button>
+    </form>
+  </div>
+
+  
+  <div id="search-results" data-open-folder="">
+  <p class="notice" role="status">  x 　</p>
+  
+  <div class="actions"><a class="button" href="/">Show all recipes</a></div>
+  <div class="actions" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/"><a class="button" href="/"><span aria-hidden="true">←</span> All 0xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#60;𐊥ŉ ß ﬁ𐄱</a></div>
+  <div class="empty-state"><h2>Nothing in this folder.</h2><p>Recipes filed here will show up as you add them.</p></div>
+  
+
+  
+  <div class="empty-state">
+    <span class="empty-icon" aria-hidden="true">
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg></span>
+    <h2>No dishes match.</h2>
+    <p>Nothing in your library is close to “x”. Try different words.</p>
+  </div>
+  
+  
+
+  
+  
+  
+  <div class="ticket-board stack-board" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:window:top" hx-replace-url="/">
+  
+    <a class="ticket ticket-stack" href="/?folder=">
+      
+      
+      <span class="ticket-paper stack-top">
+        <span class="ticket-bar ticket-head stack-head"><span class="stack-name">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#60;</span><span class="stack-count">1<span class="visually-hidden"> recipe</span></span></span>
+        <span class="stack-titles">
+          <span class="stack-title">&#60;script&#62;alert(1)&#60;/script&#62;</span>
+          <span class="stack-title stack-more">… 3 more</span>
+        </span>
+      </span>
+    </a>
+  
+    <a class="ticket ticket-stack" href="/?folder=a">
+      
+      <span class="ticket-paper stack-under stack-under-1" aria-hidden="true"></span>
+      <span class="ticket-paper stack-top">
+        <span class="ticket-bar ticket-head stack-head"><span class="stack-name">👩‍🍳&#60;^ŉ ß ﬁ0ᾳ</span><span class="stack-count">2<span class="visually-hidden"> recipes</span></span></span>
+        <span class="stack-titles">
+          
+          
+        </span>
+      </span>
+    </a>
+  
+  </div>
+  
+
+  
+  
+  </div>
+</section>
+
+    </div>
+  </main>
+</body>
+</html>

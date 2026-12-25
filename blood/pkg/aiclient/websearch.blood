@@ -1,0 +1,485 @@
+/// Web search through a search API key (Brave, Exa, Tavily), ported from
+/// pi/web-search.ts, plus page/source extraction used by the recipe chat.
+namespace aiclient;
+
+priv const SEARCH_RESULT_COUNT: u64 = 6u64;
+priv const SNIPPET_CHARS: u64 = 700u64;
+priv const SEARCH_TIMEOUT_MS: u64 = 20_000u64;
+
+pub fn web_search_config(value: std.json.Value) -> Option<WebSearchConfig> {
+    match value {
+        .Object { .. } => (),
+        _ => return Option.None,
+    }
+    let provider: str = mediatext.uni_trim(text_of(field(value, "provider")))
+    let api_key: str = mediatext.uni_trim(text_of(field(value, "apiKey")))
+    if provider != "brave" && provider != "exa" && provider != "tavily" { return Option.None }
+    if api_key.is_empty() { return Option.None }
+    Option.Some(WebSearchConfig { provider, api_key })
+}
+
+priv fn text_of(v: Option<std.json.Value>) -> str {
+    match v {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn record(v: std.json.Value) -> std.json.Value {
+    match v { .Object { .. } => v, _ => jobj([]) }
+}
+
+priv fn list_of(v: std.json.Value) -> buf<std.json.Value> {
+    match v { .List { items } => items.clone(), _ => std.buf.new<std.json.Value>() }
+}
+
+priv fn search_label(provider: str) -> str {
+    if provider == "brave" { "Brave Search" }
+    else if provider == "exa" { "Exa" }
+    else if provider == "tavily" { "Tavily" }
+    else { provider.clone() }
+}
+
+/// Plain text from a snippet that may carry markup (tags first, then entities
+/// in one pass, then collapsed whitespace).
+priv fn plain_text(value: str) -> str {
+    let stripped: str = ""
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < value.len() {
+        if value.byte(i) == '<' {
+            let close: Option<u64> = try {
+                Option.Some(value.find_from(">", i + 1u64)?)
+            } catch {
+                std.NotFound { .. } => Option.None,
+            }
+            match close {
+                .Some(j) => {
+                    if i > cursor { stripped.push(value[cursor..i].clone()) }
+                    cursor = j + 1u64
+                    i = j + 1u64
+                    continue
+                },
+                .None => i += 1u64,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if cursor < value.len() { stripped.push(value[cursor..].clone()) }
+    let decoded: str = ""
+    let c: u64 = 0u64
+    let j: u64 = 0u64
+    while j < stripped.len() {
+        if stripped.byte(j) == '&' {
+            let len: u64 = 0u64
+            let repl: str = ""
+            if starts_at(stripped, j, "&amp;") { len = 5u64; repl = "&" }
+            else if starts_at(stripped, j, "&quot;") { len = 6u64; repl = "\"" }
+            else if starts_at(stripped, j, "&#39;") { len = 5u64; repl = "'" }
+            else if starts_at(stripped, j, "&lt;") { len = 4u64; repl = "<" }
+            else if starts_at(stripped, j, "&gt;") { len = 4u64; repl = ">" }
+            if len > 0u64 {
+                if j > c { decoded.push(stripped[c..j].clone()) }
+                decoded.push(repl)
+                c = j + len
+                j = c
+                continue
+            }
+        }
+        j += 1u64
+    }
+    if c < stripped.len() { decoded.push(stripped[c..].clone()) }
+    std.text.join(mediatext.uni_split_whitespace(decoded), " ")
+}
+
+priv fn starts_at(s: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > s.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(at + i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+
+priv fn redact_search(text: str, key: str) -> str {
+    llm.redact(text, key)
+}
+
+priv fn join_snippets(parts: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() { kept.push(p.clone()) }
+    }
+    std.text.join(kept, " … ")
+}
+
+/// Runs one query through the configured provider. Results without a URL are
+/// dropped, snippets are plain text cut to 700 characters; errors are worded
+/// for the model and never carry the key.
+pub fn web_search(config: WebSearchConfig, query: str) -> Vec<SearchResult> needs { https.Https } fails { SearchError } {
+    let provider: str = config.provider
+    let label: str = search_label(provider.clone())
+    if provider != "brave" && provider != "exa" && provider != "tavily" {
+        fail SearchError.new("Unknown search provider $provider.", false)
+    }
+    if !llm.header_safe_key(config.api_key) {
+        fail SearchError.new("$label cannot use the saved search key: it has spaces or characters a key never has.", true)
+    }
+    // Fixed provider hosts: refuse private DNS/addresses like every other outbound call.
+    let req: https.Request = search_request(config.clone(), query)
+    let req: https.Request = if config.allow_private { req.allow_private() } else { req }
+    let sent: Result<https.Response, https.Error> = try {
+        .Ok(https.Https.send(req, Option.None)?)
+    } catch {
+        e => .Err(e),
+    }
+    let resp: https.Response = match sent {
+        .Ok(r) => r,
+        .Err(e) => {
+            let reason: str = redact_search(std.text.show(e), config.api_key)
+            fail SearchError.new("$label could not be reached ($reason).", false)
+        },
+    }
+    if resp.status == 401u16 || resp.status == 403u16 {
+        fail SearchError.new("$label rejected the search API key.", true)
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail SearchError.new("$label search failed with HTTP ${resp.status}.", false)
+    }
+    let body: std.json.Value = match aiwire.parse_json_bytes(resp.body.view_of()) {
+        .Some(v) => v,
+        .None => fail SearchError.new("$label returned a response that is not JSON.", false),
+    }
+    let raw: Vec<SearchResult> = parse_results(provider, body)
+    let out: Vec<SearchResult> = []
+    for r in raw {
+        let url: str = r.url.clone()
+        if !url.starts_with("http://") && !url.starts_with("https://") { continue }
+        if out.len() >= SEARCH_RESULT_COUNT { break }
+        let snippet: str = plain_text(r.snippet)
+        let cut: str = if llm.utf16_len(snippet) > SNIPPET_CHARS {
+            let head: str = mediatext.uni_trim_end(llm.utf16_take(snippet, SNIPPET_CHARS))
+            let e: str = head
+            e.push("…")
+            e
+        } else { snippet }
+        let t: str = plain_text(r.title)
+        let title: str = if t.is_empty() { url.clone() } else { t }
+        out.push(SearchResult { title, url, snippet: cut })
+    }
+    out
+}
+
+priv fn search_request(config: WebSearchConfig, query: str) -> https.Request {
+    let provider: str = config.provider
+    if provider == "brave" {
+        let q: str = ""
+        std.url.encode_form(mut q, query)
+        let url: str = "https://api.search.brave.com/res/v1/web/search?q=$q&count=6&extra_snippets=true"
+        return https.Request {
+            method: https.Method.Get,
+            url,
+            headers: [
+                https.Header.text("Accept", "application/json"),
+                https.Header.text("X-Subscription-Token", config.api_key),
+                https.Header.text("User-Agent", https.DEFAULT_USER_AGENT),
+            ],
+            body: [],
+            connect_timeout_ms: 10_000u64,
+            total_timeout_ms: SEARCH_TIMEOUT_MS,
+        }
+    }
+    if provider == "exa" {
+        let body: std.json.Value = jobj([
+            ("query", jstr(query)),
+            ("numResults", juint(SEARCH_RESULT_COUNT)),
+            ("type", jstr("auto")),
+            ("contents", jobj([
+                ("highlights", jobj([("maxCharacters", juint(SNIPPET_CHARS))])),
+            ])),
+        ])
+        return https.Request {
+            method: https.Method.Post,
+            url: "https://api.exa.ai/search",
+            headers: [
+                https.Header.text("Content-Type", "application/json"),
+                https.Header.text("Accept", "application/json"),
+                https.Header.text("x-api-key", config.api_key),
+                https.Header.text("User-Agent", https.DEFAULT_USER_AGENT),
+            ],
+            body: std.bytes.of_str(std.json.encode(body)),
+            connect_timeout_ms: 10_000u64,
+            total_timeout_ms: SEARCH_TIMEOUT_MS,
+        }
+    }
+    let body: std.json.Value = jobj([
+        ("query", jstr(query)),
+        ("max_results", juint(SEARCH_RESULT_COUNT)),
+        ("search_depth", jstr("basic")),
+    ])
+    https.Request {
+        method: https.Method.Post,
+        url: "https://api.tavily.com/search",
+        headers: [
+            https.Header.text("Content-Type", "application/json"),
+            https.Header.text("Accept", "application/json"),
+            https.Header.text("Authorization", "Bearer ${config.api_key}"),
+            https.Header.text("User-Agent", https.DEFAULT_USER_AGENT),
+        ],
+        body: std.bytes.of_str(std.json.encode(body)),
+        connect_timeout_ms: 10_000u64,
+        total_timeout_ms: SEARCH_TIMEOUT_MS,
+    }
+}
+
+priv fn parse_results(provider: str, body: std.json.Value) -> Vec<SearchResult> {
+    let out: Vec<SearchResult> = []
+    if provider == "brave" {
+        let web: std.json.Value = record(field_or_null(body, "web"))
+        let results: buf<std.json.Value> = list_of(field_or_null(web, "results"))
+        for i in 0..results.len() {
+            let r: std.json.Value = record(results.get(i).clone())
+            let snippets: Vec<str> = []
+            let desc: str = text_of(field(r, "description"))
+            if !desc.is_empty() { snippets.push(desc) }
+            let extra: buf<std.json.Value> = list_of(field_or_null(r, "extra_snippets"))
+            for j in 0..extra.len() {
+                let s: str = text_of(Option.Some(extra.get(j).clone()))
+                if !s.is_empty() { snippets.push(s) }
+            }
+            out.push(SearchResult {
+                title: text_of(field(r, "title")),
+                url: text_of(field(r, "url")),
+                snippet: join_snippets(snippets),
+            })
+        }
+        return out
+    }
+    let results: buf<std.json.Value> = list_of(field_or_null(body, "results"))
+    for i in 0..results.len() {
+        let r: std.json.Value = record(results.get(i).clone())
+        if provider == "exa" {
+            let highlights: Vec<str> = []
+            let hs: buf<std.json.Value> = list_of(field_or_null(r, "highlights"))
+            for j in 0..hs.len() {
+                let s: str = text_of(Option.Some(hs.get(j).clone()))
+                if !s.is_empty() { highlights.push(s) }
+            }
+            let snippet: str = join_snippets(highlights)
+            if snippet.is_empty() { snippet = text_of(field(r, "text")) }
+            out.push(SearchResult {
+                title: text_of(field(r, "title")),
+                url: text_of(field(r, "url")),
+                snippet,
+            })
+        } else {
+            out.push(SearchResult {
+                title: text_of(field(r, "title")),
+                url: text_of(field(r, "url")),
+                snippet: text_of(field(r, "content")),
+            })
+        }
+    }
+    out
+}
+
+/// The web_search tool result: numbered results with their URLs.
+priv fn format_search_results(query: str, results: Vec<SearchResult>) -> str {
+    if results.len() == 0u64 { return "No web results for \"$query\"." }
+    let blocks: Vec<str> = []
+    for i in 0..results.len() {
+        let r: SearchResult = results[i]
+        let block: str = ""
+        block.push_u64(i + 1u64)
+        block.push(". ")
+        block.push(r.title)
+        block.push("\n")
+        block.push(r.url)
+        if !r.snippet.is_empty() {
+            block.push("\n")
+            block.push(r.snippet)
+        }
+        blocks.push(block)
+    }
+    let out: str = "Web results for \"$query\":"
+    for b in blocks {
+        out.push("\n\n")
+        out.push(b)
+    }
+    out
+}
+
+/// The pages named in one search result: every URL in the text, titled by the
+/// numbered line above it when the result is a list, else untitled.
+priv fn search_result_pages(text: str) -> Vec<llm.Citation> {
+    let pages: Vec<llm.Citation> = []
+    let lines: Vec<str> = text.split("\n")
+    for index in 0..lines.len() {
+        let line: str = lines[index].clone()
+        let pos: u64 = 0u64
+        while pos < line.len() {
+            let next: Option<u64> = first_url_start(line, pos)
+            match next {
+                .None => break,
+                .Some(start) => {
+                    let end: u64 = url_end(line, start)
+                    let raw: str = line[start..end].clone()
+                    let trimmed: str = raw.clone()
+                    let cut: u64 = trimmed.len()
+                    while cut > 0u64 {
+                        let b: u8 = trimmed.byte(cut - 1u64)
+                        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' {
+                            cut -= 1u64
+                        } else { break }
+                    }
+                    trimmed = trimmed[0..cut].clone()
+                    let norm: Option<str> = llm.normalize_source_url(trimmed)
+                    match norm {
+                        .Some(url) => {
+                            let alone: bool = mediatext.uni_trim(line) == raw
+                            let title: str = if alone && index > 0u64 { numbered_title(lines[index - 1u64]) } else { "" }
+                            if !title.is_empty() {
+                                remember_page(mut pages, url, title)
+                            } else if !has_page(pages, url.clone()) {
+                                pages.push(llm.Citation { url, title: "" })
+                            }
+                        },
+                        .None => (),
+                    }
+                    pos = end
+                    if end == start { pos += 1u64 }
+                },
+            }
+        }
+    }
+    pages
+}
+
+priv fn first_url_start(line: str, from: u64) -> Option<u64> {
+    let a: Option<u64> = try { Option.Some(line.find_from("http://", from)?) } catch { std.NotFound { .. } => Option.None }
+    let b: Option<u64> = try { Option.Some(line.find_from("https://", from)?) } catch { std.NotFound { .. } => Option.None }
+    match a {
+        .None => b,
+        .Some(x) => match b {
+            .None => Option.Some(x),
+            .Some(y) => Option.Some(if x < y { x } else { y }),
+        },
+    }
+}
+
+priv fn is_js_space(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == std.text.Char(0xFEFFu32)
+}
+
+/// End of a URL match `[^\s<>"')\]]+` starting at `start`.
+priv fn url_end(line: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i < line.len() {
+        let d: std.text.Decoded = std.text.decode_char(line, i)
+        let cp: std.text.Char = d.c
+        if is_js_space(cp) || cp == std.text.Char(60u32) || cp == std.text.Char(62u32)
+            || cp == std.text.Char(34u32) || cp == std.text.Char(39u32)
+            || cp == std.text.Char(41u32) || cp == std.text.Char(93u32) {
+            break
+        }
+        i += d.len
+    }
+    i
+}
+
+/// `/^\d+\.\s+(.+)$/` on the line as written, captured group trimmed.
+priv fn numbered_title(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1u64 }
+    if i == 0u64 || i >= line.len() || line.byte(i) != '.' { return "" }
+    let after_dot: u64 = i + 1u64
+    let j: u64 = after_dot
+    while j < line.len() {
+        let d: std.text.Decoded = std.text.decode_char(line, j)
+        if !is_js_space(d.c) { break }
+        j += d.len
+    }
+    if j == after_dot || j >= line.len() { return "" }
+    mediatext.uni_trim(line[j..].clone())
+}
+
+priv fn has_page(pages: Vec<llm.Citation>, url: str) -> bool {
+    for i in 0..pages.len() {
+        if pages[i].url == url { return true }
+    }
+    false
+}
+
+priv fn remember_page(mut pages: Vec<llm.Citation>, url: str, title: str) {
+    for i in 0..pages.len() {
+        if pages[i].url == url {
+            if !title.is_empty() { pages[i].title = title.clone() }
+            return
+        }
+    }
+    pages.push(llm.Citation { url: url.clone(), title: title.clone() })
+}
+
+/// The sources an answer shows: claimed pages a search really returned, else
+/// the first pages the searches returned; at most 8.
+priv fn chat_sources(claimed: std.json.Value, seen: Vec<llm.Citation>) -> Vec<recipe.Source> {
+    let picked: Vec<llm.Citation> = []
+    match claimed {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry: std.json.Value = items.get(i).clone()
+                match entry {
+                    .Object { .. } => (),
+                    _ => continue,
+                }
+                let url_raw: str = text_of(field(entry, "url"))
+                let norm: Option<str> = llm.normalize_source_url(url_raw)
+                let url: str = match norm { .Some(u) => u, .None => continue }
+                if !has_page(seen, url.clone()) { continue }
+                if has_page(picked, url.clone()) { continue }
+                let title: str = mediatext.uni_trim(text_of(field(entry, "title")))
+                picked.push(llm.Citation { url, title })
+            }
+        },
+        _ => (),
+    }
+    let chosen: Vec<llm.Citation> = if picked.len() == 0u64 {
+        let out: Vec<llm.Citation> = []
+        for i in 0..seen.len() { out.push(llm.Citation { url: seen[i].url.clone(), title: "" }) }
+        out
+    } else { picked }
+    let limit: u64 = if chosen.len() > 8u64 { 8u64 } else { chosen.len() }
+    let out: Vec<recipe.Source> = []
+    for i in 0..limit {
+        let url: str = chosen[i].url.clone()
+        let title: str = chosen[i].title.clone()
+        if title.is_empty() {
+            match find_page(seen, url.clone()) {
+                .Some(t) => if !t.is_empty() { title = t },
+                .None => (),
+            }
+        }
+        if title.is_empty() { title = host_fallback(url.clone()) }
+        out.push(recipe.Source { title, url })
+    }
+    out
+}
+
+priv fn find_page(pages: Vec<llm.Citation>, url: str) -> Option<str> {
+    for i in 0..pages.len() {
+        if pages[i].url == url { return Option.Some(pages[i].title.clone()) }
+    }
+    Option.None
+}
+
+priv fn host_fallback(url: str) -> str {
+    let parsed: Option<std.url.Url> = try { Option.Some(std.url.parse(url)?) } catch { std.Malformed { .. } => Option.None }
+    match parsed {
+        .Some(u) => {
+            let host: str = u.host
+            if host.starts_with("www.") { host[4u64..].clone() } else { host }
+        },
+        .None => url,
+    }
+}

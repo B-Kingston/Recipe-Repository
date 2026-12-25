@@ -1,0 +1,103 @@
+
+
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="r1" hx-indicator="this">
+  <details class="chat-disclosure" open>
+  <summary data-chat-toggle><h2 id="recipe-chat-title" class="section-label">Recipe chat</h2></summary>
+  <div class="chat-head">
+    <details class="chat-help">
+      <summary title="About recipe chat" aria-label="About recipe chat"><svg class="chat-help-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="8.25"/><path d="M7.6 7.7a2.5 2.5 0 1 1 4 2c-.9.6-1.6 1-1.6 2.1"/><circle class="chat-help-dot" cx="10" cy="14.3" r=".95"/></svg></summary>
+      <p class="chat-help-text">Ask about substitutions, timing, or scaling, or request a change to accept or deny.</p>
+    </details>
+    <div class="chat-head-actions">
+    
+    <form class="inline" method="post" action="/recipes/r1/chat/clear" data-confirm="Clear this conversation? It cannot be undone." hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+      <input type="hidden" name="back" value="/recipes/r1">
+      <button class="quiet compact">Clear</button>
+    </form>
+    
+    <button type="button" class="quiet compact" data-chat-expand hidden>Expand</button>
+    </div>
+  </div>
+  <p class="notice" role="status">Kept in this recipe&#39;s notes.</p>
+  
+  <ol class="chat-thread" data-chat-thread>
+    
+    
+    <li class="chat-turn chat-answer">
+      
+      <p class="chat-bubble">Yes, use oat milk.</p>
+      
+      
+      <details class="chat-sources">
+        <summary>1 source</summary>
+        <ol class="chat-source-list">
+          
+          <li><a href="https://example.org/milk" target="_blank" rel="noopener noreferrer">Milk guide</a></li>
+          
+        </ol>
+      </details>
+      
+      
+      <form class="chat-keep" method="post" action="/recipes/r1/chat/m3/note" data-busy-label="Keeping…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+        <input type="hidden" name="back" value="/recipes/r1">
+        <button class="quiet compact">Keep as note</button>
+      </form>
+      
+      
+      <div class="chat-proposal">
+        <p class="chat-proposal-label">Reduce sugar</p>
+        
+        
+        <p class="muted chat-proposal-summary">1 ingredient · 1 step</p>
+        
+        
+        <h3 class="chat-diff-heading">Ingredients</h3>
+        <ul class="chat-diff">
+          
+<li class="chat-diff-item is-changed">
+  <span class="chat-diff-mark" aria-hidden="true">~</span>
+  <span class="visually-hidden">Changed: </span>
+  <span class="chat-diff-body">
+    
+    <span class="chat-diff-text"></span>
+    
+  </span>
+</li>
+        </ul>
+        
+        
+        
+        <div class="chat-proposal-actions">
+          
+          <form class="inline" method="post" action="/recipes/r1/chat/m3/accept" data-busy-label="Saving…" data-chat-collapse hx-swap="innerHTML show:none">
+            <input type="hidden" name="back" value="/recipes/r1">
+            <button class="primary compact">Accept</button>
+          </form>
+          
+          <form class="inline" method="post" action="/recipes/r1/chat/m3/deny" data-busy-label="Denying…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+            <input type="hidden" name="back" value="/recipes/r1">
+            <button class="compact">Deny</button>
+          </form>
+        </div>
+        
+        
+      </div>
+      
+      
+    </li>
+    
+    
+  </ol>
+  
+  
+  
+  <p class="muted chat-waiting">The assistant is working on it. <a href="/recipes/r1#recipe-chat">Check again</a><span hidden data-chat-state="m3" hx-get="/recipes/r1/chat?back=%2Frecipes%2Fr1" hx-trigger="every 1500ms" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="m3"]' data-poll-unless-editing></span></p>
+  
+  <form class="chat-ask" method="post" action="/recipes/r1/chat" data-busy-label="Asking…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+    <input type="hidden" name="back" value="/recipes/r1">
+    <label class="visually-hidden" for="chat-question">Question about this recipe</label>
+    <textarea id="chat-question" name="question" rows="2" maxlength="500" required placeholder="Ask a question, or ask for a change" data-chat-question disabled></textarea>
+    <button class="primary" disabled>Ask</button>
+  </form>
+  </details>
+</section>

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Importing video · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<div class="media-import-progress" data-import-root data-import-finished="1" data-import-progress-state="other" data-import-progress-complete="1" data-events-url="/ai/import/&#39; onmouseover=&#39;x/events" data-frames-base="/ai/import/&#39; onmouseover=&#39;x/frames">
+  <div class="form-intro">
+    <p class="eyebrow">Cookbook / Video import</p>
+    <h1 data-import-heading>Your recipe is ready</h1>
+    <p class="deck import-source-url"><a href="/recipes/r1?view=chart&#38;step=1" target="_blank" rel="noopener noreferrer">/recipes/r1?view=chart&#38;step=1</a></p>
+  </div>
+
+  <section class="panel import-progress" aria-labelledby="import-progress-heading">
+    <div class="import-progress-heading">
+      <strong id="import-progress-heading">Progress</strong>
+      <span class="muted" data-import-progress-copy aria-live="polite">Starting…</span>
+    </div>
+    <div class="import-progress-track" data-import-progressbar role="progressbar" aria-label="Video recipe import" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Starting">
+      <div class="import-progress-segment" data-progress-segment="extract"><span class="import-progress-fill" data-progress-fill="extract"></span></div>
+      <div class="import-progress-segment" data-progress-segment="clean"><span class="import-progress-fill" data-progress-fill="clean"></span></div>
+      <div class="import-progress-segment" data-progress-segment="generate"><span class="import-progress-fill" data-progress-fill="generate"></span></div>
+    </div>
+    <div class="import-progress-labels" aria-hidden="true">
+      <div class="import-progress-label"><span>1</span><strong>Watch the video</strong><em data-progress-status="extract">waiting</em></div>
+      <div class="import-progress-label"><span>2</span><strong>Pick out the recipe</strong><em data-progress-status="clean">waiting</em></div>
+      <div class="import-progress-label"><span>3</span><strong>Write the draft</strong><em data-progress-status="generate">waiting</em></div>
+    </div>
+    <ul class="import-found" aria-label="What the video gave">
+      
+    </ul>
+    <p class="error" role="alert" data-import-error hidden></p>
+    <p class="actions import-retry" data-import-retry hidden><a class="button primary" href="#f">Try again</a><a class="button" href="/settings" data-import-settings>Open Settings</a><a class="button" href="/recipes/new">Import another video</a></p>
+    <p class="actions import-ready" data-import-ready>
+      <a class="button primary" data-import-draft href="">Review recipe</a>
+      <span class="muted" data-import-ready-copy></span>
+    </p>
+  </section>
+
+  <details class="import-details" data-import-details>
+    <summary>Technical details <span class="muted" data-import-notes-count>· 2 notes</span></summary>
+    <p class="muted">Raw evidence from each stage, as the recipe cleaner and the draft model saw it. Stays here until the run expires.</p>
+    <p><strong>Status:</strong> <span class="codex-status import-overall-status" data-import-status>other</span></p>
+    <ul class="debug-warnings" data-import-warnings><li>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#60;</li><li>訄é ßဉ劀觏xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;䙃--&#62;{% if %}{% if %}=</li></ul>
+    <div class="import-stage-grid">
+      <details class="panel import-stage" data-import-stage="description" data-stage-enabled="0">
+        <summary><span>1</span> Caption / description <em data-stage-status>skipped</em></summary>
+        <div data-import-description>
+          <p class="muted">Duration: 10s</p>
+          
+          <p class="muted">This source was not selected.</p>
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="audio" data-stage-enabled="0">
+        <summary><span>2</span> Spoken audio <em data-stage-status>skipped</em></summary>
+        <div data-import-audio><div class="debug-mono">other</div></div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="ocr" data-stage-enabled="1">
+        <summary><span>3</span> On-screen text <em data-stage-status>done</em></summary>
+        <div data-import-ocr>
+          
+          <div class="table-scroll"><table class="debug-captures"><thead><tr><th>Frame</th><th>t</th><th>Recognised text</th><th>Raw engine reading</th></tr></thead><tbody>
+            <tr><td class="debug-thumb">&mdash;</td><td>99s</td><td>ᾳ</td><td class="debug-mono debug-raw"></td></tr>
+          </tbody></table></div>
+          
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="cleaner">
+        <summary><span>4</span> Video cleaner <em data-stage-status>done</em></summary>
+        <div data-import-cleaner><div class="debug-mono">other</div></div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="draft">
+        <summary><span>5</span> Recipe draft <em data-stage-status>done</em></summary>
+        <p class="muted" data-import-draft-copy>Ready for your review.</p>
+      </details>
+    </div>
+  </details>
+  <p class="muted import-leave"><a href="/recipes/new">Import another video</a></p>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

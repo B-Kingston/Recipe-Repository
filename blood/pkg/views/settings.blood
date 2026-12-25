@@ -1,0 +1,124 @@
+/// Settings page (templates/settings.html): root view and conversion.
+namespace views
+
+@derive(std.Json)
+pub struct SettingsView {
+    pub account_menu: Option<AccountMenu>
+    pub shared_ai_owner: str
+    pub owns_shared_ai: bool
+    pub uses_shared_ai: bool
+    pub shared_ai_summary: str
+    pub ai_ready: bool
+    pub model_options: Vec<SelectOption>
+    pub claude_model_options: Vec<SelectOption>
+    pub effort_options: Vec<SelectOption>
+    pub codex_authorised: bool
+    pub codex_selected: bool
+    pub claude_authorised: bool
+    pub claude_selected: bool
+    pub endpoints: Vec<EndpointRow>
+    pub presets: Vec<ProviderPreset>
+    pub cleaner_configured: bool
+    pub cleaner_provider: str
+    pub ai_provider: str
+    pub cleaner_model: str
+    pub cleaner_model_options: Vec<SelectOption>
+    pub ai_notice: str
+    pub ai_error: str
+    pub cleaner_notice: str
+    pub moments_notice: str
+    pub chat_notice: str
+    pub web_search_notice: str
+    pub search_notice: str
+    pub account_notice: str
+    pub recovery_email: Option<EmailStatus>
+    pub web_search_providers: Vec<ProviderPair>
+    pub web_search_label: str
+    pub web_search_key_masked: str
+    pub shared_web_search: str
+    pub step_moments: bool
+    pub measurement: str
+    pub units_notice: str
+    pub recipe_chat: bool
+    pub embeddings_configured: bool
+    pub search_choice: str
+    pub shared_search_bm25: bool
+    pub codex_refused: bool
+    pub claude_refused: bool
+    pub active_login_refused: bool
+    pub onboarding_skipped: bool
+    pub group: GroupPanel
+    pub devices: DevicesPanel
+    pub cloud: Option<CloudPanel>
+}
+
+pub fn SettingsView.to_value(move view: SettingsView) -> html_template.Value {
+    let model_options: Vec<html_template.Value> = Vec.with_capacity(view.model_options.len())
+    for o in move view.model_options { model_options.push(o.to_value()) }
+    let claude_model_options: Vec<html_template.Value> = Vec.with_capacity(view.claude_model_options.len())
+    for o in move view.claude_model_options { claude_model_options.push(o.to_value()) }
+    let effort_options: Vec<html_template.Value> = Vec.with_capacity(view.effort_options.len())
+    for o in move view.effort_options { effort_options.push(o.to_value()) }
+    let endpoints: Vec<html_template.Value> = Vec.with_capacity(view.endpoints.len())
+    for e in move view.endpoints { endpoints.push(e.to_value()) }
+    let presets: Vec<html_template.Value> = Vec.with_capacity(view.presets.len())
+    for p in move view.presets { presets.push(p.to_value()) }
+    let cleaner_model_options: Vec<html_template.Value> = Vec.with_capacity(view.cleaner_model_options.len())
+    for o in move view.cleaner_model_options { cleaner_model_options.push(o.to_value()) }
+    let recovery_email: html_template.Value = opt_email_status(view.recovery_email)
+    let web_search_providers: Vec<html_template.Value> = Vec.with_capacity(view.web_search_providers.len())
+    for p in move view.web_search_providers { web_search_providers.push(p.to_value()) }
+    let cloud: html_template.Value = match move view.cloud {
+        .Some(c) => c.to_value(),
+        .None => html_template.Value.null(),
+    }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("shared_ai_owner", v_str(view.shared_ai_owner)),
+        ("owns_shared_ai", v_bool(view.owns_shared_ai)),
+        ("uses_shared_ai", v_bool(view.uses_shared_ai)),
+        ("shared_ai_summary", v_str(view.shared_ai_summary)),
+        ("ai_ready", v_bool(view.ai_ready)),
+        ("model_options", v_list(move model_options)),
+        ("claude_model_options", v_list(move claude_model_options)),
+        ("effort_options", v_list(move effort_options)),
+        ("codex_authorised", v_bool(view.codex_authorised)),
+        ("codex_selected", v_bool(view.codex_selected)),
+        ("claude_authorised", v_bool(view.claude_authorised)),
+        ("claude_selected", v_bool(view.claude_selected)),
+        ("endpoints", v_list(move endpoints)),
+        ("presets", v_list(move presets)),
+        ("cleaner_configured", v_bool(view.cleaner_configured)),
+        ("cleaner_provider", v_str(view.cleaner_provider)),
+        ("ai_provider", v_str(view.ai_provider)),
+        ("cleaner_model", v_str(view.cleaner_model)),
+        ("cleaner_model_options", v_list(move cleaner_model_options)),
+        ("ai_notice", v_str(view.ai_notice)),
+        ("ai_error", v_str(view.ai_error)),
+        ("cleaner_notice", v_str(view.cleaner_notice)),
+        ("moments_notice", v_str(view.moments_notice)),
+        ("chat_notice", v_str(view.chat_notice)),
+        ("web_search_notice", v_str(view.web_search_notice)),
+        ("search_notice", v_str(view.search_notice)),
+        ("account_notice", v_str(view.account_notice)),
+        ("recovery_email", recovery_email),
+        ("web_search_providers", v_list(move web_search_providers)),
+        ("web_search_label", v_str(view.web_search_label)),
+        ("web_search_key_masked", v_str(view.web_search_key_masked)),
+        ("shared_web_search", v_str(view.shared_web_search)),
+        ("step_moments", v_bool(view.step_moments)),
+        ("measurement", v_str(view.measurement)),
+        ("units_notice", v_str(view.units_notice)),
+        ("recipe_chat", v_bool(view.recipe_chat)),
+        ("embeddings_configured", v_bool(view.embeddings_configured)),
+        ("search_choice", v_str(view.search_choice)),
+        ("shared_search_bm25", v_bool(view.shared_search_bm25)),
+        ("codex_refused", v_bool(view.codex_refused)),
+        ("claude_refused", v_bool(view.claude_refused)),
+        ("active_login_refused", v_bool(view.active_login_refused)),
+        ("onboarding_skipped", v_bool(view.onboarding_skipped)),
+        ("group", view.group.to_value()),
+        ("devices", view.devices.to_value()),
+        ("cloud", cloud),
+    ])
+}

@@ -1,0 +1,341 @@
+/// Ported blob round-trip and replica tests from `src/tests/sync.rs`.
+namespace syncstore
+
+@derive(sql.Row)
+priv struct PhotoIndexTestRow {
+    priv blob_id: str,
+    priv kind: str,
+    priv doc_id: str,
+}
+
+@derive(sql.Row)
+priv struct BlockSectionRow {
+    priv id: str,
+    priv section: str,
+}
+
+@derive(sql.Row)
+priv struct TargetNoteRow {
+    priv body: str,
+    priv photo_jpeg: Vec<u8>,
+    priv chat_message_id: Option<str>,
+}
+
+priv fn find_env(docs: [syncmerge.Envelope], id: str) -> Option<syncmerge.Envelope> {
+    for i in 0..docs.len() {
+        if docs[i].id == id { return .Some(docs[i].clone()) }
+    }
+    .None
+}
+
+priv fn push_doc_of(env: syncmerge.Envelope, base_rev: i64) -> syncmerge.PushDoc {
+    syncmerge.PushDoc {
+        id: env.id.clone(),
+        kind: env.kind.clone(),
+        base_rev,
+        deleted: false,
+        blobs: env.blobs.clone(),
+        body: .Some(env.body.clone()),
+    }
+}
+
+priv fn jpeg_bytes(tag: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 1u8, 2u8, 3u8]
+    out.push(tag)
+    out
+}
+
+priv fn body_str(body: syncmerge.Value, key: str) -> str {
+    match syncmerge.Value.get_view(body, key) {
+        .Some(v) => syncmerge.Value.as_str(v) ?? "",
+        .None => "",
+    }
+}
+
+test "src/tests/sync.rs blobs_round_trip_between_documented_tables_and_a_fresh_replica" {
+    let dish: Vec<u8> = jpeg_bytes(1u8)
+    let note_photo: Vec<u8> = jpeg_bytes(2u8)
+    let dish_id: str = jpeg_blob_id(dish.view_of())
+    let note_id: str = jpeg_blob_id(note_photo.view_of())
+    let recipe_id: str = "11111111-1111-4111-8111-111111111111"
+    let version_id: str = "22222222-2222-4222-8222-222222222222"
+    let note_row_id: str = "33333333-3333-4333-8333-333333333333"
+    let chat_id: str = "44444444-4444-4444-8444-444444444444"
+    let ingredient_id: str = "55555555-5555-4555-8555-555555555555"
+    let step_id: str = "66666666-6666-4666-8666-666666666666"
+    let created: str = "2026-01-01T00:00:00+00:00"
+    let updated: str = "2026-01-02T00:00:00+00:00"
+    let docs: Vec<syncmerge.Envelope> = []
+
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        add_user("u2", "bob")?
+        let snapshot: str = "{\"schemaVersion\":1,\"title\":\"Soup\",\"plateName\":\"\",\"description\":\"Eggs\",\"servings\":2,\"prepMinutes\":5,\"cookMinutes\":10,\"ingredients\":[{\"name\":\"eggs\",\"quantity\":\"2\",\"unit\":\"\",\"optional\":false}],\"steps\":[{\"text\":\"Cook the eggs.\",\"ingredients\":[\"2 eggs\"]}]}"
+        let proposal: str = "{\"before\":{\"title\":\"Soup\"},\"after\":{\"title\":\"Spicy Soup\"}}"
+        let sources: str = "[{\"title\":\"Web\",\"url\":\"https://example.com\"}]"
+        let _ = sql.exec(
+            "INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,folder,cuisine,user_id,created_at,updated_at,thumbnail_jpeg) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                sql.text(recipe_id.clone()), sql.text("Soup"), sql.text(""), sql.text("Eggs"), sql.int(2i64),
+                sql.text("[1,2,4]"), sql.int(5i64), sql.int(10i64), sql.text("{\"version\":1,\"steps\":[]}"),
+                sql.text(""), sql.text(""), sql.text("u1"), sql.text(created.clone()), sql.text(updated.clone()),
+                sql.bytes(dish.view_of()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES(?,?,?,?,?,?,?,?)",
+            [
+                sql.text(ingredient_id.clone()), sql.text(recipe_id.clone()), sql.text("ingredient"),
+                sql.int(0i64), sql.text("eggs"), sql.text("2"), sql.text(""), sql.int(0i64),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES(?,?,?,?,?)",
+            [sql.text(step_id.clone()), sql.text(recipe_id.clone()), sql.text("step"), sql.int(0i64), sql.text("Cook the eggs.")],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES(?,?,?,?)",
+            [sql.text("77777777-7777-4777-8777-777777777777"), sql.text(step_id.clone()), sql.int(0i64), sql.text("2 eggs")],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES(?,?,?,?,?)",
+            [sql.text("88888888-8888-4888-8888-888888888888"), sql.text(recipe_id.clone()), sql.int(0i64), sql.text("Web"), sql.text("https://example.com/soup")],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES(?,?,?,?,?,?)",
+            [sql.text(version_id.clone()), sql.text(recipe_id.clone()), sql.int(1i64), sql.text("Original"), sql.text(snapshot), sql.text(created.clone())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                sql.text(chat_id.clone()), sql.text("u1"), sql.text(recipe_id.clone()), sql.text("assistant"),
+                sql.text("Try this."), sql.text("done"), sql.text("Spicy"), sql.text("ready"),
+                sql.text(proposal), sql.text(updated.clone()), sql.text(sources), sql.text(created.clone()),
+            ],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            [
+                sql.text(note_row_id.clone()), sql.text("u1"), sql.text(recipe_id.clone()), sql.int(1i64),
+                sql.text(""), sql.bytes(note_photo.view_of()), sql.text(chat_id.clone()), sql.text(created.clone()), sql.text(updated.clone()),
+            ],
+        )?
+
+        let pulled: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        assert pulled.docs.len() == 4u64
+        let recipe_doc = find_env(pulled.docs.view_of(), recipe_id.clone()) ?? fail web.Error.Internal("no recipe doc")
+        let note_doc = find_env(pulled.docs.view_of(), note_row_id.clone()) ?? fail web.Error.Internal("no note doc")
+        let chat_doc = find_env(pulled.docs.view_of(), chat_id.clone()) ?? fail web.Error.Internal("no chat doc")
+        let version_doc = find_env(pulled.docs.view_of(), version_id.clone()) ?? fail web.Error.Internal("no version doc")
+        assert body_str(recipe_doc.body.clone(), "photo") == dish_id
+        assert recipe_doc.blobs.len() == 1u64 && recipe_doc.blobs[0] == dish_id
+        assert body_str(recipe_doc.body.clone(), "chartJson") == "{\"version\":1,\"steps\":[]}"
+        let ingredients = syncmerge.Value.get_view(recipe_doc.body.clone(), "ingredients")
+        let first_ingredient = match ingredients {
+            .Some(v) => match syncmerge.Value.as_array(v) {
+                .Some(items) => items[0].clone(),
+                .None => syncmerge.Value.Null,
+            },
+            .None => syncmerge.Value.Null,
+        }
+        assert body_str(first_ingredient, "id") == ingredient_id
+        let steps = syncmerge.Value.get_view(recipe_doc.body.clone(), "steps")
+        let first_step = match steps {
+            .Some(v) => match syncmerge.Value.as_array(v) {
+                .Some(items) => items[0].clone(),
+                .None => syncmerge.Value.Null,
+            },
+            .None => syncmerge.Value.Null,
+        }
+        assert body_str(first_step, "id") == step_id
+        assert body_str(note_doc.body.clone(), "photo") == note_id
+        assert body_str(note_doc.body.clone(), "chatMessageId") == chat_id
+        assert note_doc.blobs.len() == 1u64 && note_doc.blobs[0] == note_id
+        let proposal_value = syncmerge.Value.get_view(chat_doc.body.clone(), "proposal") ?? .Null
+        let after = syncmerge.Value.get_view(proposal_value, "after") ?? .Null
+        assert body_str(after, "title") == "Spicy Soup"
+        assert syncmerge.Value.get_view(chat_doc.body.clone(), "changeRequest") is .None
+        assert body_str(version_doc.body.clone(), "label") == "Original"
+        let number = match syncmerge.Value.get_view(version_doc.body.clone(), "number") {
+            .Some(v) => syncmerge.Value.as_i64(v) ?? 0i64,
+            .None => 0i64,
+        }
+        assert number == 1i64
+        let snap = syncmerge.Value.get_view(version_doc.body.clone(), "snapshot") ?? .Null
+        assert body_str(snap, "title") == "Soup"
+
+        // Another account cannot read Alice's blob.
+        assert find_blob("u2", dish_id.clone())? is .None
+        docs = pulled.docs.clone()
+    }
+
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let recipe_doc = find_env(docs.view_of(), recipe_id.clone()) ?? fail web.Error.Internal("no recipe doc")
+        let first_push: Result<PushOutcome, web.Error> = try { push("u1", [push_doc_of(recipe_doc.clone(), 0i64)])? }
+        let missing: Vec<str> = match first_push {
+            .Ok(_) => Vec.new<str>(),
+            .Err(e) => match e {
+                .SyncMissingBlob(blobs) => blobs,
+                other => fail other,
+            }
+        }
+        assert missing == [dish_id.clone()]
+        let wrong_bytes: Vec<u8> = [119u8, 114u8, 111u8, 110u8, 103u8]
+        let bad_hash: Result<(), web.Error> = try { put_blob("u1", dish_id.clone(), wrong_bytes)? }
+        let bad_hash_msg: str = match bad_hash {
+            .Ok(_) => "",
+            .Err(e) => match e {
+                .SyncInvalidRequest(m) => m,
+                other => "$other",
+            }
+        }
+        assert bad_hash_msg == "The blob id does not match the uploaded bytes."
+        let bad_id: Result<(), web.Error> = try { put_blob("u1", "xyz", Vec.new<u8>())? }
+        let bad_id_msg: str = match bad_id {
+            .Ok(_) => "",
+            .Err(e) => match e {
+                .SyncInvalidRequest(m) => m,
+                other => "$other",
+            }
+        }
+        assert bad_id_msg == "A blob id must be 64 lowercase hex characters."
+        let huge: Vec<u8> = Vec.filled(MAX_BLOB_BYTES + 1u64, 0u8)
+        let too_large: Result<(), web.Error> = try { put_blob("u1", std.text.repeat("0", 64u64), huge)? }
+        let too_large_msg: str = match too_large {
+            .Ok(_) => "",
+            .Err(e) => match e {
+                .SyncTooLarge(m) => m.clone(),
+                other => "$other",
+            }
+        }
+        assert too_large_msg == "A blob may be at most 10 MiB."
+        put_blob("u1", dish_id.clone(), dish.clone())?
+        put_blob("u1", note_id.clone(), note_photo.clone())?
+        put_blob("u1", dish_id.clone(), dish.clone())?
+        assert get_blob("u1", dish_id.clone())? == dish
+
+        let note_doc = find_env(docs.view_of(), note_row_id.clone()) ?? fail web.Error.Internal("no note")
+        let version_doc = find_env(docs.view_of(), version_id.clone()) ?? fail web.Error.Internal("no version")
+        let chat_doc = find_env(docs.view_of(), chat_id.clone()) ?? fail web.Error.Internal("no chat")
+        let batch: Vec<syncmerge.PushDoc> = [
+            push_doc_of(note_doc, 0i64),
+            push_doc_of(version_doc, 0i64),
+            push_doc_of(chat_doc, 0i64),
+            push_doc_of(recipe_doc, 0i64),
+        ]
+        let pushed: PushOutcome = push("u1", batch)?
+        assert pushed.revs.len() == 4u64
+        let uploads: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sync_blobs WHERE user_id='u1'", [])?
+        assert uploads == 0i64
+        let indexed: Vec<PhotoIndexTestRow> = sql.query_as<PhotoIndexTestRow>(
+            "SELECT blob_id,kind,doc_id FROM sync_photo_index WHERE user_id=? ORDER BY blob_id", [sql.text("u1")],
+        )?
+        assert indexed.len() == 2u64
+        let saw_dish: bool = false
+        let saw_note: bool = false
+        for i in 0..indexed.len() {
+            if indexed[i].blob_id == dish_id && indexed[i].kind == "recipe" && indexed[i].doc_id == recipe_id { saw_dish = true }
+            if indexed[i].blob_id == note_id && indexed[i].kind == "note" && indexed[i].doc_id == note_row_id { saw_note = true }
+        }
+        assert saw_dish && saw_note
+        assert get_blob("u1", dish_id.clone())? == dish
+        let target_title: str = sql.scalar<str>("SELECT title FROM recipes WHERE id=? AND user_id=?", [sql.text(recipe_id.clone()), sql.text("u1")])?
+        assert target_title == "Soup"
+        let target_updated: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id=? AND user_id=?", [sql.text(recipe_id.clone()), sql.text("u1")])?
+        assert target_updated == updated
+        let target_chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id=? AND user_id=?", [sql.text(recipe_id.clone()), sql.text("u1")])?
+        assert target_chart == "{\"version\":1,\"steps\":[]}"
+        let target_photo: Vec<u8> = sql.scalar<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id=? AND user_id=?", [sql.text(recipe_id.clone()), sql.text("u1")])?
+        assert target_photo == dish
+        let target_blocks: Vec<BlockSectionRow> = sql.query_as<BlockSectionRow>("SELECT id,section FROM recipe_blocks WHERE recipe_id=? ORDER BY section,position", [sql.text(recipe_id.clone())])?
+        assert target_blocks.len() == 2u64
+        let target_chat_proposal: str = sql.scalar<str>("SELECT proposal_json FROM recipe_chat_messages WHERE id=? AND user_id=?", [sql.text(chat_id.clone()), sql.text("u1")])?
+        assert target_chat_proposal.contains("Spicy Soup")
+        let target_note: TargetNoteRow = sql.query_one<TargetNoteRow>(
+            "SELECT body,photo_jpeg,chat_message_id FROM recipe_notes WHERE id=? AND user_id=?", [sql.text(note_row_id.clone()), sql.text("u1")],
+        )?
+        assert target_note.body == ""
+        assert target_note.photo_jpeg == note_photo
+        assert target_note.chat_message_id == .Some(chat_id.clone())
+
+        // Photo index is lazy: removing it, find_blob rescans photos, reindexes, and drops stale rows.
+        let _ = sql.exec("DELETE FROM sync_photo_index WHERE user_id='u1'", [])?
+        assert find_blob("u1", dish_id.clone())? == .Some(dish.clone())
+        let _ = sql.exec("INSERT INTO sync_photo_index(user_id,blob_id,kind,doc_id) VALUES('u1',?,'recipe','missing-doc')", [
+            sql.text(std.text.repeat("9", 64u64)),
+        ])?
+        assert find_blob("u1", std.text.repeat("9", 64u64))? is .None
+        let stale: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_photo_index WHERE blob_id=?", [sql.text(std.text.repeat("9", 64u64))])?
+        assert stale == 0i64
+        let target_pulled: ChangesPage = changes("u1", .Some("0"), .Some("500"))?
+        let target_view: [syncmerge.Envelope] = target_pulled.docs.view_of()
+        for i in 0..docs.len() {
+            let original = docs[i].clone()
+            let rebuilt = find_env(target_view, original.id.clone()) ?? fail web.Error.Internal("missing rebuilt")
+            assert rebuilt.body == original.body
+            assert rebuilt.blobs == original.blobs
+        }
+
+        let recipe_rev: i64 = pushed.revs.get(recipe_id.clone())?
+        let tomb: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: recipe_id.clone(),
+            kind: "recipe",
+            base_rev: recipe_rev,
+            deleted: true,
+            blobs: Vec.new<str>(),
+            body: .None,
+        }
+        let removed: PushOutcome = push("u1", [tomb])?
+        let new_rev: i64 = removed.revs.get(recipe_id.clone())?
+        assert new_rev > recipe_rev
+        let remaining: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(recipe_id.clone())])?
+        assert remaining == 0i64
+        for id in [recipe_id.clone(), version_id.clone(), chat_id.clone(), note_row_id.clone()] {
+            let deleted: i64 = sql.scalar<i64>("SELECT deleted FROM sync_docs WHERE doc_id=?", [sql.text(id)])?
+            assert deleted == 1i64
+        }
+    }
+}
+
+test "phone sync accepts trailing data and refuses non-image blobs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 1u8, 2u8, 3u8]
+        let with_mp4: Vec<u8> = jpeg.clone()
+        for b in std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of() { with_mp4.push(b) }
+        let with_jpeg: Vec<u8> = with_mp4.clone()
+        for b in jpeg.view_of() { with_jpeg.push(b) }
+        let with_padding: Vec<u8> = jpeg.clone()
+        with_padding.push(0u8)
+        with_padding.push(0x55u8)
+        let without_eoi: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 1u8, 2u8, 3u8, 4u8]
+        for sample in [with_mp4, with_jpeg, with_padding, without_eoi] {
+            let id: str = jpeg_blob_id(sample.view_of())
+            put_blob("u1", id.clone(), sample.clone())?
+            assert get_blob("u1", id)? == sample
+        }
+        let png: Vec<u8> = [0x89u8, 'P', 'N', 'G', 0x0du8, 0x0au8, 0x1au8, 0x0au8, 1u8, 2u8]
+        let png_id: str = jpeg_blob_id(png.view_of())
+        put_blob("u1", png_id.clone(), png.clone())?
+        assert get_blob("u1", png_id)? == png
+        let webp: Vec<u8> = std.bytes.of_str("RIFF0000WEBPtrailing")
+        let webp_id: str = jpeg_blob_id(webp.view_of())
+        put_blob("u1", webp_id.clone(), webp.clone())?
+        assert get_blob("u1", webp_id)? == webp
+        let gif: Vec<u8> = std.bytes.of_str("GIF89atrailing")
+        let gif_id: str = jpeg_blob_id(gif.view_of())
+        put_blob("u1", gif_id.clone(), gif.clone())?
+        assert get_blob("u1", gif_id)? == gif
+        let ppm: Vec<u8> = std.bytes.of_str("P6\n4 4\n255\n")
+        let ppm_id: str = jpeg_blob_id(ppm.view_of())
+        let refused: Result<(), web.Error> = try { put_blob("u1", ppm_id, ppm)? }
+        match refused {
+            .Err(.SyncInvalidRequest(m)) => assert m == "The uploaded bytes are not a supported image.",
+            _ => fail web.Error.Internal("PPM was accepted"),
+        }
+    }
+}

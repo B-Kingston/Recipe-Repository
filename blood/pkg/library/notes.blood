@@ -1,0 +1,125 @@
+namespace library
+
+@derive(sql.Row)
+priv struct NoteRow {
+    priv id: str,
+    priv version: Option<i64>,
+    priv body: str,
+    priv has_photo: bool,
+    priv chat_message_id: Option<str>,
+    priv created_at: str,
+}
+
+priv fn to_note(move row: NoteRow) -> RecipeNote {
+    RecipeNote {
+        id: row.id,
+        version: row.version,
+        body: row.body,
+        has_photo: row.has_photo,
+        chat_message_id: row.chat_message_id,
+        created_at: row.created_at,
+    }
+}
+
+/// The user's notes on a recipe, newest first.
+pub fn recipe_notes(user_id: str, recipe_id: str) -> Vec<RecipeNote> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id,version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id,created_at FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY created_at DESC, rowid DESC".query_as<NoteRow>()?
+    let out: Vec<RecipeNote> = []
+    for row in move rows { out.push(to_note(move row)) }
+    out
+}
+
+/// One note of the user on a recipe; NotFound otherwise.
+pub fn find_note(user_id: str, recipe_id: str, note_id: str) -> RecipeNote needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id,version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id,created_at FROM recipe_notes WHERE id=$note_id AND user_id=$user_id AND recipe_id=$recipe_id".query_one<NoteRow>()?
+    to_note(move row)
+}
+
+/// Stores a note; a chat answer is kept as a note only once.
+pub fn insert_note(
+    user_id: str,
+    recipe_id: str,
+    version: Option<i64>,
+    body: str,
+    photo: Option<Vec<u8>>,
+    chat_message_id: Option<str>,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let photo_val: sql.Val = match photo { .Some(jpeg) => sql.bytes(jpeg.view_of()), .None => sql.null() }
+    let chat_val: sql.Val = match chat_message_id { .Some(c) => sql.text(c), .None => sql.null() }
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = find_recipe(user_id, recipe_id)?
+            let id: str = fresh_id()?
+            let now: str = stamp_now()
+            let _ = sql.exec(
+                "INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?8 WHERE NOT EXISTS (SELECT 1 FROM recipe_notes WHERE user_id=?2 AND recipe_id=?3 AND chat_message_id=?7)",
+                [sql.text(id), sql.text(user_id), sql.text(recipe_id), opt_int(version), sql.text(body), photo_val, chat_val, sql.text(now)],
+            )?
+            ()
+        }
+    })?
+    ()
+}
+
+/// Changes a note's text and the version it is about.
+pub fn update_note(user_id: str, recipe_id: str, note_id: str, body: str, version: Option<i64>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = stamp_now()
+    let _ = sql.exec(
+        "UPDATE recipe_notes SET body=?,version=?,updated_at=? WHERE id=? AND user_id=? AND recipe_id=?",
+        [sql.text(body), opt_int(version), sql.text(now), sql.text(note_id), sql.text(user_id), sql.text(recipe_id)],
+    )?
+    ()
+}
+
+/// Deletes one note; NotFound when missing or another owner's.
+pub fn delete_note(user_id: str, recipe_id: str, note_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let removed: i64 = sql.exec("DELETE FROM recipe_notes WHERE id=? AND user_id=? AND recipe_id=?", [sql.text(note_id), sql.text(user_id), sql.text(recipe_id)])?
+    if removed == 0i64 { fail sql.Error.NotFound }
+    ()
+}
+
+/// A note's photo, owner only.
+pub fn note_photo_jpeg(user_id: str, recipe_id: str, note_id: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT photo_jpeg FROM recipe_notes WHERE id=$note_id AND user_id=$user_id AND recipe_id=$recipe_id AND photo_jpeg IS NOT NULL".scalar_opt<Vec<u8>>()?
+}
+
+@derive(sql.Row)
+priv struct ChatNoteDbRow {
+    priv version: Option<i64>,
+    priv body: str,
+    priv photo_jpeg: Option<Vec<u8>>,
+    priv created_at: str,
+}
+
+/// The newest `limit` notes on a recipe, photo bytes included.
+pub fn chat_notes(user_id: str, recipe_id: str, limit: i64) -> Vec<ChatNoteRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT version,body,photo_jpeg,created_at FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY created_at DESC, rowid DESC LIMIT $limit".query_as<ChatNoteDbRow>()?
+    let out: Vec<ChatNoteRow> = []
+    for row in move rows {
+        out.push(ChatNoteRow { version: row.version, body: row.body, photo_jpeg: row.photo_jpeg, created_at: row.created_at })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct ChatIdRow { priv chat_message_id: str }
+
+/// The chat answers in a thread that were kept as notes.
+pub fn kept_chat_answers(user_id: str, recipe_id: str) -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT chat_message_id FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id AND chat_message_id IS NOT NULL".query_as<ChatIdRow>()?
+    let out: Set<str> = Set.new<str>()
+    for row in move rows { out.insert(row.chat_message_id) }
+    out
+}
+
+/// The newest version matching the recipe as it is now (starts history if none).
+pub fn current_version(user_id: str, recipe_id: str) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let version = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } {
+            let _ = find_recipe(user_id, recipe_id)?
+            ensure_recipe_history(user_id, recipe_id)?
+            sql.scalar<i64>("SELECT MAX(version) FROM recipe_versions WHERE recipe_id=?", [sql.text(recipe_id)])?
+        }
+    })?
+    version
+}

@@ -1,0 +1,29 @@
+/// `drafts`: the Add recipe card, draft review pages, alteration chain, apply/cancel,
+/// draft dish-photo candidates and stills, and the draft-generation job that waits for the
+/// AI worker through `web.Jobs`.
+Package {
+    name: "drafts"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "aiworker", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "library", caps: [.Clock, .Random] }
+        Dep { name: "settings", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "prompts", caps: [] }
+        Dep { name: "recipe", caps: [] }
+        Dep { name: "mediatext", caps: [] }
+        Dep { name: "aiwire", caps: [] }
+        Dep { name: "views", caps: [] }
+        Dep { name: "pages", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "drafts", include: ["pkg/drafts/*.blood"], exclude: ["pkg/drafts/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/drafts/*_tests.blood"] }
+    ]
+}

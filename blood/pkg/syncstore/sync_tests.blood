@@ -1,0 +1,266 @@
+/// Ported core tests from `src/tests/sync.rs` (DB/document/pairing/prune half)
+/// and the package rules (owner isolation, atomicity, extremes, secrets).
+namespace syncstore
+
+priv layer TestQr: Qr {
+    fn svg(text: str) -> (u64, str) fails { QrError } {
+        (text.len() + 8u64, "M4 4h1v1h-1z")
+    }
+}
+
+@derive(sql.Row)
+priv struct DocStateRow {
+    priv kind: str,
+    priv seq: i64,
+    priv deleted: i64,
+}
+
+priv fn add_user(user_id: str, username: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)", [
+        sql.text(user_id), sql.text(username), sql.text("x"), sql.text("2026-01-01T00:00:00+00:00"),
+    ])?
+}
+
+priv fn add_device_row(user_id: str, device_id: str, name: str, token: str) needs { sql.Db } fails { sql.Error } {
+    let hash: str = token_hash(token)
+    let _ = sql.exec(
+        "INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES(?,?,?,?,?,?)",
+        [sql.text(device_id), sql.text(user_id), sql.text(hash), sql.text(name), sql.text("2026-01-01T00:00:00+00:00"), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+}
+
+priv fn recipe_body_for(doc_id: str, title: str, updated_at: str) -> syncmerge.RecipeBody {
+    syncmerge.RecipeBody {
+        title: title.clone(),
+        plate_name: "",
+        description: "Eggs in sauce",
+        servings: .Some(4i64),
+        serving_choices: [2i64, 4i64, 8i64],
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(20i64),
+        folder: "",
+        cuisine: "",
+        ingredients: [syncmerge.RecipeIngredient {
+            id: "a-${doc_id}",
+            name: "eggs",
+            quantity: "4",
+            unit: "",
+            optional: false,
+        }],
+        steps: [syncmerge.RecipeStep {
+            id: "b-${doc_id}",
+            text: "Cook.",
+            ingredients: ["4 eggs"],
+        }],
+        sources: [],
+        chart_json: "",
+        photo: .None,
+        created_at: "2026-01-01T00:00:00+00:00",
+        updated_at: updated_at.clone(),
+    }
+}
+
+priv fn recipe_body(title: str, updated_at: str) -> syncmerge.RecipeBody {
+    recipe_body_for("a1111111-1111-4111-8111-111111111111", title, updated_at)
+}
+
+priv fn recipe_doc(doc_id: str, base_rev: i64, title: str, updated_at: str) -> syncmerge.PushDoc {
+    syncmerge.PushDoc {
+        id: doc_id.clone(),
+        kind: "recipe",
+        base_rev,
+        deleted: false,
+        blobs: Vec.new<str>(),
+        body: .Some(syncmerge.RecipeBody.to_value(recipe_body_for(doc_id.clone(), title, updated_at))),
+    }
+}
+
+priv fn sync_doc(doc_id: str) -> Option<(str, i64, bool)> needs { sql.Db } fails { web.Error } {
+    let row: Option<DocStateRow> = q_opt(sql"SELECT kind, seq, deleted FROM sync_docs WHERE doc_id = $doc_id")?
+    match row {
+        .Some(r) => .Some((r.kind, r.seq, r.deleted != 0i64)),
+        .None => .None,
+    }
+}
+
+priv fn doc_title(doc: syncmerge.Envelope) -> str {
+    match syncmerge.Value.get_view(doc.body, "title") {
+        .Some(v) => syncmerge.Value.as_str(v) ?? "",
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Triggers (migration 0033 triggers underpinning the sync feed)
+// ---------------------------------------------------------------------------
+
+test "src/tests/sync.rs triggers_track_recipes_children_and_cascade_tombstones" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let now: str = "2026-01-01T00:00:00+00:00"
+        let _ = sql.exec("INSERT INTO recipes(id,title,created_at,updated_at,user_id) VALUES('r1','Soup',?,?,?)", [
+            sql.text(now), sql.text(now), sql.text("u1"),
+        ])?
+        let first = sync_doc("r1")? ?? ("", 0i64, true)
+        assert first.0 == "recipe" && !first.2
+        let _ = sql.exec("UPDATE recipes SET folder='soups' WHERE id='r1'", [])?
+        let after_update: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id='r1'", [])?
+        assert after_update > first.1
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('i1','r1','ingredient',0,'salt')", [])?
+        let after_block: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id='r1'", [])?
+        assert after_block > after_update
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('s1','r1','step',0,'stir')", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'salt')", [])?
+        let after_step: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id='r1'", [])?
+        assert after_step > after_block
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src1','r1',0,'Web','https://example.com')", [])?
+        let after_source: i64 = sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id='r1'", [])?
+        assert after_source > after_step
+        assert sync_doc("i1")? is .None
+
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v1','r1',1,'Original','{}',?)", [sql.text(now)])?
+        let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES('n1','u1','r1','Good',?,?)", [sql.text(now), sql.text(now)])?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,created_at) VALUES('c1','u1','r1','user','Question?','done',?)", [sql.text(now)])?
+        assert (sync_doc("v1")? ?? ("", 0i64, true)).0 == "version"
+        assert (sync_doc("n1")? ?? ("", 0i64, true)).0 == "note"
+        assert (sync_doc("c1")? ?? ("", 0i64, true)).0 == "chat"
+
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,created_at) VALUES('pending1','u1','r1','assistant','pending',?)", [sql.text(now)])?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,change_state,created_at) VALUES('draft1','u1','r1','change','drafting',?)", [sql.text(now)])?
+        assert sync_doc("pending1")? is .None
+        assert sync_doc("draft1")? is .None
+        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done', content='Answer' WHERE id='pending1'", [])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET change_state='ready' WHERE id='draft1'", [])?
+        assert (sync_doc("pending1")? ?? ("", 0i64, true)).0 == "chat"
+        assert (sync_doc("draft1")? ?? ("", 0i64, true)).0 == "chat"
+
+        let _ = sql.exec("DELETE FROM recipe_notes WHERE id='n1'", [])?
+        assert (sync_doc("n1")? ?? ("", 0i64, false)).2
+        let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES('n2','u1','r1','Keep',?,?)", [sql.text(now), sql.text(now)])?
+        let _ = sql.exec("DELETE FROM recipes WHERE id='r1'", [])?
+        for id in ["r1", "v1", "c1", "n2", "pending1", "draft1"] {
+            let state = sync_doc(id)?
+            assert (state ?? ("", 0i64, false)).2
+        }
+        assert (sync_doc("n1")? ?? ("", 0i64, false)).2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /v1/changes, push, conflicts and blobs
+// ---------------------------------------------------------------------------
+
+test "src/tests/sync.rs changes_pages_documents_in_revision_order" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let titles: [str; 3] = ["One", "Two", "Three"]
+        for i in 0..3u64 {
+            let id: str = "00000000-0000-4000-8000-00000000000${i}"
+            let updated: str = "2026-01-0${i + 1u64}T00:00:00+00:00"
+            let _ = debug_ok(try { push("u1", [recipe_doc(id, 0i64, titles[i], updated)])? })?
+        }
+        let first: ChangesPage = debug_ok(try { changes("u1", .Some("0"), .Some("2"))? })?
+        assert first.docs.len() == 2u64
+        assert first.more && !first.reset
+        let first_next: i64 = first.next
+        assert first_next > 0i64
+        assert first.docs[0].rev < first.docs[1].rev
+        assert first.docs[0].kind == "recipe"
+        let second: ChangesPage = debug_ok(try { changes("u1", .Some("${first_next}"), .Some("2"))? })?
+        assert second.docs.len() == 1u64
+        assert !second.more
+        assert doc_title(second.docs[0]) == "Three"
+        let last_next: i64 = second.docs[0].rev
+        assert second.next == last_next
+        let empty: ChangesPage = changes("u1", .Some("${last_next}"), .None)?
+        assert empty.docs.len() == 0u64
+        assert empty.next == last_next && !empty.more
+    }
+}
+
+test "src/tests/sync.rs push_is_all_or_nothing_with_conflicts_and_missing_blobs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+        let _ = sqlite.migrate_embedded()?
+        add_user("u1", "alice")?
+        let id1: str = "11111111-1111-4111-8111-111111111111"
+        let id2: str = "22222222-2222-4222-8222-222222222222"
+
+        let bad1: syncmerge.PushDoc = recipe_doc(id1.clone(), 0i64, "Good", "2026-01-01T00:00:00+00:00")
+        let bad2: syncmerge.PushDoc = recipe_doc(id2.clone(), 0i64, "", "2026-01-01T00:00:00+00:00")
+        let bad_result: Result<PushOutcome, web.Error> = try { push("u1", [bad1, bad2])? }
+        let bad_msg: str = match bad_result {
+            .Ok(_) => "",
+            .Err(e) => match e {
+                .SyncInvalidRequest(m) => m,
+                other => "$other",
+            }
+        }
+        assert bad_msg == "Document ${id2}: Recipe 1: the title is required."
+        let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes", [])?
+        assert count == 0i64
+
+        let created: PushOutcome = push("u1", [recipe_doc(id1.clone(), 0i64, "Soup", "2026-01-02T00:00:00+00:00")])?
+        let rev1: i64 = created.revs.get(id1.clone())?
+        assert rev1 > 0i64 && created.next >= rev1
+        let updated_at: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id=?", [sql.text(id1.clone())])?
+        assert updated_at == "2026-01-02T00:00:00+00:00"
+
+        let updated: PushOutcome = push("u1", [recipe_doc(id1.clone(), rev1, "Stew", "2026-01-03T00:00:00+00:00")])?
+        let rev2: i64 = updated.revs.get(id1.clone())?
+        assert rev2 > rev1
+
+        let conflict_result: Result<PushOutcome, web.Error> = try {
+            push("u1", [
+                recipe_doc(id1.clone(), rev1, "Old", "2026-01-04T00:00:00+00:00"),
+                recipe_doc(id2.clone(), 0i64, "New", "2026-01-04T00:00:00+00:00"),
+            ])?
+        }
+        let conflicts_json: str = match conflict_result {
+            .Ok(_) => "",
+            .Err(e) => match e {
+                .SyncConflict(text) => text,
+                _ => "",
+            }
+        }
+        assert conflicts_json.starts_with("[")
+        assert conflicts_json.contains("\"id\":\"${id1}\"")
+        assert conflicts_json.contains("\"rev\":${rev2}")
+        assert conflicts_json.contains("\"title\":\"Stew\"")
+        assert !conflicts_json.contains("baseRev")
+        let title_after: str = sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(id1.clone())])?
+        assert title_after == "Stew"
+        let other_count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(id2.clone())])?
+        assert other_count == 0i64
+
+        // Missing blob refuses the whole batch.
+        let missing_id: str = std.text.repeat("a", 64u64)
+        let with_photo_body = recipe_body("Photo", "2026-01-05T00:00:00+00:00")
+        with_photo_body.photo = .Some(missing_id.clone())
+        let photo_doc: syncmerge.PushDoc = syncmerge.PushDoc {
+            id: id1.clone(),
+            kind: "recipe",
+            base_rev: rev2,
+            deleted: false,
+            blobs: [missing_id.clone()],
+            body: .Some(syncmerge.RecipeBody.to_value(with_photo_body)),
+        }
+        let missing_result: Result<PushOutcome, web.Error> = try {
+            push("u1", [
+                recipe_doc(id2.clone(), 0i64, "New", "2026-01-04T00:00:00+00:00"),
+                photo_doc,
+            ])?
+        }
+        let missing_blobs: Vec<str> = match missing_result {
+            .Ok(_) => Vec.new<str>(),
+            .Err(e) => match e {
+                .SyncMissingBlob(blobs) => blobs,
+                other => fail other,
+            }
+        }
+        assert missing_blobs == [missing_id]
+        let other_count2: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(id2.clone())])?
+        assert other_count2 == 0i64
+    }
+}

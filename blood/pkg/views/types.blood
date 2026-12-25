@@ -1,0 +1,351 @@
+/// Shared view-model types matching the Rust structs in src/main.rs and the
+/// modules they reference. Each page's root view struct lives in the file
+/// named after the page (`recipe.blood`, `home.blood`, ...).
+namespace views
+
+@derive(std.Json)
+pub struct MenuAccount {
+    pub id: str
+    pub username: str
+    pub initial: str
+}
+
+@derive(std.Json)
+pub struct AccountMenu {
+    pub username: str
+    pub initial: str
+    pub others: Vec<MenuAccount>
+    pub several_signed_in: bool
+}
+
+@derive(std.Json)
+pub struct Recipe {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub servings: Option<i64>
+    pub serving_choices_json: str
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub chart_json: str
+    pub updated_at: str
+    pub plate_name: str
+    pub has_photo: bool
+    pub shared: bool
+}
+
+@derive(std.Json)
+pub struct Source {
+    pub title: str
+    pub url: str
+}
+
+@derive(std.Json)
+pub struct MomentView {
+    pub label: str
+    pub source: str
+    pub stills: Vec<str>
+}
+
+@derive(std.Json, Copy)
+pub struct DraftThumbView {
+    pub index: u64
+    pub seconds: u64
+}
+
+@derive(std.Json)
+pub struct VersionListRow {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub created_display: str
+}
+
+@derive(std.Json)
+pub struct Scale {
+    pub original: Option<i64>
+    pub serves: Option<i64>
+    pub factor: f64
+    pub query: str
+    pub options: Vec<i64>
+}
+
+@derive(std.Json)
+pub struct FilingOption {
+    pub slug: str
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct FilingChoice {
+    pub pinned: str
+    pub automatic: str
+    pub options: Vec<FilingOption>
+}
+
+@derive(std.Json)
+pub struct Filing {
+    pub folder: FilingChoice
+    pub cuisine: FilingChoice
+}
+
+@derive(std.Json)
+pub struct DetailChange {
+    pub name: str
+    pub before: str
+    pub after: str
+}
+
+@derive(std.Json)
+pub struct Segment {
+    pub kind: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct ItemChange {
+    pub kind: str
+    pub place: str
+    pub words: Vec<Segment>
+    pub uses: Vec<Segment>
+    pub moved_from: str
+}
+
+@derive(std.Json)
+pub struct ProposalView {
+    pub details: Vec<DetailChange>
+    pub ingredients: Vec<ItemChange>
+    pub steps: Vec<ItemChange>
+    pub summary: str
+    pub stale: bool
+}
+
+@derive(std.Json)
+pub struct ChatView {
+    pub id: str
+    pub role: str
+    pub content: str
+    pub status: str
+    pub change_state: str
+    pub change_label: str
+    pub proposal: Option<ProposalView>
+    pub sources: Vec<Source>
+    pub offer: str = ""
+    pub offer_state: str = ""
+    pub time: str
+    pub kept: bool
+}
+
+@derive(std.Json)
+pub struct ChatPanel {
+    pub open: bool
+    pub messages: Vec<ChatView>
+    pub poll_state: str
+    pub notice: str
+    pub back: str
+    pub poll_url: str
+    pub max_question: u64
+    pub needs_api_key: bool = false
+}
+
+@derive(std.Json)
+pub struct VersionChoice {
+    pub value: str
+    pub label: str
+    pub selected: bool
+}
+
+@derive(std.Json)
+pub struct NoteView {
+    pub id: str
+    pub body: str
+    pub has_photo: bool
+    pub time: str
+    pub about: str
+    pub version_link: Option<i64>
+    pub from_chat: bool
+    pub choices: Vec<VersionChoice>
+}
+
+@derive(std.Json)
+pub struct NotesPanel {
+    pub recipe_id: str
+    pub notes: Vec<NoteView>
+    pub choices: Vec<VersionChoice>
+    pub fixed_version: Option<i64>
+    pub back: str
+    pub notice: str
+}
+
+@derive(std.Json)
+pub struct Member {
+    pub id: str
+    pub username: str
+}
+
+@derive(std.Json)
+pub struct PendingInvite {
+    pub id: str
+    pub email: str
+    pub expires: str
+}
+
+@derive(std.Json)
+pub struct GroupExtras {
+    pub invite_link: str
+    pub invite_to: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct GrantChoice {
+    pub id: str
+    pub username: str
+    pub checked: bool
+}
+
+@derive(std.Json)
+pub struct GroupPanel {
+    pub members: Vec<Member>
+    pub user_id: str
+    pub invites: Vec<PendingInvite>
+    pub mail_enabled: bool
+    pub notice: str
+    pub extras: GroupExtras
+    pub can_grant: bool
+    pub grants: Vec<GrantChoice>
+    pub received: Vec<GrantChoice>
+    pub uses_own_ai: bool
+}
+
+@derive(std.Json)
+pub struct PairingView {
+    pub code: str
+    pub url: str
+    pub base_url: str
+    pub svg_path: str
+    pub svg_size: u64
+}
+
+@derive(std.Json)
+pub struct DeviceView {
+    pub id: str
+    pub name: str
+    pub created: str
+    pub last_sync: str
+    pub ignored_notice: str = ""
+}
+
+@derive(std.Json)
+pub struct DevicesPanel {
+    pub devices: Vec<DeviceView>
+    pub pairing: Option<PairingView>
+    pub notice: str
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct CloudKeyView {
+    pub url: str
+    pub svg_path: str
+    pub svg_size: u64
+}
+
+@derive(std.Json)
+pub struct CloudDeviceView {
+    pub name: str
+    pub last_seen: str
+    pub current: bool
+}
+
+@derive(std.Json)
+pub struct CloudPanel {
+    pub stage: str
+    pub notice: str
+    pub error: str
+    pub email: str
+    pub status: str
+    pub status_error: bool
+    pub hub_notice: str
+    pub devices: Vec<CloudDeviceView>
+    pub devices_available: bool
+    pub guard_applies: bool
+    pub guard_message: str
+    pub key: Option<CloudKeyView>
+    pub has_passphrase: bool
+    pub key_warning: str
+}
+
+@derive(std.Json)
+pub struct EmailStatus {
+    pub verified: str
+    pub pending: str
+}
+
+@derive(std.Json)
+pub struct SelectOption {
+    pub value: str
+    pub selected: bool
+}
+
+@derive(std.Json)
+pub struct EndpointRow {
+    pub id: str
+    pub name: str
+    pub key_masked: str
+    pub web_search: bool
+    pub model: str
+    pub default_model: str
+    pub model_options: Vec<str>
+    pub selected: bool
+    pub auth_failed: bool
+}
+
+@derive(std.Json)
+pub struct ProviderPreset {
+    pub key: str
+    pub label: str
+    pub spec: str
+    pub base_url: str
+    pub default_model: str
+    pub custom: bool
+}
+
+@derive(std.Json)
+pub struct ProviderPair {
+    pub key: str
+    pub label: str
+}
+
+/// Media debugger / import snapshot shared by media_debug_run and media_import_run.
+@derive(std.Json)
+pub struct MediaDebugCaptureView {
+    pub seconds: u64
+    pub image_url: Option<str>
+    pub raw: str
+    pub cleaned: Option<str>
+    pub card: Option<u64>
+}
+
+@derive(std.Json)
+pub struct MediaDebugCardView {
+    pub seconds: u64
+    pub text: str
+    pub kept: bool
+}
+
+@derive(std.Json)
+pub struct DebugUrlView {
+    pub source_url: str
+    pub status: str
+    pub title: str
+    pub description: str
+    pub duration_seconds: Option<u64>
+    pub transcript: str
+    pub cleaned_recipe_text: str
+    pub warnings: Vec<str>
+    pub error_message: str
+    pub error_settings: bool
+    pub captures: Vec<MediaDebugCaptureView>
+    pub cards: Vec<MediaDebugCardView>
+}

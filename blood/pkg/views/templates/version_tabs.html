@@ -1,0 +1,8 @@
+{{if (gt (len $.versions) 0)}}
+<nav class="version-tabs" id="version-history" aria-label="Recipe versions">
+  {{if (eq $.active_version 0)}}<span class="version-tab is-current" aria-current="page">Current</span>{{else}}<a class="version-tab" href="{{link "/recipes/" $.recipe.id}}">Current</a>{{end}}
+  {{range $.versions}}
+  {{if (eq .version $.active_version)}}<span class="version-tab is-current" aria-current="page" title="{{.label}}, {{.created_display}}"><span class="version-tab-label">v{{.version}} · {{.label}}</span></span>{{else}}<a class="version-tab" href="{{link "/recipes/" $.recipe.id "/versions/" .version}}" title="{{.label}}, {{.created_display}}"><span class="version-tab-label">v{{.version}} · {{.label}}</span></a>{{end}}
+  {{end}}
+</nav>
+{{end}}

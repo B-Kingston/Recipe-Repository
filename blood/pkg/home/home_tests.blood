@@ -1,0 +1,436 @@
+/// Ported `src/tests/folders.rs` tests and the home page handlers.
+namespace home
+
+priv const NOW: str = "2026-01-01T00:00:00+00:00"
+priv const TOKEN1: str = "u1tok"
+priv const TOKEN2: str = "u2tok"
+priv const TOKEN3: str = "u3tok"
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") ?? "" {
+            "u1tok" => web.Admit.Pass(web.Session { user_id: "u1", menu: .None, cookies: [] }),
+            "u2tok" => web.Admit.Pass(web.Session { user_id: "u2", menu: .None, cookies: [] }),
+            "u3tok" => web.Admit.Pass(web.Session { user_id: "u3", menu: .None, cookies: [] }),
+            _ => web.Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+}
+
+priv layer TestErrors: web.ErrorPage {
+    fn render(_call: web.Call, err: web.Error) -> http.Response {
+        let v: web.ErrorView = err.view()
+        http.Response.text(v.status, "error: ${v.message}").with_content_type("text/html; charset=utf-8")
+    }
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn get_req(path: str, token: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", "recipe_session=$token")
+}
+priv fn post_form(path: str, token: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("Cookie", "recipe_session=$token")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+
+priv fn at(degrees: f32) -> Vec<f32> {
+    let radians: f32 = degrees * (3.1415927f32 / 180.0f32)
+    let v: Vec<f32> = [std.f32.cos(radians), std.f32.sin(radians), 0.0f32]
+    v
+}
+
+priv fn found_folder(query: str) -> Option<(Shelf, str)> {
+    match match_query(query) {
+        .Some((shelf, folder)) => .Some((shelf, folder.slug)),
+        .None => .None,
+    }
+}
+
+priv fn resolved_slug(slug: str, view: Option<Shelf>) -> Option<(Shelf, str)> {
+    match resolve(slug, view) {
+        .Some((shelf, folder)) => .Some((shelf, folder.slug)),
+        .None => .None,
+    }
+}
+
+priv fn card(id: str, title: str) -> library.LibraryCard {
+    library.LibraryCard {
+        id: id.clone(),
+        title: title.clone(),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        has_thumbnail: false,
+        created_at: "",
+        owner: "",
+        ingredients: [],
+        added: "",
+    }
+}
+
+// src/tests/folders.rs: a_dish_folder_is_the_one_whose_two_closest_examples_score_best
+test "src/tests/folders.rs a dish folder is the one whose two closest examples score best" {
+    let dishes: Vec<Vec<Vec<f32>>> = [[at(0.0f32), at(80.0f32)], [at(15.0f32), at(20.0f32)]]
+    let got: Option<u64> = dish_folder(at(0.0f32).view_of(), dishes.view_of())
+    assert got == .Some(1u64)
+    let dishes2: Vec<Vec<Vec<f32>>> = [[at(5.0f32)], [at(30.0f32), at(40.0f32)]]
+    assert dish_folder(at(0.0f32).view_of(), dishes2.view_of()) == .Some(0u64)
+    let empty: Vec<Vec<Vec<f32>>> = []
+    assert dish_folder(at(0.0f32).view_of(), empty.view_of()) is .None
+}
+
+// src/tests/folders.rs: a_cuisine_needs_a_clear_win_over_the_minimum_score
+test "src/tests/folders.rs a cuisine needs a clear win over the minimum score" {
+    let clear: Vec<Vec<f32>> = [at(40.0f32), at(20.0f32)]
+    assert cuisine_of(at(0.0f32).view_of(), clear.view_of()) == .Some(1u64)
+    let tie: Vec<Vec<f32>> = [at(30.0f32), at(30.5f32)]
+    assert cuisine_of(at(0.0f32).view_of(), tie.view_of()) is .None
+    let weak: Vec<Vec<f32>> = [at(60.0f32), at(89.0f32)]
+    assert cuisine_of(at(0.0f32).view_of(), weak.view_of()) is .None
+    let empty: Vec<Vec<f32>> = []
+    assert cuisine_of(at(0.0f32).view_of(), empty.view_of()) is .None
+}
+
+// src/tests/folders.rs: a_pin_beats_the_embedding_and_no_vector_waits_unsorted
+test "src/tests/folders.rs a pin beats the embedding and no vector waits unsorted" {
+    let dishes: Vec<Vec<Vec<f32>>> = []
+    for index in 0u64..DISH_FOLDERS.len() {
+        let one: Vec<f32> = at(if index == 2u64 { 0.0f32 } else { 70.0f32 })
+        let examples: Vec<Vec<f32>> = [one]
+        dishes.push(examples)
+    }
+    let cuisines: Vec<Vec<f32>> = []
+    for index in 0u64..CUISINES.len() {
+        cuisines.push(at(if index == 6u64 { 0.0f32 } else { 70.0f32 }))
+    }
+    let prototypes: Prototypes = Prototypes { dishes, cuisines }
+    let vector: Vec<f32> = at(0.0f32)
+    assert file_recipe(Shelf.Dishes, "", .Some(vector.clone()), .Some(prototypes.clone())) == DISH_FOLDERS[2u64].slug
+    assert file_recipe(Shelf.Cuisines, "", .Some(vector.clone()), .Some(prototypes.clone())) == "thai"
+    assert file_recipe(Shelf.Dishes, "desserts", .Some(vector.clone()), .Some(prototypes.clone())) == "desserts"
+    assert file_recipe(Shelf.Cuisines, "other", .Some(vector.clone()), .Some(prototypes.clone())) == "other"
+    // A pin that names no folder of the shelf is ignored.
+    assert file_recipe(Shelf.Dishes, "thai", .Some(vector.clone()), .Some(prototypes.clone())) == DISH_FOLDERS[2u64].slug
+    assert file_recipe(Shelf.Dishes, "", .None, .Some(prototypes.clone())) == "unsorted"
+    assert file_recipe(Shelf.Cuisines, "", .Some(vector.clone()), .None) == "unsorted"
+    assert file_recipe(Shelf.Cuisines, "greek", .None, .None) == "greek"
+}
+
+// src/tests/folders.rs: a_search_that_names_a_folder_opens_it
+test "src/tests/folders.rs a search that names a folder opens it" {
+    assert found_folder("thai") == .Some((Shelf.Cuisines, "thai"))
+    assert found_folder("  Thai food ") == .Some((Shelf.Cuisines, "thai"))
+    assert found_folder("middle eastern cuisine") == .Some((Shelf.Cuisines, "middle-eastern"))
+    assert found_folder("dessert") == .Some((Shelf.Dishes, "desserts"))
+    assert found_folder("Soups and stews") == .Some((Shelf.Dishes, "soups"))
+    assert found_folder("soup") == .Some((Shelf.Dishes, "soups"))
+    assert found_folder("pork") == .Some((Shelf.Dishes, "meat"))
+    assert found_folder("noodles") == .Some((Shelf.Dishes, "pasta"))
+    assert found_folder("chicken soup") is .None
+    assert found_folder("other") is .None
+    assert found_folder("food") is .None
+}
+
+// src/tests/folders.rs: a_recipe_can_be_pinned_to_any_folder_of_its_shelf_but_not_sorted_yet
+test "src/tests/folders.rs a recipe can be pinned to any folder of its shelf but not sorted yet" {
+    assert Shelf.Dishes.pinnable("desserts") is .Some(f) && f.slug == "desserts"
+    assert Shelf.Cuisines.pinnable("other") is .Some(f) && f.slug == "other"
+    assert Shelf.Dishes.pinnable("thai") is .None
+    assert Shelf.Dishes.pinnable("other") is .None
+    assert Shelf.Cuisines.pinnable("unsorted") is .None
+    assert Shelf.Cuisines.folder("unsorted") is .Some(f) && f.slug == "unsorted"
+}
+
+// src/tests/folders.rs: folder_links_resolve_on_either_shelf
+test "src/tests/folders.rs folder links resolve on either shelf" {
+    assert resolved_slug("thai", .None) == .Some((Shelf.Cuisines, "thai"))
+    assert resolved_slug("other", .Some(Shelf.Dishes)) == .Some((Shelf.Cuisines, "other"))
+    assert resolved_slug("desserts", .Some(Shelf.Cuisines)) == .Some((Shelf.Dishes, "desserts"))
+    assert resolved_slug("unsorted", .Some(Shelf.Cuisines)) == .Some((Shelf.Cuisines, "unsorted"))
+    assert resolved_slug("unsorted", .None) == .Some((Shelf.Dishes, "unsorted"))
+    assert resolved_slug("nowhere", .None) is .None
+}
+
+// src/tests/folders.rs: stacks_follow_the_shelf_order_with_unsorted_last
+test "src/tests/folders.rs stacks follow the shelf order with unsorted last" {
+    let cards: Vec<library.LibraryCard> = [card("u", "Unfiled")]
+    let filed: Map<str, str> = Map.new<str, str>()
+    filed.insert("u", "unsorted")
+    let titles: [str; 6] = ["Pavlova", "brownies", "Apple pie", "Eton mess", "Custard", "2-minute mug cake"]
+    for i in 0u64..6u64 {
+        let id: str = "d$i"
+        cards.push(card(id.clone(), titles[i].clone()))
+        filed.insert(id, "desserts")
+    }
+    cards.push(card("b", "Shakshuka"))
+    filed.insert("b", "breakfast")
+    let result: Vec<views.Stack> = stacks(Shelf.Dishes, filed, cards.view_of())
+    let names: Vec<str> = []
+    for stack in result { names.push(stack.slug.clone()) }
+    assert names.len() == 3u64 && names[0u64] == "breakfast" && names[1u64] == "desserts" && names[2u64] == "unsorted"
+    let desserts: views.Stack = result[1u64].clone()
+    assert desserts.count == 6u64
+    assert desserts.titles.len() == 4u64
+    assert desserts.titles[0u64] == "2-minute mug cake"
+    assert desserts.titles[1u64] == "Apple pie"
+    assert desserts.titles[2u64] == "brownies"
+    assert desserts.titles[3u64] == "Custard"
+    assert desserts.more == 2u64
+    assert stack_layers(desserts.count) == 2u64
+    assert stack_layers(result[0u64].count) == 0u64
+}
+
+priv fn setup_db() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','u1','',?),('u2','u2','',?)", [sql.text(NOW), sql.text(NOW)])?
+    for (id, title, user) in [("tart", "Lemon tart", "u1"), ("soup", "Tom yum", "u1"), ("bread", "Focaccia", "u1"), ("theirs", "Their pie", "u2")] {
+        let _ = sql.exec(
+            "INSERT INTO recipes(id,title,description,user_id,created_at,updated_at) VALUES(?,?,'',?,?,?)",
+            [sql.text(id), sql.text(title), sql.text(user), sql.text(NOW), sql.text(NOW)],
+        )?
+    }
+    let _ = sql.exec("INSERT INTO app_settings(user_id,key,value,updated_at) VALUES('u1','ai_onboarding','completed',?),('u2','ai_onboarding','completed',?)", [sql.text(NOW), sql.text(NOW)])?
+    ()
+}
+
+// src/tests/folders.rs: the_folders_view_stacks_pinned_recipes_and_waits_on_the_rest
+test "src/tests/folders.rs the folders view stacks pinned recipes and waits on the rest" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_db()?
+        let page: http.TestRes = http.call_exchange(get_req("/", TOKEN1))
+        assert page.status == 200u16
+        let html: str = text_of(page)
+        assert html.contains("filed A to Z")
+        assert html.contains("Lemon tart")
+        assert !html.contains("ticket-stack")
+
+        let view: http.TestRes = http.call_exchange(post_form("/library/view", TOKEN1, "view=folders"))
+        assert view.status == 303u16 && header_of(view, "Location") == "/"
+        let pin: http.TestRes = http.call_exchange(post_form("/recipes/tart/filing", TOKEN1, "folder=desserts&cuisine=french"))
+        assert pin.status == 303u16 && header_of(pin, "Location") == "/recipes/tart"
+
+        let page2: http.TestRes = http.call_exchange(get_req("/", TOKEN1))
+        let html2: str = text_of(page2)
+        assert html2.contains("by folder")
+        assert html2.contains("href=\"/?folder=desserts\"")
+        assert html2.contains("href=\"/?folder=unsorted\"")
+        assert html2.contains("Desserts &amp; sweets")
+        assert !html2.contains("Their pie")
+        assert !html2.contains("class=\"ticket-link\"")
+
+        let opened: http.TestRes = http.call_exchange(get_req("/?folder=desserts", TOKEN1))
+        let html3: str = text_of(opened)
+        assert html3.contains("<h1>Desserts &amp; sweets</h1>")
+        assert html3.contains("Lemon tart")
+        assert !html3.contains("Tom yum")
+
+        let cuisine: http.TestRes = http.call_exchange(get_req("/?folder=french", TOKEN1))
+        let html4: str = text_of(cuisine)
+        assert html4.contains("<h1>French</h1>")
+        assert html4.contains("Lemon tart")
+    }
+}
+
+// src/tests/folders.rs: pinning_checks_the_folder_and_the_owner_and_leaves_the_recipe_alone
+test "src/tests/folders.rs pinning checks the folder and the owner and leaves the recipe alone" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_db()?
+        let before: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='soup'", [])?
+        assert http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=thai&cuisine=")).status == 400u16
+        assert http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=&cuisine=soups")).status == 400u16
+        assert http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=unsorted&cuisine=")).status == 400u16
+        assert http.call_exchange(post_form("/recipes/theirs/filing", TOKEN1, "folder=soups&cuisine=")).status == 404u16
+        let pinned: http.TestRes = http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=soups&cuisine=thai"))
+        assert pinned.status == 303u16
+        let after: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='soup'", [])?
+        assert before == after
+        let versions: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_versions WHERE recipe_id='soup'", [])?
+        assert versions == 0i64
+        let shown: views.Filing = filing("u1", "soup")?
+        assert filing_summary(shown) == "Soups & stews · Thai"
+        let cleared: http.TestRes = http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=&cuisine="))
+        assert cleared.status == 303u16
+        let shown2: views.Filing = filing("u1", "soup")?
+        assert filing_summary(shown2) == ""
+        let other: bool = try { let _ = filing("u2", "soup")?; true } catch { sql.Error.NotFound => false, e => fail e }
+        assert !other
+    }
+}
+
+// src/tests/folders.rs: the_library_view_accepts_only_its_three_values
+test "src/tests/folders.rs the library view accepts only its three values" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_db()?
+        let bad: http.TestRes = http.call_exchange(post_form("/library/view", TOKEN1, "view=shelves"))
+        assert bad.status == 400u16 && text_of(bad).contains("Unknown library view.")
+        for value in ["az", "folders", "cuisines", "group"] {
+            let ok: http.TestRes = http.call_exchange(post_form("/library/view", TOKEN1, "view=$value"))
+            assert ok.status == 303u16
+        }
+        // Out of a group, the saved Group choice shows A to Z.
+        let _ = http.call_exchange(post_form("/library/view", TOKEN1, "view=group"))
+        let page: http.TestRes = http.call_exchange(get_req("/", TOKEN1))
+        assert page.status == 200u16 && text_of(page).contains("filed A to Z")
+    }
+}
+
+// src/tests/folders.rs: sort_now_shows_only_with_a_sidecar_and_says_when_it_fails
+test "sort_now_shows_only_with_a_sidecar_and_says_when_it_fails" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_db()?
+        let _ = http.call_exchange(post_form("/library/view", TOKEN1, "view=folders"))
+        let page: http.TestRes = http.call_exchange(get_req("/", TOKEN1))
+        assert !text_of(page).contains("/library/sort")
+        let response: http.TestRes = http.call_exchange(post_form("/library/sort", TOKEN1, ""))
+        assert response.status == 303u16
+        assert header_of(response, "set-cookie").starts_with("recipe_flash=sort_failed;")
+    }
+}
+
+// src/folders.rs: normalize_query trims and caps a query at 200 characters
+test "normalize query trims and caps a query at 200 characters" {
+    assert normalize_query("  toast  ") == "toast"
+    let long: str = ""
+    for _ in 0..250u64 { long.push("x") }
+    assert std.text.char_count(normalize_query(long)) == 200u64
+}
+
+priv fn order_ok(html: str, first: str, second: str) -> bool {
+    let a: u64 = try { html.find(first)? } catch { std.NotFound { .. } => return false }
+    let b: u64 = try { html.find(second)? } catch { std.NotFound { .. } => return false }
+    a < b
+}
+
+// Follow-up review: stable A-Z sorting in home and folder stacks, filing trims, Other summary.
+test "home A to Z sorts by title and keeps SQL order for equal keys" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_db()?
+        let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('apple','Apple','u1',?,'2026-01-02T00:00:04+00:00'),('banana','Banana','u1',?,'2026-01-02T00:00:03+00:00'),('zeb_new','zebra','u1',?,'2026-01-02T00:00:02+00:00'),('zeb_cap','Zebra','u1',?,'2026-01-02T00:00:01+00:00')", [sql.text(NOW), sql.text(NOW), sql.text(NOW), sql.text(NOW)])?
+        let page: http.TestRes = http.call_exchange(get_req("/", TOKEN1))
+        assert page.status == 200u16
+        let html: str = text_of(page)
+        assert order_ok(html, "href=\"/recipes/apple\"", "href=\"/recipes/banana\"")
+        assert order_ok(html, "href=\"/recipes/zeb_new\"", "href=\"/recipes/zeb_cap\"")
+    }
+}
+
+test "folder stacks sort A to Z stably for equal keys" {
+    let cards: Vec<library.LibraryCard> = [card("1", "Zebra"), card("2", "zebra"), card("3", "Apple")]
+    let filed: Map<str, str> = Map.new<str, str>()
+    filed.insert("1", "desserts")
+    filed.insert("2", "desserts")
+    filed.insert("3", "desserts")
+    let result: Vec<views.Stack> = stacks(Shelf.Dishes, filed, cards.view_of())
+    assert result.len() == 1u64
+    let titles: Vec<str> = result[0u64].titles
+    assert titles.len() == 3u64
+    assert titles[0u64] == "Apple" && titles[1u64] == "Zebra" && titles[2u64] == "zebra"
+}
+
+test "filing trims folder and cuisine before checking them" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_db()?
+        let res: http.TestRes = http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=%20soups%20&cuisine=%20thai%20"))
+        assert res.status == 303u16
+        let folder: str = sql.scalar<str>("SELECT folder FROM recipes WHERE id='soup'", [])?
+        let cuisine: str = sql.scalar<str>("SELECT cuisine FROM recipes WHERE id='soup'", [])?
+        assert folder == "soups" && cuisine == "thai"
+    }
+}
+
+test "filing summary leaves out Other on either shelf" {
+    let none: Vec<views.FilingOption> = []
+    let other_only: views.Filing = views.Filing {
+        folder: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
+        cuisine: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
+    }
+    assert filing_summary(other_only) == ""
+    let folder_only: views.Filing = views.Filing {
+        folder: views.FilingChoice { pinned: "", automatic: "Desserts & sweets", options: none.clone() },
+        cuisine: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
+    }
+    assert filing_summary(folder_only) == "Desserts & sweets"
+    let cuisine_only: views.Filing = views.Filing {
+        folder: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
+        cuisine: views.FilingChoice { pinned: "", automatic: "French", options: none.clone() },
+    }
+    assert filing_summary(cuisine_only) == "French"
+    let both: views.Filing = views.Filing {
+        folder: views.FilingChoice { pinned: "", automatic: "Desserts & sweets", options: none.clone() },
+        cuisine: views.FilingChoice { pinned: "", automatic: "French", options: none },
+    }
+    assert filing_summary(both) == "Desserts & sweets · French"
+}
+
+test "Search.None answers no results, vectors or prototypes" {
+    provide { Search.None } {
+        let found: SearchResult = Search.find("u1", "toast")
+        assert found.ids.is_empty() && found.notice == ""
+        assert Search.vectors("u1").is_empty()
+        assert Search.prototypes() is .None
+    }
+}
+
+// A subscription lender and its borrower open the library; a truly new account is guided.
+test "subscription login lender and borrower open the library while a new account is guided" {
+    provide {
+        web.Live.None,
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None,
+        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','',?),('u2','bob','',?),('u3','carol','',?)", [sql.text(NOW), sql.text(NOW), sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','openai-codex','{\"type\":\"oauth\",\"access\":\"a\"}',?)", [sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES('g1',?)", [sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO group_members(user_id,group_id,joined_at) VALUES('u1','g1',?),('u2','g1',?)", [sql.text(NOW), sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO ai_grants(group_id,granter_id,grantee_id,created_at) VALUES('g1','u1','u2',?)", [sql.text(NOW)])?
+        let owner: http.TestRes = http.call_exchange(get_req("/", TOKEN1))
+        assert owner.status == 200u16
+        let borrower: http.TestRes = http.call_exchange(get_req("/", TOKEN2))
+        assert borrower.status == 200u16
+        let fresh: http.TestRes = http.call_exchange(get_req("/", TOKEN3))
+        assert fresh.status == 303u16 && header_of(fresh, "Location") == "/onboarding"
+    }
+}

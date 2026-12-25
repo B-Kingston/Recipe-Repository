@@ -1,0 +1,51 @@
+/// Guided AI setup page (templates/onboarding.html).
+namespace views
+
+@derive(std.Json)
+pub struct OnboardingView {
+    pub account_menu: Option<AccountMenu>
+    pub view: str
+    pub success_kind: str
+    pub active_summary: str
+    pub active_provider: str
+    pub ai_ready: bool
+    pub codex_authorised: bool
+    pub codex_refused: bool
+    pub claude_authorised: bool
+    pub claude_refused: bool
+    pub api_key_active: bool
+    pub endpoint_count: u64
+    pub shared_ai_owner: str
+    pub presets: Vec<ProviderPreset>
+    pub selected_preset: str
+    pub custom_base_url: str
+    pub custom_model: str
+    pub notice: str
+    pub error: str
+}
+
+pub fn OnboardingView.to_value(move view: OnboardingView) -> html_template.Value {
+    let presets: Vec<html_template.Value> = Vec.with_capacity(view.presets.len())
+    for p in move view.presets { presets.push(p.to_value()) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("view", v_str(view.view)),
+        ("success_kind", v_str(view.success_kind)),
+        ("active_summary", v_str(view.active_summary)),
+        ("active_provider", v_str(view.active_provider)),
+        ("ai_ready", v_bool(view.ai_ready)),
+        ("codex_authorised", v_bool(view.codex_authorised)),
+        ("codex_refused", v_bool(view.codex_refused)),
+        ("claude_authorised", v_bool(view.claude_authorised)),
+        ("claude_refused", v_bool(view.claude_refused)),
+        ("api_key_active", v_bool(view.api_key_active)),
+        ("endpoint_count", v_uint(view.endpoint_count)),
+        ("shared_ai_owner", v_str(view.shared_ai_owner)),
+        ("presets", v_list(move presets)),
+        ("selected_preset", v_str(view.selected_preset)),
+        ("custom_base_url", v_str(view.custom_base_url)),
+        ("custom_model", v_str(view.custom_model)),
+        ("notice", v_str(view.notice)),
+        ("error", v_str(view.error)),
+    ])
+}

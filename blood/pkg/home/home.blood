@@ -1,0 +1,324 @@
+/// The library home page and its forms (feature 22).
+namespace home
+
+priv const FEATURE: u32 = 22
+priv const R_HOME: u32 = 1
+priv const R_LIBRARY_VIEW: u32 = 2
+priv const R_FILING: u32 = 3
+priv const R_LIBRARY_SORT: u32 = 4
+
+fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
+/// Trims a raw `?q=` value and caps it at 200 characters.
+pub fn normalize_query(raw: str) -> str {
+    let trimmed: str = scale.trim_unicode(raw)
+    let out: str = ""
+    let count: u64 = 0u64
+    for cp: u32 in trimmed.chars() {
+        if count >= 200u64 { break }
+        out.push(std.text.from_scalar(cp))
+        count += 1u64
+    }
+    scale.trim_end_unicode(out)
+}
+
+/// Whether an account should be sent to the guided AI setup.
+pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    settings.needs_ai_onboarding(user_id)?
+}
+
+pub fn update_library_view(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["view"], ["view"])?
+    let view: str = form.need("view")?
+    if !(view == "az" || view == "folders" || view == "cuisines" || view == "group") {
+        fail web.Error.BadRequest("Unknown library view.")
+    }
+    try {
+        settings.set_app_setting(call.session.user_id, "library_view", view)?
+    } catch { e => fail sql_failure(e) }
+    server.Reply.redirect("/")
+}
+
+/// `POST /library/sort`: the Sort now button on Not sorted yet. A page never
+/// waits for the sidecar; this does, so the reload shows the recipes filed,
+/// or says why they are not.
+pub fn sort_library(call: web.Call) -> server.Reply needs { Sorter, web.Jobs } fails { web.Error } {
+    if !Sorter.available() { return server.flash_redirect("/", "sort_failed") }
+    if !web.Jobs.enter_slow(web.SlowWork.Search) { return server.flash_redirect("/", "sort_failed") }
+    defer web.Jobs.leave_slow(web.SlowWork.Search)
+    match Sorter.sort(call.session.user_id.clone()) {
+        .Sorted => server.Reply.redirect("/"),
+        .Waiting => server.flash_redirect("/", "sort_waiting"),
+        .Failed => server.flash_redirect("/", "sort_failed"),
+    }
+}
+
+pub fn update_filing(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["folder", "cuisine"], [])?
+    let raw_folder: str = form.get("folder") ?? ""
+    let raw_cuisine: str = form.get("cuisine") ?? ""
+    let folder: str = scale.trim_unicode(raw_folder)
+    let cuisine: str = scale.trim_unicode(raw_cuisine)
+    if folder != "" && Shelf.Dishes.pinnable(folder.clone()) is .None {
+        fail web.Error.BadRequest("Unknown folder.")
+    }
+    if cuisine != "" && Shelf.Cuisines.pinnable(cuisine.clone()) is .None {
+        fail web.Error.BadRequest("Unknown cuisine.")
+    }
+    let recipe_id: str = call.param("id")?
+    try {
+        library.set_recipe_pin(call.session.user_id, recipe_id.clone(), folder, cuisine)?
+    } catch { e => fail sql_failure(e) }
+    server.Reply.redirect("/recipes/$recipe_id")
+}
+
+priv fn view_card(move card: library.LibraryCard) -> views.LibraryCard {
+    let items: Vec<views.Block> = []
+    for b in card.ingredients {
+        items.push(views.Block {
+            id: b.id.clone(),
+            section: b.section.clone(),
+            position: b.position,
+            text: b.text.clone(),
+            quantity: b.quantity.clone(),
+            unit: b.unit.clone(),
+            optional: b.optional,
+        })
+    }
+    views.LibraryCard {
+        id: card.id,
+        title: card.title,
+        description: card.description,
+        servings: card.servings,
+        prep_minutes: card.prep_minutes,
+        cook_minutes: card.cook_minutes,
+        has_thumbnail: card.has_thumbnail,
+        created_at: card.created_at,
+        owner: card.owner,
+        ingredients: items,
+        added: card.added,
+    }
+}
+
+priv struct SortEntry {
+    priv key: str
+    priv index: u64
+    priv card: library.LibraryCard
+}
+
+/// Rust's stable `sort_by_cached_key`: equal keys keep the input (SQL updated_at DESC) order,
+/// explicitly by original index, and each key is built once.
+priv fn sort_a_to_z(mut cards: Vec<library.LibraryCard>) {
+    let n: u64 = cards.len()
+    if n < 2u64 { return }
+    let taken: Vec<library.LibraryCard> = std.mem.take(mut cards)
+    let entries: Vec<SortEntry> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    for card in move taken {
+        entries.push(SortEntry { key: library.a_to_z_sort_key(card.title.clone()), index: i, card: move card })
+        i += 1u64
+    }
+    entries.sort_by { a, b =>
+        let by_key: std.Ordering = std.Ord.cmp(a.key, b.key)
+        if by_key is .Equal { std.Ord.cmp(a.index, b.index) } else { by_key }
+    }
+    for entry in move entries {
+        let card: library.LibraryCard = entry.card
+        cards.push(move card)
+    }
+}
+
+priv fn has_unsorted(stacks: [views.Stack]) -> bool {
+    for stack in stacks {
+        if stack.slug == UNSORTED.slug { return true }
+    }
+    false
+}
+
+pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter, pages.Pages } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    let fields: server.Fields = call.ctx.query_fields()
+    web.validate_query(fields, ["q", "folder"], [])?
+    let raw_q: str = fields.get("q") ?? ""
+    let query: str = normalize_query(raw_q)
+    let view: Option<Shelf> = try { library_view(user_id.clone())? } catch { e => fail sql_failure(e) }
+    let in_group: bool = try { library.in_group(user_id.clone())? } catch { e => fail sql_failure(e) }
+    let group_view: bool = in_group && { let gv: bool = try { group_view_selected(user_id.clone())? } catch { e => fail sql_failure(e) }; gv }
+    let cards: Vec<library.LibraryCard> = try { library.library_cards(user_id.clone())? } catch { e => fail sql_failure(e) }
+    let total: u64 = cards.len()
+    let open: Option<(Shelf, Folder)> = if query == "" {
+        match fields.get("folder") {
+            .Some(slug) => resolve(slug, view),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let recipes: Vec<library.LibraryCard> = []
+    let results: bool = false
+    let notice: str = ""
+    let stack_rows: Vec<views.Stack> = []
+    let open_folder: Option<views.OpenFolder> = .None
+    if query != "" {
+        let outcome: SearchResult = Search.find(user_id.clone(), query.clone())
+        let by_id: Map<str, library.LibraryCard> = Map.new<str, library.LibraryCard>()
+        let dup_cards: Vec<library.LibraryCard> = cards.clone()
+        for card in move dup_cards { let cid: str = card.id.clone(); by_id.insert(move cid, move card) }
+        let found: Vec<library.LibraryCard> = []
+        match match_query(query.clone()) {
+            .Some((shelf, folder)) => {
+                let filed: Map<str, str> = try { shelve(user_id.clone(), shelf)? } catch { e => fail sql_failure(e) }
+                let members: Vec<library.LibraryCard> = []
+                for card in cards {
+                    if filed.lookup(card.id.clone()) is .Some(slug) && slug == folder.slug {
+                        let _ = by_id.remove(card.id.clone())
+                        members.push(card.clone())
+                    }
+                }
+                sort_a_to_z(mut members)
+                for card in move members { found.push(move card) }
+            },
+            .None => (),
+        }
+        for id in outcome.ids {
+            match by_id.remove(id) {
+                .Some(card) => found.push(card),
+                .None => (),
+            }
+        }
+        recipes = found
+        results = true
+        notice = outcome.notice
+    } else {
+        match open {
+            .Some((shelf, folder)) => {
+                let filed: Map<str, str> = try { shelve(user_id.clone(), shelf)? } catch { e => fail sql_failure(e) }
+                let members: Vec<library.LibraryCard> = []
+                for card in cards {
+                    if filed.lookup(card.id.clone()) is .Some(slug) && slug == folder.slug {
+                        members.push(card.clone())
+                    }
+                }
+                sort_a_to_z(mut members)
+                open_folder = .Some(views.OpenFolder { shelf: shelf.label(), name: folder.name, slug: folder.slug })
+                recipes = members
+            },
+            .None => {
+                let flash_key: str = call.ctx.flash()
+                if flash_key == "account_deleted" {
+                    notice = "Account deleted. This browser switched to your next account."
+                } else if flash_key == "onboarding_skipped" {
+                    notice = "No problem — you can connect an AI provider anytime in Settings."
+                } else if flash_key == "onboarding_completed" {
+                    notice = "You’re all set. Happy cooking."
+                } else if flash_key == "sort_waiting" {
+                    notice = "Some recipes are still being indexed. Try Sort now again in a moment."
+                } else if flash_key == "sort_failed" {
+                    notice = "Couldn’t reach the sorting service. Try again shortly."
+                }
+                if group_view {
+                    let shared: Vec<library.LibraryCard> = try { library.group_cards(user_id.clone())? } catch { e => fail sql_failure(e) }
+                    sort_a_to_z(mut shared)
+                    recipes = shared
+                } else {
+                    match view {
+                        .Some(shelf) => {
+                            if total > 0u64 {
+                                let filed: Map<str, str> = try { shelve(user_id.clone(), shelf)? } catch { e => fail sql_failure(e) }
+                                stack_rows = home.stacks(shelf, filed, cards)
+                            } else {
+                                let plain: Vec<library.LibraryCard> = cards
+                                sort_a_to_z(mut plain)
+                                recipes = plain
+                            }
+                        },
+                        .None => {
+                            let plain: Vec<library.LibraryCard> = cards
+                            sort_a_to_z(mut plain)
+                            recipes = plain
+                        },
+                    }
+                }
+            },
+        }
+    }
+    try {
+        library.attach_ingredients(user_id.clone(), mut recipes)?
+    } catch { e => fail sql_failure(e) }
+    library.stamp_added(mut recipes)
+    let update: Option<views.ModelUpdate> = .None
+    if query == "" && open_folder is .None {
+        let found: Option<model_updates.Update> = try {
+            model_updates.pending(user_id.clone())?
+        } catch { e => fail sql_failure(e) }
+        match found {
+            .Some(u) => {
+                update = .Some(views.ModelUpdate { current: u.current, newer: u.newer, rebuild: u.rebuild })
+            },
+            .None => (),
+        }
+    }
+    let can_sort: bool = Sorter.available() && has_unsorted(stack_rows.view_of())
+    let out_cards: Vec<views.LibraryCard> = []
+    for card in move recipes { out_cards.push(view_card(move card)) }
+    let view_name: str = if group_view {
+        "group"
+    } else {
+        match view { .Some(shelf) => shelf.key(), .None => "az" }
+    }
+    let page: views.HomeView = views.HomeView {
+        account_menu: .None,
+        recipes: out_cards,
+        query,
+        results,
+        notice,
+        view: view_name,
+        in_group,
+        total,
+        stacks: stack_rows,
+        open_folder,
+        can_sort,
+        update,
+    }
+    pages.Pages.home(call, move page, 200u16)?
+}
+
+pub fn library_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter, pages.Pages } fails { web.Error } {
+    let onboarding: bool = try { needs_ai_onboarding(call.session.user_id.clone())? } catch { e => fail sql_failure(e) }
+    if onboarding {
+        return server.Reply.redirect("/onboarding")
+    }
+    home_page(call)?
+}
+
+pub layer Home: web.Feature needs { web.Feature, pages.Pages, sqlite.Db, Search, Sorter, web.Jobs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/", web.id(FEATURE, R_HOME))?
+        web.route(mut b, .Post, "/library/view", web.id(FEATURE, R_LIBRARY_VIEW))?
+        web.route(mut b, .Post, "/recipes/{id}/filing", web.id(FEATURE, R_FILING))?
+        web.route(mut b, .Post, "/library/sort", web.id(FEATURE, R_LIBRARY_SORT))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(FEATURE) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_HOME => library_page(call)?,
+            R_LIBRARY_VIEW => update_library_view(call)?,
+            R_FILING => update_filing(call)?,
+            R_LIBRARY_SORT => sort_library(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

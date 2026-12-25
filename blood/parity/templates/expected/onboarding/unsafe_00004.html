@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Connect your AI · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<section class="onboarding" aria-labelledby="onboarding-title">
+  <header class="onboarding-hero">
+    <div class="onboarding-hero-copy">
+      <p class="eyebrow">Step 2 of 3 · Connect</p>
+      <h1 id="onboarding-title">Add an API key</h1>
+      <p class="deck">Pick any supported provider or point to a server of your own. Once the key is saved it becomes your active provider.</p>
+    </div>
+    <ol class="onboarding-steps" aria-label="Setup progress">
+      <li class="onboarding-step is-done">
+        <span class="onboarding-step-marker" aria-hidden="true">&#10003;</span>
+        <span class="onboarding-step-copy"><strong>Choose provider</strong><em>ChatGPT, Claude or a key</em></span>
+      </li>
+      <li class="onboarding-step is-current" aria-current="step">
+        <span class="onboarding-step-marker" aria-hidden="true">2</span>
+        <span class="onboarding-step-copy"><strong>Connect</strong><em>Sign in or paste a key</em></span>
+      </li>
+      <li class="onboarding-step">
+        <span class="onboarding-step-marker" aria-hidden="true">3</span>
+        <span class="onboarding-step-copy"><strong>Start cooking</strong><em>Open your library</em></span>
+      </li>
+    </ol>
+  </header>
+
+  
+  
+
+  
+  <div class="onboarding-panel">
+    <p class="breadcrumb onboarding-back"><a href="/onboarding"><span aria-hidden="true">←</span> Choose a different provider</a></p>
+    <h2>Connect with an API key</h2>
+    <p class="muted block-note">Pick a provider and paste its key. The key is stored in this server’s database and only ever shown masked in Settings.</p>
+    <form method="post" action="/onboarding/endpoint" data-add-provider data-busy-label="Connecting…">
+      <label for="add_provider">Provider</label>
+      <select id="add_provider" name="provider">
+        
+        <option value="ǆ" data-custom="false">&#34;&#62;&#60;img src=x onerror=alert(1)&#62;</option>
+        
+      </select>
+      <div data-custom-fields>
+        <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+        <input type="url" id="add_base_url" name="base_url" value="]]&#62;" placeholder="http://localhost:11434/v1">
+        <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+        <input type="text" id="add_model" name="model" value="a" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <label for="add_api_key">API key</label>
+      <input type="password" id="add_api_key" name="api_key" autocomplete="off" aria-describedby="onboarding-key-hint">
+      <p class="muted" id="onboarding-key-hint">Paste the key alone, without spaces. A custom server that needs no key can leave this empty.</p>
+      <div class="onboarding-actions">
+        <button class="primary" type="submit">Connect provider</button>
+        <a class="button" href="/onboarding">Back</a>
+      </div>
+    </form>
+  </div>
+  
+
+  
+  <div class="onboarding-footer">
+    <p class="muted">No rush — you can connect or change your provider anytime in Settings. Logins and keys stay on this server.</p>
+    <form method="post" action="/onboarding/skip" data-busy-label="Skipping for now…">
+      <button class="quiet" type="submit">Skip for now</button>
+    </form>
+  </div>
+  
+</section>
+
+<div class="auth-popup" data-auth-popup data-auth-finish="/onboarding" role="dialog" aria-modal="true" aria-label="Sign in" hidden>
+  <div class="auth-popup-card">
+    <button class="auth-popup-close" type="button" data-auth-close aria-label="Close">&times;</button>
+    <div id="auth-popup-body"></div>
+  </div>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

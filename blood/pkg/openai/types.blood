@@ -1,0 +1,51 @@
+/// Provider-layer options. Everything provider-specific has a default from the
+/// provider table; a caller can override the documented compat flags, store flag,
+/// Responses verbosity or model-list style, and set a custom retry policy or body cap.
+namespace openai;
+
+pub struct Options {
+    /// Provider record key: openai, openrouter, xai, deepseek, groq, together,
+    /// fireworks, cerebras, google, mistral or openai-compatible.
+    pub spec: str = "openai"
+    /// Empty uses the provider's documented base URL. Required for openai-compatible.
+    pub base_url: str = ""
+    /// API key (optional only for openai-compatible). Never shown by Show.
+    pub api_key: str = ""
+    /// Replace the provider record's compat flags when set.
+    pub compat: Option<Compat> = Option.None
+    /// Override whether `store` is sent and its value. None uses the record: send
+    /// `store: false` when the record supports store, omit otherwise.
+    pub store: Option<bool> = Option.None
+    /// Responses `text.verbosity`. Empty omits text verbosity (schema format still sent).
+    pub verbosity: str = "low"
+    /// How list_models discovers models.
+    pub model_list: ModelListStyle = ModelListStyle.Provider
+    /// Fireworks account id for the account models path (empty uses `fireworks`
+    /// for the public serverless catalogue; set the account id for private models).
+    pub fireworks_account: str = ""
+    /// Allow a public provider host to resolve to a private address. Stored
+    /// endpoints set this (as the Rust worker does) so tests and split DNS
+    /// reach the configured provider; direct library calls stay strict.
+    pub allow_private: bool = false
+    /// Match the Rust worker's direct endpoint Responses generation call:
+    /// only effort/verbosity, with no default max_output_tokens, include or store.
+    pub responses_minimal: bool = false
+    /// Retry policy shared with pkg/llm.
+    pub retry: llm.RetryPolicy = llm.RetryPolicy { max_attempts: 3u64, base_delay_ms: 500u64, max_delay_ms: 30_000u64 }
+    /// Maximum response body bytes accepted (the live transport enforces the same
+    /// cap while reading; stub transports are checked after receipt too). 1 MiB
+    /// is ample for recipes (the live OpenRouter replies are ~105 KiB including
+    /// keep-alive whitespace) and bounds JSON DOM memory; model lists use up to 4 MiB.
+    pub max_response_bytes: u64 = 1_048_576u64
+}
+
+/// Never show the API key.
+impl std.Show for Options {
+    fn show(x: Self, mut s: str) {
+        s.push("Options { spec: ")
+        s.push(x.spec)
+        s.push(", base_url: ")
+        s.push(x.base_url)
+        s.push(", api_key: <redacted> }")
+    }
+}

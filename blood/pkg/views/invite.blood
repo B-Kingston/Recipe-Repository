@@ -1,0 +1,27 @@
+/// Standalone group invite page (templates/invite.html).
+namespace views
+
+@derive(std.Json)
+pub struct InviteView {
+    pub token: str
+    pub inviter: str
+    pub state: str
+    pub viewer: str
+    pub error: str
+    pub username: str
+    pub recovery: bool
+    pub email: str
+}
+
+pub fn InviteView.to_value(move view: InviteView) -> html_template.Value {
+    html_template.Value.map([
+        ("token", v_url_trusted(view.token)),
+        ("inviter", v_str(view.inviter)),
+        ("state", v_str(view.state)),
+        ("viewer", v_str(view.viewer)),
+        ("error", v_str(view.error)),
+        ("username", v_str(view.username)),
+        ("recovery", v_bool(view.recovery)),
+        ("email", v_str(view.email)),
+    ])
+}

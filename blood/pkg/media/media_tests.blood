@@ -1,0 +1,6 @@
+namespace media;
+
+test "canonical json sorts object keys" {
+    let value: std.json.Value = try { std.json.Value.parse("{\"b\":1,\"a\":2}")? } catch { std.json.Bad { .. } => .Null }
+    assert canonical_json(value) == "{\"a\":2,\"b\":1}"
+}

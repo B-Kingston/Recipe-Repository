@@ -1,0 +1,89 @@
+namespace openai;
+
+test "provider table has one documented record per OpenAI-style provider" {
+    assert PROVIDERS.len() == 11u64
+    for p in PROVIDERS {
+        assert !p.spec.is_empty()
+        assert !p.label.is_empty()
+        assert !p.docs_url.is_empty()
+    }
+    assert default_base_url("xai") == "https://api.grok.com/v1"
+    assert default_base_url("openai") == "https://api.openai.com/v1"
+    assert default_base_url("together") == "https://api.together.ai/v1"
+    assert default_base_url("fireworks") == "https://api.fireworks.ai/inference/v1"
+    assert default_base_url("google") == "https://generativelanguage.googleapis.com/v1beta/openai/"
+    assert provider("missing") is .None
+}
+
+test "base URLs require https except for private and loopback hosts" {
+    match check_base_url("openai", "") {
+        .Ok { base, allow_private } => { assert base == "https://api.openai.com/v1"; assert !allow_private },
+        .Bad { .. } => assert false,
+    }
+    match check_base_url("openai", "https://api.openai.com/v1/") {
+        .Ok { base, .. } => assert base == "https://api.openai.com/v1",
+        .Bad { .. } => assert false,
+    }
+    // A provider key cannot be sent to another host under its own spec.
+    match check_base_url("openai", "https://proxy.example/v1") {
+        .Bad { message } => assert message.contains("must be https://api.openai.com/v1"),
+        .Ok { .. } => assert false,
+    }
+    for private in [
+        "http://localhost:11434/v1",
+        "http://ollama:11434/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://10.1.2.3/v1",
+        "http://192.168.1.5:8080/v1",
+        "http://172.20.0.2/v1",
+        "http://[::1]:8080/v1",
+        "http://box.local/v1",
+    ] {
+        match check_base_url("openai-compatible", private) {
+            .Ok { allow_private, .. } => assert allow_private,
+            .Bad { message } => { assert false; let _ = message },
+        }
+    }
+    for public_http in ["http://example.com/v1", "http://api.openai.com/v1"] {
+        match check_base_url("openai-compatible", public_http) {
+            .Bad { message } => assert message.contains("must use https"),
+            .Ok { .. } => assert false,
+        }
+    }
+    match check_base_url("openai-compatible", "https://example.com/v1") {
+        .Ok { allow_private, .. } => assert !allow_private,
+        .Bad { .. } => assert false,
+    }
+    for bad in [
+        "ftp://files.example.com/v1",
+        "not a url",
+        "http://",
+        "http://user:pass@example.com/v1",
+        "https://user:pass@example.com/v1",
+        "",
+    ] {
+        match check_base_url("openai-compatible", bad) {
+            .Bad { .. } => (),
+            .Ok { .. } => assert false,
+        }
+    }
+    match check_base_url("no-such-provider", "https://example.com") {
+        .Bad { message } => assert message == "Unsupported AI provider: no-such-provider",
+        .Ok { .. } => assert false,
+    }
+}
+
+test "Options Show never includes the API key" {
+    let shown: str = std.text.show(Options { spec: "openai", api_key: "sk-secret-123456" })
+    assert shown.contains("api_key: <redacted>")
+    assert !shown.contains("sk-secret-123456")
+}
+
+test "native OpenAI address is recognized with or without a trailing slash" {
+    assert is_native_openai("https://api.openai.com/v1")
+    assert is_native_openai("https://api.openai.com/v1/")
+    assert !is_native_openai("https://api.openai.com/v1/chat")
+    assert endpoint_has_web_search("openai", "https://api.openai.com/v1/")
+    assert !endpoint_has_web_search("openai", "https://proxy.example/v1")
+    assert !endpoint_has_web_search("openrouter", "https://api.openai.com/v1")
+}

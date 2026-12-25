@@ -1,0 +1,699 @@
+/// Pure OpenAI Responses API request builder and response parser.
+namespace openai;
+
+priv const MAX_RESPONSE_ITEMS: u64 = 4096u64;
+priv const MAX_RESPONSE_PARTS: u64 = 4096u64;
+
+/// Builds a Responses API body at one structured-output level.
+pub fn build_responses_body(
+    compat: Compat,
+    options: Options,
+    request: llm.Request,
+    level: Structured,
+) -> std.json.Value fails { llm.Error } {
+    let model: str = request.model.trim()
+    if model.is_empty() {
+        fail llm.Error.config("Choose a model for this AI provider in Settings.")
+    }
+    if !request.tools.is_empty() && !compat.tools {
+        fail llm.Error.unsupported("This provider does not support tools.")
+    }
+    let input: Vec<std.json.Value> = []
+    if !request.system.is_empty() {
+        input.push(j_obj([("role", j_str("system")), ("content", j_str(request.system))]))
+    }
+    for idx in 0..request.messages.len() {
+        let msg: llm.Message = request.messages[idx].clone()
+        match msg.role {
+            .User => append_responses_user(mut input, msg.content, compat)?
+            .Assistant => append_responses_assistant(mut input, msg.content, compat)
+        }
+    }
+    if input.is_empty() {
+        fail llm.Error.input("Request had no messages.")
+    }
+    let entries: Vec<(str, std.json.Value)> = [
+        ("model", j_str(model)),
+        ("input", j_arr(move input)),
+    ]
+
+    let tools: Vec<std.json.Value> = []
+    for i in 0..request.tools.len() {
+        let t: llm.Tool = request.tools[i]
+        let tool_entries: Vec<(str, std.json.Value)> = [
+            ("type", j_str("function")),
+            ("name", j_str(t.name)),
+            ("description", j_str(t.description)),
+            ("parameters", t.schema.clone()),
+        ]
+        if compat.strict_tools {
+            tool_entries.push(("strict", j_bool(false)))
+        }
+        tools.push(j_obj(tool_entries))
+    }
+    if request.search.enabled {
+        tools.push(j_obj([("type", j_str("web_search"))]))
+    }
+    if !tools.is_empty() {
+        entries.push(("tools", j_arr(move tools)))
+    }
+    if request.search.enabled {
+        entries.push(("tool_choice", j_str(if request.search.force { "required" } else { "auto" })))
+    } else if !request.tools.is_empty() {
+        match request.tool_choice {
+            .Auto => (),
+            .Required => entries.push(("tool_choice", j_str("required"))),
+            .None => entries.push(("tool_choice", j_str("none"))),
+        }
+    }
+
+    if !(request.effort is .Default) {
+        if options.responses_minimal {
+            entries.push(("reasoning", j_obj([("effort", j_str(request.effort.as_str()))])))
+        } else {
+            entries.push(("reasoning", j_obj([
+                ("effort", j_str(request.effort.as_str())),
+                ("summary", j_str("auto")),
+            ])))
+        }
+    }
+    // With store:false, Responses does not retain items, so a reasoning item can
+    // only be replayed when its encrypted content is included in the reply.
+    // The Rust worker's one-shot direct endpoint call does not replay reasoning.
+    if !options.responses_minimal {
+        entries.push(("include", j_arr([j_str("reasoning.encrypted_content")])))
+    }
+
+    let text_entries: Vec<(str, std.json.Value)> = []
+    if !options.verbosity.is_empty() {
+        text_entries.push(("verbosity", j_str(options.verbosity)))
+    }
+    match request.output {
+        .Text => (),
+        .Json { schema, name } => if level != .PromptOnly {
+            let format_name: str = if name.trim().is_empty() { "response" } else { name.trim() }
+            if level == .JsonObject {
+                text_entries.push(("format", j_obj([("type", j_str("json_object"))])))
+            } else {
+                let fmt: Vec<(str, std.json.Value)> = [
+                    ("type", j_str("json_schema")),
+                    ("name", j_str(format_name)),
+                    ("schema", schema.clone()),
+                ]
+                if compat.strict_tools { fmt.push(("strict", j_bool(true))) }
+                text_entries.push(("format", j_obj(fmt)))
+            }
+        },
+    }
+    if !text_entries.is_empty() {
+        entries.push(("text", j_obj(text_entries)))
+    }
+
+    let token_limit: u64 = if request.max_tokens > 0u64 {
+        request.max_tokens
+    } else if options.responses_minimal {
+        0u64
+    } else {
+        match provider(options.spec) {
+            .Some(p) => p.default_max_tokens,
+            .None => 0u64,
+        }
+    }
+    if token_limit > 0u64 {
+        entries.push(("max_output_tokens", j_u64(token_limit)))
+    }
+    match options.store {
+        .Some(v) => entries.push(("store", j_bool(v))),
+        .None => if compat.store && !options.responses_minimal { entries.push(("store", j_bool(false))) },
+    }
+    j_obj(entries)
+}
+
+priv fn append_responses_user(
+    mut input: Vec<std.json.Value>,
+    content: Vec<llm.Content>,
+    compat: Compat,
+) fails { llm.Error } {
+    let has_tool_result: bool = false
+    for i in 0..content.len() {
+        if content[i] is .ToolResult { has_tool_result = true }
+    }
+    if has_tool_result {
+        for i in 0..content.len() {
+            let block: llm.Content = content[i].clone()
+            match block {
+                .ToolResult { tool_use_id, is_error, content: parts } => {
+                    let _ = is_error
+                    let text: str = tool_parts_text(parts)
+                    let images: Vec<std.json.Value> = []
+                    for j in 0..parts.len() {
+                        let p: llm.Content = parts[j].clone()
+                        match p {
+                            .Image { media_type, data } => {
+                                if !compat.images {
+                                    fail llm.Error.unsupported("This provider does not accept image input.")
+                                }
+                                images.push(j_obj([
+                                    ("type", j_str("input_image")),
+                                    ("detail", j_str("auto")),
+                                    ("image_url", j_str("data:$media_type;base64,$data")),
+                                ]))
+                            },
+                            _ => (),
+                        }
+                    }
+                    let output: std.json.Value = if images.is_empty() {
+                        let out_text: str = if !text.trim().is_empty() {
+                            text
+                        } else if tool_parts_have_image(parts) {
+                            "(see attached image)"
+                        } else {
+                            "(no tool output)"
+                        }
+                        j_str(out_text)
+                    } else {
+                        let arr: Vec<std.json.Value> = []
+                        if !text.is_empty() {
+                            arr.push(j_obj([("type", j_str("input_text")), ("text", j_str(text))]))
+                        }
+                        for img in move images { arr.push(img) }
+                        j_arr(move arr)
+                    }
+                    input.push(j_obj([
+                        ("type", j_str("function_call_output")),
+                        ("call_id", j_str(tool_use_id)),
+                        ("output", output),
+                    ]))
+                },
+                _ => (),
+            }
+        }
+    }
+    let rest: Vec<llm.Content> = []
+    for i in 0..content.len() {
+        if !(content[i] is .ToolResult) { rest.push(content[i].clone()) }
+    }
+    if rest.is_empty() { return }
+    let only_text: bool = rest.len() == 1u64 && (rest[0] is .Text { .. } || rest[0] is .Refusal { .. })
+    if only_text {
+        let text: str = match rest[0].clone() {
+            .Text { text } => text,
+            .Refusal { text } => text,
+            _ => "",
+        }
+        input.push(j_obj([("role", j_str("user")), ("content", j_str(text))]))
+        return
+    }
+    let arr: Vec<std.json.Value> = []
+    for i in 0..rest.len() {
+        let p: llm.Content = rest[i].clone()
+        match p {
+            .Text { text } => arr.push(j_obj([("type", j_str("input_text")), ("text", j_str(text))])),
+            .Refusal { text } => arr.push(j_obj([("type", j_str("input_text")), ("text", j_str(text))])),
+            .Image { media_type, data } => {
+                if !compat.images {
+                    fail llm.Error.unsupported("This provider does not accept image input.")
+                }
+                arr.push(j_obj([
+                    ("type", j_str("input_image")),
+                    ("detail", j_str("auto")),
+                    ("image_url", j_str("data:$media_type;base64,$data")),
+                ]))
+            },
+            _ => (),
+        }
+    }
+    if !arr.is_empty() {
+        input.push(j_obj([("role", j_str("user")), ("content", j_arr(move arr))]))
+    }
+}
+
+priv fn tool_parts_text(parts: Vec<llm.Content>) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { text } => {
+                if count > 0u64 { out.push("\n") }
+                out.push(text)
+                count += 1u64
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn tool_parts_have_image(parts: Vec<llm.Content>) -> bool {
+    for i in 0..parts.len() {
+        if parts[i] is .Image { return true }
+    }
+    false
+}
+
+priv fn replayable_kind(kind: str) -> bool {
+    kind == "responses.reasoning" || kind == "responses.message"
+        || kind == "responses.function_call" || kind == "responses.refusal"
+}
+
+priv fn append_responses_assistant(
+    mut input: Vec<std.json.Value>,
+    content: Vec<llm.Content>,
+    compat: Compat,
+) {
+    // A parsed reply carries its raw provider items verbatim; feed those back unchanged.
+    let has_raw: bool = false
+    for i in 0..content.len() {
+        match content[i] {
+            .Provider { kind, .. } => if replayable_kind(kind) { has_raw = true },
+            _ => (),
+        }
+    }
+    if has_raw {
+        for i in 0..content.len() {
+            let block: llm.Content = content[i].clone()
+            match block {
+                .Provider { kind, json } => if replayable_kind(kind) {
+                    input.push(json)
+                },
+                _ => (),
+            }
+        }
+        return
+    }
+    let pending_text: str = ""
+    let pending_refusal: str = ""
+    let have_message: bool = false
+    for i in 0..content.len() {
+        let block: llm.Content = content[i].clone()
+        match block {
+            .Text { text } => {
+                pending_text.push(text)
+                have_message = true
+            },
+            .Refusal { text } => {
+                pending_refusal.push(text)
+                have_message = true
+            },
+            .Thinking { signature, .. } => {
+                if signature.starts_with("{") {
+                    match parse_json_text(signature) {
+                        .Some(v) => if v.is_object() {
+                            input.push(v)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .ToolUse { id, name, input: args } => {
+                flush_responses_message(mut input, pending_text, pending_refusal, have_message)
+                pending_text = ""
+                pending_refusal = ""
+                have_message = false
+                let arg_text: str = std.json.encode(args)
+                input.push(j_obj([
+                    ("type", j_str("function_call")),
+                    ("call_id", j_str(id)),
+                    ("name", j_str(name)),
+                    ("arguments", j_str(arg_text)),
+                    ("status", j_str("completed")),
+                ]))
+            },
+            _ => (),
+        }
+    }
+    flush_responses_message(mut input, pending_text, pending_refusal, have_message)
+    let _ = compat
+}
+
+priv fn flush_responses_message(
+    mut input: Vec<std.json.Value>,
+    text: str,
+    refusal: str,
+    have_message: bool,
+) {
+    if !have_message { return }
+    let parts: Vec<std.json.Value> = []
+    if !text.is_empty() {
+        parts.push(j_obj([
+            ("type", j_str("output_text")),
+            ("text", j_str(text)),
+            ("annotations", j_arr([])),
+        ]))
+    }
+    if !refusal.is_empty() {
+        parts.push(j_obj([("type", j_str("refusal")), ("refusal", j_str(refusal))]))
+    }
+    if parts.is_empty() { return }
+    input.push(j_obj([
+        ("type", j_str("message")),
+        ("role", j_str("assistant")),
+        ("content", j_arr(move parts)),
+        ("status", j_str("completed")),
+    ]))
+}
+
+/// Parses a Responses API body.
+pub fn parse_responses_reply(body: str, key: str, request_model: str) -> llm.Reply fails { llm.Error } {
+    let root: std.json.Value = match parse_json_text(body) {
+        .Some(v) => v,
+        .None => fail llm.Error.bad_reply("The provider reply was not valid JSON."),
+    }
+    let status: str = field_str(root, "status") ?? ""
+    let incomplete_reason: str = match field(root, "incomplete_details") {
+        .Some(d) => if d.is_object() { field_str(d, "reason") ?? "" } else { "" },
+        .None => "",
+    }
+    // `failed` must be handled before embedded_error: a failed response normally
+    // carries an error object, whose code chooses retryability (server_error etc.).
+    if status == "failed" {
+        let code: str = match field(root, "error") {
+            .Some(e) => extract_error_code(e),
+            .None => "",
+        }
+        let detail: str = match field(root, "error") {
+            .Some(e) => extract_error_message(e),
+            .None => "",
+        }
+        let clean_code: str = redact(code, key)
+        let clean_detail: str = redact(detail, key)
+        let msg: str = if !clean_code.is_empty() && !clean_detail.is_empty() {
+            "The provider response failed: $clean_code: $clean_detail"
+        } else if !clean_detail.is_empty() {
+            "The provider response failed: $clean_detail"
+        } else if !clean_code.is_empty() {
+            "The provider response failed: $clean_code"
+        } else {
+            "The provider response failed."
+        }
+        fail llm.Error {
+            kind: llm.ErrorKind.Server,
+            message: msg,
+            retryable: failed_is_retryable(clean_code, clean_detail),
+            retry_after_ms: Option.None,
+            status: Option.None,
+        }
+    }
+    if status == "cancelled" {
+        fail llm.Error.cancelled()
+    }
+    match embedded_error(root, key) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    let output_items: Vec<std.json.Value> = match field(root, "output") {
+        .None => [],
+        .Some(o) => match o {
+            .Null => [],
+            .List { items: list } => {
+                if list.len() > MAX_RESPONSE_ITEMS {
+                    fail llm.Error.bad_reply("The provider response had too many output items.")
+                }
+                let out: Vec<std.json.Value> = []
+                for i in 0..list.len() { out.push(list.get(i).clone()) }
+                out
+            },
+            _ => fail llm.Error.bad_reply("The provider response output had the wrong type."),
+        },
+    }
+    let content: Vec<llm.Content> = []
+    let citations: Vec<llm.Citation> = []
+    let served_search: bool = false
+    let refused: bool = false
+    for i in 0..output_items.len() {
+        let item: std.json.Value = output_items[i].clone()
+        if !item.is_object() { continue }
+        let kind: str = field_str(item, "type") ?? ""
+        if kind == "web_search_call" {
+            if web_search_completed(item) { served_search = true }
+            let action: Option<std.json.Value> = field(item, "action")
+            match action {
+                .Some(a) => {
+                    if a.is_object() {
+                        match field(a, "sources") {
+                            .Some(s) => {
+                                let srcs_opt: Option<Vec<std.json.Value>> = items(s)
+                                if srcs_opt is .Some(srcs) {
+                                    for src in srcs {
+                                        if src.is_object() {
+                                            add_citation(mut citations, field_str(src, "url") ?? "", field_str(src, "title") ?? "")
+                                        }
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+            content.push(llm.Content.Provider { kind: "responses.web_search_call", json: item })
+        } else if kind == "message" {
+            content.push(llm.Content.Provider { kind: "responses.message", json: item.clone() })
+            let parts: Vec<std.json.Value> = match field(item, "content") {
+                .Some(c) => match c {
+                    .Null => [],
+                    .List { items: list } => {
+                        if list.len() > MAX_RESPONSE_PARTS {
+                            fail llm.Error.bad_reply("The provider message had too many parts.")
+                        }
+                        let out: Vec<std.json.Value> = []
+                        for j in 0..list.len() { out.push(list.get(j).clone()) }
+                        out
+                    },
+                    _ => fail llm.Error.bad_reply("The provider message content had the wrong type."),
+                },
+                .None => [],
+            }
+            for j in 0..parts.len() {
+                let part: std.json.Value = parts[j].clone()
+                if !part.is_object() { continue }
+                let ptype: str = field_str(part, "type") ?? ""
+                if ptype == "refusal" {
+                    refused = true
+                    let rt: str = field_str(part, "refusal") ?? field_str(part, "text") ?? ""
+                    content.push(llm.Content.Refusal { text: rt })
+                } else if ptype == "output_text" || ptype == "text" {
+                    let text: str = match field(part, "text") {
+                        .Some(t) => match t {
+                            .Str { value } => value,
+                            .Null => "",
+                            _ => fail llm.Error.bad_reply("A message text part had the wrong type."),
+                        },
+                        .None => "",
+                    }
+                    if !text.is_empty() { content.push(llm.Content.Text { text }) }
+                    match field(part, "annotations") {
+                        .Some(a) => {
+                            let ans_opt: Option<Vec<std.json.Value>> = items(a)
+                            if ans_opt is .Some(ans) {
+                                for ann in ans {
+                                    if !ann.is_object() { continue }
+                                    let citation: std.json.Value = match field(ann, "url_citation") {
+                                        .Some(inner) => if inner.is_object() { inner } else { ann.clone() },
+                                        .None => ann.clone(),
+                                    }
+                                    add_citation(mut citations, field_str(citation, "url") ?? "", field_str(citation, "title") ?? "")
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        } else if kind == "reasoning" {
+            let summary: str = reasoning_summary(item)
+            content.push(llm.Content.Provider { kind: "responses.reasoning", json: item })
+            if !summary.is_empty() {
+                content.push(llm.Content.Thinking { text: summary, signature: "responses.reasoning" })
+            }
+        } else if kind == "function_call" {
+            content.push(llm.Content.Provider { kind: "responses.function_call", json: item.clone() })
+            let call_id: str = match field_str(item, "call_id") {
+                .Some(s) => s,
+                .None => match field_str(item, "id") {
+                    .Some(s) => s,
+                    .None => fail llm.Error.bad_reply("A function call had no call_id."),
+                },
+            }
+            let name: str = match field_str(item, "name") {
+                .Some(n) => n,
+                .None => fail llm.Error.bad_reply("A function call had no name."),
+            }
+            if name.trim().is_empty() {
+                fail llm.Error.bad_reply("A function call had an empty name.")
+            }
+            let args: std.json.Value = match field(item, "arguments") {
+                .Some(a) => parse_tool_arguments(a)?,
+                .None => j_obj([]),
+            }
+            content.push(llm.Content.ToolUse { id: call_id, name, input: args })
+        } else if !kind.is_empty() {
+            content.push(llm.Content.Provider { kind: "responses.item", json: item })
+        }
+    }
+    if !refused {
+        for i in 0..content.len() {
+            if content[i] is .Refusal { refused = true }
+        }
+    }
+    let stop: llm.Stop = match status {
+        "" | "completed" => llm.Stop.EndTurn,
+        "incomplete" => {
+            if incomplete_reason == "max_output_tokens" { llm.Stop.MaxTokens }
+            else if incomplete_reason == "content_filter" { llm.Stop.Refusal }
+            else if incomplete_reason.is_empty() { llm.Stop.Incomplete { reason: "unknown reason" } }
+            else { llm.Stop.Incomplete { reason: incomplete_reason.clone() } }
+        },
+        "in_progress" | "queued" => fail llm.Error.bad_reply("The provider response was incomplete: $status"),
+        other => fail llm.Error.bad_reply("Unhandled response status: $other"),
+    }
+    if refused { stop = llm.Stop.Refusal }
+    else if stop is .EndTurn {
+        for i in 0..content.len() {
+            if content[i] is .ToolUse { stop = llm.Stop.ToolUse }
+        }
+    }
+    let raw_stop: str = if status == "incomplete" && !incomplete_reason.is_empty() {
+        "incomplete.$incomplete_reason"
+    } else {
+        status
+    }
+    let usage: llm.Usage = parse_responses_usage(root)
+    let model: str = match field_str(root, "model") {
+        .Some(m) => if m.is_empty() { request_model } else { m },
+        .None => request_model,
+    }
+    llm.Reply {
+        content,
+        stop,
+        usage,
+        model,
+        served_search,
+        citations,
+        raw_stop,
+    }
+}
+
+priv fn extract_error_code(e: std.json.Value) -> str {
+    match e {
+        .Object { .. } => match field_str(e, "code") {
+            .Some(c) => c,
+            .None => field_str(e, "type") ?? "",
+        },
+        _ => "",
+    }
+}
+
+priv fn failed_is_retryable(code: str, detail: str) -> bool {
+    let text: str = std.text.ascii_lower_str("$code $detail")
+    text.contains("server_error") || text.contains("server error")
+        || text.contains("internal_error") || text.contains("internal error")
+        || text.contains("overloaded") || text.contains("rate_limit") || text.contains("rate limit")
+        || text.contains("timeout") || text.contains("timed out")
+        || text.contains("unavailable") || text.contains("temporarily") || text.contains("capacity")
+}
+
+priv fn extract_error_message(e: std.json.Value) -> str {
+    match e {
+        .Str { value } => value.clone(),
+        .Object { .. } => match field_str(e, "message") {
+            .Some(m) => m,
+            .None => field_str(e, "code") ?? "",
+        },
+        _ => "",
+    }
+}
+
+priv fn web_search_completed(item: std.json.Value) -> bool {
+    let action_type: str = match field(item, "action") {
+        .Some(a) => match a {
+            .Str { value } => value.clone(),
+            .Object { .. } => field_str(a, "type") ?? "",
+            _ => "",
+        },
+        .None => "",
+    }
+    match field(item, "status") {
+        .Some(s) => match s {
+            .Str { value } => value == "completed",
+            _ => false,
+        },
+        .None => action_type == "search",
+    }
+}
+
+priv fn reasoning_summary(item: std.json.Value) -> str {
+    let out: str = ""
+    for key in ["summary", "content"] {
+        match field(item, key) {
+            .Some(v) => {
+                let parts_opt: Option<Vec<std.json.Value>> = items(v)
+                if parts_opt is .Some(parts) {
+                    let joined: str = ""
+                    for part in parts {
+                        if part.is_object() {
+                            match field_str(part, "text") {
+                                .Some(t) => {
+                                    if !joined.is_empty() { joined.push("\n\n") }
+                                    joined.push(t)
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                    if !joined.is_empty() { out = joined }
+                }
+            },
+            .None => (),
+        }
+        if !out.is_empty() { break }
+    }
+    out
+}
+
+priv fn add_citation(mut out: Vec<llm.Citation>, url: str, title: str) {
+    match llm.normalize_source_url(url) {
+        .None => (),
+        .Some(normalized) => {
+            for i in 0..out.len() {
+                if out[i].url == normalized {
+                    if !title.trim().is_empty() { out[i].title = title.trim().clone() }
+                    return
+                }
+            }
+            out.push(llm.Citation { url: normalized, title: title.trim().clone() })
+        },
+    }
+}
+
+
+pub fn parse_responses_usage(root: std.json.Value) -> llm.Usage {
+    let u: std.json.Value = match field(root, "usage") {
+        .Some(v) => v,
+        .None => return llm.Usage {},
+    }
+    if !u.is_object() { return llm.Usage {} }
+    let input_total: u64 = field_u64(u, "input_tokens") ?? 0u64
+    let output: u64 = field_u64(u, "output_tokens") ?? 0u64
+    let cached: u64 = match field(u, "input_tokens_details") {
+        .Some(d) => field_u64(d, "cached_tokens") ?? 0u64,
+        .None => 0u64,
+    }
+    let cache_write: u64 = match field(u, "input_tokens_details") {
+        .Some(d) => field_u64(d, "cache_write_tokens") ?? 0u64,
+        .None => 0u64,
+    }
+    let reasoning: u64 = match field(u, "output_tokens_details") {
+        .Some(d) => field_u64(d, "reasoning_tokens") ?? 0u64,
+        .None => 0u64,
+    }
+    let input: u64 = std.u64.saturating_sub(input_total, std.u64.saturating_add(cached, cache_write))
+    llm.Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cached,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+    }
+}

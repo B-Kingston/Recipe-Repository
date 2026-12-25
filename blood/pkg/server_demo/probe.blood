@@ -1,0 +1,271 @@
+/// The feature `proof.py` measures the server with: one small route per behaviour.
+namespace server_demo
+
+priv const PROBE: u32 = 2
+
+priv const R_HEALTH: u32 = 1
+priv const R_PING: u32 = 2
+priv const R_FAST: u32 = 3
+priv const R_SLEEP: u32 = 4
+priv const R_PEER: u32 = 5
+priv const R_ECHO: u32 = 6
+priv const R_UPLOAD: u32 = 7
+priv const R_HEADERS: u32 = 8
+priv const R_COOKIES: u32 = 9
+priv const R_HELLO: u32 = 10
+priv const R_EVENTS: u32 = 11
+priv const R_STATS: u32 = 12
+priv const R_STATIC: u32 = 13
+priv const R_STATIC_ROOT: u32 = 14
+priv const R_KV: u32 = 15
+priv const R_ETAG: u32 = 16
+priv const R_IMAGE: u32 = 17
+priv const R_FLASH_TARGET: u32 = 18
+priv const R_FLASH_REDIRECT: u32 = 19
+priv const R_HTMX_POST: u32 = 20
+priv const R_HTMX_ERROR: u32 = 21
+priv const R_MW_POST: u32 = 22
+priv const R_V1_ECHO: u32 = 23
+priv const R_TRAP: u32 = 24
+priv const R_JOB: u32 = 25
+
+/// Static assets for the `/static` mount (relative to `blood/`, where tests run the binary).
+pub const STATIC_ROOT: str = "pkg/server_demo/static"
+
+/// `GET /stats` JSON payload.
+@derive(std.Json)
+pub struct Stats {
+    pub requests: u64,
+    pub ticks: u64,
+    pub prunes: u64,
+    pub sse_events: u64,
+    pub sse_idle: u64,
+    pub kv_max: u64,
+    pub kv_available: u64,
+    pub kv_acquired: u64,
+    pub jobs_done: u64,
+    pub reserved: u64,
+}
+
+pub layer Probe: web.Feature needs { web.Feature, web.Jobs, server.Peers, KvStore, DemoState, http.SseHub, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        web.fast_get(mut b, "/healthz", web.id(PROBE, R_HEALTH, .Public))?
+        web.route(mut b, .Get, "/ping", web.id(PROBE, R_PING, .Public))?
+        web.route(mut b, .Get, "/fast", web.id(PROBE, R_FAST, .Public))?
+        web.route(mut b, .Get, "/sleep", web.id(PROBE, R_SLEEP, .Public))?
+        web.route(mut b, .Get, "/peer", web.id(PROBE, R_PEER, .Public))?
+        web.route(mut b, .Post, "/echo", web.id(PROBE, R_ECHO))?
+        web.route(mut b, .Post, "/upload", web.id(PROBE, R_UPLOAD), .Some(8_388_608u64))?
+        web.route(mut b, .Get, "/headers", web.id(PROBE, R_HEADERS, .Public))?
+        web.route(mut b, .Get, "/cookies", web.id(PROBE, R_COOKIES, .Public))?
+        web.route(mut b, .Get, "/hello/{name}", web.id(PROBE, R_HELLO, .Public))?
+        web.route(mut b, .Get, "/events", web.id(PROBE, R_EVENTS, .Public))?
+        web.route(mut b, .Get, "/stats", web.id(PROBE, R_STATS, .Public))?
+        web.route(mut b, .Get, "/static/*path", web.id(PROBE, R_STATIC, .Public))?
+        web.route(mut b, .Get, "/static", web.id(PROBE, R_STATIC_ROOT, .Public))?
+        web.route(mut b, .Get, "/kv/bump", web.id(PROBE, R_KV, .Public))?
+        web.route(mut b, .Get, "/etag", web.id(PROBE, R_ETAG, .Public))?
+        web.route(mut b, .Get, "/image", web.id(PROBE, R_IMAGE, .Public))?
+        web.route(mut b, .Get, "/flash-target", web.id(PROBE, R_FLASH_TARGET, .Public))?
+        web.route(mut b, .Get, "/flash-redirect", web.id(PROBE, R_FLASH_REDIRECT, .Public))?
+        web.route(mut b, .Post, "/htmx-post", web.id(PROBE, R_HTMX_POST, .Public))?
+        web.route(mut b, .Post, "/htmx-error", web.id(PROBE, R_HTMX_ERROR, .Public))?
+        web.route(mut b, .Post, "/mw/post", web.id(PROBE, R_MW_POST, .Public))?
+        web.route(mut b, .Post, "/v1/echo", web.id(PROBE, R_V1_ECHO, .Raw))?
+        web.route(mut b, .Get, "/trap", web.id(PROBE, R_TRAP, .Public))?
+        web.route(mut b, .Get, "/job/start", web.id(PROBE, R_JOB, .Public))?
+        web.Feature.routes(mut b)?
+    }
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        if !call.is_for(PROBE) { return web.Feature.handle(mut call)? }
+        DemoState.note_request()
+        let ctx: server.Ctx = call.ctx.clone()
+        match call.route() {
+            R_HEALTH => server.Reply.text(200u16, "ok"),
+            R_PING => server.Reply.text(200u16, "pong\n"),
+            R_FAST => server.Reply.text(200u16, "fast\n"),
+            R_SLEEP => handle_sleep(ctx),
+            R_PEER => handle_peer(ctx),
+            R_ECHO => handle_len(ctx, "echo"),
+            R_UPLOAD => handle_len(ctx, "upload"),
+            R_HEADERS => handle_headers(ctx),
+            R_COOKIES => handle_cookies(ctx),
+            R_HELLO => handle_hello(ctx),
+            R_EVENTS => handle_events(ctx),
+            R_STATS => handle_stats(ctx),
+            R_STATIC => handle_static(ctx),
+            R_STATIC_ROOT => handle_static(ctx),
+            R_KV => handle_kv(ctx),
+            R_ETAG => handle_etag(),
+            R_IMAGE => handle_image(),
+            R_FLASH_TARGET => server.Reply.html(200u16, "<!doctype html><html><body>target</body></html>"),
+            R_FLASH_REDIRECT => server.flash_redirect("/flash-target", "saved"),
+            R_HTMX_POST => server.Reply.html(200u16, "<!doctype html><html><body>posted</body></html>"),
+            R_HTMX_ERROR => server.Reply.html(500u16, "<!doctype html><html><body>error</body></html>"),
+            R_MW_POST => server.Reply.text(200u16, "posted\n"),
+            R_V1_ECHO => handle_len(ctx, "v1"),
+            R_TRAP => handle_trap(ctx),
+            R_JOB => handle_job_start(ctx),
+            _ => fail web.Error.NotFound,
+        }
+    }
+}
+
+priv fn query_u64(ctx: server.Ctx, name: str, fallback: u64) -> u64 {
+    match ctx.query(name) {
+        .Some(text) => std.num.parse_u64(text) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn handle_sleep(ctx: server.Ctx) -> server.Reply needs { std.sys.Clock } {
+    let ms: u64 = query_u64(ctx, "ms", 5_000u64)
+    let capped: u64 = std.num.min<u64>(ms, 600_000u64)
+    std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
+    let body: str = "slept "
+    body.push_u64(capped)
+    body.push(" ms\n")
+    server.Reply.text(200u16, move body)
+}
+
+priv fn handle_peer(ctx: server.Ctx) -> server.Reply {
+    let body: str = "peer="
+    match ctx.peer() {
+        .Some(p) => body.push(p.text()),
+        .None => body.push("none"),
+    }
+    body.push(" client=")
+    body.push(ctx.client_address())
+    body.push("\n")
+    server.Reply.text(200u16, move body)
+}
+
+priv fn handle_len(ctx: server.Ctx, label: str) -> server.Reply {
+    let body: str = label.clone()
+    body.push(" len=")
+    body.push_u64(ctx.body_len())
+    body.push("\n")
+    server.Reply.text(200u16, move body)
+}
+
+priv fn handle_headers(ctx: server.Ctx) -> server.Reply {
+    let first: str = ctx.header("X-Test") ?? ""
+    let all: Vec<str> = ctx.header_all("X-Test")
+    let joined: str = ""
+    for v in all {
+        if joined.len() > 0u64 { joined.push("|") }
+        joined.push(v)
+    }
+    let body: str = "first="
+    body.push(first)
+    body.push("\ncount=")
+    body.push_u64(all.len())
+    body.push("\nall=")
+    body.push(joined)
+    body.push("\n")
+    server.Reply.text(200u16, move body)
+}
+
+priv fn handle_cookies(ctx: server.Ctx) -> server.Reply {
+    let all: Vec<str> = ctx.cookie_all("c")
+    let joined: str = ""
+    for v in all {
+        if joined.len() > 0u64 { joined.push("|") }
+        joined.push(v)
+    }
+    let body: str = "c="
+    body.push(joined)
+    body.push("\n")
+    let res: http.Response = http.Response.text(200u16, move body)
+        .with_content_type("text/plain; charset=utf-8")
+        .with_added_header("Set-Cookie", server.set_cookie("alpha", "1", 60i64))
+        .with_added_header("Set-Cookie", server.set_cookie("beta", "2", 60i64))
+    server.Reply.Response(move res)
+}
+
+priv fn handle_hello(ctx: server.Ctx) -> server.Reply {
+    match ctx.param("name") {
+        .Some(name) => {
+            let body: str = "hello "
+            body.push(name)
+            body.push("\n")
+            server.Reply.text(200u16, move body)
+        },
+        .None => server.Reply.text(400u16, "bad name\n"),
+    }
+}
+
+priv fn handle_events(ctx: server.Ctx) -> server.Reply {
+    let topic: str = ctx.query("topic") ?? "events"
+    let hb: u64 = query_u64(ctx, "hb", 15_000u64)
+    server.Reply.sse(topic, .None, http.SseConfig { heartbeat_ms: hb })
+}
+
+priv fn handle_stats(ctx: server.Ctx) -> server.Reply needs { KvStore, DemoState, server.Peers, http.SseHub } {
+    let _ = ctx
+    let stats: Stats = Stats {
+        requests: DemoState.requests(),
+        ticks: DemoState.ticks(),
+        prunes: DemoState.prunes(),
+        sse_events: http.SseHub.subscriber_count("events"),
+        sse_idle: http.SseHub.subscriber_count("idle"),
+        kv_max: KvStore.max_connections(),
+        kv_available: KvStore.available(),
+        kv_acquired: KvStore.acquired_total(),
+        jobs_done: DemoState.jobs_done(),
+        reserved: server.Peers.reserved(),
+    }
+    server.Reply.json<Stats>(200u16, stats)
+}
+
+priv fn handle_static(ctx: server.Ctx) -> server.Reply needs { std.sys.Fs } {
+    let res: http.Response = server.serve_static(ctx, STATIC_ROOT, "/static")
+    server.Reply.Response(move res)
+}
+
+priv fn handle_kv(ctx: server.Ctx) -> server.Reply needs { KvStore } {
+    let key: str = ctx.query("key") ?? "default"
+    let hold: u64 = query_u64(ctx, "ms", 0u64)
+    let v: u64 = KvStore.incr_holding(key, hold)
+    let body: str = "value="
+    body.push_u64(v)
+    body.push("\n")
+    server.Reply.text(200u16, move body)
+}
+
+priv fn handle_etag() -> server.Reply {
+    let res: http.Response = http.Response.text(200u16, "etag-body\n")
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("ETag", "\"abc123\"")
+        .with_header("Cache-Control", "private, no-cache")
+        .with_added_header("Set-Cookie", server.set_cookie("recipe_session", "keep", 3600i64))
+    server.Reply.Response(move res)
+}
+
+priv fn handle_image() -> server.Reply {
+    let jpeg: Vec<u8> = b"\xff\xd8\xff\xd9"
+    server.Reply.Response(server.image_response("00112233445566778899aabbccddeeff", move jpeg))
+}
+
+priv fn handle_job_start(ctx: server.Ctx) -> server.Reply needs { web.Jobs, std.sys.Clock } {
+    let _ = ctx
+    let _ = web.Jobs.start(web.NewJob { id: "probe-${std.sys.Clock.now()}", owner: "", kind: "probe", lane: .Upkeep })
+    server.Reply.text(200u16, "started\n")
+}
+
+priv fn handle_trap(ctx: server.Ctx) -> server.Reply {
+    let d: u64 = query_u64(ctx, "d", 0u64)
+    let _boom: u64 = 100u64 / d
+    server.Reply.text(200u16, "unreachable\n")
+}
+
+/// The job behind `/job/start`: it outlives the request.
+pub layer ProbeWork: web.JobWork needs { web.JobWork, DemoState, std.sys.Clock } {
+    fn run(job: web.Job) -> web.JobState {
+        if job.kind != "probe" { return web.JobWork.run(job) }
+        std.sys.Clock.sleep(std.time.millis(300i64))
+        DemoState.note_job_done()
+        web.JobState.Done("")
+    }
+}

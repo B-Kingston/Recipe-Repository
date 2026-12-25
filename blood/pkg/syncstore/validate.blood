@@ -1,0 +1,517 @@
+/// Validation of pushed documents, matching `transfer::checked*`, `timestamp` and the
+/// snapshot codec in `src/transfer.rs` / `src/main.rs`.
+namespace syncstore
+
+priv struct Invalid {
+    pub message: str
+}
+
+priv fn invalid_msg(message: str) -> Invalid { Invalid { message: message.clone() } }
+
+/// One chat message after `transfer::checked_chat_message`.
+priv struct CheckedChat {
+    pub role: str
+    pub content: str
+    pub status: str
+    pub change_label: str
+    pub change_state: str
+    pub sources: Vec<syncmerge.TransferSource>
+    pub created_at: str
+}
+
+priv fn checked_non_negative(label: str, value: Option<i64>) -> Option<i64> fails { Invalid } {
+    match value {
+        .Some(v) if v < 0i64 => fail invalid_msg("Recipe 1: ${label} cannot be negative."),
+        other => other,
+    }
+}
+
+priv fn is_web_link(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv const DISH_SLUGS: [str; 15] = [
+    "breakfast", "starters", "soups", "salads", "pasta",
+    "rice", "chicken", "meat", "seafood", "vegetarian",
+    "sides", "baking", "desserts", "drinks", "sauces",
+]
+
+priv const CUISINE_SLUGS: [str; 15] = [
+    "italian", "french", "spanish", "greek", "middle-eastern",
+    "indian", "thai", "vietnamese", "chinese", "japanese",
+    "korean", "mexican", "american", "british", "other",
+]
+
+priv fn valid_slug(slugs: [str], value: str) -> str {
+    for slug in slugs {
+        if slug == value { return slug.clone() }
+    }
+    ""
+}
+
+/// `transfer::checked(1, recipe)` for a sync recipe body.
+pub fn checked_recipe(body: syncmerge.RecipeBody) -> RecipeContent fails { Invalid } {
+    let title: str = scale.trim_unicode(body.title)
+    if title == "" { fail invalid_msg("Recipe 1: the title is required.") }
+    let servings: Option<i64> = checked_non_negative("servings", body.servings)?
+    let proposed: [i64] = body.serving_choices.view_of()
+    let serving_choices: Vec<i64> = scale.serving_choices(servings, proposed)
+    let prep_minutes: Option<i64> = checked_non_negative("prep time", body.prep_minutes)?
+    let cook_minutes: Option<i64> = checked_non_negative("cook time", body.cook_minutes)?
+    let ingredients: Vec<recipe.SnapshotIngredient> = []
+    for index in 0..body.ingredients.len() {
+        let ingredient: syncmerge.RecipeIngredient = body.ingredients[index]
+        let name: str = scale.trim_unicode(ingredient.name)
+        if name == "" {
+            fail invalid_msg("Recipe 1: ingredient ${index + 1u64} has no name.")
+        }
+        ingredients.push(recipe.SnapshotIngredient {
+            name,
+            quantity: scale.trim_unicode(ingredient.quantity),
+            unit: scale.trim_unicode(ingredient.unit),
+            optional: ingredient.optional,
+        })
+    }
+    let steps: Vec<recipe.SnapshotStep> = []
+    for index in 0..body.steps.len() {
+        let step: syncmerge.RecipeStep = body.steps[index]
+        let text: str = scale.trim_unicode(step.text)
+        if text == "" {
+            fail invalid_msg("Recipe 1: step ${index + 1u64} has no text.")
+        }
+        let lines: Vec<str> = []
+        for line in step.ingredients {
+            let trimmed: str = scale.trim_unicode(line)
+            if trimmed != "" { lines.push(trimmed) }
+        }
+        steps.push(recipe.SnapshotStep { text, ingredients: lines })
+    }
+    let seen: Set<str> = Set.new<str>()
+    let sources: Vec<syncmerge.TransferSource> = []
+    for index in 0..body.sources.len() {
+        let source: syncmerge.TransferSource = body.sources[index]
+        let url: str = scale.trim_unicode(source.url)
+        if !is_web_link(url) {
+            fail invalid_msg("Recipe 1: source ${index + 1u64} is not a web link.")
+        }
+        if seen.insert(url.clone()) {
+            sources.push(syncmerge.TransferSource {
+                title: scale.trim_unicode(source.title),
+                url,
+            })
+        }
+    }
+    let folder: str = valid_slug(DISH_SLUGS, scale.trim_unicode(body.folder))
+    let cuisine: str = valid_slug(CUISINE_SLUGS, scale.trim_unicode(body.cuisine))
+    let plate_name: str = recipe.clean_plate_name(scale.trim_unicode(body.plate_name))
+    RecipeContent {
+        title,
+        plate_name,
+        description: scale.trim_unicode(body.description),
+        servings,
+        serving_choices,
+        prep_minutes,
+        cook_minutes,
+        folder,
+        cuisine,
+        ingredients,
+        steps,
+        sources,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecipeSnapshot decode/encode (serde_json::from_value / to_string)
+// ---------------------------------------------------------------------------
+
+priv fn snapshot_req_str(obj: syncmerge.Value, key: str) -> str fails { Invalid } {
+    let .Some(value) = syncmerge.Value.get_view(obj, key) else {
+        fail invalid_msg("missing ${key}")
+    }
+    let .Some(s) = syncmerge.Value.as_str(value) else {
+        fail invalid_msg("field ${key}")
+    }
+    s
+}
+
+priv fn snapshot_opt_str(obj: syncmerge.Value, key: str) -> Option<str> fails { Invalid } {
+    match syncmerge.Value.get_view(obj, key) {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(value) => match syncmerge.Value.as_str(value) {
+            .Some(s) => .Some(s),
+            .None => fail invalid_msg("field ${key}"),
+        },
+    }
+}
+
+priv fn snapshot_req_i64(obj: syncmerge.Value, key: str) -> i64 fails { Invalid } {
+    let .Some(value) = syncmerge.Value.get_view(obj, key) else {
+        fail invalid_msg("missing ${key}")
+    }
+    let .Some(n) = syncmerge.Value.as_i64(value) else {
+        fail invalid_msg("field ${key}")
+    }
+    n
+}
+
+priv fn snapshot_opt_i64(obj: syncmerge.Value, key: str) -> Option<i64> fails { Invalid } {
+    match syncmerge.Value.get_view(obj, key) {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(value) => match syncmerge.Value.as_i64(value) {
+            .Some(n) => .Some(n),
+            .None => fail invalid_msg("field ${key}"),
+        },
+    }
+}
+
+priv fn snapshot_req_u8(obj: syncmerge.Value, key: str) -> u8 fails { Invalid } {
+    let .Some(value) = syncmerge.Value.get_view(obj, key) else {
+        fail invalid_msg("missing ${key}")
+    }
+    let .Some(n) = syncmerge.Value.as_u64(value) else {
+        fail invalid_msg("field ${key}")
+    }
+    if n > 255u64 { fail invalid_msg("field ${key}") }
+    n.to_u8()
+}
+
+priv fn snapshot_req_bool(obj: syncmerge.Value, key: str) -> bool fails { Invalid } {
+    let .Some(value) = syncmerge.Value.get_view(obj, key) else {
+        fail invalid_msg("missing ${key}")
+    }
+    let .Some(b) = syncmerge.Value.as_bool(value) else {
+        fail invalid_msg("field ${key}")
+    }
+    b
+}
+
+priv fn snapshot_req_list(obj: syncmerge.Value, key: str) -> Vec<syncmerge.Value> fails { Invalid } {
+    let .Some(value) = syncmerge.Value.get_view(obj, key) else {
+        fail invalid_msg("missing ${key}")
+    }
+    let .Some(items) = syncmerge.Value.as_array(value) else {
+        fail invalid_msg("field ${key}")
+    }
+    items
+}
+
+priv fn snapshot_str_list(obj: syncmerge.Value, key: str) -> Vec<str> fails { Invalid } {
+    let items: Vec<syncmerge.Value> = snapshot_req_list(obj, key)?
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(s) = syncmerge.Value.as_str(items[i]) else {
+            fail invalid_msg("field ${key}")
+        }
+        out.push(s)
+    }
+    out
+}
+
+priv fn snapshot_value_u8(v: syncmerge.Value) -> u8 fails { Invalid } {
+    let .Some(n) = syncmerge.Value.as_u64(v) else { fail invalid_msg("schemaVersion") }
+    if n > 255u64 { fail invalid_msg("schemaVersion") }
+    n.to_u8()
+}
+
+priv fn snapshot_value_str(v: syncmerge.Value) -> str fails { Invalid } {
+    let .Some(s) = syncmerge.Value.as_str(v) else { fail invalid_msg("field") }
+    s
+}
+
+priv fn snapshot_value_opt_str(v: syncmerge.Value) -> Option<str> fails { Invalid } {
+    if v is .Null { return .None }
+    .Some(snapshot_value_str(v)?)
+}
+
+priv fn snapshot_value_opt_i64(v: syncmerge.Value) -> Option<i64> fails { Invalid } {
+    if v is .Null { return .None }
+    let .Some(n) = syncmerge.Value.as_i64(v) else { fail invalid_msg("field") }
+    .Some(n)
+}
+
+priv fn snapshot_value_bool(v: syncmerge.Value) -> bool fails { Invalid } {
+    let .Some(b) = syncmerge.Value.as_bool(v) else { fail invalid_msg("field") }
+    b
+}
+
+priv fn snapshot_value_ingredient(item: syncmerge.Value) -> recipe.SnapshotIngredient fails { Invalid } {
+    if item is .Object { .. } {
+        return recipe.SnapshotIngredient {
+            name: snapshot_req_str(item, "name")?,
+            quantity: snapshot_req_str(item, "quantity")?,
+            unit: snapshot_req_str(item, "unit")?,
+            optional: snapshot_req_bool(item, "optional")?,
+        }
+    }
+    let .Some(fields) = syncmerge.Value.as_array(item) else { fail invalid_msg("ingredient") }
+    if fields.len() != 4u64 { fail invalid_msg("ingredient") }
+    recipe.SnapshotIngredient {
+        name: snapshot_value_str(fields[0u64])?,
+        quantity: snapshot_value_str(fields[1u64])?,
+        unit: snapshot_value_str(fields[2u64])?,
+        optional: snapshot_value_bool(fields[3u64])?,
+    }
+}
+
+priv fn snapshot_value_step(item: syncmerge.Value) -> recipe.SnapshotStep fails { Invalid } {
+    if item is .Object { .. } {
+        return recipe.SnapshotStep {
+            text: snapshot_req_str(item, "text")?,
+            ingredients: snapshot_str_list(item, "ingredients")?,
+        }
+    }
+    let .Some(fields) = syncmerge.Value.as_array(item) else { fail invalid_msg("step") }
+    if fields.len() != 2u64 { fail invalid_msg("step") }
+    let .Some(ing_values) = syncmerge.Value.as_array(fields[1u64]) else { fail invalid_msg("step") }
+    let lines: Vec<str> = []
+    for i in 0..ing_values.len() {
+        lines.push(snapshot_value_str(ing_values[i])?)
+    }
+    recipe.SnapshotStep { text: snapshot_value_str(fields[0u64])?, ingredients: lines }
+}
+
+/// Decodes the `RecipeSnapshot` value as serde_json does (object with required
+/// fields/ignored unknown fields, or a 9-element struct sequence, `schemaVersion`
+/// as u8). Nested `SnapshotIngredient`/`SnapshotStep` also take struct sequences.
+pub fn parse_snapshot(v: syncmerge.Value) -> ParsedSnapshot fails { Invalid } {
+    if v is .List { .. } {
+        let .Some(items) = syncmerge.Value.as_array(v) else { fail invalid_msg("snapshot") }
+        if items.len() != 9u64 { fail invalid_msg("snapshot") }
+        let schema_version: u8 = snapshot_value_u8(items[0u64])?
+        let title: str = snapshot_value_str(items[1u64])?
+        let plate_name: Option<str> = snapshot_value_opt_str(items[2u64])?
+        let description: str = snapshot_value_str(items[3u64])?
+        let servings: Option<i64> = snapshot_value_opt_i64(items[4u64])?
+        let prep_minutes: Option<i64> = snapshot_value_opt_i64(items[5u64])?
+        let cook_minutes: Option<i64> = snapshot_value_opt_i64(items[6u64])?
+        let .Some(ingredient_values) = syncmerge.Value.as_array(items[7u64]) else {
+            fail invalid_msg("ingredients")
+        }
+        let ingredients: Vec<recipe.SnapshotIngredient> = []
+        for i in 0..ingredient_values.len() {
+            ingredients.push(snapshot_value_ingredient(ingredient_values[i])?)
+        }
+        let .Some(step_values) = syncmerge.Value.as_array(items[8u64]) else {
+            fail invalid_msg("steps")
+        }
+        let steps: Vec<recipe.SnapshotStep> = []
+        for i in 0..step_values.len() {
+            steps.push(snapshot_value_step(step_values[i])?)
+        }
+        return ParsedSnapshot {
+            schema_version,
+            title,
+            plate_name,
+            description,
+            servings,
+            prep_minutes,
+            cook_minutes,
+            ingredients,
+            steps,
+        }
+    }
+    if !(v is .Object { .. }) { fail invalid_msg("snapshot") }
+    let schema_version: u8 = snapshot_req_u8(v, "schemaVersion")?
+    let title: str = snapshot_req_str(v, "title")?
+    let plate_name: Option<str> = snapshot_opt_str(v, "plateName")?
+    let description: str = snapshot_req_str(v, "description")?
+    let servings: Option<i64> = snapshot_opt_i64(v, "servings")?
+    let prep_minutes: Option<i64> = snapshot_opt_i64(v, "prepMinutes")?
+    let cook_minutes: Option<i64> = snapshot_opt_i64(v, "cookMinutes")?
+    let ingredient_values: Vec<syncmerge.Value> = snapshot_req_list(v, "ingredients")?
+    let ingredients: Vec<recipe.SnapshotIngredient> = []
+    for i in 0..ingredient_values.len() {
+        ingredients.push(snapshot_value_ingredient(ingredient_values[i])?)
+    }
+    let step_values: Vec<syncmerge.Value> = snapshot_req_list(v, "steps")?
+    let steps: Vec<recipe.SnapshotStep> = []
+    for i in 0..step_values.len() {
+        steps.push(snapshot_value_step(step_values[i])?)
+    }
+    ParsedSnapshot {
+        schema_version,
+        title,
+        plate_name,
+        description,
+        servings,
+        prep_minutes,
+        cook_minutes,
+        ingredients,
+        steps,
+    }
+}
+
+priv fn snap_json_str(s: str) -> str { syncmerge.Value.from_str(s).encode() }
+
+priv fn snap_json_i64(n: i64) -> str { syncmerge.Value.from_i64(n).encode() }
+
+priv fn push_opt_i64(mut out: str, key: str, value: Option<i64>) {
+    out.push(",\"${key}\":")
+    match value {
+        .Some(n) => out.push(snap_json_i64(n)),
+        .None => out.push("null"),
+    }
+}
+
+priv fn push_snap_str_list(mut out: str, items: Vec<str>) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(snap_json_str(items[i]))
+    }
+    out.push("]")
+}
+
+/// `serde_json::to_string(&RecipeSnapshot)` after decoding and validating.
+pub fn encode_snapshot(snap: ParsedSnapshot) -> str {
+    let out: str = "{\"schemaVersion\":${snap.schema_version},\"title\":"
+    out.push(snap_json_str(snap.title))
+    match snap.plate_name {
+        .Some(name) => {
+            out.push(",\"plateName\":")
+            out.push(snap_json_str(name))
+        },
+        .None => (),
+    }
+    out.push(",\"description\":")
+    out.push(snap_json_str(snap.description))
+    push_opt_i64(mut out, "servings", snap.servings)
+    push_opt_i64(mut out, "prepMinutes", snap.prep_minutes)
+    push_opt_i64(mut out, "cookMinutes", snap.cook_minutes)
+    out.push(",\"ingredients\":[")
+    for i in 0..snap.ingredients.len() {
+        if i > 0u64 { out.push(",") }
+        let item: recipe.SnapshotIngredient = snap.ingredients[i]
+        out.push("{\"name\":")
+        out.push(snap_json_str(item.name))
+        out.push(",\"quantity\":")
+        out.push(snap_json_str(item.quantity))
+        out.push(",\"unit\":")
+        out.push(snap_json_str(item.unit))
+        out.push(",\"optional\":")
+        out.push(if item.optional { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("],\"steps\":[")
+    for i in 0..snap.steps.len() {
+        if i > 0u64 { out.push(",") }
+        let step: recipe.SnapshotStep = snap.steps[i]
+        out.push("{\"text\":")
+        out.push(snap_json_str(step.text))
+        out.push(",\"ingredients\":")
+        push_snap_str_list(mut out, step.ingredients)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// `transfer::checked_versions(1, [version])`: validates number, snapshot and date.
+priv struct CheckedVersion {
+    pub number: i64
+    pub label: str
+    pub snapshot_json: str
+    pub created_at: str
+}
+
+priv fn checked_version(number: i64, label: str, snapshot: syncmerge.Value, created_at: str) -> CheckedVersion needs { std.sys.Clock } fails { Invalid } {
+    if number < 1i64 {
+        fail invalid_msg("Recipe 1: saved version 1 must be numbered 1 or more.")
+    }
+    if number > 1_000_000_000i64 {
+        fail invalid_msg("Recipe 1: saved version 1 must be numbered at most 1,000,000,000.")
+    }
+    let parsed_result: Result<ParsedSnapshot, Invalid> = try { parse_snapshot(snapshot)? }
+    let parsed: ParsedSnapshot = match parsed_result {
+        .Ok(v) => v,
+        .Err(_) => fail invalid_msg("Recipe 1: version ${number} has a snapshot that could not be read."),
+    }
+    if parsed.schema_version != 1u8 {
+        fail invalid_msg("Recipe 1: version ${number} has a snapshot that could not be read.")
+    }
+    let .Some(stamp) = clamped_timestamp(created_at) else {
+        fail invalid_msg("Recipe 1: version ${number} has no valid date.")
+    }
+    CheckedVersion {
+        number,
+        label: scale.trim_unicode(label),
+        snapshot_json: encode_snapshot(parsed),
+        created_at: stamp,
+    }
+}
+
+/// `transfer::checked_chat_message(1, 1, ..., allow_ready = true)`.
+priv fn checked_chat_message(
+    role: str,
+    content: str,
+    status: str,
+    change_label: str,
+    change_state: str,
+    source_list: Vec<syncmerge.TransferSource>,
+    created_at: str,
+    allow_ready: bool,
+) -> CheckedChat needs { std.sys.Clock } fails { Invalid } {
+    if role != "user" && role != "assistant" && role != "change" {
+        fail invalid_msg("Recipe 1: chat message 1 has an unknown role.")
+    }
+    if status != "done" && status != "failed" && status != "needs_settings" {
+        fail invalid_msg("Recipe 1: chat message 1 has an unknown status.")
+    }
+    let state_ok: bool = if allow_ready {
+        change_state == "" || change_state == "ready" || change_state == "applied"
+            || change_state == "discarded" || change_state == "failed"
+    } else {
+        change_state == "" || change_state == "applied" || change_state == "discarded"
+            || change_state == "failed"
+    }
+    if !state_ok {
+        fail invalid_msg("Recipe 1: chat message 1 has an unknown change state.")
+    }
+    let sources: Vec<syncmerge.TransferSource> = []
+    for i in 0..source_list.len() {
+        let source: syncmerge.TransferSource = source_list[i]
+        let url: str = scale.trim_unicode(source.url)
+        if !is_web_link(url) {
+            fail invalid_msg("Recipe 1: chat message 1 has a source that is not a web link.")
+        }
+        sources.push(syncmerge.TransferSource {
+            title: scale.trim_unicode(source.title),
+            url,
+        })
+    }
+    let .Some(stamp) = clamped_timestamp(created_at) else {
+        fail invalid_msg("Recipe 1: chat message 1 has no valid date.")
+    }
+    CheckedChat {
+        role: role.clone(),
+        content: content.clone(),
+        status: status.clone(),
+        change_label: scale.trim_unicode(change_label),
+        change_state: change_state.clone(),
+        sources,
+        created_at: stamp,
+    }
+}
+
+/// `transfer::checked_note_body(1, 1, ...)`.
+priv fn checked_note_body(body: str, has_photo: bool) -> str fails { Invalid } {
+    let text: str = scale.trim_unicode(body)
+    let text: str = text.replace("\r\n", "\n")
+    if text == "" && !has_photo {
+        fail invalid_msg("Recipe 1: note 1 has no text and no photo.")
+    }
+    text
+}
+
+/// `transfer::checked_note_dates(1, 1, ...)`.
+priv fn checked_note_dates(created_at: str, updated_at: str) -> (str, str) needs { std.sys.Clock } fails { Invalid } {
+    let .Some(created) = clamped_timestamp(created_at) else {
+        fail invalid_msg("Recipe 1: note 1 has no valid date.")
+    }
+    let .Some(updated) = clamped_timestamp(updated_at) else {
+        fail invalid_msg("Recipe 1: note 1 has no valid date.")
+    }
+    (created, updated)
+}

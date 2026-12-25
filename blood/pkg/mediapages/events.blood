@@ -1,0 +1,359 @@
+/// Per-URL review state derived from the same event stream the browser receives, along with
+/// pure helpers ported from `src/ai.rs` (`parse_debug_urls`, `absorb_event`, import wording).
+namespace mediapages;
+
+pub const MAX_DEBUG_URLS: u64 = 5u64;
+
+pub fn debug_url_state_empty(source_url: str) -> DebugUrlState {
+    DebugUrlState {
+        source_url: source_url.clone(),
+        status: "queued",
+        title: "",
+        description: "",
+        duration_seconds: Option.None,
+        transcript: "",
+        cleaned_recipe_text: "",
+        warnings: Vec.new(),
+        captures: Vec.new(),
+        cards: Vec.new(),
+        error_message: "",
+        error_settings: false,
+        description_read: false,
+        audio_read: false,
+        ocr_read: false,
+    }
+}
+
+pub struct DebugUrlState {
+    pub source_url: str
+    pub status: str
+    pub title: str
+    pub description: str
+    pub duration_seconds: Option<u64>
+    pub transcript: str
+    pub cleaned_recipe_text: str
+    pub warnings: Vec<str>
+    pub captures: Vec<DebugCaptureRow>
+    pub cards: Vec<DebugCardRow>
+    pub error_message: str
+    pub error_settings: bool
+    pub description_read: bool
+    pub audio_read: bool
+    pub ocr_read: bool
+}
+
+pub struct DebugCaptureRow {
+    pub seconds: u64,
+    pub image: str,
+    pub raw: str,
+    pub cleaned: Option<str>,
+    pub card: Option<u64>,
+}
+
+pub struct DebugCardRow {
+    pub seconds: u64,
+    pub text: str,
+    pub kept: bool,
+}
+
+pub fn active_run_id_ok(run_id: str) -> bool {
+    if run_id.len() == 0u64 || run_id.len() > 64u64 { return false }
+    for i in 0..run_id.len() {
+        let b: u8 = run_id.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_frame_file(file: str) -> bool {
+    if file.len() != 9u64 { return false }
+    if file.byte(0u64) != 'f' { return false }
+    for i in 1u64..5u64 {
+        let b: u8 = file.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    file[5u64..9u64] == ".jpg"
+}
+
+pub fn parse_debug_urls(raw: str) -> (Vec<str>, Vec<str>) {
+    let urls: Vec<str> = Vec.new()
+    let errors: Vec<str> = Vec.new()
+    let lines: Vec<str> = mediatext.uni_lines(raw)
+    for index in 0..lines.len() {
+        let line: str = mediatext.uni_trim(lines[index].clone())
+        if line.len() == 0u64 { continue }
+        let line_number: u64 = index + 1u64
+        if urls.len() >= MAX_DEBUG_URLS {
+            errors.push("Line ${line_number}: a run extracts at most $MAX_DEBUG_URLS URLs.")
+            break
+        }
+        let canon: std.Result<str, web.Error> = try {
+            std.Result.Ok(media.canonical_social_url(line)?)
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match canon {
+            std.Result.Ok { value: u } => urls.push(u),
+            std.Result.Err { error } => {
+                let message: str = match error {
+                    web.Error.BadRequest(m) => m.clone(),
+                    other => web.Error.user_message(other),
+                }
+                errors.push("Line ${line_number}: $message")
+            },
+        }
+    }
+    (urls, errors)
+}
+
+pub fn absorb_event(mut states: Vec<DebugUrlState>, event: std.json.Value) {
+    let index: Option<u64> = media.ju64(event.clone(), "url")
+    if index is Option.None { return }
+    let idx: u64 = match index { Option.Some { value: v } => v, Option.None => return }
+    if idx >= states.len() { return }
+    let kind: Option<str> = media.jstr(event.clone(), "kind")
+    let k: str = match kind { Option.Some { value: v } => v, Option.None => return }
+    match k {
+        "description" => {
+            states[idx].title = media.jstr(event.clone(), "title") ?? ""
+            states[idx].description = media.jstr(event.clone(), "description") ?? ""
+            states[idx].duration_seconds = media.ju64(event.clone(), "durationSeconds")
+            states[idx].description_read = true
+        },
+        "audio" => {
+            states[idx].transcript = media.jstr(event.clone(), "transcript") ?? ""
+            states[idx].audio_read = true
+        },
+        "cleaned" => {
+            states[idx].cleaned_recipe_text = media.jstr(event.clone(), "text") ?? ""
+        },
+        "warning" => {
+            let message: str = media.jstr(event.clone(), "message") ?? ""
+            if message.len() > 0u64 {
+                let last_ok: bool = if states[idx].warnings.len() == 0u64 { false } else {
+                    states[idx].warnings[states[idx].warnings.len() - 1u64] == message
+                }
+                if !last_ok { states[idx].warnings.push(message) }
+            }
+        },
+        "ocr-captures" => {
+            let captures: Vec<DebugCaptureRow> = Vec.new()
+            for cap in media.jarray(event.clone(), "captures") {
+                let sec_opt: Option<u64> = media.ju64(cap.clone(), "seconds")
+                match sec_opt {
+                    Option.Some { value: secs } => {
+                        let image: str = media.jstr(cap.clone(), "image") ?? ""
+                        let raw: str = media.jstr(cap.clone(), "raw") ?? ""
+                        let cleaned: Option<str> = media.jstr(cap.clone(), "text")
+                        let card: Option<u64> = media.ju64(cap.clone(), "card")
+                        captures.push(DebugCaptureRow { seconds: secs, image, raw, cleaned, card })
+                    },
+                    Option.None => (),
+                }
+            }
+            states[idx].captures = captures
+            let cards: Vec<DebugCardRow> = Vec.new()
+            for card in media.jarray(event.clone(), "cards") {
+                match media.ju64(card.clone(), "seconds") {
+                    Option.Some { value: secs } => {
+                        let text: str = media.jstr(card.clone(), "text") ?? ""
+                        let kept: bool = media.jbool(card.clone(), "kept") ?? false
+                        cards.push(DebugCardRow { seconds: secs, text, kept })
+                    },
+                    Option.None => (),
+                }
+            }
+            states[idx].cards = cards
+            states[idx].ocr_read = true
+        },
+        "status" => {
+            states[idx].status = media.jstr(event.clone(), "state") ?? ""
+        },
+        "error" => {
+            states[idx].status = "failed"
+            states[idx].error_message = media.jstr(event.clone(), "message") ?? ""
+            states[idx].error_settings = media.jbool(event.clone(), "settings") ?? false
+        },
+        _ => (),
+    }
+}
+
+/// Replays a run's event history into the per-URL review state and the import draft link.
+pub fn states_from_events(urls: Vec<str>, events: Vec<str>, purpose: str) -> (Vec<DebugUrlState>, Option<str>) {
+    let states: Vec<DebugUrlState> = Vec.with_capacity(urls.len())
+    for i in 0..urls.len() {
+        states.push(debug_url_state_empty(urls[i].clone()))
+    }
+    let draft: Option<str> = Option.None
+    for i in 0..events.len() {
+        let parsed: std.Result<std.json.Value, std.json.Bad> = try {
+            std.Result.Ok(std.json.Value.parse(events[i].clone())?)
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match parsed {
+            std.Result.Ok { value: ev } => {
+                absorb_event(mut states, ev.clone())
+                let is_result: bool = match media.jstr(ev.clone(), "kind") { Option.Some { value: k } => k == "result", Option.None => false }
+                if is_result {
+                    let ok: bool = media.jbool(ev.clone(), "ok") ?? false
+                    if ok {
+                        let idx: u64 = media.ju64(ev.clone(), "url") ?? 0u64
+                        if idx < states.len() {
+                            if purpose == "import" { states[idx].status = "ready" } else { states[idx].status = "done" }
+                        }
+                        match media.jstr(ev.clone(), "draftUrl") {
+                            Option.Some { value: u } => draft = Option.Some { value: u },
+                            Option.None => (),
+                        }
+                    }
+                }
+            },
+            std.Result.Err { error: _ } => (),
+        }
+    }
+    (states, draft)
+}
+
+pub fn debug_url_view(move state: DebugUrlState, frames_base: str, url_index: u64) -> views.DebugUrlView {
+    let captures: Vec<views.MediaDebugCaptureView> = Vec.with_capacity(state.captures.len())
+    for i in 0..state.captures.len() {
+        let c = state.captures[i]
+        let image_url: Option<str> = if c.image.len() == 0u64 { Option.None } else {
+            Option.Some { value: "${frames_base}/${url_index}/${c.image}" }
+        }
+        captures.push(views.MediaDebugCaptureView {
+            seconds: c.seconds,
+            image_url,
+            raw: c.raw.clone(),
+            cleaned: c.cleaned.clone(),
+            card: c.card,
+        })
+    }
+    let cards: Vec<views.MediaDebugCardView> = Vec.with_capacity(state.cards.len())
+    for i in 0..state.cards.len() {
+        cards.push(views.MediaDebugCardView {
+            seconds: state.cards[i].seconds,
+            text: state.cards[i].text.clone(),
+            kept: state.cards[i].kept,
+        })
+    }
+    views.DebugUrlView {
+        source_url: state.source_url,
+        status: state.status,
+        title: state.title,
+        description: state.description,
+        duration_seconds: state.duration_seconds,
+        transcript: state.transcript,
+        cleaned_recipe_text: state.cleaned_recipe_text,
+        warnings: state.warnings,
+        error_message: state.error_message,
+        error_settings: state.error_settings,
+        captures,
+        cards,
+    }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1u64 { "1 $one" } else { "$n $many" }
+}
+
+pub fn import_sources(state: DebugUrlState, channels: mediatext.MediaChannels, stopped: bool) -> Vec<views.ImportSourceView> {
+    let caption_words: u64 = mediatext.uni_split_whitespace(state.description.clone()).len()
+    let caption: Option<str> = if caption_words > 0u64 {
+        Option.Some { value: plural(caption_words, "word", "words") }
+    } else if mediatext.uni_trim(state.title.clone()).len() > 0u64 {
+        Option.Some { value: "Title only" }
+    } else { Option.None }
+    let speech_words: u64 = mediatext.uni_split_whitespace(state.transcript.clone()).len()
+    let kept_cards: u64 = 0u64
+    for i in 0..state.cards.len() { if state.cards[i].kept { kept_cards = kept_cards.wrapping_add(1u64) } }
+    let cards: u64 = if kept_cards > 0u64 { kept_cards } else {
+        let n: u64 = 0u64
+        for i in 0..state.captures.len() { if state.captures[i].cleaned is Option.Some { n = n.wrapping_add(1u64) } }
+        n
+    }
+    let out: Vec<views.ImportSourceView> = Vec.with_capacity(3u64)
+    // description
+    {
+        let (s, detail): (str, str) = if !channels.description {
+            ("skipped", "Skipped")
+        } else if caption is Option.Some && state.description_read {
+            ("found", match caption { Option.Some { value: v } => v, Option.None => "" })
+        } else if state.description_read {
+            ("none", "No caption")
+        } else if stopped {
+            ("none", "Not read")
+        } else {
+            ("waiting", "Reading…")
+        }
+        out.push(views.ImportSourceView { key: "description", label: "Caption", state: s, detail })
+    }
+    // audio
+    {
+        let found: Option<str> = if speech_words > 0u64 { Option.Some { value: plural(speech_words, "word", "words") } } else { Option.None }
+        let (s, detail): (str, str) = if !channels.audio {
+            ("skipped", "Skipped")
+        } else if found is Option.Some && state.audio_read {
+            ("found", match found { Option.Some { value: v } => v, Option.None => "" })
+        } else if state.audio_read {
+            ("none", "No speech")
+        } else if stopped {
+            ("none", "Not read")
+        } else {
+            ("waiting", "Listening…")
+        }
+        out.push(views.ImportSourceView { key: "audio", label: "Speech", state: s, detail })
+    }
+    // ocr
+    {
+        let found: Option<str> = if cards > 0u64 { Option.Some { value: plural(cards, "card", "cards") } } else { Option.None }
+        let (s, detail): (str, str) = if !channels.ocr {
+            ("skipped", "Skipped")
+        } else if found is Option.Some && state.ocr_read {
+            ("found", match found { Option.Some { value: v } => v, Option.None => "" })
+        } else if state.ocr_read {
+            ("none", "No text found")
+        } else if stopped {
+            ("none", "Not read")
+        } else {
+            ("waiting", "Reading frames…")
+        }
+        out.push(views.ImportSourceView { key: "ocr", label: "On-screen text", state: s, detail })
+    }
+    out
+}
+
+fn hex_upper(b: u8) -> u8 {
+    if b < 10u8 { 48u8 + b } else { 65u8 + (b - 10u8) }
+}
+
+pub fn form_url_encode(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let safe: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '*' || b == '-' || b == '.' || b == '_'
+        if safe {
+            out.push_byte(b & 127u8)
+        } else if b == ' ' {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper((b >> 4u8) & 15u8) & 127u8)
+            out.push_byte(hex_upper(b & 15u8) & 127u8)
+        }
+    }
+    out
+}
+
+pub fn retry_url(source_url: str) -> str {
+    let out: str = "/recipes/new?url="
+    out.push(form_url_encode(source_url))
+    out
+}
+
+pub fn source_from_evidence(e: mediatext.MediaEvidence) -> recipe.Source {
+    recipe.Source { title: mediatext.MediaEvidence.source_title(e.clone()), url: e.source_url.clone() }
+}

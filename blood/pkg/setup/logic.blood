@@ -1,0 +1,379 @@
+/// Pure and database-backed logic for the Settings and onboarding pages.
+namespace setup
+
+priv fn db_ok<T: ?Discard>(what: str, move result: Result<T, sql.Error>) -> T fails { web.Error } {
+    match move result {
+        .Ok(v) => v,
+        .Err(e) => fail base.db_error(what, e),
+    }
+}
+
+/// Rust `str::trim` (Unicode whitespace).
+pub fn trim_text(text: str) -> str { scale.trim_unicode(text).clone() }
+
+pub fn str_in(values: [str], want: str) -> bool {
+    for v in values { if v == want { return true } }
+    false
+}
+
+/// The `ai_provider` values of the removed subscription sign-in.
+pub fn is_subscription_provider(provider: str) -> bool {
+    provider == settings.PROVIDER_CODEX || provider == settings.PROVIDER_CLAUDE
+}
+
+/// Whether a provider value can run with an API key (one definition in `pkg/settings`).
+pub fn provider_configured_key(user_id: str, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
+    settings.provider_configured(user_id, provider)?
+}
+
+/// Whether the account has its own API-key setup.
+pub fn own_api_configured(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    settings.own_ai_configured(user_id)?
+}
+
+/// The account whose API-key setup serves `user_id`.
+pub fn api_account(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    settings.ai_account(user_id)?
+}
+
+/// Whether an account's API-key setup is ready to generate.
+pub fn api_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
+    match (try { settings.ai_ready(user_id)? }) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        },
+    }
+}
+
+/// Whether an account should be sent to the guided AI setup.
+pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    settings.needs_ai_onboarding(user_id)?
+}
+
+/// The `ai_provider` value's summary as Settings/onboarding show it: label and model.
+pub fn ai_summary(ai_user: str, default_model: str) -> str needs { sql.Db } fails { sql.Error } {
+    let provider: str = settings.ai_provider(ai_user.clone())?
+    let label: str = ""
+    let model: str = ""
+    if provider == settings.PROVIDER_CODEX {
+        label = "Codex (ChatGPT)"
+        model = settings.selected_model(ai_user, default_model)?
+    } else if provider == settings.PROVIDER_CLAUDE {
+        label = "Claude (Pro/Max)"
+        model = settings.selected_claude_model(ai_user)?
+    } else {
+        match settings.find_endpoint(ai_user.clone(), provider)? {
+            .Some(endpoint) => {
+                label = endpoint.name.clone()
+                model = settings.endpoint_model(endpoint)
+            }
+            .None => {
+                label = "Codex (ChatGPT)"
+                model = ""
+            }
+        }
+    }
+    if trim_text(model) == "" { label.clone() } else { "$label · $model" }
+}
+
+/// Whether the account's video cleaner can run with its API-key provider.
+pub fn media_cleaner_configured_key(user_id: str) -> bool needs { sql.Db, std.Log } {
+    match (try { settings.media_cleaner_ready(user_id)? }) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        },
+    }
+}
+
+/// Whether the provider refused the login an API-key setup generates with.
+pub fn active_login_refused(ai_user: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let provider: str = settings.ai_provider(ai_user.clone())?
+    if is_subscription_provider(provider.clone()) { return false }
+    match settings.find_endpoint(ai_user, provider)? {
+        .Some(endpoint) => endpoint.auth_failed,
+        .None => false,
+    }
+}
+
+/// Whether the recipe chat (the chat panel above a recipe) is on for this account.
+pub fn chat_enabled(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    match settings.app_setting(user_id, "recipe_chat")? {
+        .Some(v) => v != "off",
+        .None => true,
+    }
+}
+
+pub fn embeddings_configured() -> bool needs { base.Settings } {
+    match base.Settings.config().embedding_url {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Model options for a select: `values` with the saved model kept first when it is
+/// missing. An empty saved model adds nothing (the select's own first option is used).
+pub fn select_options(mut values: Vec<str>, current: str) -> Vec<views.SelectOption> {
+    let present: bool = false
+    for v in values {
+        if v == current { present = true; break }
+    }
+    if current != "" && !present {
+        let _ = values.insert(0u64, current.clone()) ?? ()
+    }
+    let out: Vec<views.SelectOption> = Vec.with_capacity(values.len())
+    for v in values {
+        out.push(views.SelectOption { value: v.clone(), selected: v == current })
+    }
+    out
+}
+
+/// Options for a model select: the discovered catalogue when non-empty, else the
+/// provider's fallback list, with the current selection kept.
+pub fn model_options(fresh: Vec<str>, current: str, fallback: [str]) -> Vec<views.SelectOption> {
+    let values: Vec<str> = if fresh.len() == 0u64 {
+        let out: Vec<str> = Vec.with_capacity(fallback.len())
+        for m in fallback { out.push(m.clone()) }
+        out
+    } else {
+        fresh
+    }
+    select_options(mut values, current)
+}
+
+pub fn effort_options(current: str) -> Vec<views.SelectOption> {
+    let out: Vec<views.SelectOption> = Vec.with_capacity(settings.REASONING_EFFORTS.len())
+    for e in settings.REASONING_EFFORTS {
+        out.push(views.SelectOption { value: e.clone(), selected: e == current })
+    }
+    out
+}
+
+/// Provider presets the onboarding form offers: OpenRouter among the first, chosen
+/// by default, then every other preset in Rust's order.
+pub fn onboarding_presets() -> Vec<settings.ProviderPreset> {
+    let out: Vec<settings.ProviderPreset> = Vec.with_capacity(settings.PROVIDER_PRESETS.len())
+    match settings.preset_for_key("openrouter") {
+        .Some(p) => out.push(p),
+        .None => (),
+    }
+    for p in settings.PROVIDER_PRESETS {
+        if p.key != "openrouter" { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn view_preset(p: settings.ProviderPreset) -> views.ProviderPreset {
+    views.ProviderPreset {
+        key: p.key.clone(),
+        label: p.label.clone(),
+        spec: p.spec.clone(),
+        base_url: p.base_url.clone(),
+        default_model: p.default_model.clone(),
+        custom: p.custom,
+    }
+}
+
+pub fn web_search_providers() -> Vec<views.ProviderPair> {
+    let out: Vec<views.ProviderPair> = Vec.with_capacity(3u64)
+    let flat: [str] = settings.WEB_SEARCH_PROVIDERS
+    let i: u64 = 0u64
+    while i + 1u64 < flat.len() {
+        out.push(views.ProviderPair { key: flat[i].clone(), label: flat[i + 1u64].clone() })
+        i += 2u64
+    }
+    out
+}
+
+/// Flags an endpoint login after a model listing: a success clears the flag, a refusal
+/// sets it, any other failure leaves it alone (as Rust's `track_login` does).
+pub fn mark_endpoint_login(id: str, refused: bool) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    match (try { settings.mark_login_refused(settings.Login.Endpoint { id: id.clone() }, refused)? }) {
+        .Ok(_) => (),
+        .Err(e) => fail base.db_error("recording login health", e),
+    }
+}
+
+priv fn same_base(configured: str, official: str) -> bool {
+    let b: str = trim_text(configured)
+    let end: u64 = b.len()
+    while end > 0u64 && b.byte(end - 1u64) == '/' { end -= 1u64 }
+    let trimmed: str = if end == 0u64 { "" } else { b[0u64..end].clone() }
+    trimmed == official
+}
+
+/// Whether this endpoint's host is OpenRouter. Its `/models` list is public,
+/// so only the authenticated `/api/v1/key` call proves the key.
+pub fn is_openrouter_endpoint(endpoint: settings.Endpoint) -> bool {
+    let spec: str = trim_text(endpoint.spec)
+    let raw: str = trim_text(endpoint.base_url)
+    if raw == "" { return spec == "openrouter" }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(raw)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match parsed {
+        .Some(u) => std.text.eq_ignore_ascii_case(u.host, "openrouter.ai"),
+        .None => false,
+    }
+}
+
+/// Whether a successful model listing proves the API key was accepted. Each
+/// built-in provider's documented `/models` endpoint requires the key; custom
+/// servers and OpenRouter's public `/models` do not prove it.
+pub fn models_prove_key(endpoint: settings.Endpoint) -> bool {
+    if trim_text(endpoint.api_key) == "" { return false }
+    let spec: str = trim_text(endpoint.spec)
+    if spec == settings.OPENAI_COMPATIBLE_SPEC || is_openrouter_endpoint(endpoint.clone()) {
+        return false
+    }
+    if spec == settings.ANTHROPIC_SPEC {
+        return same_base(endpoint.base_url.clone(), "https://api.anthropic.com")
+    }
+    if spec == settings.OPENAI_SPEC {
+        return same_base(endpoint.base_url.clone(), "https://api.openai.com/v1")
+    }
+    match settings.preset_for_spec(spec) {
+        .Some(p) => !p.custom,
+        .None => false,
+    }
+}
+
+/// Outcome of asking the model service for an endpoint's models.
+pub enum ProbeOutcome {
+    Models(Vec<str>)
+    Refused
+    Failed
+}
+
+/// Asks the model service for an endpoint's models and records the login outcome.
+pub fn probe_endpoint_models(endpoint: settings.Endpoint) -> ProbeOutcome needs { sql.Db, std.sys.Clock, EndpointModels } fails { web.Error } {
+    let id: str = endpoint.id.clone()
+    let result: Result<Vec<str>, ModelProbeError> = EndpointModels.list_models(endpoint)
+    match move result {
+        .Ok(models) => {
+            if models_prove_key(endpoint.clone()) { mark_endpoint_login(id, false)? }
+            .Models(models.clone())
+        }
+        .Err(.Refused) => {
+            mark_endpoint_login(id, true)?
+            .Refused
+        }
+        .Err(.Failed) => .Failed,
+    }
+}
+
+/// Lists an endpoint's models for Settings/models or a check, reusing a fresh cached
+/// catalogue and keeping the last one when discovery fails (Rust's `rediscover_models`).
+pub fn discover_endpoint_models(endpoint: settings.Endpoint) -> Vec<str> needs { sql.Db, std.sys.Clock, EndpointModels, ModelStore, std.Log } fails { web.Error } {
+    let key: str = endpoint.id.clone()
+    match ModelStore.fresh(key.clone()) {
+        .Some(models) => return models,
+        .None => (),
+    }
+    match probe_endpoint_models(endpoint)? {
+        .Models(models) => {
+            if models.len() > 0u64 {
+                ModelStore.store(key.clone(), models.clone())
+                return models
+            }
+            ModelStore.cached(key)
+        }
+        .Refused => {
+            std.Log.warn("Model discovery failed", [std.log.Field.Str("source", key)])
+            ModelStore.cached(key)
+        }
+        .Failed => {
+            std.Log.warn("Model discovery failed", [std.log.Field.Str("source", key)])
+            ModelStore.cached(key)
+        }
+    }
+}
+
+/// Rust `normalise_url`: a required http(s) URL with a host, canonicalised and
+/// without trailing slashes. Uses the shared URL canonicaliser from `groups`.
+pub fn normalise_url(raw: str, name: str) -> str fails { web.Error } {
+    let _trimmed: str = base.required(raw.clone(), name.clone())?
+    match groups.public_base_url(raw) {
+        .Some(url) => url,
+        .None => fail web.Error.BadRequest("$name must be a web address starting with http:// or https://, such as https://api.example.com/v1."),
+    }
+}
+
+/// A display name for a new endpoint: the provider's label, or a custom server's
+/// host, numbered when the user already has one by that name.
+pub fn endpoint_name(user_id: str, preset: settings.ProviderPreset, base_url: str) -> str needs { sql.Db } fails { web.Error } {
+    let base: str = if preset.custom {
+        let parts: Vec<str> = base_url.split("://")
+        let without_scheme: str = if parts.len() > 1u64 { parts[1].clone() } else { base_url.clone() }
+        let host_parts: Vec<str> = without_scheme.split("/")
+        if host_parts.len() > 0u64 { host_parts[0].clone() } else { without_scheme.clone() }
+    } else {
+        preset.label.clone()
+    }
+    let taken: Vec<str> = []
+    let endpoints: Vec<settings.Endpoint> = db_ok("loading endpoints", try { settings.list_endpoints(user_id.clone())? })?
+    for e in endpoints {
+        taken.push(e.name.clone())
+    }
+    let name: str = base.clone()
+    let n: u64 = 2u64
+    while taken.contains(name.clone()) {
+        name = "${base} $n"
+        n += 1u64
+    }
+    name.clone()
+}
+
+/// Validates and stores one AI endpoint from a provider picker form, making it the
+/// account's active provider. Returns the new endpoint's id. The raw key is only
+/// ever written to the database.
+pub fn create_endpoint(user_id: str, form_provider: str, form_base_url: str, form_api_key: str, form_model: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let provider: str = trim_text(form_provider)
+    let .Some(preset) = settings.preset_for_key(provider) else {
+        fail web.Error.BadRequest("Choose an AI provider.")
+    }
+    let base_url: str = ""
+    let model: str = ""
+    if preset.custom {
+        base_url = normalise_url(form_base_url, "Server URL")?
+        model = trim_text(form_model)
+    } else {
+        base_url = preset.base_url.clone()
+        model = ""
+    }
+    let api_key: str = trim_text(form_api_key)
+    if api_key == "" && preset.spec != settings.OPENAI_COMPATIBLE_SPEC {
+        fail web.Error.BadRequest("Enter the API key.")
+    }
+    if !settings.header_safe_key(api_key.clone()) {
+        fail web.Error.BadRequest("That does not look like an API key: paste the key alone, without spaces.")
+    }
+    let name: str = endpoint_name(user_id.clone(), preset.clone(), base_url.clone())?
+    let id: str = db_ok("adding an endpoint", try {
+        settings.insert_endpoint(user_id.clone(), name.clone(), preset.spec.clone(), base_url.clone(), api_key.clone(), model.clone())?
+    })?
+    let _ = db_ok("saving the AI provider", try {
+        settings.set_app_setting(user_id, "ai_provider", id.clone())?
+    })?
+    id.clone()
+}
+
+/// Rust's `save_switch`: a checkbox any present value means "on".
+pub fn save_switch(user_id: str, key: str, present: bool) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let value: str = if present { "on" } else { "off" }
+    let _ = db_ok("saving a switch", try { settings.set_app_setting(user_id, key, value)? })?
+}
+
+/// The cleaner cache key for a stored cleaner provider value or active provider.
+pub fn cleaner_cache_key(cleaner_provider: str, provider: str) -> str {
+    let source: str = if cleaner_provider == "" { provider.clone() } else { cleaner_provider.clone() }
+    match settings.pi_provider_for(source.clone()) {
+        .Some(pi) => pi,
+        .None => source,
+    }
+}

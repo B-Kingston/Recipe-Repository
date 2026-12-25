@@ -1,0 +1,266 @@
+namespace recipe;
+
+/// Why a generated recipe was refused; `message` matches the Rust `warn!` text.
+@derive(Eq)
+pub enum GeneratedError {
+    BasicContent {
+        pub title_empty: bool
+        pub ingredient_count: u64
+        pub step_count: u64
+        pub prep_minutes: i64
+        pub cook_minutes: i64
+        pub servings: i64
+    }
+    StepContent {
+        pub step: u64
+    }
+    StepIngredientUse {
+        pub step: u64
+        pub ingredient: u64
+    }
+    StepInputReference {
+        pub step: u64
+        pub input: u64
+    }
+    UnallocatedIngredients {
+        pub used: u64
+        pub total: u64
+    }
+    InvalidConsumers {
+        pub consumers: Vec<u64>
+    }
+}
+
+pub fn GeneratedError.message(e: GeneratedError) -> str {
+    match e {
+        .BasicContent { .. } => "AI recipe failed basic content checks"
+        .StepContent { .. } => "AI recipe step failed content checks"
+        .StepIngredientUse { .. } => "AI recipe step ingredient use is invalid"
+        .StepInputReference { .. } => "AI recipe step input reference is invalid"
+        .UnallocatedIngredients { .. } => "AI recipe did not allocate every ingredient"
+        .InvalidConsumers { .. } => "AI recipe step graph has invalid consumers"
+    }
+}
+
+
+priv fn bool_text(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn consumers_text(values: Vec<u64>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < values.len() {
+        if i > 0u64 { out.push(", ") }
+        std.text.push_u64(mut out, values[i])
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// The full Rust `warn!` record: base message then its fields, `|`-separated,
+/// with `InvalidConsumers` formatted like Rust's `{:?}` list.
+pub fn GeneratedError.warn_text(e: GeneratedError) -> str {
+    let msg: str = e.message()
+    match e {
+        .BasicContent { title_empty, ingredient_count, step_count, prep_minutes, cook_minutes, servings } => {
+            "${msg}|${bool_text(title_empty)}|${ingredient_count}|${step_count}|${prep_minutes}|${cook_minutes}|${servings}"
+        }
+        .StepContent { step } => "${msg}|${step}",
+        .StepIngredientUse { step, ingredient } => "${msg}|${step}|${ingredient}",
+        .StepInputReference { step, input } => "${msg}|${step}|${input}",
+        .UnallocatedIngredients { used, total } => "${msg}|${used}|${total}",
+        .InvalidConsumers { consumers } => "${msg}|${consumers_text(consumers)}",
+    }
+}
+
+/// Most ingredients, and most steps, a generated recipe may have.
+priv const MAX_GENERATED_ITEMS: u64 = 100u64
+/// Longest step timer a generated recipe may set: a week.
+priv const MAX_TIMER_SECONDS: i64 = 604800i64
+
+priv fn any_blank_name(ingredients: [Ingredient]) -> bool {
+    for ingredient in ingredients {
+        if scale.trim_unicode(ingredient.name).is_empty() { return true }
+    }
+    false
+}
+
+pub fn validate_generated(recipe: GeneratedRecipe) -> Result<(), GeneratedError> {
+    let title_empty: bool = scale.trim_unicode(recipe.title).is_empty()
+    let bad_ingredient: bool = any_blank_name(recipe.ingredients)
+    if title_empty
+        || recipe.ingredients.is_empty()
+        || recipe.ingredients.len() > MAX_GENERATED_ITEMS
+        || bad_ingredient
+        || recipe.steps.len() < 2u64
+        || recipe.steps.len() > MAX_GENERATED_ITEMS
+        || recipe.prep_minutes < 0i64
+        || recipe.cook_minutes < 0i64
+        || recipe.servings < 0i64
+    {
+        return .Err(GeneratedError.BasicContent {
+            title_empty,
+            ingredient_count: recipe.ingredients.len(),
+            step_count: recipe.steps.len(),
+            prep_minutes: recipe.prep_minutes,
+            cook_minutes: recipe.cook_minutes,
+            servings: recipe.servings,
+        })
+    }
+    let used_ingredients: Set<u64> = Set.new<u64>()
+    let consumers: Vec<u64> = []
+    for _ in 0..recipe.steps.len() { consumers.push(0u64) }
+    for index in 0..recipe.steps.len() {
+        let step: GeneratedStep = recipe.steps[index].clone()
+        if scale.trim_unicode(step.text).is_empty()
+            || scale.trim_unicode(step.chart_label).is_empty()
+            || !(step.timer_seconds >= 0i64 && step.timer_seconds <= MAX_TIMER_SECONDS)
+        {
+            return .Err(GeneratedError.StepContent { step: index })
+        }
+        let local_ingredients: Set<u64> = Set.new<u64>()
+        let local_inputs: Set<u64> = Set.new<u64>()
+        for use_ in step.ingredient_uses {
+            if use_.ingredient >= recipe.ingredients.len()
+                || scale.trim_unicode(use_.amount).is_empty()
+                || !local_ingredients.insert(use_.ingredient)
+            {
+                return .Err(GeneratedError.StepIngredientUse { step: index, ingredient: use_.ingredient })
+            }
+            let _ = used_ingredients.insert(use_.ingredient)
+        }
+        for input in step.input_steps {
+            if input >= index || !local_inputs.insert(input) {
+                return .Err(GeneratedError.StepInputReference { step: index, input })
+            }
+            consumers[input] = consumers[input] + 1u64
+        }
+    }
+    if used_ingredients.len() != recipe.ingredients.len() {
+        return .Err(GeneratedError.UnallocatedIngredients {
+            used: used_ingredients.len(),
+            total: recipe.ingredients.len(),
+        })
+    }
+    let last: u64 = recipe.steps.len() - 1u64
+    let bad_consumers: bool = consumers[last] != 0u64
+    let i: u64 = 0u64
+    while i < last {
+        if consumers[i] != 1u64 { bad_consumers = true }
+        i += 1u64
+    }
+    if bad_consumers {
+        return .Err(GeneratedError.InvalidConsumers { consumers })
+    }
+    .Ok(())
+}
+
+pub fn normalize_generated(mut recipe: GeneratedRecipe) -> Result<(), GeneratedError> {
+    let cleaned_plate: str = clean_plate_name(recipe.plate_name)
+    recipe.plate_name = cleaned_plate
+    let cleaned_description: str = strip_markdown_links(recipe.description)
+    recipe.description = cleaned_description
+    for step in mut recipe.steps {
+        let cleaned_text: str = strip_markdown_links(step.text)
+        step.text = cleaned_text
+    }
+    let proposed: Vec<i64> = recipe.serving_choices.clone()
+    recipe.serving_choices = scale.serving_choices(.Some(recipe.servings), proposed)
+    let ing_names: Vec<str> = []
+    for ingredient in recipe.ingredients {
+        ing_names.push(ingredient.name.clone())
+    }
+    for step in mut recipe.steps {
+        let uses: Vec<IngredientUse> = step.ingredient_uses.clone()
+        let list: Vec<str> = []
+        for use_ in uses {
+            if use_.ingredient < ing_names.len() {
+                let name: str = ing_names[use_.ingredient].clone()
+                let line: str = scale.trim_unicode("${scale.trim_unicode(use_.amount)} ${name}")
+                list.push(line)
+            }
+        }
+        step.ingredients = list
+    }
+    validate_generated(recipe)
+}
+
+priv fn find_sub_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len { return .None }
+    try {
+        .Some(std.text.find_from(s, needle, from)?)
+    } catch {
+        NotFound => .None
+    }
+}
+
+/// Text fields render as plain text, so Markdown links become their label, and a
+/// parenthesised citation such as ` ([pbs.org](https://…))` is removed.
+pub fn strip_markdown_links(text: str) -> str {
+    let n: u64 = text.len
+    let out: str = ""
+    let pos: u64 = 0u64
+    // Cached first "](" at or after the current query; queries only grow.
+    let have_close: bool = false
+    let close_done: bool = false
+    let close_pos: u64 = 0u64
+    loop {
+        let open_opt: Option<u64> = find_sub_from(text, "[", pos)
+        if open_opt is .None {
+            out.push(text[pos..n])
+            break
+        }
+        let open: u64 = match open_opt {
+            .Some(v) => v,
+            .None => { out.push(text[pos..n]); break }
+        }
+        let after_start: u64 = open + 1u64
+        let next_open_opt: Option<u64> = find_sub_from(text, "[", after_start)
+        if !close_done && (!have_close || close_pos < after_start) {
+            let found: Option<u64> = find_sub_from(text, "](", after_start)
+            if found is .Some(c) {
+                have_close = true
+                close_pos = c
+            } else {
+                close_done = true
+                have_close = false
+            }
+        }
+        if close_done || !have_close || close_pos < after_start {
+            out.push(text[pos..open + 1u64])
+            pos = after_start
+            continue
+        }
+        let close: u64 = close_pos
+        let bad_label: bool = false
+        if next_open_opt is .Some(next_open) {
+            if next_open < close { bad_label = true }
+        }
+        if bad_label {
+            out.push(text[pos..open + 1u64])
+            pos = after_start
+            continue
+        }
+        let url_end_opt: Option<u64> = find_sub_from(text, ")", close + 2u64)
+        if url_end_opt is .None {
+            out.push(text[pos..open + 1u64])
+            pos = after_start
+            continue
+        }
+        let url_end: u64 = match url_end_opt {
+            .Some(v) => v,
+            .None => { out.push(text[pos..open + 1u64]); pos = after_start; continue }
+        }
+        let citation: bool = open > pos && text.byte(open - 1u64) == '('
+            && url_end + 1u64 < n && text.byte(url_end + 1u64) == ')'
+        if citation {
+            out.push(scale.trim_end_unicode(text[pos..open - 1u64]))
+            pos = url_end + 2u64
+        } else {
+            out.push(text[pos..open])
+            out.push(text[after_start..close])
+            pos = url_end + 1u64
+        }
+    }
+    scale.trim_unicode(out)
+}

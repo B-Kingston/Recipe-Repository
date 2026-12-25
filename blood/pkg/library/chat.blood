@@ -1,0 +1,444 @@
+namespace library
+
+/// `text` cut to at most `max` characters; a cut text ends in "…".
+pub fn clip_text(text: str, max: u64) -> str {
+    if std.text.char_count(text) <= max { return text.clone() }
+    let out: str = ""
+    let want: u64 = if max > 0u64 { max - 1u64 } else { 0u64 }
+    let at: u64 = 0u64
+    let taken: u64 = 0u64
+    let n: u64 = text.len()
+    while at < n && taken < want {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        out.push(std.text.from_scalar(d.c))
+        at += d.len
+        taken += 1u64
+    }
+    out.push("…")
+    out
+}
+
+/// The sources an answer stores, as JSON ("" for none): web links only, once each, bounded.
+pub fn sources_json(sources: [recipe.Source]) -> str {
+    let kept: Vec<recipe.Source> = []
+    for source in sources {
+        let url: str = scale.trim_unicode(source.url)
+        let web: bool = url.starts_with("https://") || url.starts_with("http://")
+        if !web || url.len() > MAX_SOURCE_URL_CHARS { continue }
+        let seen: bool = false
+        for old in kept {
+            if old.url == url { seen = true }
+        }
+        if seen { continue }
+        let title_part: str = clip_text(scale.trim_unicode(source.title), MAX_SOURCE_TITLE_CHARS)
+        let title: str = if title_part.is_empty() { url.clone() } else { title_part }
+        kept.push(recipe.Source { title, url })
+        if kept.len() == MAX_SOURCES { break }
+    }
+    if kept.is_empty() { "" } else { std.json.encode(kept) }
+}
+
+priv fn sentence_case(text: str) -> str {
+    if text.is_empty() { return "" }
+    let d: std.text.Decoded = std.text.decode_char(text, 0u64)
+    let first: str = scale.upper_unicode_char(d.c)
+    let rest: str = text[d.len..].clone()
+    "$first$rest"
+}
+
+/// The model's name for a change, tidied: one to three words, sentence case, no full stop.
+pub fn model_label(raw: str) -> str {
+    let cleaned: str = trim_punct(scale.trim_unicode(raw))
+    let words: Vec<str> = scale.split_whitespace(cleaned)
+    let label: str = std.text.join(words, " ")
+    if words.len() == 0u64 || words.len() > MAX_LABEL_WORDS || std.text.char_count(label) > MAX_LABEL_CHARS {
+        return ""
+    }
+    sentence_case(label)
+}
+
+priv fn trim_punct(s: str) -> str {
+    let chars: Vec<str> = []
+    let at: u64 = 0u64
+    let n: u64 = s.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        chars.push(std.text.from_scalar(d.c))
+        at += d.len
+    }
+    let end: u64 = chars.len()
+    loop {
+        if end == 0u64 { break }
+        if chars[end - 1u64] == "." || chars[end - 1u64] == "!" {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let kept: Vec<str> = []
+    for i in 0u64..end { kept.push(chars[i].clone()) }
+    std.text.join(kept, "")
+}
+
+/// A short name for what differs between two versions of a recipe.
+pub fn change_summary(before: recipe.Snapshot, after: recipe.Snapshot) -> str {
+    let parts: Vec<str> = []
+    if before.title != after.title {
+        parts.push("title")
+    } else if before.description != after.description {
+        parts.push("description")
+    }
+    if before.servings != after.servings { parts.push("servings") }
+    if before.prep_minutes != after.prep_minutes || before.cook_minutes != after.cook_minutes { parts.push("timing") }
+    if before.ingredients != after.ingredients { parts.push("ingredients") }
+    if before.steps != after.steps { parts.push("method") }
+    let summary: str = if parts.len() == 0u64 {
+        return "Recipe saved"
+    } else if parts.len() == 1u64 {
+        "${parts[0u64]} changed"
+    } else if parts.len() == 2u64 {
+        "${parts[0u64]} and ${parts[1u64]} changed"
+    } else {
+        "recipe changed"
+    }
+    sentence_case(summary)
+}
+
+/// The divider's label: the model's own name when usable, else what differs.
+pub fn divider_label(model_label_text: str, before: recipe.Snapshot, after: recipe.Snapshot) -> str {
+    let label: str = model_label(model_label_text)
+    if label.is_empty() { change_summary(before, after) } else { label }
+}
+
+@derive(sql.Row)
+priv struct ChatRow {
+    priv id: str,
+    priv role: str,
+    priv content: str,
+    priv status: str,
+    priv change_label: str,
+    priv change_state: str,
+    priv proposal_json: str,
+    priv proposal_base: str,
+    priv sources_json: str,
+    priv offer: str,
+    priv offered_by: str,
+    priv saved_json: str,
+    priv created_at: str,
+}
+
+/// The user's conversation about one recipe, oldest first.
+pub fn chat_thread(user_id: str, recipe_id: str) -> Vec<ChatMessage> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,offer,offered_by,saved_json,created_at FROM recipe_chat_messages WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY rowid".query_as<ChatRow>()?
+    let out: Vec<ChatMessage> = []
+    for row in move rows {
+        out.push(ChatMessage {
+            id: row.id,
+            role: row.role,
+            content: row.content,
+            status: row.status,
+            change_label: row.change_label,
+            change_state: row.change_state,
+            proposal_json: row.proposal_json,
+            proposal_base: row.proposal_base,
+            sources_json: row.sources_json,
+            offer: row.offer,
+            offered_by: row.offered_by,
+            saved_json: row.saved_json,
+            created_at: row.created_at,
+        })
+    }
+    out
+}
+
+/// Stores a question and its pending answer; None while another answer is running.
+pub fn start_chat_turn(user_id: str, recipe_id: str, question: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    start_offer_turn(user_id, recipe_id, question, "")?
+}
+
+/// `start_chat_turn` for a question an offer button asked.
+pub fn start_offer_turn(user_id: str, recipe_id: str, question: str, offered_by: str) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let result = sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
+        provide { sql.InTx(tx.id()) } {
+            let _ = find_recipe(user_id, recipe_id)?
+            let now: str = stamp_now()
+            let answer_id: str = fresh_id()?
+            let question_id: str = fresh_id()?
+            let asked: i64 = sql.exec(
+                "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,created_at) SELECT ?1,?2,?3,'user',?4,?5 WHERE NOT EXISTS (SELECT 1 FROM recipe_chat_messages WHERE user_id=?2 AND recipe_id=?3 AND status='pending')",
+                [sql.text(question_id), sql.text(user_id), sql.text(recipe_id), sql.text(question), sql.text(now)],
+            )?
+            if asked == 0i64 {
+                Option.None
+            } else {
+                let _ = sql.exec(
+                    "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,offered_by,created_at)VALUES(?,?,?,'assistant','pending',?,?)",
+                    [sql.text(answer_id), sql.text(user_id), sql.text(recipe_id), sql.text(offered_by), sql.text(now)],
+                )?
+                Option.Some(answer_id.clone())
+            }
+        }
+    })?
+    result
+}
+
+/// Fills in a pending answer, with what it did about a change.
+pub fn finish_chat_answer(
+    user_id: str,
+    recipe_id: str,
+    answer_id: str,
+    reply: str,
+    sources_json_text: str,
+    move proposal: AnswerProposal,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let (label, json, base, change_state, offer): (str, str, str, str, str) = match move proposal {
+        AnswerProposal.Ready(row) => (row.label, row.json, row.base, "ready", ""),
+        AnswerProposal.Refused => ("", "", "", "failed", ""),
+        AnswerProposal.NoChange => ("", "", "", "", ""),
+        AnswerProposal.Offer(text) => ("", "", "", "", text),
+    }
+    let _ = sql.exec(
+        "UPDATE recipe_chat_messages SET content=?,status='done',sources_json=?,change_label=?,change_state=?,proposal_json=?,proposal_base=?,offer=? WHERE id=? AND user_id=? AND recipe_id=? AND status='pending'",
+        [sql.text(reply), sql.text(sources_json_text), sql.text(label), sql.text(change_state), sql.text(json), sql.text(base), sql.text(offer), sql.text(answer_id), sql.text(user_id), sql.text(recipe_id)],
+    )?
+    ()
+}
+
+/// Marks a pending answer failed with the text to show.
+pub fn fail_chat_answer(user_id: str, recipe_id: str, answer_id: str, status: str, message: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE recipe_chat_messages SET content=?,status=? WHERE id=? AND user_id=? AND recipe_id=? AND status='pending'",
+        [sql.text(message), sql.text(status), sql.text(answer_id), sql.text(user_id), sql.text(recipe_id)],
+    )?
+    ()
+}
+
+/// Deletes the user's whole conversation about a recipe.
+pub fn clear_chat(user_id: str, recipe_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM recipe_chat_messages WHERE user_id=? AND recipe_id=?", [sql.text(user_id), sql.text(recipe_id)])?
+    ()
+}
+
+/// Pending answers left by a restart become failures.
+pub fn fail_interrupted_chats() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "UPDATE recipe_chat_messages SET status='failed',content='The answer was interrupted. Ask again.' WHERE status='pending'",
+        [],
+    )?
+    ()
+}
+
+/// Denies a proposal awaiting the cook; false when there was none.
+pub fn decline_chat_proposal(user_id: str, recipe_id: str, answer_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed: i64 = sql.exec(
+        "UPDATE recipe_chat_messages SET change_state='discarded' WHERE id=? AND user_id=? AND recipe_id=? AND change_state='ready'",
+        [sql.text(answer_id), sql.text(user_id), sql.text(recipe_id)],
+    )?
+    changed > 0i64
+}
+
+/// Moves a section's rows to negative positions, keeping order.
+pub fn park_section(recipe_id: str, section: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE recipe_blocks SET position=-1-position WHERE recipe_id=? AND section=?", [sql.text(recipe_id), sql.text(section)])?
+    ()
+}
+
+/// A finished chat answer's text, if it is the user's and on this recipe.
+pub fn chat_answer_text(user_id: str, recipe_id: str, answer_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>(
+        "SELECT content FROM recipe_chat_messages WHERE id=? AND user_id=? AND recipe_id=? AND role='assistant' AND status='done'",
+        [sql.text(answer_id), sql.text(user_id), sql.text(recipe_id)],
+    )?
+}
+
+@derive(sql.Row)
+priv struct ProposalDbRow {
+    priv change_label: str,
+    priv proposal_json: str,
+    priv proposal_base: str,
+}
+
+/// Applies an accepted proposal in one transaction; refuses a stale proposal.
+pub fn accept_chat_proposal(user_id: str, recipe_id: str, answer_id: str) -> AcceptOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> AcceptOutcome {
+        provide { sql.InTx(tx.id()) } {
+            let found: Option<ProposalDbRow> = sql.query_opt<ProposalDbRow>(
+                "SELECT change_label,proposal_json,proposal_base FROM recipe_chat_messages WHERE id=? AND user_id=? AND recipe_id=? AND role='assistant' AND change_state='ready' AND proposal_json<>''",
+                [sql.text(answer_id), sql.text(user_id), sql.text(recipe_id)],
+            )?
+            if found is .None { return AcceptOutcome.Gone }
+            let row: ProposalDbRow = found ?? ProposalDbRow { change_label: "", proposal_json: "", proposal_base: "" }
+            let parsed: recipe.ChatProposal = try {
+                std.json.decode<recipe.ChatProposal>(row.proposal_json)?
+            } catch {
+                _ => fail sql.Error.Decode
+            }
+            let before: recipe.Snapshot = parsed.before.clone()
+            let after: recipe.Proposal = parsed.after.clone()
+            let rec = find_recipe(user_id, recipe_id)?
+            let all_blocks = blocks(recipe_id)?
+            let ingredients: Vec<recipe.Block> = []
+            let steps: Vec<recipe.Block> = []
+            for block in move all_blocks {
+                if block.section == "ingredient" { ingredients.push(block) } else { steps.push(block) }
+            }
+            if rec.updated_at != row.proposal_base || ingredients.len() != before.ingredients.len() || steps.len() != before.steps.len() {
+                return AcceptOutcome.Stale
+            }
+            ensure_recipe_history(user_id, recipe_id)?
+            let plate_name: str = if scale.trim_unicode(after.title) == rec.title { rec.plate_name.clone() } else { "" }
+            let now: str = stamp_now()
+            let _ = sql.exec(
+                "UPDATE recipes SET title=?,plate_name=?,description=?,servings=?,prep_minutes=?,cook_minutes=?,updated_at=? WHERE user_id=? AND id=?",
+                [
+                    sql.text(scale.trim_unicode(after.title)),
+                    sql.text(plate_name),
+                    sql.text(scale.trim_unicode(after.description)),
+                    opt_int(after.servings),
+                    opt_int(after.prep_minutes),
+                    opt_int(after.cook_minutes),
+                    sql.text(now),
+                    sql.text(user_id),
+                    sql.text(recipe_id),
+                ],
+            )?
+            let kept_ing: Set<u64> = Set.new<u64>()
+            for item in after.ingredients {
+                if item.from is .Some(idx) { kept_ing.insert(idx) }
+            }
+            for i in 0u64..ingredients.len() {
+                if !kept_ing.contains(i) {
+                    let _ = sql.exec("DELETE FROM recipe_blocks WHERE id=?", [sql.text(ingredients[i].id)])?
+                }
+            }
+            park_section(recipe_id, "ingredient")?
+            let placed_ing: Set<u64> = Set.new<u64>()
+            for position in 0u64..after.ingredients.len() {
+                let item: recipe.ProposedIngredient = after.ingredients[position].clone()
+                let existing: Option<u64> = match item.from {
+                    .Some(from) => if placed_ing.insert(from) && from < ingredients.len() { Option.Some(from) } else { Option.None },
+                    .None => Option.None,
+                }
+                if existing is .Some(idx) {
+                    let bid: str = ingredients[idx].id.clone()
+                    let _ = sql.exec(
+                        "UPDATE recipe_blocks SET position=?,text=?,quantity=?,unit=?,optional=? WHERE id=?",
+                        [
+                            sql.int(position.to_i64()),
+                            sql.text(scale.trim_unicode(item.name)),
+                            sql.text(scale.trim_unicode(item.quantity)),
+                            sql.text(scale.trim_unicode(item.unit)),
+                            sql.bool(item.optional),
+                            sql.text(bid),
+                        ],
+                    )?
+                } else {
+                    insert_ingredient(recipe_id, position.to_i64(), recipe.SnapshotIngredient {
+                        name: scale.trim_unicode(item.name),
+                        quantity: scale.trim_unicode(item.quantity),
+                        unit: scale.trim_unicode(item.unit),
+                        optional: item.optional,
+                    })?
+                }
+            }
+            let kept_step: Set<u64> = Set.new<u64>()
+            for item in after.steps {
+                if item.from is .Some(idx) { kept_step.insert(idx) }
+            }
+            for i in 0u64..steps.len() {
+                if !kept_step.contains(i) {
+                    let _ = sql.exec("DELETE FROM recipe_blocks WHERE id=?", [sql.text(steps[i].id)])?
+                }
+            }
+            park_section(recipe_id, "step")?
+            let placed_step: Set<u64> = Set.new<u64>()
+            for position in 0u64..after.steps.len() {
+                let item: recipe.ProposedStep = after.steps[position].clone()
+                let existing: Option<u64> = match item.from {
+                    .Some(from) => if placed_step.insert(from) && from < steps.len() { Option.Some(from) } else { Option.None },
+                    .None => Option.None,
+                }
+                let step_id: str = if existing is .Some(idx) {
+                    let bid: str = steps[idx].id.clone()
+                    let _ = sql.exec(
+                        "UPDATE recipe_blocks SET position=?,text=? WHERE id=?",
+                        [sql.int(position.to_i64()), sql.text(scale.trim_unicode(item.text)), sql.text(bid)],
+                    )?
+                    bid
+                } else {
+                    insert_step(recipe_id, position.to_i64(), scale.trim_unicode(item.text))?
+                }
+                replace_step_ingredients(step_id, std.text.join(item.ingredients, "\n"))?
+            }
+            let proposed: recipe.Snapshot = after.snapshot()
+            if before.ingredients != proposed.ingredients || before.steps != proposed.steps {
+                invalidate_chart(recipe_id)?
+            }
+            let saved: recipe.Snapshot = recipe_snapshot(user_id, recipe_id)?
+            let saved_json: str = std.json.encode(saved.clone())
+            let label: str = divider_label(row.change_label, before, saved)
+            let divider_id: str = fresh_id()?
+            let stamp: str = stamp_now()
+            let _ = sql.exec(
+                "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,created_at)VALUES(?,?,?,'change',?,?)",
+                [sql.text(divider_id), sql.text(user_id), sql.text(recipe_id), sql.text(label), sql.text(stamp)],
+            )?
+            let _ = sql.exec(
+                "UPDATE recipe_chat_messages SET change_state='applied',saved_json=? WHERE id=? AND user_id=? AND recipe_id=?",
+                [sql.text(saved_json), sql.text(answer_id), sql.text(user_id), sql.text(recipe_id)],
+            )?
+            record_version(user_id, recipe_id, "Chat: $label")?
+            AcceptOutcome.Applied
+        }
+    })?
+    outcome
+}
+
+
+@derive(sql.Row)
+priv struct UndoRow {
+    priv change_label: str,
+    priv proposal_json: str,
+    priv saved_json: str,
+}
+
+/// Undoes the change the offer button of `offer_id` last saved.
+pub fn undo_offered_change(user_id: str, recipe_id: str, offer_id: str) -> AcceptOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> AcceptOutcome {
+        provide { sql.InTx(tx.id()) } {
+            let found: Option<UndoRow> = sql.query_opt<UndoRow>(
+                "SELECT change_label,proposal_json,saved_json FROM recipe_chat_messages WHERE offered_by=? AND user_id=? AND recipe_id=? AND saved_json<>'' ORDER BY rowid DESC LIMIT 1",
+                [sql.text(offer_id), sql.text(user_id), sql.text(recipe_id)],
+            )?
+            let row: UndoRow = match found {
+                Option.Some(r) => r,
+                Option.None => return AcceptOutcome.Gone,
+            }
+            let parsed: recipe.ChatProposal = try {
+                std.json.decode<recipe.ChatProposal>(row.proposal_json)?
+            } catch {
+                _ => fail sql.Error.Decode
+            }
+            let saved: recipe.Snapshot = try {
+                std.json.decode<recipe.Snapshot>(row.saved_json)?
+            } catch {
+                _ => fail sql.Error.Decode
+            }
+            let before: recipe.Snapshot = parsed.before.clone()
+            let current: recipe.Snapshot = recipe_snapshot(user_id, recipe_id)?
+            if current == before { return AcceptOutcome.Gone }
+            if current != saved { return AcceptOutcome.Stale }
+            write_snapshot(user_id, recipe_id, before)?
+            let label: str = "Undone: ${divider_label(row.change_label, before, saved)}"
+            let divider_id: str = fresh_id()?
+            let stamp: str = stamp_now()
+            let _ = sql.exec(
+                "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,created_at)VALUES(?,?,?,'change',?,?)",
+                [sql.text(divider_id), sql.text(user_id), sql.text(recipe_id), sql.text(label), sql.text(stamp)],
+            )?
+            record_version(user_id, recipe_id, label)?
+            AcceptOutcome.Applied
+        }
+    })?
+    outcome
+}

@@ -1,0 +1,43 @@
+namespace openai;
+
+test "Chat skips leading keep-alive whitespace before the JSON reply" {
+    let body: str = "\n\n   \n  \r\n"
+    body.push(test_reply_json("ok"))
+    let replies: Vec<FakeOutcome> = [fake_json_reply(body)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or")) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "tencent/hy4.1-flash", messages: [llm.Message.user("hi")] })?
+        assert reply.text() == "ok"
+        assert reply.stop is .EndTurn
+    }
+}
+
+test "Chat skips leading whitespace in Responses too" {
+    let body: str = "\n\n    \n"
+    body.push(responses_text("ok"))
+    let replies: Vec<FakeOutcome> = [fake_json_reply(body)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk")) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "gpt-5.6-luna", messages: [llm.Message.user("hi")] })?
+        assert reply.text() == "ok"
+    }
+}
+
+test "Chat returns reasoning with empty text when a small max_tokens is used up" {
+    let body: str = r#"{"id":"gen-2","provider":"DeepInfra","model":"tencent/hy4.1-flash","choices":[{"index":0,"finish_reason":"length","native_finish_reason":"length","message":{"role":"assistant","content":null,"reasoning":"thinking used all tokens","reasoning_details":[{"type":"reasoning.text","text":"thinking used all tokens"}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"completion_tokens_details":{"reasoning_tokens":5},"cost":0.00001}}"#
+    let replies: Vec<FakeOutcome> = [fake_json_reply(body)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or")) } {
+        let reply: llm.Reply = llm.send(llm.Request {
+            model: "tencent/hy4.1-flash",
+            messages: [llm.Message.user("hi")],
+            max_tokens: 5u64,
+        })?
+        assert reply.text() == ""
+        assert reply.stop is .MaxTokens
+        assert reply.usage.output_tokens == 5u64
+        assert reply.usage.reasoning_tokens == 5u64
+        let has_thinking: bool = false
+        for block in reply.content {
+            if block is .Thinking { has_thinking = true }
+        }
+        assert has_thinking
+    }
+}

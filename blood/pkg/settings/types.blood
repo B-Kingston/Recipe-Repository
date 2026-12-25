@@ -1,0 +1,297 @@
+/// Settings constants, endpoint presets and pure helpers.
+namespace settings;
+
+/// Provider value stored in `ai_provider` for the Codex (ChatGPT) subscription.
+pub const PROVIDER_CODEX: str = "pi";
+/// Provider value stored in `ai_provider` for the Claude (Pro/Max) subscription.
+pub const PROVIDER_CLAUDE: str = "claude";
+/// Pi SDK provider ids; also the `pi_credentials.provider` key and the `piProvider` field.
+pub const CODEX_PI_PROVIDER: str = "openai-codex";
+pub const CLAUDE_PI_PROVIDER: str = "anthropic";
+pub const OPENAI_SPEC: str = "openai";
+pub const ANTHROPIC_SPEC: str = "anthropic";
+/// A custom server speaking OpenAI Chat Completions, run through pi-ai.
+pub const OPENAI_COMPATIBLE_SPEC: str = "openai-compatible";
+
+pub const DEFAULT_MODEL: str = "gpt-6-luna";
+pub const DEFAULT_CLAUDE_MODEL: str = "claude-sonnet-5-5";
+pub const DEFAULT_OPENAI_MODEL: str = "gpt-5.6-luna";
+pub const DEFAULT_ANTHROPIC_MODEL: str = "claude-sonnet-5-5";
+pub const DEFAULT_REASONING_EFFORT: str = "low";
+
+/// Reasoning efforts offered for the model, matching the worker protocol.
+pub const REASONING_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Fallback for the Codex model select, used only when live discovery is unavailable.
+pub const MODEL_OPTIONS: [str; 9] = [
+    "gpt-6.1-sol",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-6-astra",
+    "gpt-5.6-terra",
+    "gpt-5.6-sol",
+    "gpt-5.6-luna",
+    "gpt-5.5",
+    "gpt-5.3-codex-spark",
+];
+
+/// Fallback for the Claude model select, used only when live discovery is unavailable. Newest first.
+pub const CLAUDE_MODEL_OPTIONS: [str; 6] = [
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-1",
+    "claude-sonnet-5",
+    "claude-opus-5",
+];
+
+/// The search APIs a web search key can be for, as (key, label).
+pub const WEB_SEARCH_PROVIDERS: [str; 6] = [
+    "brave", "Brave Search",
+    "exa", "Exa",
+    "tavily", "Tavily",
+];
+
+/// One choice in the Settings "Add a provider" picker.
+@derive(Eq)
+pub struct ProviderPreset {
+    pub key: str
+    pub label: str
+    pub spec: str
+    /// The native base URL; empty when pi-ai knows it or the user enters it.
+    pub base_url: str
+    /// Empty when the user must name the model.
+    pub default_model: str
+    /// Whether the user enters the base URL (and may enter a model).
+    pub custom: bool
+}
+
+pub const PROVIDER_PRESETS: [ProviderPreset; 13] = [
+    ProviderPreset {
+        key: OPENAI_SPEC,
+        label: "OpenAI",
+        spec: OPENAI_SPEC,
+        base_url: "https://api.openai.com/v1",
+        default_model: DEFAULT_OPENAI_MODEL,
+        custom: false,
+    },
+    ProviderPreset {
+        key: ANTHROPIC_SPEC,
+        label: "Anthropic",
+        spec: ANTHROPIC_SPEC,
+        base_url: "https://api.anthropic.com",
+        default_model: DEFAULT_ANTHROPIC_MODEL,
+        custom: false,
+    },
+    ProviderPreset { key: "google", label: "Google Gemini", spec: "google", base_url: "", default_model: "gemini-3.8-flash", custom: false },
+    ProviderPreset { key: "mistral", label: "Mistral", spec: "mistral", base_url: "", default_model: "mistral-large-latest", custom: false },
+    ProviderPreset { key: "xai", label: "xAI (Grok)", spec: "xai", base_url: "", default_model: "grok-4.7", custom: false },
+    ProviderPreset { key: "deepseek", label: "DeepSeek", spec: "deepseek", base_url: "", default_model: "deepseek-v4-pro", custom: false },
+    ProviderPreset { key: "openrouter", label: "OpenRouter", spec: "openrouter", base_url: "", default_model: "anthropic/claude-sonnet-5.5", custom: false },
+    ProviderPreset { key: "groq", label: "Groq", spec: "groq", base_url: "", default_model: "openai/gpt-oss-120b", custom: false },
+    ProviderPreset { key: "together", label: "Together AI", spec: "together", base_url: "", default_model: "moonshotai/Kimi-K3", custom: false },
+    ProviderPreset { key: "fireworks", label: "Fireworks", spec: "fireworks", base_url: "", default_model: "accounts/fireworks/models/kimi-k3", custom: false },
+    ProviderPreset { key: "cerebras", label: "Cerebras", spec: "cerebras", base_url: "", default_model: "gpt-oss-120b", custom: false },
+    ProviderPreset { key: "custom-openai", label: "Other server (OpenAI-compatible)", spec: OPENAI_COMPATIBLE_SPEC, base_url: "", default_model: "", custom: true },
+    ProviderPreset { key: "custom-anthropic", label: "Other server (Anthropic-compatible)", spec: ANTHROPIC_SPEC, base_url: "", default_model: DEFAULT_ANTHROPIC_MODEL, custom: true },
+];
+
+/// A registered AI endpoint (OpenAI-spec or Anthropic-spec) with its API key, as stored in
+/// ai_endpoints. The key is sent to the worker per request and never rendered into templates.
+/// Not `Show`-able through derived fields: the custom Show omits the key.
+@derive(Eq, sql.Row)
+pub struct Endpoint {
+    pub id: str
+    pub name: str
+    pub spec: str
+    pub base_url: str
+    pub api_key: str
+    pub model: str
+    /// The endpoint rejected its key on the last call that used it.
+    pub auth_failed: bool
+}
+
+impl std.Show for Endpoint {
+    fn show(x: Self, mut s: str) {
+        s.push("Endpoint { id: ")
+        s.push(x.id)
+        s.push(", name: ")
+        s.push(x.name)
+        s.push(", spec: ")
+        s.push(x.spec)
+        s.push(", base_url: ")
+        s.push(x.base_url)
+        s.push(", model: ")
+        s.push(x.model)
+        s.push(", auth_failed: ")
+        s.push(if x.auth_failed { "true" } else { "false" })
+        s.push(", api_key: <redacted> }")
+    }
+}
+
+/// An account's search API key, which the recipe chat uses to search the web.
+@derive(Eq, sql.Row)
+pub struct WebSearchKey {
+    /// A `WEB_SEARCH_PROVIDERS` key, e.g. `brave`.
+    pub provider: str
+    pub api_key: str
+}
+
+impl std.Show for WebSearchKey {
+    fn show(x: Self, mut s: str) {
+        s.push("WebSearchKey { provider: ")
+        s.push(x.provider)
+        s.push(", api_key: <redacted> }")
+    }
+}
+
+/// A login the worker signs in with: one user's subscription credential or an endpoint's API key.
+@derive(Eq)
+pub enum Login {
+    Subscription {
+        user_id: str
+        pi_provider: str
+    }
+    Endpoint {
+        id: str
+    }
+}
+
+/// app_settings key of the group member whose AI logins a user picked.
+pub const AI_SOURCE_SETTING: str = "ai_source";
+pub const MEDIA_CLEANER_PROVIDER_SETTING: str = "media_cleaner_provider";
+pub const MEDIA_CLEANER_MODEL_SETTING: str = "media_cleaner_model";
+
+/// app_settings key of the units the user's recipes are generated in.
+pub const MEASUREMENT_SETTING: str = "measurement_system";
+pub const MEASUREMENT_METRIC: str = "metric";
+pub const MEASUREMENT_IMPERIAL: str = "imperial";
+pub const MEASUREMENT_SOURCE: str = "source";
+pub const MEASUREMENT_SYSTEMS: [str; 3] = [MEASUREMENT_METRIC, MEASUREMENT_IMPERIAL, MEASUREMENT_SOURCE];
+
+/// app_settings key of the user's "video step moments" switch.
+pub const STEP_MOMENTS_SETTING: str = "step_moments";
+
+/// app_settings key of the guided AI setup state.
+pub const AI_ONBOARDING_SETTING: str = "ai_onboarding";
+pub const AI_ONBOARDING_COMPLETED: str = "completed";
+pub const AI_ONBOARDING_SKIPPED: str = "skipped";
+
+/// app_settings key of the user's library search engine.
+pub const SEARCH_ENGINE_SETTING: str = "search_engine";
+pub const SEARCH_EMBEDDINGS: str = "embeddings";
+pub const SEARCH_BM25: str = "bm25";
+pub const SEARCH_SHARED: str = "shared";
+pub const SEARCH_ENGINES: [str; 3] = [SEARCH_EMBEDDINGS, SEARCH_BM25, SEARCH_SHARED];
+
+/// Longest API key accepted, in bytes.
+pub const MAX_API_KEY_BYTES: u64 = 4096;
+
+/// The preset a stored spec belongs to; the native preset wins over the custom one.
+pub fn preset_for_spec(spec: str) -> Option<ProviderPreset> {
+    for p in PROVIDER_PRESETS {
+        if p.spec == spec { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The preset whose key matches `key`.
+pub fn preset_for_key(key: str) -> Option<ProviderPreset> {
+    for p in PROVIDER_PRESETS {
+        if p.key == key { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Whether an endpoint can run web search: only the worker's native OpenAI and Anthropic paths
+/// attach the provider's search tool, and only the provider's own API is sure to serve it.
+pub fn endpoint_has_web_search(spec: str, base_url: str) -> bool {
+    if !(spec == OPENAI_SPEC || spec == ANTHROPIC_SPEC) { return false }
+    match preset_for_spec(spec) {
+        .Some(p) => p.base_url == trim_trailing_slashes(base_url),
+        .None => false,
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0..end].clone()
+}
+
+/// Maps an `ai_provider` value to its Pi SDK provider id; None for API endpoints.
+pub fn pi_provider_for(provider: str) -> Option<str> {
+    if provider == PROVIDER_CODEX { .Some(CODEX_PI_PROVIDER.clone()) }
+    else if provider == PROVIDER_CLAUDE { .Some(CLAUDE_PI_PROVIDER.clone()) }
+    else { .None }
+}
+
+/// The model an endpoint spec runs when the endpoint stores none; empty for a custom
+/// OpenAI-compatible server, which has no sensible default.
+pub fn spec_default_model(spec: str) -> str {
+    match preset_for_spec(spec) {
+        .Some(p) => p.default_model,
+        .None => "",
+    }
+}
+
+/// The model an endpoint runs: its stored model, or the spec default when none is stored.
+pub fn endpoint_model(endpoint: Endpoint) -> str {
+    let model: str = scale.trim_unicode(endpoint.model)
+    if model == "" { spec_default_model(endpoint.spec) } else { model }
+}
+
+/// The label of a web search provider key.
+pub fn web_search_label(provider: str) -> str {
+    let i: u64 = 0
+    while i + 1u64 < WEB_SEARCH_PROVIDERS.len() {
+        if WEB_SEARCH_PROVIDERS[i] == provider { return WEB_SEARCH_PROVIDERS[i + 1u64].clone() }
+        i += 2u64
+    }
+    "Web search"
+}
+
+/// The tail of a stored API key, for display only; the full key is never rendered.
+pub fn mask_key(key: str) -> str {
+    let chars: Vec<u32> = []
+    for c: u32 in key.chars() { chars.push(c) }
+    if chars.len() < 8u64 { return "••••" }
+    let out: str = "••••"
+    let start: u64 = chars.len() - 4u64
+    for i in start..chars.len() { out.push_scalar(chars[i]) }
+    out
+}
+
+/// Whether a pasted API key can be one: printable ASCII without spaces, up to 4096 bytes.
+pub fn header_safe_key(key: str) -> bool {
+    if key.len() > MAX_API_KEY_BYTES { return false }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 { return false }
+    }
+    true
+}
+
+/// The prompt line that holds generated and AI-edited recipes to the user's units.
+pub fn measurement_rule(system: str) -> Option<str> {
+    if system == MEASUREMENT_METRIC {
+        .Some("Units: write every ingredient quantity, ingredientUses amount, temperature, and size in metric units (g, kg, ml, l, °C, cm). Weigh dry ingredients in grams where a cook would; keep tsp and tbsp for small amounts and counted items as counts. Convert any other units from the source or request, rounding to practical amounts.")
+    } else if system == MEASUREMENT_IMPERIAL {
+        .Some("Units: write every ingredient quantity, ingredientUses amount, temperature, and size in US customary units (cups, tbsp, tsp, oz, lb, fl oz, °F, inches), using fractions such as 1/2 or 1 1/4 rather than decimals. Keep counted items as counts. Convert any metric units from the source or request, rounding to practical amounts.")
+    } else {
+        .None
+    }
+}
+
+/// The name Settings shows for a subscription's pi provider id.
+pub fn subscription_name(pi_provider: str) -> str {
+    if pi_provider == CLAUDE_PI_PROVIDER { "Claude" } else { "ChatGPT (Codex)" }
+}
+
+/// What a user is told when a provider refuses a login.
+pub fn login_refused_message(login: Login, name: str) -> str {
+    match login {
+        .Subscription { .. } => "Your $name sign-in has expired or was revoked. Reconnect $name in Settings, then try again.",
+        .Endpoint { .. } => "$name rejected its API key. Remove it in Settings and add it again with a working key, then try again.",
+    }
+}

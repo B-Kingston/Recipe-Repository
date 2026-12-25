@@ -1,0 +1,410 @@
+namespace scale;
+
+// Unicode helpers matching Rust 1.88 (Unicode 16.0.0). Tables generated from Rust; see
+// unicode_tables.blood.
+
+priv fn range_contains(rs: [Range], cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = rs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let r: Range = rs[mid]
+        if cp < r.lo {
+            hi = mid
+        } else if cp > r.hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pair_lookup(ps: [Pair], cp: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = ps.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let p: Pair = ps[mid]
+        if cp < p.cp {
+            hi = mid
+        } else if cp > p.cp {
+            lo = mid + 1
+        } else {
+            return .Some(p.to)
+        }
+    }
+    .None
+}
+
+priv fn multi_lookup(ms: [MultiMap], cp: u32) -> Option<MultiMap> {
+    let lo: u64 = 0
+    let hi: u64 = ms.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let m: MultiMap = ms[mid]
+        if cp < m.cp {
+            hi = mid
+        } else if cp > m.cp {
+            lo = mid + 1
+        } else {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// Whether Rust's `char::is_alphabetic` is true for `cp` (Unicode 16.0).
+pub fn char_is_alphabetic(cp: u32) -> bool {
+    if cp < 128u32 {
+        (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+    } else {
+        range_contains(ALPHABETIC_RANGES, cp)
+    }
+}
+
+/// Whether Rust's `char::is_numeric` is true for `cp` (Unicode 16.0).
+pub fn char_is_numeric(cp: u32) -> bool {
+    if cp < 128u32 {
+        cp >= 48u32 && cp <= 57u32
+    } else {
+        range_contains(NUMERIC_RANGES, cp)
+    }
+}
+
+/// Whether Rust's `char::is_alphanumeric` is true for `cp` (Unicode 16.0).
+pub fn char_is_alphanumeric(cp: u32) -> bool {
+    char_is_alphabetic(cp) || char_is_numeric(cp)
+}
+
+/// Whether Rust's `char::is_whitespace` is true for `cp`.
+pub fn char_is_whitespace(cp: u32) -> bool {
+    if cp <= 32u32 { cp == 32u32 || (cp >= 9u32 && cp <= 13u32) }
+    else { range_contains(WHITESPACE_RANGES, cp) }
+}
+
+priv fn char_is_cased(cp: u32) -> bool {
+    if cp < 128u32 { (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) }
+    else { range_contains(CASED_RANGES, cp) }
+}
+
+priv fn char_is_case_ignorable(cp: u32) -> bool {
+    range_contains(CASE_IGNORABLE_RANGES, cp)
+}
+
+priv fn push_multi(mut out: str, m: MultiMap) {
+    std.text.push_scalar(mut out, m.b0)
+    if m.len >= 2u8 { std.text.push_scalar(mut out, m.b1) }
+    if m.len >= 3u8 { std.text.push_scalar(mut out, m.b2) }
+}
+
+priv fn has_cased_before(cps: [u32], index: u64) -> bool {
+    let j: u64 = index
+    while j > 0 {
+        j -= 1
+        let p: u32 = cps[j]
+        if char_is_case_ignorable(p) { continue }
+        return char_is_cased(p)
+    }
+    false
+}
+
+priv fn has_cased_after(cps: [u32], index: u64) -> bool {
+    let k: u64 = index + 1
+    let n: u64 = cps.len()
+    while k < n {
+        let p: u32 = cps[k]
+        if !char_is_case_ignorable(p) { return char_is_cased(p) }
+        k += 1
+    }
+    false
+}
+
+priv fn emit_lower(mut out: str, cp: u32) {
+    match pair_lookup(LOWER_PAIRS, cp) {
+        .Some(to) => std.text.push_scalar(mut out, to),
+        .None => match multi_lookup(LOWER_MULTI, cp) {
+            .Some(m) => push_multi(mut out, m),
+            .None => std.text.push_scalar(mut out, cp),
+        },
+    }
+}
+
+/// Rust `char::to_lowercase` for one scalar: `(first, second, count)` (`count` is 1 or 2;
+/// the only two-scalar expansion is U+0130 -> U+0069 U+0307).
+pub fn lower_unicode_cp(cp: u32) -> (u32, u32, u8) {
+    if cp < 128u32 {
+        if cp >= 65u32 && cp <= 90u32 { return (cp + 32u32, 0u32, 1u8) }
+        return (cp, 0u32, 1u8)
+    }
+    match pair_lookup(LOWER_PAIRS, cp) {
+        .Some(to) => (to, 0u32, 1u8),
+        .None => match multi_lookup(LOWER_MULTI, cp) {
+            .Some(m) => if m.len >= 2u8 { (m.b0, m.b1, 2u8) } else { (m.b0, 0u32, 1u8) },
+            .None => (cp, 0u32, 1u8),
+        },
+    }
+}
+
+/// Rust `char::to_lowercase` expansion of one scalar as a string (1 or 2 scalars).
+pub fn lower_unicode_char(cp: u32) -> str {
+    let out: str = ""
+    let one: (u32, u32, u8) = lower_unicode_cp(cp)
+    std.text.push_scalar(mut out, one.0)
+    if one.2 >= 2u8 { std.text.push_scalar(mut out, one.1) }
+    out
+}
+
+priv fn emit_upper(mut out: str, cp: u32) {
+    match pair_lookup(UPPER_PAIRS, cp) {
+        .Some(to) => std.text.push_scalar(mut out, to),
+        .None => match multi_lookup(UPPER_MULTI, cp) {
+            .Some(m) => push_multi(mut out, m),
+            .None => std.text.push_scalar(mut out, cp),
+        },
+    }
+}
+
+priv fn has_cased_before_at(s: str, at: u64) -> bool {
+    let p: u64 = at
+    while p > 0u64 {
+        let prev: u64 = std.text.char_start_before(s, p)
+        let d: std.text.Decoded = std.text.decode_char(s, prev)
+        if !char_is_case_ignorable(d.c) { return char_is_cased(d.c) }
+        p = prev
+    }
+    false
+}
+
+priv fn has_cased_after_at(s: str, at: u64) -> bool {
+    let d0: std.text.Decoded = std.text.decode_char(s, at)
+    let p: u64 = at + d0.len
+    while p < s.len {
+        let d: std.text.Decoded = std.text.decode_char(s, p)
+        if !char_is_case_ignorable(d.c) { return char_is_cased(d.c) }
+        p += d.len
+    }
+    false
+}
+
+/// Rust `str::to_lowercase` (full Unicode 16.0 mappings and Final_Sigma).
+pub fn lower_unicode(s: str) -> str {
+    if s.is_ascii() { return std.text.ascii_lower_str(s) }
+    let out: str = ""
+    for (at, c) in s.char_indices() {
+        let cp: u32 = c
+        if cp == 0x03A3u32 {
+            let final_sigma: bool = has_cased_before_at(s, at) && !has_cased_after_at(s, at)
+            std.text.push_scalar(mut out, if final_sigma { 0x03C2u32 } else { 0x03C3u32 })
+        } else {
+            emit_lower(mut out, cp)
+        }
+    }
+    out
+}
+
+/// The Rust `char::to_uppercase` expansion of one scalar as a string (1 to 3 scalars).
+pub fn upper_unicode_char(cp: u32) -> str {
+    if cp < 128u32 {
+        if cp >= 97u32 && cp <= 122u32 {
+            return std.text.from_scalar(cp - 32u32)
+        }
+        return std.text.from_scalar(cp)
+    }
+    let out: str = ""
+    emit_upper(mut out, cp)
+    out
+}
+
+/// Rust `str::to_uppercase` (full Unicode 16.0 mappings).
+pub fn upper_unicode(s: str) -> str {
+    if s.is_ascii() { return std.text.ascii_upper_str(s) }
+    let out: str = ""
+    for c: u32 in s.chars() {
+        let cp: u32 = c
+        emit_upper(mut out, cp)
+    }
+    out
+}
+
+/// Owned copy of a borrowed string slice.
+pub fn own_view(s: view str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}
+
+/// Byte offset where the first non-whitespace scalar starts (or `s.len()`).
+priv fn leading_whitespace_len(s: str) -> u64 {
+    let at: u64 = 0
+    let n: u64 = s.len()
+    while at < n {
+        let b: u8 = s.byte(at)
+        let cp: u32 = 0
+        let len: u64 = 0
+        if b < 128u8 {
+            cp = b.to_u32()
+            len = 1
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            let c: u32 = d.c
+            cp = c
+            len = d.len
+        }
+        if !char_is_whitespace(cp) { break }
+        at += len
+    }
+    at
+}
+
+/// Rust `str::trim_start` as a zero-copy view.
+pub fn trim_start_unicode_view(s: str) -> view str {
+    let at: u64 = leading_whitespace_len(s)
+    s[at..s.len()]
+}
+
+/// Rust `str::trim_end` as a zero-copy view.
+pub fn trim_end_unicode_view(s: str) -> view str {
+    let n: u64 = s.len()
+    let end: u64 = n
+    while end > 0 {
+        let b: u8 = s.byte(end - 1)
+        let cp: u32 = 0
+        let prev: u64 = 0
+        if b < 128u8 {
+            cp = b.to_u32()
+            prev = end - 1
+        } else {
+            prev = std.text.char_start_before(s, end)
+            let d: std.text.Decoded = std.text.decode_char(s, prev)
+            let c: u32 = d.c
+            cp = c
+        }
+        if !char_is_whitespace(cp) { break }
+        end = prev
+    }
+    s[0..end]
+}
+
+/// Rust `str::trim` as a zero-copy view.
+pub fn trim_unicode_view(s: str) -> view str {
+    let n: u64 = s.len()
+    let start: u64 = leading_whitespace_len(s)
+    let end: u64 = n
+    while end > start {
+        let b: u8 = s.byte(end - 1)
+        let cp: u32 = 0
+        let prev: u64 = 0
+        if b < 128u8 {
+            cp = b.to_u32()
+            prev = end - 1
+        } else {
+            prev = std.text.char_start_before(s, end)
+            let d: std.text.Decoded = std.text.decode_char(s, prev)
+            let c: u32 = d.c
+            cp = c
+        }
+        if !char_is_whitespace(cp) { break }
+        end = prev
+    }
+    s[start..end]
+}
+
+pub fn trim_start_unicode(s: str) -> str {
+    own_view(trim_start_unicode_view(s))
+}
+
+pub fn trim_end_unicode(s: str) -> str {
+    own_view(trim_end_unicode_view(s))
+}
+
+pub fn trim_unicode(s: str) -> str {
+    own_view(trim_unicode_view(s))
+}
+
+/// Rust `str::split_whitespace`: words split on runs of Unicode whitespace.
+pub fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_word: bool = false
+    let start: u64 = 0
+    let at: u64 = 0
+    let n: u64 = s.len()
+    while at < n {
+        let b: u8 = s.byte(at)
+        let cp: u32 = 0
+        let len: u64 = 0
+        if b < 128u8 {
+            cp = b.to_u32()
+            len = 1
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            let c: u32 = d.c
+            cp = c
+            len = d.len
+        }
+        let next: u64 = at + len
+        if char_is_whitespace(cp) {
+            if in_word {
+                out.push(s[start..at].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = at
+            in_word = true
+        }
+        at = next
+    }
+    if in_word { out.push(s[start..n].clone()) }
+    out
+}
+
+/// Rust `str::lines`: split on `\n` or `\r\n`, with no trailing empty line after a final
+/// newline and a final lone `\r` kept as part of the last line.
+pub fn lines_unicode(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = s.len()
+    if n == 0 { return out }
+    let bs: [u8] = s
+    let start: u64 = 0
+    let at: u64 = 0
+    loop {
+        let nl: u64 = at
+        while nl < n && bs[nl] != 10 { nl += 1 }
+        if nl >= n {
+            out.push(s[start..n].clone())
+            break
+        }
+        let end: u64 = nl
+        if end > start && bs[end - 1] == 13 { end -= 1 }
+        out.push(s[start..end].clone())
+        start = nl + 1
+        if start >= n { break }
+        at = start
+    }
+    out
+}
+
+/// Words of `s` split on every non-alphanumeric scalar, empty pieces dropped.
+pub fn split_alphanumeric_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_word: bool = false
+    let start: u64 = 0
+    let at: u64 = 0
+    let n: u64 = s.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let next: u64 = at + d.len
+        if !char_is_alphanumeric(d.c) {
+            if in_word {
+                out.push(s[start..at].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = at
+            in_word = true
+        }
+        at = next
+    }
+    if in_word { out.push(s[start..n].clone()) }
+    out
+}

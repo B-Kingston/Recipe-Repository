@@ -1,0 +1,22 @@
+/// `media`: local social-video evidence extraction: yt-dlp/ffprobe/ffmpeg tool calls,
+/// the persistent Python transcription/OCR line workers, page metadata, OCR frame
+/// planning and text cleaning, dish-photo candidates and step-moment capture.
+Package {
+    name: "media"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {}
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "mediatext" }
+        Dep { name: "prompts", caps: [] }
+        Dep { name: "proc", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "library", caps: [.Clock, .Random] }
+        Dep { name: "https", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "media", include: ["pkg/media/*.blood"], exclude: ["pkg/media/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/media/*_tests.blood"] }
+    ]
+}

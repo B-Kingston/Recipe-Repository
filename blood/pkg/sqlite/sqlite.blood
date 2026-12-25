@@ -1,0 +1,217 @@
+/// SQLite-specific peer service (`Sqlite`) provided alongside `sql.Db` by all `sql.sqlite` layers.
+namespace sqlite
+
+/// WAL checkpoint mode accepted by `Sqlite.wal_checkpoint_mode`.
+@derive(Copy, Eq, Show)
+pub enum CheckpointMode {
+    Passive,
+    Full,
+    Restart,
+    Truncate,
+}
+
+/// Outcome returned by `PRAGMA wal_checkpoint`.
+/// When the database is not in WAL mode (such as an in-memory database), `log` and `checkpointed`
+/// are `-1`.
+@derive(Copy, Eq, Show)
+pub struct CheckpointStatus {
+    pub busy: i64,
+    pub log: i64,
+    pub checkpointed: i64,
+}
+
+/// The shareable database service our feature layers need, forwarding the upstream `sql.Db`
+/// operations under our own name. A feature layer opens `provide { sqlite.SqlDb }` around
+/// helpers that take `sql.Db`; this keeps the SQLite pool state, which is already shareable.
+pub shareable service Db {
+    fn dialect() -> sql.Dialect;
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error };
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error };
+    fn exec_script(s: str) fails { sql.Error };
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error };
+    fn commit(tx_id: u64) fails { sql.Error };
+    fn rollback(tx_id: u64) fails { sql.Error };
+}
+
+/// SQLite-specific peer capability service backed directly by `pkg/bsqlite` on the pool's writer.
+///
+/// Provided alongside `sql.Db` by every `sql.sqlite` layer (`Open`, `Memory`, `MemoryWith`).
+/// `last_insert_rowid` and `changes` read from the caller's active transaction when invoked inside
+/// `sql.tx` or `Db.begin` on the same job (on legacy 256-byte TLS hosts where `std.tasks.job_id()`
+/// is `0`, in-transaction calls fall back to writer checkout and fail `sql.Error.Busy`), and acquire
+/// the sole writer connection otherwise.
+/// `pragma_*` and `wal_checkpoint*` acquire the sole writer connection (respecting `busy_ms`), so
+/// call them outside an open `sql.tx` or `Db.begin` transaction to avoid `sql.Error.Busy`.
+pub service Sqlite {
+    /// Read a single-row, single-integer `PRAGMA <name>` on the writer connection.
+    /// `name` is validated via `sql.validate_ident` (fails `sql.Error.Usage` if invalid or
+    /// unsupported, `sql.Error.NotFound` on 0 rows, `sql.Error.Decode` on non-integer or !=1 cell).
+    fn pragma_i64(name: str) -> i64 fails { sql.Error }
+
+    /// Read a single-row, single-text `PRAGMA <name>` on the writer connection.
+    /// `name` is validated via `sql.validate_ident` (fails `sql.Error.Usage` if invalid or
+    /// unsupported, `sql.Error.NotFound` on 0 rows, `sql.Error.Decode` on non-text or !=1 cell).
+    fn pragma_str(name: str) -> str fails { sql.Error }
+
+    /// Execute a single `PRAGMA <pragma>` statement on the writer connection, discarding rows.
+    /// `pragma` must omit the leading `PRAGMA` keyword (for example `"user_version = 7"` or
+    /// `"cache_size = -4000"`) and may not contain `;` or NUL bytes.
+    fn pragma_exec(pragma: str) fails { sql.Error }
+
+    /// Return `bsqlite.Database.last_insert_rowid()` from the caller's active transaction or, when
+    /// called outside a transaction, from the writer connection.
+    fn last_insert_rowid() -> i64 fails { sql.Error }
+
+    /// Return `bsqlite.Database.changes()` from the caller's active transaction or, when called
+    /// outside a transaction, from the writer connection.
+    fn changes() -> i64 fails { sql.Error }
+
+    /// Run `PRAGMA wal_checkpoint` with an explicit `CheckpointMode` on the writer connection.
+    fn wal_checkpoint_mode(mode: CheckpointMode) -> CheckpointStatus fails { sql.Error }
+
+    /// Run `PRAGMA wal_checkpoint(PASSIVE)` on the writer connection.
+    fn wal_checkpoint() -> CheckpointStatus fails { sql.Error } {
+        Sqlite.wal_checkpoint_mode(.Passive)?
+    }
+}
+
+/// Run a full check: open a private copy with `trusted: false` (bsqlite's admission walk),
+/// then run C SQLite's `PRAGMA integrity_check`, `quick_check` and `foreign_key_check` through
+/// `pi/check-db.py` via `pkg/proc`. Returns an empty string only when both are clean; any
+/// missing helper/Python or failed check returns a non-empty error report, never "ok".
+pub fn check_database(path: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.ProcSys, proc.Runner, proc.Observer } fails { sql.Error } {
+    probe_database_impl(path, false)?
+}
+
+priv fn probe_database_impl(path: str, integrity_only: bool) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.ProcSys, proc.Runner, proc.Observer } fails { sql.Error } {
+    let dir: proc.TempDir = match (try proc.TempDir.create("kindle-recipes-check-")) {
+        .Ok(v) => move v,
+        .Err(_) => fail sql.Error.Connection,
+    }
+    defer proc.TempDir.close_quiet(move dir)
+    let base: str = proc.TempDir.path(dir)
+    let trusted_path: str = std.path.join(base, "trusted.db")
+    let c_path: str = std.path.join(base, "c.db")
+    try {
+        copy_database_file(path, trusted_path)?
+        copy_database_file(path, c_path)?
+    } catch {
+        _ => fail sql.Error.Connection,
+    }
+    let trusted_error: str = match (try pool_open_with_cache(trusted_path, 0u64, 1_000u64, 64u64, false, .None)) {
+        .Ok(pool) => {
+            pool_close(move pool)
+            ""
+        }
+        .Err(e) => "trusted open (private copy): $e",
+    }
+    let c_error: str = run_c_sqlite_check(c_path, integrity_only)
+    if trusted_error.len() == 0u64 && c_error.len() == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    if trusted_error.len() > 0u64 {
+        out.push_str(trusted_error)
+        out.push_byte(10u8)
+    }
+    if c_error.len() > 0u64 {
+        out.push_str(c_error)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? "database check failed"
+}
+
+/// Startup damage probe: only C SQLite integrity/quick checks on one private main+WAL
+/// copy, without schema/freshness/foreign-key policy.
+pub fn probe_database(path: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.ProcSys, proc.Runner, proc.Observer } fails { sql.Error } {
+    let dir: proc.TempDir = match (try proc.TempDir.create("kindle-recipes-check-")) {
+        .Ok(v) => move v,
+        .Err(_) => fail sql.Error.Connection,
+    }
+    defer proc.TempDir.close_quiet(move dir)
+    let c_path: str = std.path.join(proc.TempDir.path(dir), "c.db")
+    try { copy_database_file(path, c_path)? } catch {
+        _ => fail sql.Error.Connection,
+    }
+    run_c_sqlite_check(c_path, true)
+}
+
+priv fn copy_database_file(src: str, dst: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try { std.sys.Fs.copy_file(src, dst)? } catch {
+        e => return .Err { error: e },
+    }
+    let wal: str = "${src}-wal"
+    let has_wal = match (try std.sys.Fs.exists(wal)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err { error: e },
+    }
+    if has_wal {
+        try { std.sys.Fs.copy_file(wal, "${dst}-wal")? } catch {
+            e => return .Err { error: e },
+        }
+    }
+    .Ok(())
+}
+
+priv fn find_check_db_script() -> Option<str> needs { std.sys.Fs } {
+    for candidate in ["pi/check-db.py", "../pi/check-db.py", "../../pi/check-db.py", "../../../pi/check-db.py", "../../../../pi/check-db.py"] {
+        match (try std.sys.Fs.exists(candidate)) {
+            .Ok(true) => return .Some(candidate.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn run_c_sqlite_check(path: str, integrity_only: bool) -> str needs { std.sys.Fs, proc.Runner } {
+    let script: str = match find_check_db_script() {
+        .Some(p) => p,
+        .None => return "C SQLite check cannot run: pi/check-db.py is missing",
+    }
+    let args: Vec<str> = if integrity_only {
+        ["-I", script, "--integrity", path.clone()]
+    } else {
+        ["-I", script, path.clone()]
+    }
+    let req = proc.RunRequest {
+        program: "python3",
+        args,
+        timeout_ns: 300_000_000_000u64,
+        max_output_bytes: 1_048_576u64,
+        safe_label: "database check",
+    }
+    let outcome: Result<proc.RunOutcome, proc.RunError> = try {
+        Result.Ok { value: proc.run(req)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let out: proc.RunOutcome = match move outcome {
+        .Ok(v) => move v,
+        .Err(e) => return "C SQLite check failed to start; is python3 missing? (${e.kind})",
+    }
+    if out.timed_out { return "C SQLite check timed out" }
+    if out.cancelled { return "C SQLite check cancelled" }
+    if out.truncated { return "C SQLite check output was truncated" }
+    let stdout_text: str = std.text.from_utf8_lossy(out.stdout.view_of())
+    let stderr_text: str = std.text.from_utf8_lossy(out.stderr.view_of())
+    match out.status {
+        .Code { code: 0 } => {
+            let trimmed: str = std.text.trim(stdout_text)
+            if trimmed == "ok" { "" } else if trimmed.len() > 0u64 {
+                "C SQLite check returned no ok report: $trimmed"
+            } else {
+                "C SQLite check returned no report"
+            }
+        }
+        .Code { code } => {
+            let detail: str = std.text.trim(stderr_text)
+            if detail.len() == 0u64 {
+                let trimmed: str = std.text.trim(stdout_text)
+                if trimmed.len() > 0u64 { "C SQLite check failed (exit $code): $trimmed" }
+                else { "C SQLite check failed (exit $code)" }
+            } else {
+                "C SQLite check failed (exit $code): $detail"
+            }
+        }
+        .Signal { number } => "C SQLite check was killed by signal $number",
+        _ => "C SQLite check failed with unknown exit status",
+    }
+}

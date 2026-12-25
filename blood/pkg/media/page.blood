@@ -1,0 +1,61 @@
+/// The page metadata pass: social page HTML over HTTPS with strict private-address
+/// refusal, restricted redirects, 20 s timeout, 4 MiB cap and Rust's title/description
+/// selection (og/twitter tags, `<title>`, entities decoded once).
+namespace media;
+
+pub fn fetch_page_metadata(url: str) -> PageMetadata needs { https.Https, std.sys.Clock } {
+    let req: https.Request = https.Request.get(url.clone())
+        .with_header("User-Agent", https.MEDIA_USER_AGENT)
+        .with_timeouts(20_000u64, 20_000u64)
+        .with_max_response_bytes(HTML_MAX_BYTES)
+    let sent: std.Result<https.Response, https.Error> = try {
+        std.Result.Ok(https.send_approved(req, 5u32, |hop: https.RedirectHop| -> bool {
+            if hop.previous >= 5u32 { return false }
+            safe_redirect_url(hop.to_url.clone())
+        })?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    let response: https.Response = match sent {
+        std.Result.Ok { value: r } => r,
+        std.Result.Err { error: _ } => return PageMetadata {},
+    }
+    if response.status < 200u16 || response.status > 299u16 {
+        return PageMetadata {}
+    }
+    let html: str = std.text.from_utf8_lossy(response.body.view_of())
+    let title_tags: [str; 2] = ["og:title", "twitter:title"]
+    let title_meta: Option<str> = first_meta(html.clone(), title_tags)
+    let title: str = match title_meta {
+        Option.Some { value: v } => v,
+        Option.None => mediatext.page_title(html.clone()) ?? "",
+    }
+    let desc_tags: [str; 3] = ["og:description", "description", "twitter:description"]
+    let description: str = first_meta(html, desc_tags) ?? ""
+    PageMetadata { title, description }
+}
+
+priv fn safe_redirect_url(raw: str) -> bool {
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(raw)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some { value: u } => mediatext.is_safe_social_url(u),
+        Option.None => false,
+    }
+}
+
+priv fn first_meta(html: str, names: [str]) -> Option<str> {
+    for i in 0..names.len() {
+        match mediatext.page_meta(html.clone(), names[i].clone()) {
+            Option.Some { value: raw } => {
+                let decoded: str = mediatext.decode_entities(raw)
+                return Option.Some { value: mediatext.bounded_text(decoded, DESCRIPTION_MAX_CHARS) }
+            },
+            Option.None => (),
+        }
+    }
+    Option.None
+}

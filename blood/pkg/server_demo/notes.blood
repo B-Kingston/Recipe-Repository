@@ -1,0 +1,140 @@
+/// The example feature: a signed-in page of notes with a form, a fragment, an upload, a live
+/// stream and a job. `pkg/web/README.md` quotes it.
+namespace server_demo
+
+priv const NOTES: u32 = 1
+priv const N_PAGE: u32 = 1
+priv const N_ADD: u32 = 2
+priv const N_LIST: u32 = 3
+priv const N_PHOTO: u32 = 4
+priv const N_LIVE: u32 = 5
+priv const N_COUNT: u32 = 6
+priv const N_COUNTED: u32 = 7
+
+/// The feature's data. A real one is a service over the database.
+pub shareable service NoteStore {
+    fn add(user: str, text: str);
+    fn all(user: str) -> Vec<str>;
+}
+
+pub layer NoteStore.Memory: NoteStore {
+    let rows: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
+    fn add(user: str, text: str) {
+        std.sync.Mutex.with<Vec<(str, str)>, ()>(rows, |mut r: Vec<(str, str)>| { r.push((user.clone(), text.clone())) })
+    }
+    fn all(user: str) -> Vec<str> {
+        std.sync.Mutex.with<Vec<(str, str)>, Vec<str>>(rows, |mut r: Vec<(str, str)>| -> Vec<str> {
+            let out: Vec<str> = []
+            for x in r { if x.0 == user { out.push(x.1.clone()) } }
+            out
+        })
+    }
+}
+
+pub layer Notes: web.Feature needs { web.Feature, web.Jobs, web.Live, NoteStore, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        web.route(mut b, .Get, "/notes", web.id(NOTES, N_PAGE))?
+        web.route(mut b, .Post, "/notes", web.id(NOTES, N_ADD))?
+        web.route(mut b, .Get, "/notes/list", web.id(NOTES, N_LIST))?
+        web.route(mut b, .Post, "/notes/photo", web.id(NOTES, N_PHOTO), .Some(8_388_608u64))?
+        web.route(mut b, .Get, "/notes/live", web.id(NOTES, N_LIVE))?
+        web.route(mut b, .Post, "/notes/count", web.id(NOTES, N_COUNT))?
+        web.route(mut b, .Get, "/notes/count/{id}", web.id(NOTES, N_COUNTED))?
+        web.Feature.routes(mut b)?
+    }
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        if !call.is_for(NOTES) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            N_PAGE => notes_page(call),
+            N_ADD => add_note(call)?,
+            N_LIST => server.Reply.html(200u16, note_list(call.session.user_id)),
+            N_PHOTO => add_photo(call)?,
+            N_LIVE => notes_live(call),
+            N_COUNT => start_count(call)?,
+            N_COUNTED => count_state(call)?,
+            _ => fail web.Error.NotFound,
+        }
+    }
+}
+
+priv fn note_list(user: str) -> str needs { NoteStore } {
+    let out: str = "<ul id=\"notes\">"
+    for note in NoteStore.all(user) { out.push("<li>${escape(note)}</li>") }
+    out.push("</ul>")
+    out
+}
+
+priv fn notes_page(call: web.Call) -> server.Reply needs { NoteStore } {
+    let notice: str = match call.ctx.flash() { "added" => "<p>Note added.</p>", _ => "" }
+    server.Reply.html(200u16, "<!doctype html><main class=\"app-shell\">$notice${note_list(call.session.user_id)}</main>")
+}
+
+priv fn add_note(call: web.Call) -> server.Reply needs { NoteStore, web.Live } fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["text"], ["text"])?
+    let text: str = form.need("text")?.trim()
+    if text == "" { fail web.Error.BadRequest("Write something first.") }
+    NoteStore.add(call.session.user_id, text)
+    let _ = web.Live.publish("notes/${call.session.user_id}", "changed")
+    server.flash_redirect("/notes#notes", "added")
+}
+
+priv fn add_photo(call: web.Call) -> server.Reply needs { NoteStore } fails { web.Error } {
+    let size: u64 = photo_size(call)?
+    if size == 0u64 { fail web.Error.BadRequest("Choose a photo first.") }
+    NoteStore.add(call.session.user_id, "A photo of $size bytes")
+    server.flash_redirect("/notes#notes", "added")
+}
+
+/// The size of the form's `image` part, 0 without one. A real handler gives `data` to ffmpeg.
+priv fn photo_size(call: web.Call) -> u64 fails { web.Error } {
+    let boundary: str = multipart.boundary_of(call.ctx.header("Content-Type") ?? "") catch {
+        multipart.InvalidBoundary {} => fail web.Error.Rejected { status: 400u16, message: multipart.INVALID_BOUNDARY_MESSAGE },
+    }
+    let parts: multipart.Cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.defaults())
+    try {
+        while parts.next_part()? is .Some(part) {
+            if part.name == .Some("image") { return parts.data()?.len() }
+        }
+        0u64
+    } catch {
+        multipart.Error { .. } => fail web.Error.BadRequest("The uploaded image could not be read."),
+    }
+}
+
+priv fn notes_live(call: web.Call) -> server.Reply needs { NoteStore } {
+    let count: u64 = NoteStore.all(call.session.user_id).len()
+    server.Reply.sse("notes/${call.session.user_id}", .Some("$count"), http.SseConfig { heartbeat_ms: 15_000u64 })
+}
+
+priv fn start_count(call: web.Call) -> server.Reply needs { web.Jobs, std.sys.Clock } fails { web.Error } {
+    let user: str = call.session.user_id.clone()
+    let id: str = "count-${std.sys.Clock.now()}"
+    match web.Jobs.start(web.NewJob { id: id.clone(), owner: user, kind: "count", lane: .Answers, key: "count/$user" }) {
+        .Started => server.Reply.redirect("/notes/count/$id"),
+        .Busy => server.Reply.redirect("/notes"),
+        .Full | .Stopping => fail web.Error.BadRequest("The server is busy. Try again in a minute."),
+    }
+}
+
+priv fn count_state(call: web.Call) -> server.Reply needs { web.Jobs } fails { web.Error } {
+    let job: web.Job = web.Jobs.get(call.session.user_id, "count", call.param("id")?) ?? fail web.Error.NotFound
+    server.Reply.html(200u16, match job.state {
+        .Queued | .Running => "<p id=\"count\" hx-get=\"\" hx-trigger=\"every 3s\" hx-swap=\"outerHTML\">Counting.</p>",
+        .Done(answer) => "<p id=\"count\">$answer</p>",
+        .Failed(message) => "<p id=\"count\">${escape(message)}</p>",
+        .Cancelled => "<p id=\"count\">Stopped.</p>",
+    })
+}
+
+/// The work of the `count` job. The real one calls the AI worker where this counts.
+pub layer NoteWork: web.JobWork needs { web.JobWork, web.Jobs, NoteStore } {
+    fn run(job: web.Job) -> web.JobState {
+        if job.kind != "count" { return web.JobWork.run(job) }
+        let answer: Option<str> = web.with_slot<str>(job.id, web.Slot.Ai("${job.owner}/codex"), || -> str { "${NoteStore.all(job.owner).len()} notes" })
+        match answer { .Some(text) => web.JobState.Done(text), .None => web.JobState.Cancelled }
+    }
+}
+
+priv fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }

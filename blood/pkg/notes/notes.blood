@@ -1,0 +1,350 @@
+/// The cook's notes on a recipe: text, a photo, or both, whole recipe or one saved
+/// version. Port of `src/notes.rs`.
+namespace notes
+
+priv const FEATURE: u32 = 23
+priv const R_ADD: u32 = 1
+priv const R_UPDATE: u32 = 2
+priv const R_DELETE: u32 = 3
+priv const R_PHOTO: u32 = 4
+
+/// Longest note text, in characters.
+pub const MAX_NOTE_CHARS: u64 = 4000u64
+
+/// What a note is about, as the forms send it.
+@derive(Eq, Show)
+pub enum About {
+    Recipe,
+    Current,
+    Version(i64),
+}
+
+/// Rust's `str::char::is_control` (Unicode general category Cc).
+priv fn is_control_char(cp: u32) -> bool {
+    cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+pub fn parse_about(value: str) -> About fails { web.Error } {
+    let text: str = scale.trim_unicode(value)
+    if text == "" { return About.Recipe }
+    if text == "current" { return About.Current }
+    match base.parse_i64(text) {
+        .Some(version) => if version > 0i64 { About.Version(version) } else { fail web.Error.BadRequest("Choose what the note is about.") },
+        .None => fail web.Error.BadRequest("Choose what the note is about."),
+    }
+}
+
+/// `back` when it is this recipe's page (with its query) or one of its version pages,
+/// else the recipe page.
+pub fn return_target(recipe_id: str, back: str) -> str {
+    let prefix: str = "/recipes/$recipe_id/versions/"
+    let version_page: bool = if back.starts_with(prefix) && back.len() > prefix.len() {
+        let digits_only: bool = true
+        for i in prefix.len()..back.len() {
+            let b: u8 = back.byte(i)
+            if b < '0' || b > '9' { digits_only = false; break }
+        }
+        digits_only
+    } else {
+        false
+    }
+    if version_page { return back.clone() }
+    let page: str = "/recipes/$recipe_id"
+    let same_page: bool = back == page
+        || (back.starts_with(page) && back.len() > page.len() && back.byte(page.len()) == '?')
+    if same_page && !back.contains("#") {
+        let control: bool = false
+        for cp: u32 in back.chars() {
+            if is_control_char(cp) { control = true; break }
+        }
+        if !control { return back.clone() }
+    }
+    page
+}
+
+fn choices(versions: [library.VersionListRow], selected: Option<i64>) -> Vec<views.VersionChoice> {
+    let list: Vec<views.VersionChoice> = []
+    let current: Option<library.VersionListRow> = if versions.len() > 0u64 {
+        let row = versions[0u64]
+        .Some(library.VersionListRow {
+            version: row.version,
+            label: row.label.clone(),
+            created_at: row.created_at.clone(),
+            created_display: row.created_display.clone(),
+        })
+    } else {
+        .None
+    }
+    let about_current: bool = selected is .Some(v) && current is .Some(row) && row.version == v
+    list.push(views.VersionChoice { value: "", label: "The whole recipe", selected: selected is .None })
+    let value: str = if about_current {
+        match selected { .Some(v) => "$v", .None => "current" }
+    } else {
+        "current"
+    }
+    let label: str = match current {
+        .Some(row) => "This version (v${row.version} · ${row.label})",
+        .None => "This version",
+    }
+    list.push(views.VersionChoice { value, label, selected: about_current })
+    let skipped: bool = false
+    for row in versions {
+        if !skipped { skipped = true; continue }
+        list.push(views.VersionChoice {
+            value: "${row.version}",
+            label: "v${row.version} · ${row.label} · ${row.created_display}",
+            selected: selected == .Some(row.version),
+        })
+    }
+    if selected is .Some(version) {
+        let found: bool = false
+        for row in versions {
+            if row.version == version { found = true; break }
+        }
+        if !found {
+            list.push(views.VersionChoice {
+                value: "$version",
+                label: "v$version (deleted)",
+                selected: true,
+            })
+        }
+    }
+    list
+}
+
+fn about_text(versions: [library.VersionListRow], version: Option<i64>) -> (str, Option<i64>) {
+    let .Some(v) = version else { return ("Whole recipe", .None) }
+    for row in versions {
+        if row.version == v {
+            return ("About v$v · ${row.label}", .Some(v))
+        }
+    }
+    ("About v$v (deleted)", .None)
+}
+
+/// The notes block for a recipe page (`fixed_version` None) or a version page.
+/// `flash_key` is the request's one-time notice key.
+pub fn panel(
+    user_id: str,
+    recipe_id: str,
+    versions: [library.VersionListRow],
+    fixed_version: Option<i64>,
+    back: str,
+    flash_key: str,
+) -> views.NotesPanel needs { sql.Db } fails { sql.Error } {
+    let stored: Vec<library.RecipeNote> = library.recipe_notes(user_id, recipe_id)?
+    let notes: Vec<views.NoteView> = []
+    for note in move stored {
+        if fixed_version is .Some(v) && !(note.version == .Some(v)) { continue }
+        let (about, link) = about_text(versions, note.version)
+        notes.push(views.NoteView {
+            id: note.id,
+            body: note.body,
+            has_photo: note.has_photo,
+            time: library.display_timestamp(note.created_at),
+            about,
+            version_link: link,
+            from_chat: note.chat_message_id is .Some(_),
+            choices: choices(versions, note.version),
+        })
+    }
+    let notice: str = match flash_key {
+        "note_added" => "Note added.",
+        "note_saved" => "Note saved.",
+        "note_deleted" => "Note deleted.",
+        _ => "",
+    }
+    views.NotesPanel {
+        recipe_id: recipe_id.clone(),
+        notes,
+        choices: choices(versions, .None),
+        fixed_version,
+        back: back.clone(),
+        notice,
+    }
+}
+
+pub fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
+fn bytes_vec(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(d.len)
+    for b in d { v.push(b) }
+    v
+}
+
+fn note_body(raw: str) -> str fails { web.Error } {
+    let body: str = scale.trim_unicode(raw).replace("\r\n", "\n")
+    if std.text.char_count(body) > MAX_NOTE_CHARS {
+        fail web.Error.BadRequest("Keep a note under 4000 characters.")
+    }
+    body
+}
+
+priv fn resolve_about(
+    user_id: str,
+    recipe_id: str,
+    about: About,
+    keep: Option<i64>,
+) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    match about {
+        .Recipe => .None,
+        .Current => {
+            let version: i64 = try { library.current_version(user_id, recipe_id)? } catch { e => fail sql_failure(e) }
+            .Some(version)
+        },
+        .Version(version) => {
+            let saved: Vec<library.VersionListRow> = try { library.recipe_versions(user_id, recipe_id)? } catch { e => fail sql_failure(e) }
+            if keep == .Some(version) { return .Some(version) }
+            for row in saved {
+                if row.version == version { return .Some(version) }
+            }
+            fail web.Error.BadRequest("Version $version of this recipe does not exist.")
+        },
+    }
+}
+
+pub fn add_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, photos.Images, web.Jobs } fails { web.Error } {
+    let boundary: str = note_boundary(call.ctx)?
+    let recipe_id: str = call.param("id")?
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.defaults())
+    let body_text: str = ""
+    let about_text_raw: str = ""
+    let back: str = ""
+    let photo: Option<Vec<u8>> = .None
+    let done: bool = false
+    while !done {
+        let part: Option<multipart.Part> = try { cursor.next_part()? } catch {
+            _ => fail web.Error.BadRequest("The note could not be read."),
+        }
+        match part {
+            .Some(p) => {
+                let name: str = match p.name { .Some(v) => v, .None => "" }
+                if name == "photo" {
+                    let data: [u8] = try { cursor.data()? } catch {
+                        _ => fail web.Error.BadRequest("Photos are limited to 8 MiB."),
+                    }
+                    photo = if data.len() == 0u64 { .None } else { .Some(bytes_vec(data)) }
+                } else {
+                    let text: str = try { cursor.text()? } catch {
+                        _ => fail web.Error.BadRequest("The note could not be read."),
+                    }
+                    if name == "body" { body_text = text }
+                    else if name == "about" { about_text_raw = text }
+                    else if name == "back" { back = text }
+                }
+            },
+            .None => done = true,
+        }
+    }
+    let body: str = note_body(body_text)?
+    if body == "" && photo is .None {
+        fail web.Error.BadRequest("Write a note or choose a photo.")
+    }
+    let version: Option<i64> = resolve_about(call.session.user_id, recipe.id.clone(), parse_about(about_text_raw)?, .None)?
+    let jpeg: Option<Vec<u8>> = match photo {
+        .Some(raw) => {
+            if !web.Jobs.enter_slow(web.SlowWork.Photo) { fail web.busy_error() }
+            defer web.Jobs.leave_slow(web.SlowWork.Photo)
+            let out: Vec<u8> = try {
+                photos.Images.normalize(raw, photos.NOTE_PHOTO_FILTER, false)?
+            } catch {
+                photos.ImageError.Internal(m) => fail web.Error.Internal(m),
+                photos.ImageError.BadImage => fail web.Error.BadRequest("That file is not an image this server can process."),
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+    try {
+        library.insert_note(call.session.user_id, recipe.id, version, body, jpeg, .None)?
+    } catch { e => fail sql_failure(e) }
+    let target: str = return_target(recipe.id, back)
+    server.flash_redirect("$target#notes", "note_added")
+}
+
+pub fn update_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["body", "about", "back"], [])?
+    let body_text: str = form.get("body") ?? ""
+    let about_raw: str = form.get("about") ?? ""
+    let back: str = form.get("back") ?? ""
+    let recipe_id: str = call.param("id")?
+    let note_id: str = call.param("note_id")?
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let note = try { library.find_note(call.session.user_id, recipe.id.clone(), note_id.clone())? } catch { e => fail sql_failure(e) }
+    let body: str = note_body(body_text)?
+    if body == "" && !note.has_photo {
+        fail web.Error.BadRequest("A note without a photo needs some text. Delete it instead.")
+    }
+    let version: Option<i64> = resolve_about(call.session.user_id, recipe.id.clone(), parse_about(about_raw)?, note.version)?
+    try {
+        library.update_note(call.session.user_id, recipe.id.clone(), note.id, body, version)?
+    } catch { e => fail sql_failure(e) }
+    let target: str = return_target(recipe.id, back)
+    server.flash_redirect("$target#notes", "note_saved")
+}
+
+pub fn delete_note(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let form = call.form()?
+    web.Form.validate(form, ["body", "about", "back"], [])?
+    let back: str = form.get("back") ?? ""
+    let recipe_id: str = call.param("id")?
+    let note_id: str = call.param("note_id")?
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    try {
+        library.delete_note(call.session.user_id, recipe.id.clone(), note_id)?
+    } catch { e => fail sql_failure(e) }
+    let target: str = return_target(recipe.id, back)
+    server.flash_redirect("$target#notes", "note_deleted")
+}
+
+pub fn note_photo(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let recipe_id: str = call.param("id")?
+    let note_id: str = call.param("note_id")?
+    let jpeg: Option<Vec<u8>> = try {
+        library.note_photo_jpeg(call.session.user_id, recipe_id, note_id)?
+    } catch { e => fail sql_failure(e) }
+    let .Some(bytes) = jpeg else { fail web.Error.NotFound }
+    photos.image_reply(bytes)
+}
+
+priv fn note_boundary(ctx: server.Ctx) -> str fails { web.Error } {
+    let content_type: str = ctx.header("Content-Type") ?? ""
+    match (try { multipart.boundary_of(content_type)? }) {
+        .Ok(b) => b,
+        .Err(_) => fail web.Error.Rejected { status: 400u16, message: multipart.INVALID_BOUNDARY_MESSAGE },
+    }
+}
+
+pub layer Notes: web.Feature needs { web.Feature, sqlite.Db, std.sys.Clock, std.sys.Random, photos.Images, web.Jobs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        // The Rust route caps at 8 MiB; the transport ceiling leaves room for the
+        // handler to answer a larger body with its readable refusal, memory bounded.
+        web.route(mut b, .Post, "/recipes/{id}/notes", web.id(FEATURE, R_ADD), .Some(multipart.PHOTO_ROUTE_LIMIT))?
+        web.route(mut b, .Post, "/recipes/{id}/notes/{note_id}", web.id(FEATURE, R_UPDATE))?
+        web.route(mut b, .Post, "/recipes/{id}/notes/{note_id}/delete", web.id(FEATURE, R_DELETE))?
+        web.route(mut b, .Get, "/recipes/{id}/notes/{note_id}/photo", web.id(FEATURE, R_PHOTO))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(FEATURE) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_ADD => add_note(call)?,
+            R_UPDATE => update_note(call)?,
+            R_DELETE => delete_note(call)?,
+            R_PHOTO => note_photo(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

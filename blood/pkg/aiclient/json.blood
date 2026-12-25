@@ -1,0 +1,212 @@
+/// Small JSON helpers for the recipe layer (canonical values via aiwire).
+namespace aiclient;
+
+priv fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn jbool(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn jint(n: i64) -> std.json.Value { aiwire.j_i64(n) }
+priv fn juint(n: u64) -> std.json.Value { aiwire.j_u64(n) }
+priv fn jobj(entries: Vec<(str, std.json.Value)>) -> std.json.Value { aiwire.json_obj(entries) }
+priv fn jarr(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { b.push(items[i].clone()) }
+    .List { items: b }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    aiwire.json_field(v, key)
+}
+priv fn field_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    aiwire.json_field_or_null(v, key)
+}
+priv fn as_str(v: std.json.Value) -> Option<str> {
+    match v { .Str { value } => Option.Some(value.clone()), _ => Option.None }
+}
+priv fn as_bool(v: std.json.Value) -> Option<bool> {
+    match v { .Bool { value } => Option.Some(value), _ => Option.None }
+}
+
+/// JS String(value) for messages naming a tool argument.
+/// JS Number(text) for a JSON number token, or None when unparsable.
+priv fn number_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { Option.Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => Option.None },
+        _ => Option.None,
+    }
+}
+
+/// A JSON number that is a JS integer within i64 (1.0, 1e2, -0.0 included).
+priv fn json_integer(v: Option<std.json.Value>) -> Option<i64> {
+    match v {
+        .Some(x) => {
+            let f: f64 = match number_f64(x) { .Some(f) => f, .None => return Option.None }
+            let n: i64 = f.to_i64()
+            if n.to_f64() == f { Option.Some(n) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+/// JS String(number): shortest round-trip decimal formatted with JavaScript's
+/// plain range (1e-6..1e21) and signed exponents outside it.
+priv fn js_number_string(v: std.json.Value) -> Option<str> {
+    let f: f64 = number_f64(v)?
+    if f.is_nan() { return Option.Some("NaN") }
+    if f == std.f64.INFINITY { return Option.Some("Infinity") }
+    if f == std.f64.NEG_INFINITY { return Option.Some("-Infinity") }
+    if f == 0.0f64 { return Option.Some("0") }
+    let neg: bool = f < 0.0f64
+    let mag: f64 = if neg { -f } else { f }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, mag)
+    let start: u64 = 0u64
+    let e_pos: u64 = raw.len()
+    let has_e: bool = false
+    for i in start..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 'e' || b == 'E' { e_pos = i; has_e = true; break }
+    }
+    let exp_part: i64 = 0i64
+    if has_e {
+        let ep: u64 = e_pos + 1u64
+        let eneg: bool = false
+        if ep < raw.len() {
+            let sign_b: u8 = raw.byte(ep)
+            if sign_b == '+' || sign_b == '-' {
+                eneg = sign_b == '-'
+                ep += 1u64
+            }
+        }
+        while ep < raw.len() {
+            let b: u8 = raw.byte(ep)
+            if b < '0' || b > '9' { break }
+            exp_part = exp_part * 10i64 + (b - '0').to_i64()
+            ep += 1u64
+        }
+        if eneg { exp_part = -exp_part }
+    }
+    let digits: str = ""
+    let scale: i64 = exp_part
+    let after_dot: bool = false
+    let frac: i64 = 0i64
+    let mant_end: u64 = if has_e { e_pos } else { raw.len() }
+    for i in start..mant_end {
+        let b: u8 = raw.byte(i)
+        if b == '.' { after_dot = true; continue }
+        digits.push(raw[i..i + 1u64].clone())
+        if after_dot { frac += 1i64 }
+    }
+    scale -= frac
+    let lead: u64 = 0u64
+    while lead + 1u64 < digits.len() && digits.byte(lead) == '0' { lead += 1u64 }
+    let stripped: str = if lead > 0u64 { digits[lead..digits.len()].clone() } else { digits.clone() }
+    let dend: u64 = stripped.len()
+    while dend > 1u64 && stripped.byte(dend - 1u64) == '0' {
+        dend -= 1u64
+        scale += 1i64
+    }
+    let core: str = stripped[0..dend].clone()
+    let k: i64 = dend.to_i64()
+    let n: i64 = k + scale
+    let out: str = ""
+    if n > 0i64 && n <= 21i64 {
+        if k <= n {
+            out.push(core.clone())
+            let zeros: i64 = n - k
+            while zeros > 0i64 { out.push("0"); zeros -= 1i64 }
+        } else {
+            let cut: u64 = n.to_u64()
+            out.push(core[0..cut].clone())
+            out.push(".")
+            out.push(core[cut..core.len()].clone())
+        }
+    } else if n > -6i64 && n <= 0i64 {
+        out.push("0.")
+        let zeros: i64 = -n
+        while zeros > 0i64 { out.push("0"); zeros -= 1i64 }
+        out.push(core)
+    } else {
+        out.push(core[0..1u64].clone())
+        if core.len() > 1u64 {
+            out.push(".")
+            out.push(core[1u64..core.len()].clone())
+        }
+        out.push("e")
+        let exp_out: i64 = n - 1i64
+        if exp_out >= 0i64 { out.push("+") }
+        out.push_i64(exp_out)
+    }
+    if neg {
+        let signed: str = "-"
+        signed.push(out)
+        Option.Some(signed)
+    } else {
+        Option.Some(out)
+    }
+}
+
+priv fn js_string(v: Option<std.json.Value>) -> str {
+    match v {
+        .None => "undefined",
+        .Some(x) => match x {
+            .Null => "null",
+            .Bool { value } => if value { "true" } else { "false" },
+            .Str { value } => value.clone(),
+            .Number { .. } => js_number_string(x) ?? "",
+            .List { .. } => "",
+            .Object { .. } => "[object Object]",
+        },
+    }
+}
+
+priv fn object_schema(properties: Vec<(str, std.json.Value)>, required: Vec<str>) -> std.json.Value {
+    let prop_keys: Vec<str> = []
+    let prop_vals: Vec<std.json.Value> = []
+    for (k, v) in properties {
+        prop_keys.push(k.clone())
+        prop_vals.push(v.clone())
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    for i in 0..prop_keys.len() { ob.push(prop_keys[i].clone(), prop_vals[i].clone()) }
+    let req: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for r in required { req.push(jstr(r)) }
+    let entries: Vec<(str, std.json.Value)> = [("type", jstr("object"))]
+    entries.push(("properties", ob.finish()))
+    // Required only present when non-empty (TypeBox omits it for {}).
+    if req.len() > 0u64 {
+        entries.push(("required", .List { items: req }))
+    }
+    jobj(entries)
+}
+
+priv fn string_schema(description: str) -> std.json.Value {
+    if description.is_empty() {
+        jobj([("type", jstr("string"))])
+    } else {
+        jobj([("type", jstr("string")), ("description", jstr(description))])
+    }
+}
+
+priv fn integer_schema(minimum: u64, description: str) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = [
+        ("type", jstr("integer")),
+        ("minimum", juint(minimum)),
+    ]
+    if !description.is_empty() { entries.push(("description", jstr(description))) }
+    jobj(entries)
+}
+
+priv fn bool_schema() -> std.json.Value {
+    jobj([("type", jstr("boolean"))])
+}
+
+priv fn string_array_schema(description: str) -> std.json.Value {
+    if description.is_empty() {
+        jobj([("type", jstr("array")), ("items", jobj([("type", jstr("string"))]))])
+    } else {
+        jobj([
+            ("type", jstr("array")),
+            ("items", jobj([("type", jstr("string"))])),
+            ("description", jstr(description)),
+        ])
+    }
+}

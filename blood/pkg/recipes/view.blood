@@ -1,0 +1,317 @@
+/// View building for the recipe page, version page and delete page.
+namespace recipes
+
+/// SQL failures the recipe handlers can raise: missing rows are 404, everything else is internal.
+pub fn db_error(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        other => web.Error.Internal("database error: $other"),
+    }
+}
+
+/// Turns a library `sql.Error` result into `web.Error`.
+pub fn db_val<T>(move value: Result<T, sql.Error>) -> T fails { web.Error } {
+    match move value {
+        .Ok(v) => v,
+        .Err(e) => fail db_error(e),
+    }
+}
+
+/// A stored version failure as the Rust handler maps it: SQL failures keep their database
+/// mapping, while unreadable snapshots and unknown schemas say so in the log detail.
+pub fn version_error(e: library.VersionError) -> web.Error {
+    match e {
+        .Db(inner) => db_error(inner),
+        .InvalidJson(detail) => web.Error.Internal("Stored recipe version is invalid: $detail"),
+        .UnsupportedSchema(version) => web.Error.Internal("Stored recipe version uses unsupported schema $version."),
+    }
+}
+
+pub fn to_view_block(move b: recipe.ViewBlock) -> views.ViewBlock {
+    views.ViewBlock {
+        id: b.id,
+        position: b.position,
+        text: b.text,
+        quantity: b.quantity,
+        unit: b.unit,
+        optional: b.optional,
+        editing: b.editing,
+        shown_quantity: b.shown_quantity,
+    }
+}
+
+pub fn to_view_source(move s: recipe.Source) -> views.Source {
+    views.Source { title: s.title, url: s.url }
+}
+
+pub fn to_view_recipe(move r: recipe.Recipe) -> views.Recipe {
+    views.Recipe {
+        id: r.id,
+        title: r.title,
+        description: r.description,
+        servings: r.servings,
+        serving_choices_json: r.serving_choices_json,
+        prep_minutes: r.prep_minutes,
+        cook_minutes: r.cook_minutes,
+        chart_json: r.chart_json,
+        updated_at: r.updated_at,
+        plate_name: r.plate_name,
+        has_photo: r.has_photo,
+        shared: r.shared,
+    }
+}
+
+pub fn to_view_version_row(move r: library.VersionListRow) -> views.VersionListRow {
+    views.VersionListRow {
+        version: r.version,
+        label: r.label,
+        created_at: r.created_at,
+        created_display: r.created_display,
+    }
+}
+
+pub fn to_view_moment(move m: recipe.MomentView) -> views.MomentView {
+    views.MomentView { label: m.label, source: m.source, stills: m.stills }
+}
+
+fn to_view_chart_cell(move c: recipe.ChartCell) -> views.ChartCell {
+    views.ChartCell {
+        step: c.step,
+        label: c.label,
+        row: c.row,
+        span: c.span,
+        active: c.active,
+        dimmed: c.dimmed,
+        href: c.href,
+    }
+}
+
+fn to_view_chart_leaf(move l: recipe.ChartLeaf) -> views.ChartLeaf {
+    views.ChartLeaf { label: l.label, row: l.row, active: l.active, dimmed: l.dimmed }
+}
+
+fn to_view_chart_detail(move d: recipe.ChartDetail) -> views.ChartDetail {
+    let moment: Option<views.MomentView> = match move d.moment {
+        .Some(m) => .Some(to_view_moment(m)),
+        .None => .None,
+    }
+    views.ChartDetail {
+        step: d.step,
+        text: d.text,
+        additions: d.additions,
+        timer_seconds: d.timer_seconds,
+        previous_href: d.previous_href,
+        next_href: d.next_href,
+        has_previous: d.has_previous,
+        has_next: d.has_next,
+        moment,
+    }
+}
+
+pub fn to_view_chart(move c: recipe.ChartView) -> views.ChartView {
+    let cells: Vec<views.ChartCell> = []
+    for cell in move c.cells { cells.push(to_view_chart_cell(cell)) }
+    let leaves: Vec<views.ChartLeaf> = []
+    for leaf in move c.leaves { leaves.push(to_view_chart_leaf(leaf)) }
+    let detail: Option<views.ChartDetail> = match move c.detail {
+        .Some(d) => .Some(to_view_chart_detail(d)),
+        .None => .None,
+    }
+    views.ChartView {
+        cells,
+        leaves,
+        unlinked: c.unlinked,
+        detail,
+        step_count: c.step_count,
+    }
+}
+
+pub fn to_view_snapshot(move s: recipe.Snapshot) -> views.RecipeSnapshot {
+    let ingredients: Vec<views.SnapshotIngredient> = []
+    for item in move s.ingredients {
+        ingredients.push(views.SnapshotIngredient {
+            name: item.name,
+            quantity: item.quantity,
+            unit: item.unit,
+            optional: item.optional,
+        })
+    }
+    let steps: Vec<views.SnapshotStep> = []
+    for step in move s.steps {
+        steps.push(views.SnapshotStep { text: step.text, ingredients: step.ingredients })
+    }
+    views.RecipeSnapshot {
+        schema_version: s.schema_version.to_u64(),
+        title: s.title,
+        plate_name: s.plate_name,
+        description: s.description,
+        servings: s.servings,
+        prep_minutes: s.prep_minutes,
+        cook_minutes: s.cook_minutes,
+        ingredients,
+        steps,
+    }
+}
+
+
+pub fn to_view_scale(sc: scale.Scale, options: [i64]) -> views.Scale {
+    let opts: Vec<i64> = []
+    for v in options { opts.push(v) }
+    views.Scale {
+        original: sc.original,
+        serves: sc.serves,
+        factor: sc.factor,
+        query: sc.query.clone(),
+        options: opts,
+    }
+}
+
+pub fn option_number(n: Option<i64>) -> str {
+    match n {
+        .Some(x) => "$x",
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Video step moments
+
+/// Offsets of stills shown around one matched moment, as in `src/moments.rs`.
+fn still_offsets(source: library.MomentKind) -> [i64; 3] {
+    match source {
+        .Audio => [2i64, 6i64, 10i64],
+        .Frame => [-2i64, 0i64, 2i64],
+    }
+}
+
+priv fn still_distance(seconds: u64, target: i64) -> i64 {
+    let s: i64 = seconds.to_i64()
+    let diff: i64 = std.i64.wrapping_sub(s, target)
+    if diff < 0i64 { std.i64.wrapping_neg(diff) } else { diff }
+}
+
+pub fn stills_around(available: [u64], moment: library.StepMoment) -> Vec<u64> {
+    let offsets = still_offsets(moment.source)
+    let picked: Vec<u64> = []
+    for offset in offsets {
+        let target: i64 = std.i64.wrapping_add(moment.seconds.to_i64(), offset)
+        let has_best: bool = false
+        let best: u64 = 0u64
+        let best_key: i64 = 0i64
+        for seconds in available {
+            let key: i64 = still_distance(seconds, target)
+            if !has_best || key < best_key {
+                best = seconds
+                best_key = key
+                has_best = true
+            }
+        }
+        if has_best && !picked.contains(best) { picked.push(best) }
+    }
+    picked
+}
+
+pub fn moment_clock(seconds: u64) -> str {
+    let mins: u64 = seconds / 60u64
+    let secs: u64 = seconds % 60u64
+    if secs < 10u64 { "$mins:0$secs" } else { "$mins:$secs" }
+}
+
+pub fn moment_view(moment: library.StepMoment, still_seconds: [u64], still_base: str) -> views.MomentView {
+    let source: str = match moment.source {
+        .Audio => "Matched to the narration",
+        .Frame => "Matched to the video frames",
+    }
+    let stills: Vec<str> = []
+    for seconds in stills_around(still_seconds, moment) {
+        stills.push("$still_base/$seconds")
+    }
+    views.MomentView { label: moment_clock(moment.seconds), source, stills }
+}
+
+pub fn social_source_url(sources: [views.Source]) -> Option<str> {
+    for source in sources {
+        let ok: bool = try {
+            let _ = mediatext.canonical_social_url(source.url.clone())?
+            true
+        } catch {
+            mediatext.UrlError.TooLong => false,
+            mediatext.UrlError.Invalid => false,
+            mediatext.UrlError.NotHttps => false,
+            mediatext.UrlError.Credentials => false,
+            mediatext.UrlError.Unsupported => false,
+        }
+        if ok { return .Some(source.url.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Route helpers
+
+pub const MAX_QUESTION_CHARS: u64 = 1000
+
+pub fn encode_query_value(value: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = std.bytes.of_str(value)
+    for b in bytes {
+        let keep: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+        if keep {
+            out.push_byte(b & 127u8)
+        } else {
+            out.push("%")
+            let hi: u8 = b >> 4u8
+            let lo: u8 = b & 15u8
+            let hc: u8 = if hi < 10u8 { hi + '0' } else { hi - 10u8 + 'A' }
+            let lc: u8 = if lo < 10u8 { lo + '0' } else { lo - 10u8 + 'A' }
+            out.push_byte(hc & 127u8)
+            out.push_byte(lc & 127u8)
+        }
+    }
+    out
+}
+
+pub fn redirect_recipe(id: str) -> server.Reply {
+    server.Reply.redirect("/recipes/$id")
+}
+
+// ---------------------------------------------------------------------------
+// Chat and notes panels
+
+fn notes_notice(flash: str) -> str {
+    match flash {
+        "note_added" => "Note added.",
+        "note_saved" => "Note saved.",
+        "note_deleted" => "Note deleted.",
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media cleaner configured (used by the Add recipe card)
+
+pub fn media_cleaner_configured(user_id: str) -> bool needs { sql.Db, std.Log } {
+    match (try { settings.media_cleaner_ready(user_id)? }) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        },
+    }
+}
+
+/// Whether the account's AI setup (own or shared) can run with an API key.
+pub fn ai_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
+    match (try { settings.ai_ready(user_id)? }) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        },
+    }
+}
+
+pub fn step_moments_enabled(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
+    try { settings.step_moments_enabled(user_id)? } catch { e => fail web.Error.Internal("database error: $e") }
+}

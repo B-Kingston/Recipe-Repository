@@ -1,0 +1,307 @@
+/// Shared media types, limits and the replaceable services (debug events, AI cleaner,
+/// embedding/ranking) that the feature packages provide.
+namespace media;
+
+/// Longest request or description text kept from a tool/caption.
+pub const MAX_IMPORT_URL_CHARS: u64 = 2_000u64;
+pub const MAX_IMPORT_NOTES_CHARS: u64 = 4_000u64;
+pub const MAX_CLEANED_RECIPE_CHARS: u64 = 24_000u64;
+pub const DESCRIPTION_MAX_CHARS: u64 = 20_000u64;
+/// Raw cap for one tool invocation's stdout or stderr.
+pub const COMMAND_OUTPUT_MAX_BYTES: u64 = 8_388_608u64;
+pub const HTML_MAX_BYTES: u64 = 4_194_304u64;
+/// Local analysis never looks past this many seconds of a video.
+pub const MAX_MEDIA_SECONDS: u64 = 300u64;
+pub const MAX_MEDIA_JOB_SECONDS: u64 = 600u64;
+pub const MAX_MEDIA_JOB_NS: u64 = 600_000_000_000u64;
+pub const MAX_DOWNLOAD_BYTES: u64 = 60u64 * 1024u64 * 1024u64;
+pub const MAX_DOWNLOAD_DIR_BYTES: u64 = 160u64 * 1024u64 * 1024u64;
+pub const MAX_FRAMES_BYTES: u64 = 128u64 * 1024u64 * 1024u64;
+pub const STALE_WORKDIR_AGE_NS: u64 = 21_600_000_000_000u64;
+
+/// OCR constants mirrored from mediatext (kept here for the frame planner).
+pub const OCR_MAX_FRAME_JOBS: u64 = mediatext.OCR_MAX_FRAME_JOBS;
+pub const OCR_SAMPLE_HZ: f64 = mediatext.OCR_SAMPLE_HZ;
+pub const OCR_FRAME_WIDTH: u64 = mediatext.OCR_FRAME_WIDTH;
+
+/// One line appended to a media run's progress feed.
+pub struct DebugEvent {
+    pub kind: str,
+    pub payload: std.json.Value,
+}
+
+/// Progress sink supplied by the page/feature wiring. `topic` is the run/job id.
+pub shareable service DebugEvents default DebugEvents.None {
+    fn emit(topic: str, event: std.json.Value);
+}
+
+pub layer DebugEvents.None: DebugEvents {
+    fn emit(_topic: str, _event: std.json.Value) {}
+}
+
+/// The AI video cleaner, provided by the aiworker package. `clean` returns only the
+/// bounded recipe text; the caller puts it into `evidence.cleaned_recipe_text`.
+pub shareable service Cleaner default Cleaner.None {
+    fn cleaner_configured(user_id: str) -> bool;
+    fn ensure_cleaner(user_id: str) -> () fails { web.Error };
+    fn ensure_ai(user_id: str) -> () fails { web.Error };
+    fn clean(user_id: str, evidence: mediatext.MediaEvidence) -> str fails { web.Error };
+}
+
+pub layer Cleaner.None: Cleaner {
+    fn cleaner_configured(_user_id: str) -> bool { false }
+    fn ensure_cleaner(_user_id: str) -> () fails { web.Error } {
+        fail web.Error.MediaCleanerNotConfigured
+    }
+    fn ensure_ai(_user_id: str) -> () fails { web.Error } {
+        fail web.Error.AiNotConfigured
+    }
+    fn clean(_user_id: str, _evidence: mediatext.MediaEvidence) -> str fails { web.Error } {
+        fail web.Error.MediaCleanerNotConfigured
+    }
+}
+
+/// One embedding input: text, JPEG bytes or WAV bytes (the sidecar's one vector space).
+pub enum EmbedInput {
+    Text(str),
+    Image(Vec<u8>),
+    Audio(Vec<u8>),
+}
+
+/// Embedding and ranking service, provided by the search package (branch blood-e1-search).
+pub shareable service Ranker default Ranker.None {
+    fn configured() -> bool;
+    fn embed(move inputs: Vec<EmbedInput>) -> std.Result<Vec<Vec<f32>>, str>;
+    /// Embeds with prompt cancellation and an absolute deadline (`0` means none).
+    fn embed_cancelled(move inputs: Vec<EmbedInput>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str>;
+}
+
+pub layer Ranker.None: Ranker {
+    fn configured() -> bool { false }
+    fn embed(move _inputs: Vec<EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+        std.Result.Err { error: "embedding service is not configured" }
+    }
+    fn embed_cancelled(move _inputs: Vec<EmbedInput>, _cancel: std.tasks.CancelToken, _deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> {
+        std.Result.Err { error: "embedding service is not configured" }
+    }
+}
+
+/// Runs one embedding call tied to the active media work's cancellation state. The call
+/// ends promptly on `work_cancel`, `work_stop_extras`, server stop or `deadline_ns`.
+pub fn embed_cancellable(move inputs: Vec<EmbedInput>, deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> needs { Ranker, proc.Observer, std.sys.Clock } {
+    let source: std.tasks.CancelSource = proc.Observer.work_cancel_source("")
+    if std.tasks.CancelSource.is_cancelled(source) {
+        std.tasks.CancelSource.close(move source)
+        return std.Result.Err { error: "embedding service unreachable: operation cancelled" }
+    }
+    let now: u64 = std.sys.Clock.now()
+    if deadline_ns > 0u64 && now >= deadline_ns {
+        std.tasks.CancelSource.close(move source)
+        return std.Result.Err { error: "embedding service slow: operation timed out" }
+    }
+    let token: std.tasks.CancelToken = source.token()
+    let result: std.Result<Vec<Vec<f32>>, str> = Ranker.embed_cancelled(move inputs, token, deadline_ns)
+    std.tasks.CancelSource.close(move source)
+    result
+}
+
+/// Optional extras requested for an extraction.
+@derive(Copy, std.Eq)
+pub struct VideoExtras {
+    pub thumbnails: bool = false
+    pub moments: bool = false
+}
+
+pub fn VideoExtras.none() -> VideoExtras { VideoExtras {} }
+
+/// One yt-dlp/ffprobe envelope parse result.
+pub struct CommandOutput {
+    pub stdout: Vec<u8>
+}
+
+/// A fetched page's social metadata.
+@derive(std.Eq)
+pub struct PageMetadata {
+    pub title: str = ""
+    pub description: str = ""
+}
+
+/// Progress observer for one URL extraction. `frames_dir` is where retained OCR frames
+/// are copied (`f0000.jpg`, ...); `started_ns` is the elapsed clock origin.
+pub struct MediaDebug {
+    pub topic: str
+    pub url_index: u64
+    pub frames_dir: str
+    pub started_ns: u64
+}
+
+pub fn MediaDebug.new(topic: str, url_index: u64, frames_dir: str) -> MediaDebug needs { std.sys.Clock } {
+    MediaDebug { topic: topic.clone(), url_index, frames_dir: frames_dir.clone(), started_ns: std.sys.Clock.now() }
+}
+
+pub fn MediaDebug.duplicate(d: MediaDebug) -> MediaDebug {
+    MediaDebug { topic: d.topic.clone(), url_index: d.url_index, frames_dir: d.frames_dir.clone(), started_ns: d.started_ns }
+}
+
+/// The Rust `MediaDebug::event` envelope (`url`, `elapsedMs`, `kind`, payload fields).
+pub fn MediaDebug.event(d: MediaDebug, kind: str, payload: std.json.Value) needs { std.sys.Clock, DebugEvents } {
+    let now: u64 = std.sys.Clock.now()
+    let elapsed_ms: u64 = if now >= d.started_ns { (now - d.started_ns) / 1_000_000u64 } else { 0u64 }
+    let obj: std.json.ObjectBuilder = std.json.object()
+    obj.push("url", std.json.Value.from_u64(d.url_index))
+    obj.push("elapsedMs", std.json.Value.from_u64(elapsed_ms))
+    obj.push("kind", std.json.Value.Str { value: kind.clone() })
+    match payload {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                obj.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => (),
+    }
+    DebugEvents.emit(d.topic, obj.finish())
+}
+
+/// Canonical compact JSON text for one value (serde_json sorted object keys).
+pub fn canonical_json(value: std.json.Value) -> str {
+    std.json.encode(canonical_value(value.clone()))
+}
+
+pub fn canonical_value(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => .Number { value },
+        .Str { value } => .Str { value },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(canonical_value(items.get(i).clone())) }
+            .List { items: move out }
+        },
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let unique: Vec<str> = Vec.with_capacity(n)
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if !unique.contains(k.clone()) { unique.push(k) }
+            }
+            unique.sort()
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for k in unique {
+                let idx: u64 = 0u64
+                for j in 0..n {
+                    if keys.get(j) == k { idx = j }
+                }
+                ob.push(k, canonical_value(values.get(idx).clone()))
+            }
+            ob.finish()
+        },
+    }
+}
+
+/// Lightweight field helpers over dynamic JSON values.
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(view) => .Some(view.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match jget(v, key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn ju64(v: std.json.Value, key: str) -> Option<u64> {
+    match jget(v, key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> Option<bool> {
+    match jget(v, key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match jget(v, key) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn jarray(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    match jget(v, key) {
+        .Some(x) => {
+            if x is std.json.Value.List { .. } {
+                for i in 0..x.len() {
+                    match std.json.Value.at_view(x.clone(), i) {
+                        .Some(item) => out.push(item.to_owned()),
+                        .None => (),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn jstr_view(v: std.json.Value, key: str) -> Option<str> {
+    match std.json.Value.get_view(v, key) {
+        .Some(field) => match field {
+            std.json.Value.Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Runtime values the media tools read from the process environment. The production
+/// wiring builds one from the environment at startup and provides [[MediaEnv.Fixed]];
+/// tests and pure packages can take the defaults.
+@derive(std.Eq)
+pub struct MediaEnvValues {
+    pub temp_dir: str = "/tmp"
+    pub cookies_file: Option<str> = Option.None
+    pub whisper_model: str = "base"
+    pub whisper_task: str = "transcribe"
+    pub thumbnails_enabled: bool = true
+    pub ytdlp: str = "yt-dlp"
+}
+
+pub fn MediaEnvValues.from_process() -> MediaEnvValues needs { std.sys.Env } {
+    let thumbs_raw: str = std.sys.Env.var("THUMBNAILS_ENABLED") ?? ""
+    let thumbs: bool = match std.text.ascii_lower_str(mediatext.uni_trim(thumbs_raw)) {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => true,
+    }
+    MediaEnvValues {
+        temp_dir: proc.system_temp_dir(),
+        cookies_file: std.sys.Env.var("MEDIA_COOKIES_FILE"),
+        whisper_model: std.sys.Env.var("MEDIA_WHISPER_MODEL") ?? "base",
+        whisper_task: std.sys.Env.var("MEDIA_WHISPER_TASK") ?? "transcribe",
+        thumbnails_enabled: thumbs,
+        ytdlp: "yt-dlp",
+    }
+}
+
+/// Runtime environment seam (shareable, so feature and job layers can read media settings).
+pub shareable service MediaEnv default MediaEnv.Default {
+    fn values() -> MediaEnvValues;
+}
+
+pub layer MediaEnv.Default: MediaEnv {
+    fn values() -> MediaEnvValues { MediaEnvValues {} }
+}
+
+pub layer MediaEnv.Fixed(config: MediaEnvValues): MediaEnv {
+    fn values() -> MediaEnvValues { config.clone() }
+}

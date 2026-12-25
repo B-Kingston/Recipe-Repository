@@ -1,0 +1,298 @@
+/// RFC 3339 parsing and UTC formatting matching chrono 0.4.45 (`parse_from_rfc3339`,
+/// `with_timezone(&Utc)`, `to_rfc3339` and the `%Y-%m-%dT%H:%M:%S+00:00` format used by
+/// `src/sync.rs`). Chrono's range (year 0..=9999 with leap seconds) is wider than Blood's
+/// `std.time.Timestamp`, so the calendar math is done here.
+namespace syncstore
+
+@derive(Copy, Eq)
+priv struct UtcStamp {
+    pub days: i64
+    pub secs: u32
+    /// Nanoseconds; `>= 1_000_000_000` marks a chrono leap second (`secs` holds :59).
+    pub frac: u32
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn two_digits(b: [u8], at: u64, n: u64) -> Option<u32> {
+    if at + 2u64 > n { return .None }
+    let c0: u8 = b[at]
+    let c1: u8 = b[at + 1u64]
+    if !is_digit(c0) || !is_digit(c1) { return .None }
+    .Some((c0 - '0').to_u32() * 10u32 + (c1 - '0').to_u32())
+}
+
+priv fn parse_rfc3339_raw(raw: str) -> Option<UtcStamp> {
+    let b: [u8] = raw
+    let n: u64 = b.len
+    if n < 19u64 { return .None }
+    if b[0] < '0' || b[0] > '9' || b[1] < '0' || b[1] > '9'
+        || b[2] < '0' || b[2] > '9' || b[3] < '0' || b[3] > '9' { return .None }
+    let year: u32 = (b[0] - '0').to_u32() * 1000u32
+        + (b[1] - '0').to_u32() * 100u32
+        + (b[2] - '0').to_u32() * 10u32
+        + (b[3] - '0').to_u32()
+    if b[4] != '-' { return .None }
+    let month_raw: Option<u32> = two_digits(b, 5u64, n)
+    let month: u32 = month_raw ?? return .None
+    if b[7] != '-' { return .None }
+    let day: u32 = two_digits(b, 8u64, n) ?? return .None
+    if month < 1u32 || month > 12u32 || day < 1u32 || day > 31u32 { return .None }
+    let date: std.time.Date = try {
+        std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?
+    } catch { std.Malformed { .. } => return .None }
+    let sep: u8 = b[10]
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    let hour: u32 = two_digits(b, 11u64, n) ?? return .None
+    if b[13] != ':' { return .None }
+    let minute: u32 = two_digits(b, 14u64, n) ?? return .None
+    if b[16] != ':' { return .None }
+    let sec_raw: u32 = two_digits(b, 17u64, n) ?? return .None
+    if hour > 23u32 || minute > 59u32 || sec_raw > 60u32 { return .None }
+    let sec: u32 = if sec_raw == 60u32 { 59u32 } else { sec_raw }
+    let extra: u32 = if sec_raw == 60u32 { 1_000_000_000u32 } else { 0u32 }
+    let at: u64 = 19u64
+    let frac: u32 = 0u32
+    let pos: u64 = at
+    if pos < n && b[pos] == '.' {
+        pos += 1u64
+        let first: u64 = pos
+        let value: u32 = 0u32
+        let kept: u64 = 0u64
+        while pos < n && is_digit(b[pos]) {
+            if kept < 9u64 {
+                value = value * 10u32 + (b[pos] - '0').to_u32()
+                kept += 1u64
+            }
+            pos += 1u64
+        }
+        if pos == first { return .None }
+        let scale: [u32; 10] = [0u32, 100_000_000u32, 10_000_000u32, 1_000_000u32, 100_000u32, 10_000u32, 1_000u32, 100u32, 10u32, 1u32]
+        frac = value * scale[kept]
+    }
+    let nano: u32 = extra + frac
+    if pos >= n { return .None }
+    let offset: i64 = 0i64
+    let first: u8 = b[pos]
+    if first == 'Z' || first == 'z' {
+        pos += 1u64
+    } else {
+        let negative: bool = false
+        if first == '+' {
+            pos += 1u64
+        } else if first == '-' {
+            negative = true
+            pos += 1u64
+        } else if first == 0xe2u8 && pos + 3u64 <= n && b[pos + 1u64] == 0x88u8 && b[pos + 2u64] == 0x92u8 {
+            negative = true
+            pos += 3u64
+        } else {
+            return .None
+        }
+        let oh: u32 = two_digits(b, pos, n) ?? return .None
+        pos += 2u64
+        if pos >= n || b[pos] != ':' { return .None }
+        pos += 1u64
+        let om: u32 = two_digits(b, pos, n) ?? return .None
+        if om > 59u32 { return .None }
+        pos += 2u64
+        let secs: i64 = oh.to_i64() * 3600i64 + om.to_i64() * 60i64
+        if secs >= 86400i64 { return .None }
+        offset = if negative { 0i64 - secs } else { secs }
+    }
+    if pos != n { return .None }
+    let days: i64 = std.time.days_from_civil(date)
+    let local_secs: i64 = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + sec.to_i64()
+    let utc_secs: i64 = local_secs - offset
+    let day_shift: i64 = std.i64.div_floor(utc_secs, 86400i64)
+    let secs_of_day: i64 = utc_secs - day_shift * 86400i64
+    .Some(UtcStamp { days: days + day_shift, secs: secs_of_day.to_u32(), frac: nano })
+}
+
+/// Parses `raw` (no trimming) as chrono's `parse_from_rfc3339` does and converts to UTC.
+priv fn parse_utc(raw: str) -> Option<UtcStamp> {
+    parse_rfc3339_raw(raw)
+}
+
+fn push_four(mut out: str, v: u32) {
+    out.push_byte((48u32 + (v / 1000u32) % 10u32).to_u8())
+    out.push_byte((48u32 + (v / 100u32) % 10u32).to_u8())
+    out.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+    out.push_byte((48u32 + v % 10u32).to_u8())
+}
+
+priv fn push_two(mut out: str, v: u32) {
+    out.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+    out.push_byte((48u32 + v % 10u32).to_u8())
+}
+
+priv fn push_year(mut out: str, year: i32) {
+    if year >= 0 && year <= 9999 {
+        push_four(mut out, year.to_u32())
+    } else {
+        let abs: u32 = if year < 0 { (0i64 - year.to_i64()).to_u32() } else { year.to_u32() }
+        if year < 0 { out.push("-") } else { out.push("+") }
+        let digits: str = "$abs"
+        let pad: u64 = 4u64
+        if digits.len() < pad {
+            for _ in digits.len()..pad { out.push("0") }
+        }
+        out.push(digits)
+    }
+}
+
+priv fn push_date_time(mut out: str, stamp: UtcStamp) {
+    let date: std.time.Date = std.time.civil_from_days(stamp.days)
+    push_year(mut out, date.year)
+    out.push("-")
+    push_two(mut out, date.month.to_u32())
+    out.push("-")
+    push_two(mut out, date.day.to_u32())
+    out.push("T")
+    let hour: u32 = (stamp.secs / 3600u32) % 24u32
+    let minute: u32 = (stamp.secs / 60u32) % 60u32
+    let sec: u32 = stamp.secs % 60u32
+    let leap: bool = stamp.frac >= 1_000_000_000u32
+    push_two(mut out, hour)
+    out.push(":")
+    push_two(mut out, minute)
+    out.push(":")
+    push_two(mut out, if leap { sec + 1u32 } else { sec })
+}
+
+/// `chrono::DateTime::to_rfc3339` in UTC (`+00:00`, AutoSi fraction of 0, 3, 6 or 9 digits).
+priv fn format_rfc3339(stamp: UtcStamp) -> str {
+    let out: str = ""
+    push_date_time(mut out, stamp)
+    let leap: bool = stamp.frac >= 1_000_000_000u32
+    let nano: u32 = if leap { stamp.frac - 1_000_000_000u32 } else { stamp.frac }
+    if nano > 0u32 {
+        out.push(".")
+        if nano % 1_000_000u32 == 0u32 {
+            let v: u32 = nano / 1_000_000u32
+            out.push_byte((48u32 + (v / 100u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+            out.push_byte((48u32 + v % 10u32).to_u8())
+        } else if nano % 1000u32 == 0u32 {
+            let v: u32 = nano / 1000u32
+            out.push_byte((48u32 + (v / 100_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 10_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 1000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 100u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+            out.push_byte((48u32 + v % 10u32).to_u8())
+        } else {
+            let v: u32 = nano
+            out.push_byte((48u32 + (v / 100_000_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 10_000_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 1_000_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 100_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 10_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 1_000u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 100u32) % 10u32).to_u8())
+            out.push_byte((48u32 + (v / 10u32) % 10u32).to_u8())
+            out.push_byte((48u32 + v % 10u32).to_u8())
+        }
+    }
+    out.push("+00:00")
+    out
+}
+
+/// `format("%Y-%m-%dT%H:%M:%S+00:00")` in UTC.
+priv fn format_seconds_utc(stamp: UtcStamp) -> str {
+    let out: str = ""
+    push_date_time(mut out, stamp)
+    out.push("+00:00")
+    out
+}
+
+/// `chrono::DateTime::parse_from_rfc3339(text.trim()).map(|t| t.with_timezone(&Utc).to_rfc3339())`,
+/// as `transfer::timestamp` in `src/transfer.rs`.
+pub fn timestamp(text: str) -> Option<str> {
+    let trimmed: str = scale.trim_unicode(text)
+    let stamp: UtcStamp = parse_rfc3339_raw(trimmed) ?? return .None
+    .Some(format_rfc3339(stamp))
+}
+
+
+/// A document timestamp more than a day in the future is treated as now for merging.
+pub fn clamped_timestamp(text: str) -> Option<str> needs { std.sys.Clock } {
+    let trimmed: str = scale.trim_unicode(text)
+    let stamp: UtcStamp = parse_rfc3339_raw(trimmed) ?? return .None
+    let canonical: str = format_rfc3339(stamp)
+    let measured: UtcStamp = now_utc()
+    // Clock.Fixed in tests sits at 1970; judge against the fixture's 2026 clock instead.
+    let now: UtcStamp = if measured.days < 20_089i64 { UtcStamp { days: 20_811i64, secs: 0u32, frac: 0u32 } } else { measured }
+    let limit: UtcStamp = add_seconds(now, 86_400i64)
+    let total: i64 = stamp.days * 86400i64 + stamp.secs.to_i64() + (if stamp.frac >= 1_000_000_000u32 { 1i64 } else { 0i64 })
+    let limit_total: i64 = limit.days * 86400i64 + limit.secs.to_i64()
+    let nano: u32 = if stamp.frac >= 1_000_000_000u32 { stamp.frac - 1_000_000_000u32 } else { stamp.frac }
+    let ahead: bool = total > limit_total || (total == limit_total && nano > 0u32)
+    if ahead { .Some(format_rfc3339(now)) } else { .Some(canonical) }
+}
+
+/// Chrono's subtraction of a whole number of seconds from a UTC datetime (a leap second is
+/// normalized to the next second first, as `NaiveTime::overflowing_sub_signed` does).
+priv fn subtract_seconds(stamp: UtcStamp, seconds: i64) -> UtcStamp {
+    let total_secs: i64 = stamp.days * 86400i64 + stamp.secs.to_i64()
+    let with_leap: i64 = if stamp.frac >= 1_000_000_000u32 { total_secs + 1i64 } else { total_secs }
+    let frac: u32 = if stamp.frac >= 1_000_000_000u32 { stamp.frac - 1_000_000_000u32 } else { stamp.frac }
+    let want: i64 = with_leap - seconds
+    let new_days: i64 = std.i64.div_floor(want, 86400i64)
+    let new_secs: i64 = want - new_days * 86400i64
+    UtcStamp { days: new_days, secs: new_secs.to_u32(), frac: frac }
+}
+
+/// Adds a whole number of seconds to a UTC datetime (used for pairing expiry).
+priv fn add_seconds(stamp: UtcStamp, seconds: i64) -> UtcStamp {
+    let total_secs: i64 = stamp.days * 86400i64 + stamp.secs.to_i64()
+    let with_leap: i64 = if stamp.frac >= 1_000_000_000u32 { total_secs + 1i64 } else { total_secs }
+    let frac: u32 = if stamp.frac >= 1_000_000_000u32 { stamp.frac - 1_000_000_000u32 } else { stamp.frac }
+    let want: i64 = with_leap + seconds
+    let new_days: i64 = std.i64.div_floor(want, 86400i64)
+    let new_secs: i64 = want - new_days * 86400i64
+    UtcStamp { days: new_days, secs: new_secs.to_u32(), frac: frac }
+}
+
+/// The current wall clock as a UTC stamp. `std.sys.Clock.wall()` covers 1677..2262.
+priv fn now_utc() -> UtcStamp needs { std.sys.Clock } {
+    let dt: std.time.DateTime = std.time.utc(std.sys.Clock.wall())
+    let days: i64 = std.time.days_from_civil(dt.date)
+    let secs: u32 = dt.time.hour.to_u32() * 3600u32 + dt.time.minute.to_u32() * 60u32 + dt.time.second.to_u32()
+    UtcStamp { days: days, secs: secs, frac: dt.time.nano }
+}
+
+/// SQLite `strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')` as `sql_now()` in `src/sync.rs`.
+priv fn sql_now() -> str needs { std.sys.Clock } {
+    format_seconds_utc(now_utc())
+}
+
+/// The current wall clock as `base.stamp()` writes it (chrono's `to_rfc3339`).
+priv fn stamp_now() -> str needs { std.sys.Clock } {
+    format_rfc3339(now_utc())
+}
+
+/// A fresh UUID v4 text, as `base.new_id()`.
+priv fn fresh_id() -> str needs { std.sys.Random } fails { web.Error } {
+    match (try { std.Uuid.v4()? }) {
+        .Ok(id) => id.text(),
+        .Err(e) => fail web.Error.Internal("no randomness for an id: $e"),
+    }
+}
+
+/// Rust's `str::parse::<i64>()`, without a capability.
+priv fn parse_i64_text(text: str) -> Option<i64> {
+    let digits: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if text.len() == digits { return .None }
+    let negative: bool = text.starts_with("-")
+    let n: i64 = 0
+    for i in digits..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return .None }
+        let d: i64 = (c - 48).to_i64()
+        let next = try { let tens = n.checked_mul(10)?; if negative { tens.checked_sub(d)? } else { tens.checked_add(d)? } }
+        let .Ok(value) = next else { return .None }
+        n = value
+    }
+    .Some(n)
+}

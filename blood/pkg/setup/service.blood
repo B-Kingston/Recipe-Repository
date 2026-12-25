@@ -1,0 +1,168 @@
+/// Services the Settings and onboarding pages use. Packages that own the other half
+/// provide the real layers; tests provide stubs; the defaults fail loudly.
+namespace setup
+
+/// Why a model listing failed. `Refused` means the provider rejected the API key
+/// (the endpoint's row is flagged); `Failed` is anything else (the flag stays put).
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelProbeError {
+    Refused,
+    Failed,
+}
+
+/// Lists the models an API-key endpoint serves. Filled later by the provider client
+/// packages (`llm.Model`); tests use a stub. Never log or show the endpoint's key.
+pub shareable service EndpointModels default EndpointModels.Unavailable {
+    /// Whether a real provider-client layer is installed. `main` refuses to start when false.
+    fn ready() -> bool;
+    fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, ModelProbeError>;
+    /// Proves the API key with a cheap authenticated call where possible.
+    /// Works only with proof, Unverified when the server answered without
+    /// proving the key, Refused when the provider rejected it.
+    fn check_key(endpoint: settings.Endpoint) -> LoginCheck;
+    /// Drops any model catalogue cached outside [[ModelStore]] for source `key`
+    /// (an endpoint id), for example when that endpoint is deleted.
+    fn forget_models(key: str);
+}
+
+/// The default before a provider client package is wired: every listing fails.
+pub layer EndpointModels.Unavailable: EndpointModels {
+    fn ready() -> bool { false }
+    fn list_models(_endpoint: settings.Endpoint) -> Result<Vec<str>, ModelProbeError> {
+        .Err(.Failed)
+    }
+    fn check_key(_endpoint: settings.Endpoint) -> LoginCheck { .Failed }
+    fn forget_models(_key: str) {}
+}
+
+/// One cached model catalogue: last models found for a source key (an endpoint id).
+pub struct CachedModels {
+    pub key: str,
+    pub models: Vec<str>,
+    /// `std.sys.Clock.now()` (monotonic ns) when stored.
+    pub refreshed_ns: u64,
+}
+
+/// In-memory last discovered model catalogue per source, as Rust's `AppState.model_catalogue`.
+pub shareable service ModelStore {
+    /// The last stored catalogue, fresh or stale; empty when none was stored.
+    fn cached(key: str) -> Vec<str>;
+    /// The stored catalogue while younger than 15 minutes.
+    fn fresh(key: str) -> Option<Vec<str>>;
+    fn store(key: str, models: Vec<str>);
+    fn store_at(key: str, models: Vec<str>, refreshed_ns: u64);
+    fn forget(key: str);
+}
+
+pub const MODEL_CATALOGUE_TTL_NS: u64 = 900_000_000_000u64;
+
+pub layer ModelStore.Memory: ModelStore needs { std.sys.Clock } {
+    let entries: std.sync.Mutex<Vec<CachedModels>> = std.sync.Mutex.new<Vec<CachedModels>>([])
+
+    fn cached(key: str) -> Vec<str> {
+        std.sync.Mutex.with<Vec<CachedModels>, Vec<str>>(entries, |mut xs: Vec<CachedModels>| -> Vec<str> {
+            for entry in xs {
+                if entry.key == key { return entry.models.clone() }
+            }
+            []
+        })
+    }
+
+    fn fresh(key: str) -> Option<Vec<str>> {
+        let now: u64 = std.sys.Clock.now()
+        std.sync.Mutex.with<Vec<CachedModels>, Option<Vec<str>>>(entries, |mut xs: Vec<CachedModels>| -> Option<Vec<str>> {
+            for entry in xs {
+                if entry.key == key {
+                    if now < entry.refreshed_ns.saturating_add(MODEL_CATALOGUE_TTL_NS) {
+                        return .Some(entry.models.clone())
+                    }
+                    return .None
+                }
+            }
+            .None
+        })
+    }
+
+    fn store(key: str, models: Vec<str>) {
+        let refreshed_ns: u64 = std.sys.Clock.now()
+        std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
+            for i in 0u64..xs.len() {
+                if xs[i].key == key {
+                    xs[i].models = models.clone()
+                    xs[i].refreshed_ns = refreshed_ns
+                    return
+                }
+            }
+            xs.push(CachedModels { key: key.clone(), models: models.clone(), refreshed_ns })
+        })
+    }
+
+    fn store_at(key: str, models: Vec<str>, refreshed_ns: u64) {
+        std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
+            for i in 0u64..xs.len() {
+                if xs[i].key == key {
+                    xs[i].models = models.clone()
+                    xs[i].refreshed_ns = refreshed_ns
+                    return
+                }
+            }
+            xs.push(CachedModels { key: key.clone(), models: models.clone(), refreshed_ns })
+        })
+    }
+
+    fn forget(key: str) {
+        std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
+            for i in 0u64..xs.len() {
+                if xs[i].key == key {
+                    let _ = xs.try_remove(i)
+                    return
+                }
+            }
+        })
+    }
+}
+
+/// Extra values a request that made the Settings page can show in the Devices block.
+pub struct DeviceExtras {
+    pub pairing: Option<views.PairingView> = Option.None,
+    pub error: str = "",
+}
+
+/// Builds the Devices block (owned by the sync package later, a narrow hook here).
+pub shareable service DevicesPanel default DevicesPanel.Unavailable {
+    /// Whether the sync package's real provider is installed. `main` refuses to start when false.
+    fn ready() -> bool;
+    fn panel(user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error };
+}
+
+pub layer DevicesPanel.Unavailable: DevicesPanel {
+    fn ready() -> bool { false }
+    /// Production refuses to start while this layer is installed; `app_preview` still
+    /// renders the Settings page with an empty Devices block until `pkg/syncapi` provides
+    /// the real layer.
+    fn panel(_user_id: str, _flash: str, _extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
+        views.DevicesPanel { devices: [], pairing: .None, notice: "", error: "" }
+    }
+}
+
+/// Empty Devices block, for tests only (and for pages that have no sync package yet).
+pub layer DevicesPanel.None: DevicesPanel {
+    fn ready() -> bool { false }
+    fn panel(_user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
+        let notice: str = if flash == "device_removed" { "Device removed." } else { "" }
+        views.DevicesPanel {
+            devices: [],
+            pairing: extras.pairing.clone(),
+            notice,
+            error: extras.error.clone(),
+        }
+    }
+}
+
+/// Required hook layers that are not ready; `main` refuses to start while this is not empty.
+pub fn missing_hooks() -> Vec<str> needs { EndpointModels, DevicesPanel } {
+    let out: Vec<str> = []
+    if !EndpointModels.ready() { out.push("EndpointModels") }
+    if !DevicesPanel.ready() { out.push("DevicesPanel") }
+    out
+}

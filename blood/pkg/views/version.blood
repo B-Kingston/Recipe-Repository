@@ -1,0 +1,108 @@
+/// Saved version page (templates/version.html): snapshot content, version tabs
+/// and notes. Computes `is_newest` and per-step `step_number` for the includes.
+namespace views
+
+@derive(std.Json)
+pub struct SnapshotIngredient {
+    pub name: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+}
+
+@derive(std.Json)
+pub struct SnapshotStep {
+    pub text: str
+    pub ingredients: Vec<str>
+}
+
+@derive(std.Json)
+pub struct RecipeSnapshot {
+    pub schema_version: u64
+    pub title: str
+    pub plate_name: Option<str>
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub ingredients: Vec<SnapshotIngredient>
+    pub steps: Vec<SnapshotStep>
+}
+
+@derive(std.Json)
+pub struct VersionView {
+    pub account_menu: Option<AccountMenu>
+    pub recipe: Recipe
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub created_display: str
+    pub snapshot: RecipeSnapshot
+    pub servings_value: str
+    pub prep_value: str
+    pub cook_value: str
+    pub versions: Vec<VersionListRow>
+    pub active_version: i64
+    pub notes: NotesPanel
+}
+
+pub fn SnapshotIngredient.to_value(move i: SnapshotIngredient) -> html_template.Value {
+    html_template.Value.map([
+        ("name", v_str(i.name)),
+        ("quantity", v_str(i.quantity)),
+        ("unit", v_str(i.unit)),
+        ("optional", v_bool(i.optional)),
+    ])
+}
+fn snapshot_step_value(move s: SnapshotStep, step_number: u64) -> html_template.Value {
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(s.ingredients.len())
+    for item in move s.ingredients { ingredients.push(v_str(item)) }
+    html_template.Value.map([
+        ("text", v_str(s.text)),
+        ("ingredients", v_list(move ingredients)),
+        ("step_number", v_uint(step_number)),
+    ])
+}
+pub fn RecipeSnapshot.to_value(move s: RecipeSnapshot) -> html_template.Value {
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(s.ingredients.len())
+    for i in move s.ingredients { ingredients.push(i.to_value()) }
+    let steps: Vec<html_template.Value> = Vec.with_capacity(s.steps.len())
+    let step_no: u64 = 0u64
+    for st in move s.steps {
+        step_no += 1u64
+        steps.push(snapshot_step_value(st, step_no))
+    }
+    html_template.Value.map([
+        ("schema_version", v_uint(s.schema_version)),
+        ("title", v_str(s.title)),
+        ("plate_name", opt_str(s.plate_name)),
+        ("description", v_str(s.description)),
+        ("servings", opt_i64(s.servings)),
+        ("prep_minutes", opt_i64(s.prep_minutes)),
+        ("cook_minutes", opt_i64(s.cook_minutes)),
+        ("ingredients", v_list(move ingredients)),
+        ("steps", v_list(move steps)),
+    ])
+}
+
+pub fn VersionView.to_value(move view: VersionView) -> html_template.Value {
+    let is_newest: bool = view.versions.len() > 0u64 && view.versions[0u64].version == view.version
+    let versions: Vec<html_template.Value> = Vec.with_capacity(view.versions.len())
+    for v in move view.versions { versions.push(v.to_value()) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("recipe", view.recipe.to_value()),
+        ("version", v_int(view.version)),
+        ("label", v_str(view.label)),
+        ("created_at", v_str(view.created_at)),
+        ("created_display", v_str(view.created_display)),
+        ("snapshot", view.snapshot.to_value()),
+        ("servings_value", v_str(view.servings_value)),
+        ("prep_value", v_str(view.prep_value)),
+        ("cook_value", v_str(view.cook_value)),
+        ("versions", v_list(move versions)),
+        ("active_version", v_int(view.active_version)),
+        ("notes", view.notes.to_value()),
+        ("is_newest", v_bool(is_newest)),
+    ])
+}

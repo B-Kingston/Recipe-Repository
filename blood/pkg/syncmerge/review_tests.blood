@@ -1,0 +1,69 @@
+/// Rules the shared fixtures cannot express. Every expected value comes from the Rust code.
+namespace syncmerge
+
+priv fn live(text: str) -> DocState fails { JsonError } { .Live(parse_json(text)?) }
+
+test "versions: a delete wins on either side, else the hub copy stays" {
+    let l: DocState = live("{\"number\":1}")?
+    let r: DocState = live("{\"number\":2}")?
+    let both: DocMergeResult = merge_version(.Some(l.clone()), r, true)
+    assert both.winner == r && !both.push_local
+    let remote_gone: DocMergeResult = merge_version(.Some(l.clone()), .Tombstone, true)
+    assert remote_gone.winner.is_deleted() && !remote_gone.push_local
+    let local_gone: DocMergeResult = merge_version(.Some(.Tombstone), r, true)
+    assert local_gone.winner.is_deleted() && local_gone.push_local
+    let unchanged: DocMergeResult = merge_version(.Some(.Tombstone), r, false)
+    assert unchanged.winner == r && !unchanged.push_local
+}
+
+test "clash plan: only clashing versions move, by createdAt and then id" {
+    let v: Vec<VersionRef> = []
+    v.push(VersionRef { id: "b", number: 4, created_at: "2026-12-02", body: .Null })
+    v.push(VersionRef { id: "keep", number: 7, created_at: "2026-12-01", body: .Null })
+    v.push(VersionRef { id: "c", number: 5, created_at: "2026-12-01", body: .Null })
+    v.push(VersionRef { id: "a", number: 6, created_at: "2026-12-02", body: .Null })
+    let hub: Set<i64> = Set.new<i64>()
+    for n in [4i64, 5i64, 6i64] { let _ = hub.insert(n) }
+    let plan: VersionClashPlan = plan_version_clash(v, hub, 7, [])
+    let got: str = ""
+    for r in plan.renumbered { got.push("${r.id}${r.old_number}>${r.new_number} ") }
+    assert got == "c5>8 a6>9 b4>10 "
+}
+
+test "extra version: absent or odd fields" {
+    let v: Value = version_of_losing_recipe(parse_json("{\"ingredients\":[{\"name\":\"x\"},5],\"steps\":[{\"ingredients\":[\"a\",1,\"b\"]}]}")?, "r", 2, "n")
+    assert v.encode() == "{\"createdAt\":\"n\",\"label\":\"From another device\",\"number\":2,\"recipeId\":\"r\",\"snapshot\":{\"cookMinutes\":null,\"description\":\"\",\"ingredients\":[{\"name\":\"x\",\"optional\":false,\"quantity\":\"\",\"unit\":\"\"},{\"name\":\"\",\"optional\":false,\"quantity\":\"\",\"unit\":\"\"}],\"plateName\":\"\",\"prepMinutes\":null,\"schemaVersion\":1,\"servings\":null,\"steps\":[{\"ingredients\":[\"a\",\"b\"],\"text\":\"\"}],\"title\":\"\"}}"
+}
+
+test "times chrono reads and refuses" {
+    for t in ["2026-12-01t10:00:00Z", "2026-12-01T10:00:00z", "2026-12-01 10:00:00Z", "2026-12-01T10:00:00.Z", "2026-12-01T24:00:00Z",
+              "2026-12-01T10:00:00+24:00", "2026-12-01T10:00:00+01:60", "2026-12-01T10:00:00ZZ", "1900-02-29T10:00:00Z", "10000-01-01T00:00:00Z",
+              "2026-12-01T10:00:00+23:59", "0000-01-01T00:00:00Z"] {
+        let expected: bool = t == "2026-12-01t10:00:00Z" || t == "2026-12-01T10:00:00z" || t == "2026-12-01 10:00:00Z" || t == "2026-12-01T10:00:00+23:59" || t == "0000-01-01T00:00:00Z"
+        assert parse_chrono_rfc3339(t).is_some() == expected
+    }
+    assert timestamp_order("2026-12-01T10:00:00+05:30", "2026-12-01T04:30:00Z") is .Equal
+}
+
+priv fn nested(depth: u64) -> str {
+    let s: str = ""
+    for _i in 0..depth { s.push("[") }
+    for _i in 0..depth { s.push("]") }
+    s
+}
+
+test "JSON depth, zeros and numbers past 19 digits" {
+    assert (try { let _ = parse_json(nested(127))?; true } catch { JsonError { .. } => false })
+    assert (try { let _ = parse_json(nested(128))?; false } catch { JsonError { .. } => true })
+    assert parse_json("0.0")? == parse_json("-0.0")?
+    assert parse_json("[0.184467440737095516159,0.99999999999999999999]")?.encode() == "[0.1844674407370955,1.0]"
+    assert !(parse_json("0")? == parse_json("0.0")?)
+    assert parse_json("[184467440737095516159,9.55479215e-219]")?.encode() == "[1.844674407370955e+20,9.554792149999999e-219]"
+}
+
+test "typed bodies read every field" {
+    let n: str = "{\"recipeId\":\"r\",\"version\":2,\"body\":\"b\",\"photo\":\"p\",\"chatMessageId\":\"c\",\"createdAt\":\"1\",\"updatedAt\":\"2\"}"
+    assert NoteBody.parse(n)?.to_json() == n
+    let r: str = "{\"title\":\"t\",\"plateName\":\"p\",\"description\":\"d\",\"servings\":1,\"servingChoices\":[2],\"prepMinutes\":3,\"cookMinutes\":4,\"folder\":\"f\",\"cuisine\":\"c\",\"ingredients\":[{\"id\":\"i\",\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}],\"steps\":[{\"id\":\"s\",\"text\":\"x\",\"ingredients\":[\"y\"]}],\"sources\":[{\"title\":\"a\",\"url\":\"b\"}],\"chartJson\":\"j\",\"photo\":\"h\",\"createdAt\":\"1\",\"updatedAt\":\"2\"}"
+    assert RecipeBody.parse(r)?.to_json() == r
+}

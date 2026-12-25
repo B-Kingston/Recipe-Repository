@@ -1,0 +1,867 @@
+/// Ports of `src/tests/media.rs` (run state, event replay, frame routes, pruning and URL
+/// parsing), plus the import start refusals, moment storage matching and feature wiring.
+namespace mediapages;
+
+priv fn jv(text: str) -> std.json.Value {
+    let parsed: std.Result<std.json.Value, std.json.Bad> = try {
+        std.Result.Ok(std.json.Value.parse(text)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match parsed {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error: _ } => .Null,
+    }
+}
+
+// src/tests/media.rs: run_ids_must_look_like_uuids
+test "run ids must look like uuids" {
+    assert active_run_id_ok("550e8400-e29b-41d4-a716-446655440000")
+    assert !active_run_id_ok("")
+    assert !active_run_id_ok("../escape")
+    assert !active_run_id_ok("id/../../etc")
+}
+
+// src/tests/media.rs: frame_file_names_are_strictly_numbered_thumbnails
+test "frame file names are strictly numbered thumbnails" {
+    assert valid_frame_file("f0007.jpg")
+    assert !valid_frame_file("f00007.jpg")
+    assert !valid_frame_file("f00x7.jpg")
+    assert !valid_frame_file("g0007.jpg")
+    assert !valid_frame_file("f0007.png")
+    assert !valid_frame_file("f0007.jpg/../evil")
+    assert !valid_frame_file("../secret.jpg")
+    assert !valid_frame_file("")
+}
+
+// src/tests/media.rs: parse_debug_urls_canonicalises_and_reports_line_numbers
+test "parse_debug_urls_canonicalises_and_reports_line_numbers" {
+    let (urls, errors) = parse_debug_urls(
+        "\nhttps://www.instagram.com/reel/AbCdEf123/ \nhttps://www.facebook.com/reel/xyz987\n",
+    )
+    assert errors.is_empty()
+    assert urls.len() == 2u64
+    assert urls[0] == "https://www.instagram.com/reel/AbCdEf123/"
+    assert urls[1] == "https://www.facebook.com/reel/xyz987"
+    let (_, errors2) = parse_debug_urls("https://example.com/not-social\n\njunk")
+    assert errors2.len() == 2u64
+    assert errors2[0].starts_with("Line 1:")
+    assert errors2[1].starts_with("Line 3:")
+}
+
+// src/tests/media.rs: parse_debug_urls_enforces_the_per_run_cap
+test "parse_debug_urls_enforces_the_per_run_cap" {
+    let input: str = ""
+    for index in 0..=MAX_DEBUG_URLS {
+        if index > 0u64 { input.push("\n") }
+        input.push("https://www.instagram.com/p/post${index}/")
+    }
+    let (urls, errors) = parse_debug_urls(input)
+    assert urls.len() == MAX_DEBUG_URLS
+    assert errors.len() == 1u64 && errors[0].contains("at most")
+}
+
+// src/tests/media.rs: absorbed_events_build_the_review_state
+test "absorbed_events_build_the_review_state" {
+    let states: Vec<DebugUrlState> = [debug_url_state_empty("https://www.instagram.com/p/A/")]
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"description\",\"title\":\"Crispy rice\",\"description\":\"A reel caption\",\"durationSeconds\":42}"))
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"audio\",\"chars\":5,\"transcript\":\"hello\"}"))
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"warning\",\"message\":\"No local audio transcript was available.\"}"))
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"warning\",\"message\":\"No local audio transcript was available.\"}"))
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"warning\",\"message\":\"Another warning.\"}"))
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"cleaned\",\"text\":\"Dish: Crispy rice\\nIngredients:\\n- 1 cup rice\"}"))
+    absorb_event(mut states, jv("{\"url\":0,\"kind\":\"ocr-captures\",\"captures\":[{\"slot\":0,\"seconds\":3,\"image\":\"f0000.jpg\",\"raw\":\"cup flour\",\"text\":\"cup flour\",\"card\":0},{\"slot\":1,\"seconds\":4,\"image\":\"\",\"raw\":\"72 Ss an\",\"text\":null,\"card\":null}],\"cards\":[{\"seconds\":3,\"text\":\"cup flour\",\"kept\":true}]}"))
+    let state: DebugUrlState = states[0].clone()
+    assert state.title == "Crispy rice"
+    assert state.description == "A reel caption"
+    match state.duration_seconds {
+        Option.Some { value: n } => assert n == 42u64,
+        Option.None => assert false,
+    }
+    assert state.transcript == "hello"
+    assert state.cleaned_recipe_text == "Dish: Crispy rice\nIngredients:\n- 1 cup rice"
+    assert state.warnings.len() == 2u64
+    assert state.warnings[0] == "No local audio transcript was available."
+    assert state.warnings[1] == "Another warning."
+    assert state.captures.len() == 2u64
+    match state.captures[0].cleaned {
+        Option.Some { value: t } => assert t == "cup flour",
+        Option.None => assert false,
+    }
+    match state.captures[0].card {
+        Option.Some { value: c } => assert c == 0u64,
+        Option.None => assert false,
+    }
+    assert state.captures[1].cleaned is Option.None
+    assert state.cards.len() == 1u64 && state.cards[0].kept
+    absorb_event(mut states, jv("{\"url\":9,\"kind\":\"description\",\"title\":\"x\"}"))
+    absorb_event(mut states, jv("{\"kind\":\"run-done\"}"))
+}
+
+// src/tests/media.rs: missing_runs_are_not_found
+test "missing runs are not found" {
+    provide { RunStore.Memory } {
+        assert RunStore.get("does-not-exist") is Option.None
+        assert RunStore.get_owned("u1", "debug", "../../etc/passwd") is Option.None
+    }
+}
+
+// src/tests/media.rs: pruning_keeps_only_the_newest_runs_and_deletes_their_frames
+test "pruning keeps only the newest runs and deletes their frames" {
+    provide { std.sys.Host, std.sys.ProcSys, RunStore.Memory, media.MediaEnv.Default } {
+        let base: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-debug-prune-test")
+        let dirs: Vec<str> = Vec.new()
+        defer {
+            for i in 0..dirs.len() {
+                let _ = try { std.sys.Fs.remove_tree(dirs[i].clone())? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        for n in 0..DEBUG_RUN_LIMIT {
+            let dir: str = "${base}-${n}"
+            let frames: str = std.path.join(dir.clone(), "frames")
+            match media.create_private_dir(frames.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+            let id: str = "00000000-0000-0000-0000-00000000000${n}"
+            let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
+            let meta: RunMeta = RunMeta { id: id.clone(), owner: "u1", purpose: "debug", urls,
+                dir: dir.clone(), channels: mediatext.MediaChannels.default(), notes: "", created_ns: now + n }
+            match RunStore.add(id.clone(), meta, now) {
+                AddOutcome.Added { evicted: _ } => (),
+                _ => assert false,
+            }
+            RunStore.set_pending(id, 0u64)
+            dirs.push(dir)
+        }
+        assert RunStore.count() == DEBUG_RUN_LIMIT
+        prune_runs()
+        assert RunStore.count() == DEBUG_RUN_LIMIT - 1u64
+        let survivors: u64 = 0u64
+        for d in dirs {
+            let exists: bool = try { std.sys.Fs.exists(d)? } catch { std.sys.IoError { .. } => false }
+            if exists { survivors += 1u64 }
+        }
+        assert survivors == DEBUG_RUN_LIMIT - 1u64
+    }
+}
+
+// src/tests/media.rs: frames_are_served_only_from_the_retained_directory
+test "frames are served only from the retained directory" {
+    provide { std.sys.Host, std.sys.ProcSys, RunStore.Memory, media.MediaEnv.Default } {
+        let dir: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-debug-frames-test")
+        let frames0: str = std.path.join(std.path.join(dir.clone(), "frames"), "0")
+        match media.create_private_dir(frames0.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Fs.write(std.path.join(frames0.clone(), "f0001.jpg"), std.bytes.of_str("jpeg-bytes"))?
+        let run_id: str = "550e8400-e29b-41d4-a716-446655440000"
+        let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
+        let meta: RunMeta = RunMeta { id: run_id.clone(), owner: "u1", purpose: "debug", urls,
+            dir: dir.clone(), channels: mediatext.MediaChannels.default(), notes: "", created_ns: std.sys.Clock.now() }
+        match RunStore.add(run_id.clone(), meta, std.sys.Clock.now()) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        let snap: RunSnapshot = match RunStore.get(run_id.clone()) {
+            Option.Some { value: s } => s,
+            Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } },
+        }
+        let reply = run_frame(snap.duplicate(), 0u64, "f0001.jpg")?
+        match reply {
+            server.Reply.Response(res) => {
+                assert res.status == 200u16
+                assert res.content_type == "image/jpeg"
+            },
+            _ => assert false,
+        }
+        for evil in ["../../boot", "f0001.jpg%00", "sub/f0001.jpg"] {
+            let outcome: std.Result<server.Reply, web.Error> = try {
+                std.Result.Ok(run_frame(snap.duplicate(), 0u64, evil.clone())?)
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            let rejected: bool = match outcome {
+                std.Result.Err { error: web.Error.NotFound } => true,
+                _ => false,
+            }
+            assert rejected
+        }
+    }
+}
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") {
+            Option.Some { value: u } => {
+                if u == "u1" || u == "u2" {
+                    web.Admit.Pass(web.Session { user_id: u })
+                } else {
+                    web.Admit.Answer(server.full_page_redirect(ctx, "/login"))
+                }
+            },
+            Option.None => web.Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+}
+
+priv layer TestCleanerOk: media.Cleaner {
+    fn cleaner_configured(_user_id: str) -> bool { true }
+    fn ensure_cleaner(_user_id: str) -> () fails { web.Error } { () }
+    fn ensure_ai(_user_id: str) -> () fails { web.Error } { () }
+    fn clean(_user_id: str, _evidence: mediatext.MediaEvidence) -> str fails { web.Error } { "Cleaned recipe" }
+}
+
+priv fn axis8(index: u64, mix: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(library.EMBEDDING_DIMENSIONS)
+    for _ in 0..library.EMBEDDING_DIMENSIONS { v.push(0.0f32) }
+    v[index] = 1.0f32
+    v[7u64] = mix
+    let sum: f32 = 0.0f32
+    for i in 0..library.EMBEDDING_DIMENSIONS { sum = sum + v[i] * v[i] }
+    let len: f32 = std.f32.sqrt(sum)
+    for i in 0..library.EMBEDDING_DIMENSIONS { v[i] = v[i] / len }
+    v
+}
+
+priv fn fast_rank_embed(inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        let text: str = match inputs[i] {
+            media.EmbedInput.Text(t) => t.clone(),
+            _ => "",
+        }
+        if text.contains("Boil") { out.push(axis8(0u64, 0.3f32)) }
+        else if text.contains("Fry") { out.push(axis8(1u64, 0.3f32)) }
+        else { out.push(axis8(5u64, 0.3f32)) }
+    }
+    std.Result.Ok { value: out }
+}
+
+priv layer FastRanker: media.Ranker {
+    fn configured() -> bool { true }
+    fn embed_cancelled(move inputs: Vec<media.EmbedInput>, _cancel: std.tasks.CancelToken, _deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> {
+        fast_rank_embed(inputs)
+    }
+    fn embed(move inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+        fast_rank_embed(inputs)
+    }
+}
+
+// src/tests/media.rs: starting_a_run_with_only_invalid_urls_rerenders_with_errors
+test "starting a run with only invalid urls rerenders with errors" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        RunStore.Memory, media.Cleaner.None, media.Ranker.None, media.MediaEnv.Default,
+        sqlite.Memory,
+        web.Feature.End, MediaPages, TestGate, web.Web.Exchange(false),
+    } {
+        let req: http.TestReq = http.TestReq.post("/settings/media-debug")
+            .header("Cookie", "recipe_session=u1")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body_text("urls=not+a+url")
+        let res: http.TestRes = http.call_exchange(req)
+        assert res.status == 200u16
+        let body: str = std.bytes.to_str(res.body) ?? ""
+        assert body.contains("Line 1:")
+        assert RunStore.count() == 0u64
+    }
+}
+
+// src/tests/media.rs: import_event_feeds_are_scoped_to_the_run_owner
+test "import event feeds are scoped to the run owner" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        RunStore.Memory, media.Cleaner.None, media.Ranker.None, media.MediaEnv.Default,
+        sqlite.Memory,
+        web.Feature.End, MediaPages, TestGate, web.Web.Exchange(false),
+    } {
+        let run_id: str = "550e8400-e29b-41d4-a716-446655440000"
+        let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
+        let meta: RunMeta = RunMeta { id: run_id.clone(), owner: "u1", purpose: "import", urls,
+            dir: "/tmp/kr-import-events-test", channels: mediatext.MediaChannels.default(), notes: "", created_ns: std.sys.Clock.now() }
+        match RunStore.add(run_id.clone(), meta, std.sys.Clock.now()) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        let _ = RunStore.record_event(run_id.clone(), status_event("extracting", 0u64))
+        let req: http.TestReq = http.TestReq.get("/ai/import/${run_id}/events?since=0")
+            .header("Cookie", "recipe_session=u1")
+        let res: http.TestRes = http.call_exchange(req)
+        assert res.status == 200u16
+        let body: str = std.bytes.to_str(res.body) ?? ""
+        assert body == "{\"done\":false,\"events\":[{\"kind\":\"status\",\"state\":\"extracting\",\"url\":0}],\"next\":1}"
+        let foreign: http.TestRes = http.call_exchange(http.TestReq.get("/ai/import/${run_id}/events?since=0")
+            .header("Cookie", "recipe_session=u2"))
+        assert foreign.status == 404u16
+    }
+}
+
+priv fn bad_request_text(outcome: std.Result<str, web.Error>) -> str {
+    match outcome {
+        std.Result.Ok { value: _ } => "ok",
+        std.Result.Err { error: e } => match e {
+            web.Error.BadRequest(m) => m.clone(),
+            _ => "other",
+        },
+    }
+}
+
+priv fn start_outcome(user_id: str, url: str, notes: str, channels: mediatext.MediaChannels) -> std.Result<str, web.Error> needs {
+    web.Jobs, RunStore, media.Cleaner, std.sys.Clock, std.sys.Fs, std.sys.Random, media.MediaEnv,
+} {
+    try {
+        std.Result.Ok(start_import(user_id, url, notes, channels)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+}
+
+test "start_import refuses invalid input and limits active runs" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, web.JobHooks.None, web.Jobs.Memory,
+        RunStore.Memory, TestCleanerOk, media.MediaEnv.Default,
+    } {
+        let channels: mediatext.MediaChannels = mediatext.MediaChannels.default()
+        let none: mediatext.MediaChannels = mediatext.MediaChannels { description: false, audio: false, ocr: false }
+        let long_notes: str = "x".repeat(4001u64)
+        let note_error: str = bad_request_text(start_outcome("u1", "https://www.instagram.com/p/X/", long_notes, channels))
+        assert note_error == "Keep the text around the video link under 4000 characters."
+        let chan_error: str = bad_request_text(start_outcome("u1", "https://www.instagram.com/p/X/", "", none))
+        assert chan_error == "Tick at least one source under Video options: caption, speech, or on-screen text."
+        let bad_outcome: std.Result<str, web.Error> = start_outcome("u1", "not a url", "", channels)
+        let bad_url: bool = match bad_outcome {
+            std.Result.Err { error: web.Error.BadRequest(_) } => true,
+            _ => false,
+        }
+        assert bad_url
+        let ids: Vec<str> = Vec.new()
+        let dirs: Vec<str> = Vec.new()
+        defer forget_owner("u1")
+        for _ in 0..4u64 {
+            let id: str = start_import("u1", "https://www.instagram.com/p/X/", "", channels)?
+            ids.push(id.clone())
+            match RunStore.get(id.clone()) {
+                Option.Some { value: s } => dirs.push(s.meta.dir),
+                Option.None => assert false,
+            }
+        }
+        let fifth: str = bad_request_text(start_outcome("u1", "https://www.instagram.com/p/X/", "", channels))
+        assert fifth == "There are already several media jobs running. Wait for one to finish and try again."
+        forget_owner("u1")
+        assert RunStore.count() == 0u64
+        for d in dirs {
+            let exists: bool = try { std.sys.Fs.exists(d)? } catch { std.sys.IoError { .. } => false }
+            assert !exists
+        }
+    }
+}
+
+// src/tests/moments.rs: a_slow_refresh_never_overwrites_the_moments_of_a_later_edit
+// (the sequential state transition: a later edit re-matches from the stored pool)
+test "refresh recipe moments follows the stored pool and later edits" {
+    provide { std.sys.Clock.Live, sqlite.Memory, FastRanker, RunStore.Memory, proc.Observer.Silent } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec(
+            "INSERT INTO recipes(id,title,description,user_id,created_at,updated_at,serving_choices_json,chart_json)VALUES('r','Stew','','u1','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','[]','')",
+            [],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text)VALUES('s0','r','step',0,'Boil the water slowly')",
+            [],
+        )?
+        for pair in [(0.0f64, 0u64), (6.0f64, 1u64)] {
+            let blob: Vec<u8> = library.to_blob(axis8(pair.1, 0.3f32).view_of())
+            let _ = sql.exec(
+                "INSERT INTO recipe_moment_vectors(recipe_id,kind,seconds,vector)VALUES('r','audio',?,?)",
+                [sql.real(pair.0), sql.bytes(blob.view_of())],
+            )?
+        }
+        match refresh_recipe_moments("u1", "r") {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let first: i64 = sql.scalar<i64>("SELECT seconds FROM recipe_step_moments WHERE step_id='s0'", [])?
+        assert first == 0i64
+        let _ = sql.exec("UPDATE recipe_blocks SET text='Fry the onions' WHERE id='s0'", [])?
+        match refresh_recipe_moments("u1", "r") {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let second: i64 = sql.scalar<i64>("SELECT seconds FROM recipe_step_moments WHERE step_id='s0'", [])?
+        assert second == 6i64
+    }
+}
+
+
+@derive(Copy)
+priv struct SlowState {
+    priv entered: bool,
+    priv released: bool,
+    priv calls: u64,
+}
+
+priv shareable service RefreshControl {
+    fn enter() -> bool;
+    fn wait_release();
+    fn wait_entered();
+    fn release();
+}
+
+priv layer RefreshControl.State: RefreshControl needs { std.sys.Clock } {
+    let st: std.sync.Shared<std.sync.Mutex<SlowState>> =
+        std.sync.Shared.new_mutex<SlowState>(SlowState { entered: false, released: false, calls: 0u64 })
+
+    fn enter() -> bool {
+        std.sync.Shared.with_mutex<SlowState, bool>(st, |mut s: SlowState| -> bool {
+            s.calls = s.calls.wrapping_add(1u64)
+            if s.calls == 1u64 {
+                s.entered = true
+                true
+            } else { false }
+        })
+    }
+
+    fn wait_release() {
+        loop {
+            let open: bool = std.sync.Shared.with_mutex<SlowState, bool>(st, |mut s: SlowState| -> bool { s.released })
+            if open { break }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+
+    fn wait_entered() {
+        loop {
+            let seen: bool = std.sync.Shared.with_mutex<SlowState, bool>(st, |mut s: SlowState| -> bool { s.entered })
+            if seen { break }
+            std.sys.Clock.sleep(std.time.millis(2i64))
+        }
+    }
+
+    fn release() {
+        std.sync.Shared.with_mutex<SlowState, ()>(st, |mut s: SlowState| { s.released = true })
+    }
+}
+
+priv fn slow_rank_embed(inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> needs { RefreshControl } {
+    if RefreshControl.enter() { RefreshControl.wait_release() }
+    fast_rank_embed(inputs)
+}
+
+priv layer SlowRanker: media.Ranker needs { RefreshControl } {
+    fn configured() -> bool { true }
+
+    fn embed_cancelled(move inputs: Vec<media.EmbedInput>, _cancel: std.tasks.CancelToken, _deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> {
+        slow_rank_embed(inputs)
+    }
+
+    fn embed(move inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+        slow_rank_embed(inputs)
+    }
+}
+
+// src/tests/moments.rs: a_slow_refresh_never_overwrites_the_moments_of_a_later_edit
+test "a slow refresh never overwrites the moments of a later edit" {
+    provide {
+        std.sys.Clock.Live, std.tasks.PoolTasks, proc.Observer.Silent,
+        sqlite.Memory, RefreshControl.State, SlowRanker, RunStore.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec(
+            "INSERT INTO recipes(id,title,description,user_id,created_at,updated_at,serving_choices_json,chart_json)VALUES('r','Stew','','u1','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','[]','')",
+            [],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text)VALUES('s0','r','step',0,'Boil the water slowly')",
+            [],
+        )?
+        for pair in [(0.0f64, 0u64), (6.0f64, 1u64), (12.0f64, 3u64), (18.0f64, 4u64)] {
+            let blob: Vec<u8> = library.to_blob(axis8(pair.1, 0.3f32).view_of())
+            let _ = sql.exec(
+                "INSERT INTO recipe_moment_vectors(recipe_id,kind,seconds,vector)VALUES('r','audio',?,?)",
+                [sql.real(pair.0), sql.bytes(blob.view_of())],
+            )?
+        }
+        scope {
+            let first = fork { refresh_recipe_moments("u1", "r") }
+            RefreshControl.wait_entered()
+            let updated_res: std.Result<(), sql.Error> = try {
+                let _ = sql.exec("UPDATE recipe_blocks SET text='Fry the onions' WHERE id='s0'", [])?
+                std.Result.Ok { value: () }
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            let updated: bool = match updated_res { std.Result.Ok { value: _ } => true, std.Result.Err { error: _ } => false }
+            let second = fork { refresh_recipe_moments("u1", "r") }
+            RefreshControl.release()
+            let r1: std.Result<(), web.Error> = first.join_ok()
+            let r2: std.Result<(), web.Error> = second.join_ok()
+            assert updated
+            match r1 {
+                std.Result.Ok { value: _ } => (),
+                std.Result.Err { error: _ } => assert false,
+            }
+            match r2 {
+                std.Result.Ok { value: _ } => (),
+                std.Result.Err { error: _ } => assert false,
+            }
+        }
+        let seconds: i64 = sql.scalar<i64>("SELECT seconds FROM recipe_step_moments WHERE step_id='s0'", [])?
+        assert seconds == 6i64
+    }
+}
+
+priv layer TestDraft: DraftCreator {
+    fn create_draft(_user_id: str, _prompt: str, _evidence_json: Option<str>, _source: Option<recipe.Source>) -> str fails { web.Error } {
+        "11111111-2222-4333-8444-555555555555"
+    }
+}
+
+priv fn fixed_media_env(ytdlp: str) -> media.MediaEnvValues {
+    media.MediaEnvValues {
+        temp_dir: "/tmp",
+        cookies_file: Option.None,
+        whisper_model: "base",
+        whisper_task: "transcribe",
+        thumbnails_enabled: true,
+        ytdlp: ytdlp.clone(),
+    }
+}
+
+// Feature 40/41 page and feed branches beyond `src/tests/media.rs`.
+test "import progress page shows sources and owner scope" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        RunStore.Memory, media.Cleaner.None, media.Ranker.None, media.MediaEnv.Default,
+        sqlite.Memory,
+        web.Feature.End, MediaPages, TestGate, web.Web.Exchange(false),
+    } {
+        let run_id: str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let urls: Vec<str> = ["https://www.instagram.com/reel/ABC/"]
+        let now: u64 = std.sys.Clock.now()
+        match RunStore.add(run_id.clone(), RunMeta {
+            id: run_id.clone(), owner: "u1", purpose: "import", urls,
+            dir: "/tmp/kr-import-page-test", channels: mediatext.MediaChannels.default(),
+            notes: "", created_ns: now,
+        }, now) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"status\",\"state\":\"extracting\"}"))
+        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"description\",\"title\":\"Reel title\",\"description\":\"one two three\",\"durationSeconds\":12}"))
+        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"audio\",\"chars\":5,\"transcript\":\"hello\"}"))
+        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"ocr-captures\",\"captures\":[{\"slot\":0,\"seconds\":1,\"image\":\"f0000.jpg\",\"raw\":\"cup\",\"text\":\"cup\",\"card\":0}],\"cards\":[{\"seconds\":1,\"text\":\"cup\",\"kept\":true}]}"))
+        RunStore.set_draft(run_id.clone(), "draft-abc")
+        RunStore.set_pending(run_id.clone(), 0u64)
+        let res: http.TestRes = http.call_exchange(http.TestReq.get("/ai/import/${run_id}")
+            .header("Cookie", "recipe_session=u1"))
+        assert res.status == 200u16
+        let body: str = std.bytes.to_str(res.body) ?? ""
+        assert body.contains("Caption") && body.contains("3 words")
+        assert body.contains("Speech") && body.contains("1 word")
+        assert body.contains("On-screen text") && body.contains("1 card")
+        assert body.contains("/ai/drafts/draft-abc")
+        let foreign: http.TestRes = http.call_exchange(http.TestReq.get("/ai/import/${run_id}")
+            .header("Cookie", "recipe_session=u2"))
+        assert foreign.status == 404u16
+        let wrong_purpose: http.TestRes = http.call_exchange(http.TestReq.get("/settings/media-debug/${run_id}")
+            .header("Cookie", "recipe_session=u1"))
+        assert wrong_purpose.status == 404u16
+    }
+}
+
+test "media debug start validates urls starts a job and routes its pages" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        RunStore.Memory, media.Cleaner.None, media.Ranker.None, media.MediaEnv.Default,
+        sqlite.Memory,
+        web.Feature.End, MediaPages, TestGate, web.Web.Exchange(false),
+    } {
+        let bad: http.TestRes = http.call_exchange(http.TestReq.post("/settings/media-debug")
+            .header("Cookie", "recipe_session=u1")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body_text("urls=not+a+url"))
+        assert bad.status == 200u16
+        assert (std.bytes.to_str(bad.body) ?? "").contains("Line 1:")
+        let empty: http.TestRes = http.call_exchange(http.TestReq.post("/settings/media-debug")
+            .header("Cookie", "recipe_session=u1")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body_text("urls="))
+        assert empty.status == 200u16
+        assert (std.bytes.to_str(empty.body) ?? "").contains("Paste at least one Facebook or Instagram URL.")
+        let started: http.TestRes = http.call_exchange(http.TestReq.post("/settings/media-debug")
+            .header("Cookie", "recipe_session=u1")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body_text("urls=https%3A%2F%2Fwww.instagram.com%2Freel%2FAAA%2F%0Ahttps%3A%2F%2Fwww.facebook.com%2Freel%2FBBB"))
+        assert started.status == 303u16
+        let location: Option<view str> = started.header("Location")
+        let loc: str = match location { Option.Some { value: v } => v.to_owned(), Option.None => { assert false; "".clone() } }
+        assert loc.starts_with("/settings/media-debug/")
+        let run_id: str = loc["/settings/media-debug/".len()..].clone()
+        let snap: RunSnapshot = match RunStore.get(run_id.clone()) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
+        assert snap.meta.urls.len() == 2u64 && snap.pending == 2u64
+        defer cleanup_run_dirs([RunMeta.duplicate(snap.meta)])
+        let page: http.TestRes = http.call_exchange(http.TestReq.get(loc.clone())
+            .header("Cookie", "recipe_session=u1"))
+        assert page.status == 200u16
+        let html: str = std.bytes.to_str(page.body) ?? ""
+        assert html.contains("Running.")
+        assert html.contains("https://www.instagram.com/reel/AAA/")
+        let foreign: http.TestRes = http.call_exchange(http.TestReq.get(loc)
+            .header("Cookie", "recipe_session=u2"))
+        assert foreign.status == 404u16
+        let feed: http.TestRes = http.call_exchange(http.TestReq.get("/ai/import/${run_id}/events?since=0")
+            .header("Cookie", "recipe_session=u1"))
+        assert feed.status == 404u16
+    }
+}
+
+test "debug frame route serves only retained numbered files" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        RunStore.Memory, media.Cleaner.None, media.Ranker.None, media.MediaEnv.Default,
+        sqlite.Memory,
+        web.Feature.End, MediaPages, TestGate, web.Web.Exchange(false),
+    } {
+        let run_id: str = "550e8400-e29b-41d4-a716-446655440001"
+        let dir: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-debug-route-test")
+        let frames0: str = std.path.join(std.path.join(dir.clone(), "frames"), "0")
+        match media.create_private_dir(frames0.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () } }
+        std.sys.Fs.write(std.path.join(frames0, "f0002.jpg"), std.bytes.of_str("jpeg"))?
+        let urls: Vec<str> = ["https://www.instagram.com/reel/AAA/"]
+        match RunStore.add(run_id.clone(), RunMeta {
+            id: run_id.clone(), owner: "u1", purpose: "debug", urls,
+            dir: dir.clone(), channels: mediatext.MediaChannels.default(), notes: "",
+            created_ns: std.sys.Clock.now(),
+        }, std.sys.Clock.now()) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        RunStore.set_pending(run_id.clone(), 0u64)
+        let ok: http.TestRes = http.call_exchange(http.TestReq.get("/settings/media-debug/${run_id}/frames/0/f0002.jpg")
+            .header("Cookie", "recipe_session=u1"))
+        assert ok.status == 200u16
+        let ct: str = ""
+        for h in ok.headers { if h.0.eq_ignore_ascii_case("content-type") { ct = h.1.clone() } }
+        assert ct == "image/jpeg"
+        assert (std.bytes.to_str(ok.body) ?? "") == "jpeg"
+        for path in [
+            "/settings/media-debug/${run_id}/frames/0/f00002.jpg",
+            "/settings/media-debug/${run_id}/frames/1/f0002.jpg",
+            "/settings/media-debug/${run_id}/frames/x/f0002.jpg",
+            "/settings/media-debug/${run_id}/frames/0/missing.jpg",
+        ] {
+            let res: http.TestRes = http.call_exchange(http.TestReq.get(path).header("Cookie", "recipe_session=u1"))
+            assert res.status == 404u16 || res.status == 400u16
+        }
+        let foreign: http.TestRes = http.call_exchange(http.TestReq.get("/settings/media-debug/${run_id}/frames/0/f0002.jpg")
+            .header("Cookie", "recipe_session=u2"))
+        assert foreign.status == 404u16
+        let debug_page: http.TestRes = http.call_exchange(http.TestReq.get("/settings/media-debug")
+            .header("Cookie", "recipe_session=u1"))
+        assert debug_page.status == 200u16
+        assert (std.bytes.to_str(debug_page.body) ?? "").contains(run_id)
+    }
+}
+
+test "import job cleans drafts stores state and records events" {
+    let token: str = "IMPORT_JOB";
+    let root: str = std.path.join("/tmp", "kr-media-${token}");
+    let run_id: str = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        proc.Observer.Silent, web.Jobs.Memory, web.JobHooks.None,
+        RunStore.Memory, media.Cleaner = TestCleanerOk, media.Ranker.None,
+        media.DebugEvents = MediaDebugEvents, media.MediaEnv.Fixed(fixed_media_env("pkg/media/testdata/fake-ytdlp.sh")),
+        DraftCreator = TestDraft, https.Https = https.Https.Stub(https.StubConfig.empty()),
+        media.Workers.Live, sqlite.Memory,
+    } {
+        defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+        match media.create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        std.sys.Fs.write(std.path.join(root.clone(), "mode"), std.bytes.of_str("ok"))?
+        let channels: mediatext.MediaChannels = mediatext.MediaChannels { description: true, audio: false, ocr: false }
+        match RunStore.add(run_id.clone(), RunMeta {
+            id: run_id.clone(), owner: "u1", purpose: "import",
+            urls: ["https://www.instagram.com/p/${token}/".clone()],
+            dir: "/tmp/kr-import-job-test", channels,
+            notes: "", created_ns: std.sys.Clock.now(),
+        }, std.sys.Clock.now()) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        match web.Jobs.start(web.NewJob {
+            id: run_id.clone(), owner: "u1", kind: "import",
+            lane: web.Lane.Imports, payload: "", key: "",
+        }) {
+            .Started => (),
+            _ => assert false,
+        }
+        let job: web.Job = web.Job {
+            id: run_id.clone(), owner: "u1", kind: "import", payload: "",
+            state: web.JobState.Running, created_ns: std.sys.Clock.now(),
+        }
+        let state: web.JobState = run_import_job(job)
+        match state {
+            web.JobState.Done(id) => assert id == "11111111-2222-4333-8444-555555555555",
+            _ => assert false,
+        }
+        let snap: RunSnapshot = match RunStore.get(run_id.clone()) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
+        assert snap.pending == 0u64
+        match snap.draft_id { Option.Some { value: d } => assert d == "11111111-2222-4333-8444-555555555555", Option.None => assert false }
+        assert snap.states[0].status == "ready"
+        assert snap.states[0].title == "Meta only"
+        assert snap.states[0].description == "D"
+        assert snap.states[0].cleaned_recipe_text == "Cleaned recipe"
+        let saw_result: bool = false
+        let saw_done: bool = false
+        for i in 0..snap.history.len() {
+            if snap.history[i].contains("\"kind\":\"result\"") { saw_result = true }
+            if snap.history[i].contains("\"kind\":\"run-done\"") { saw_done = true }
+        }
+        assert saw_result && saw_done
+    }
+}
+
+
+// Mutation regression: completed runs older than the TTL are pruned at the real cutoff.
+test "prune uses the exact debug run ttl" {
+    provide { RunStore.Memory } {
+        let now: u64 = 10_000_000_000_000u64
+        let old_id: str = "550e8400-e29b-41d4-a716-446655440010"
+        let fresh_id: str = "550e8400-e29b-41d4-a716-446655440011"
+        let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
+        let old_meta: RunMeta = RunMeta {
+            id: old_id.clone(), owner: "u1", purpose: "debug", urls: urls.clone(),
+            dir: "/tmp/kr-prune-ttl-old", channels: mediatext.MediaChannels.default(), notes: "",
+            created_ns: now - DEBUG_RUN_TTL_NS - 1u64,
+        }
+        match RunStore.add(old_id, old_meta, now) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        let gone: Vec<RunMeta> = RunStore.prune(now)
+        assert gone.len() == 1u64 && gone[0].id == "550e8400-e29b-41d4-a716-446655440010"
+        assert RunStore.count() == 0u64
+        let fresh_meta: RunMeta = RunMeta {
+            id: fresh_id.clone(), owner: "u1", purpose: "debug", urls,
+            dir: "/tmp/kr-prune-ttl-fresh", channels: mediatext.MediaChannels.default(), notes: "",
+            created_ns: now - DEBUG_RUN_TTL_NS,
+        }
+        match RunStore.add(fresh_id, fresh_meta, now) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        let none: Vec<RunMeta> = RunStore.prune(now)
+        assert none.is_empty() && RunStore.count() == 1u64
+    }
+}
+
+// Mutation regression: match_new_draft respects the user's step-moments setting.
+test "match new draft skips matching when step moments are off" {
+    provide { std.sys.Clock.Live, sqlite.Memory, FastRanker, RunStore.Memory, proc.Observer.Silent } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at)VALUES('u1','u1','x','2026-01-01T00:00:00+00:00')", [])?
+        let generated: recipe.GeneratedRecipe = recipe.GeneratedRecipe {
+            title: "Soup", plate_name: "Bowl", description: "", prep_minutes: 1i64, cook_minutes: 1i64,
+            servings: 2i64, serving_choices: [2i64],
+            ingredients: [recipe.Ingredient { name: "water", quantity: "1", unit: "cup", optional: false }],
+            steps: [
+                recipe.GeneratedStep { text: "Boil the water", chart_label: "boil", timer_seconds: 60i64, ingredient_uses: [recipe.IngredientUse { ingredient: 0u64, amount: "1 cup" }], input_steps: [], ingredients: [] },
+                recipe.GeneratedStep { text: "Heat the pan", chart_label: "heat", timer_seconds: 0i64, ingredient_uses: [], input_steps: [0u64], ingredients: [] },
+            ],
+        }
+        let recipe_json: str = std.json.encode(generated)
+        let _ = sql.exec(
+            "INSERT INTO ai_drafts(id,recipe_json,sources_json,user_id,created_at,expires_at)VALUES('d',?,'[]','u1','2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')",
+            [sql.text(recipe_json)],
+        )?
+        let blob: Vec<u8> = library.to_blob(axis8(0u64, 0.3f32).view_of())
+        let _ = sql.exec(
+            "INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('d','audio',6.0,?)",
+            [sql.bytes(blob.view_of())],
+        )?
+        let blob2: Vec<u8> = library.to_blob(axis8(5u64, 0.3f32).view_of())
+        let _ = sql.exec(
+            "INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('d','audio',12.0,?)",
+            [sql.bytes(blob2.view_of())],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO app_settings(user_id,key,value,updated_at)VALUES('u1','step_moments','off','2026-01-01T00:00:00+00:00')",
+            [],
+        )?
+        match match_new_draft("u1", "d") {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let off_count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM draft_step_moments WHERE draft_id='d'", [])?
+        assert off_count == 0i64
+        let _ = sql.exec("UPDATE app_settings SET value='on' WHERE user_id='u1' AND key='step_moments'", [])?
+        match match_new_draft("u1", "d") {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let on_count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM draft_step_moments WHERE draft_id='d'", [])?
+        assert on_count == 2i64
+    }
+}
+
+// H6 regression: axum's exact query/path rejections (including duplicate `since`).
+test "import event query and frame path refusals match axum" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.Log.Null,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        RunStore.Memory, media.Cleaner.None, media.Ranker.None, media.MediaEnv.Default,
+        sqlite.Memory,
+        web.Feature.End, MediaPages, TestGate, web.Web.Exchange(false),
+    } {
+        let run_id: str = "550e8400-e29b-41d4-a716-446655440099"
+        let urls: Vec<str> = ["https://www.instagram.com/p/A/".clone()]
+        let meta: RunMeta = RunMeta {
+            id: run_id.clone(), owner: "u1", purpose: "import", urls,
+            dir: "/tmp/kr-route-errors-test", channels: mediatext.MediaChannels.default(),
+            notes: "", created_ns: std.sys.Clock.now(),
+        }
+        match RunStore.add(run_id.clone(), meta, std.sys.Clock.now()) {
+            AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        let cases: [str; 4] = [
+            "/ai/import/${run_id}/events?since=abc",
+            "/ai/import/${run_id}/events?since=-1",
+            "/ai/import/${run_id}/events?since=0&since=1",
+            "/ai/import/${run_id}/events?since=99999999999999999999999",
+        ]
+        let wanted: [str; 4] = [
+            "Failed to deserialize query string: since: invalid digit found in string",
+            "Failed to deserialize query string: since: invalid digit found in string",
+            "Failed to deserialize query string: duplicate field `since`",
+            "Failed to deserialize query string: since: number too large to fit in target type",
+        ]
+        for i in 0..4u64 {
+            let req: http.TestReq = http.TestReq.get(cases[i].clone()).header("Cookie", "recipe_session=u1")
+            let res: http.TestRes = http.call_exchange(req)
+            assert res.status == 400u16
+            assert (std.bytes.to_str(res.body) ?? "") == wanted[i]
+        }
+        let bad: http.TestRes = http.call_exchange(http.TestReq.get("/ai/import/${run_id}/frames/x/f0000.jpg").header("Cookie", "recipe_session=u1"))
+        assert bad.status == 400u16
+        assert (std.bytes.to_str(bad.body) ?? "") == "Invalid URL: Cannot parse value at index 1 with value `x` to a `u64`"
+    }
+}

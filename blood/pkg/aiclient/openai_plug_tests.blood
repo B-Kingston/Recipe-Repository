@@ -1,0 +1,39 @@
+namespace aiclient;
+
+priv fn plug_ep(spec: str, base_url: str, model: str) -> aiwire.EndpointInfo {
+    aiwire.EndpointInfo {
+        id: "e1",
+        name: "Endpoint",
+        spec: spec.clone(),
+        base_url: base_url.clone(),
+        api_key: "sk-key-1234",
+        model: model.clone(),
+    }
+}
+
+// Plug test M42: Responses only for spec "openai" at the native base; Fireworks
+// account known from an accounts/<account>/models path.
+test "openai plug M42: Responses only at native openai and known fireworks account" {
+    assert openai_uses_responses(plug_ep("openai", "", "gpt-5.6-luna"))
+    assert openai_uses_responses(plug_ep("openai", "https://api.openai.com/v1", "gpt-5.6-luna"))
+    assert openai_uses_responses(plug_ep("openai", "https://api.openai.com/v1/", "gpt-5.6-luna"))
+    assert !openai_uses_responses(plug_ep("openai", "https://proxy.example/v1", "gpt-5.6-luna"))
+    assert !openai_uses_responses(plug_ep("openai", "https://api.openai.com/inference/v1", "gpt-5.6-luna"))
+    assert !openai_uses_responses(plug_ep("openai-compatible", "https://api.openai.com/v1", "gpt"))
+    assert !openai_uses_responses(plug_ep("anthropic", "https://api.openai.com/v1", "claude"))
+
+    let plain: openai.Options = openai_options(plug_ep("openai", " https://api.openai.com/v1 ", "gpt"))
+    assert plain.spec == "openai" && plain.base_url == "https://api.openai.com/v1"
+    assert plain.api_key == "sk-key-1234" && plain.fireworks_account == ""
+
+    let fw: openai.Options = openai_options(plug_ep("fireworks", "https://api.fireworks.ai/inference/v1", "accounts/acct/models/models/f1"))
+    assert fw.fireworks_account == "acct"
+    let public: openai.Options = openai_options(plug_ep("fireworks", "", "accounts/fireworks/models/kimi-k3"))
+    assert public.fireworks_account == "fireworks"
+    let no_account: openai.Options = openai_options(plug_ep("fireworks", "", "kimi-k3"))
+    assert no_account.fireworks_account == ""
+    let bad_account: openai.Options = openai_options(plug_ep("fireworks", "", "accounts/bad id/models/x"))
+    assert bad_account.fireworks_account == ""
+    let other_spec: openai.Options = openai_options(plug_ep("openai", "", "accounts/acct/models/x"))
+    assert other_spec.fireworks_account == ""
+}

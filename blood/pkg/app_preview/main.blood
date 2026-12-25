@@ -1,0 +1,10 @@
+/// Parity-only preview entry: accepts missing hooks for partly wired branches and says so
+/// loudly on stderr. Never build the production image from this package.
+namespace app_preview
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Stdio, std.sys.ProcSys } {
+    std.sys.Stdio.eprintln("WARNING: this is app_preview, a parity-only build that accepts missing hooks; never ship it")
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent, app.BackupState.Memory, app.MallocTuning } {
+        app.run(true)
+    }
+}

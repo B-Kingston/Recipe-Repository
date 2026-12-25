@@ -1,0 +1,21 @@
+/// Recipe library tables: recipes, blocks, versions, drafts, photos, notes, chat, search rows,
+/// export helpers and sync apply.
+Package {
+    name: "library"
+    src: "."
+    caps: [.Clock, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "recipe", caps: [] }
+        Dep { name: "scale", caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sqlite", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.5.0" } }
+    ]
+    batches: [
+        Batch { name: "library", include: ["pkg/library/*.blood"], exclude: ["pkg/library/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/library/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,11 @@
+{{template "base" .}}{{define "title"}}Delete {{$.recipe.title}}{{end}}{{define "content"}}
+<div class="form-intro">
+  <p class="eyebrow">Cookbook / Remove card</p>
+  <h1>Delete this recipe?</h1>
+  <p class="deck">“{{$.recipe.title}}” and every ingredient, step, and source will be removed.</p>
+</div>
+<form class="panel form-panel" method="post" action="{{link "/recipes/" $.recipe.id "/delete"}}" data-busy-label="Deleting…">
+  <p>This action cannot be undone.</p>
+  <p class="actions"><a class="button quiet" href="{{link "/recipes/" $.recipe.id}}">Keep recipe</a><button class="danger">Delete permanently</button></p>
+</form>
+{{end}}

@@ -1,0 +1,34 @@
+/// Codex authorisation page (templates/codex_authorise.html).
+namespace views
+
+@derive(std.Json)
+pub struct CodexAuthoriseView {
+    pub account_menu: Option<AccountMenu>
+    pub flow_id: str
+    pub user_code: str
+    pub verification_uri: str
+    pub interval_seconds: u64
+    pub expires_seconds: i64
+    pub onboarding: bool
+    pub failed: bool
+    pub message: str
+    pub notice: str
+}
+
+pub fn CodexAuthoriseView.to_value(move view: CodexAuthoriseView) -> html_template.Value {
+    let check_action: str = "/settings/authorise-codex/check/${view.flow_id}"
+    if view.onboarding { check_action.push("?onboarding=1") }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("flow_id", v_url_trusted(view.flow_id)),
+        ("check_action", v_url_trusted(move check_action)),
+        ("user_code", v_str(view.user_code)),
+        ("verification_uri", v_url_filtered(view.verification_uri)),
+        ("interval_seconds", v_uint(view.interval_seconds)),
+        ("expires_seconds", v_int(view.expires_seconds)),
+        ("onboarding", v_bool(view.onboarding)),
+        ("failed", v_bool(view.failed)),
+        ("message", v_str(view.message)),
+        ("notice", v_str(view.notice)),
+    ])
+}

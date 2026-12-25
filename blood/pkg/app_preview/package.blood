@@ -1,0 +1,13 @@
+/// `app_preview`: the parity-only entry that shares `app.run` and accepts missing hooks.
+Package {
+    name: "app_preview"
+    src: "."
+    entry: "app_preview.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi { symbols: ["getpeername"] }
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "proc", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

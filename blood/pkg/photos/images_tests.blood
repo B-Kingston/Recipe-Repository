@@ -1,0 +1,154 @@
+/// Image conversion tests: signature detection and real ffmpeg conversion through `Images.Live`.
+namespace photos
+
+priv fn png_of_base64(text: str) -> Vec<u8> {
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(text, .Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+    decoded
+}
+priv fn png() -> Vec<u8> { png_of_base64("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=") }
+priv fn jpeg_fixture() -> Vec<u8> { png_of_base64("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAEAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwAooooA/9k=") }
+priv fn webp_fixture() -> Vec<u8> { png_of_base64("UklGRiQAAABXRUJQVlA4IBgAAABQAQCdASoEAAQAAUAmJaQABHQAAORAAAA=") }
+priv fn gif_fixture() -> Vec<u8> { png_of_base64("R0lGODdhBAAEAIEAAICAgAAAAAAAAAAAACwAAAAABAAEAAAICQABCBxIsCCAgAA7") }
+priv fn appended(base: Vec<u8>, tail: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = base.clone()
+    for b in tail { out.push(b) }
+    out
+}
+priv fn png_of(w: u64, h: u64) -> Vec<u8> {
+    if w == 1300u64 && h == 650u64 { png_of_base64("iVBORw0KGgoAAAANSUhEUgAABRQAAAKKCAIAAADDT0ACAAANNUlEQVR42u3XMQEAAAjDMED5pKMABSQS+rWTFAAAAHAbCQAAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcJAAAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwkAAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAAMA8AwAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAAPMMAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAAzDMAAACYZwAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAGCeAQAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAgHkGAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAAAA5hkAAADMMwAAAJhnAAAAMM8AAABgngEAAMA8AwAAgHkGAAAA8wwAAADmGQAAADDPAAAAYJ4BAADAPAMAAIB5BgAAAPMMAAAA5hkAAADMMwAAAJhnAAAAwDwDAACAeQYAAADzDAAAAOYZAAAAzDMAAACYZwAAADDPAAAAYJ4BAAAA8wwAAADmGQAAAMwzAAAAmGcAAAAwzwAAAGCeAQAAwDwDAACAeQYAAIDPFkmgBpSYGepwAAAAAElFTkSuQmCC") } else { png_of_base64("iVBORw0KGgoAAAANSUhEUgAAAFAAAAAoCAIAAADmAupWAAAAQUlEQVR42u3PQQEAAAQEMCS/6GJ42Bqsk9QnU88ICwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLC19bhIoB0CE/EOkAAAAASUVORK5CYII=") }
+}
+
+// src/recipes.rs: looks_like_jpeg
+test "src/recipes.rs looks_like_jpeg recognizes a real JPEG header only" {
+    assert looks_like_jpeg([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8])
+    assert !looks_like_jpeg([0x89u8, 'P', 'N', 'G'])
+    assert !looks_like_jpeg([0xFFu8, 0xD8u8])
+    assert !looks_like_jpeg([])
+}
+
+// ffmpeg converts an accepted PNG signature
+test "Images.Live converts a PPM through real ffmpeg and refuses an undecodable JPEG" {
+    provide {
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, Images.Live, base.Settings.Fixed(base.Config {}),
+    } {
+        let original = png()
+        let jpeg: Vec<u8> = Images.normalize(original.view_of(), NOTE_PHOTO_FILTER, false)?
+        assert looks_like_jpeg(jpeg.view_of())
+        assert jpeg != original
+        let refused: bool = try {
+            let _ = Images.normalize([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8, 3u8, 4u8], NOTE_PHOTO_FILTER, false)?
+            false
+        } catch {
+            ImageError.BadImage => true,
+            ImageError.Internal(_) => false,
+        }
+        assert refused
+        // The dish upload keeps an undecodable JPEG-shaped file raw.
+        let raw = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8, 3u8, 4u8]
+        let kept: Vec<u8> = Images.normalize(raw, DISH_PHOTO_FILTER, true)?
+        assert kept == [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8, 3u8, 4u8]
+    }
+}
+
+priv fn jpeg_size(j: [u8]) -> (u64, u64) {
+    let i: u64 = 2u64
+    while i + 9u64 < j.len {
+        if j[i] != 0xFFu8 { i += 1u64; continue }
+        let marker: u8 = j[i + 1u64]
+        if marker == 0xD8u8 || marker == 0xD9u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            i += 2u64
+            continue
+        }
+        let seg: u64 = j[i + 2u64].to_u64() * 256u64 + j[i + 3u64].to_u64()
+        let is_sof: bool = marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8
+        if is_sof {
+            let h: u64 = j[i + 5u64].to_u64() * 256u64 + j[i + 6u64].to_u64()
+            let w: u64 = j[i + 7u64].to_u64() * 256u64 + j[i + 8u64].to_u64()
+            return (w, h)
+        }
+        i += 2u64 + seg
+    }
+    (0u64, 0u64)
+}
+
+test "dish and note photo filters resize to their Rust sizes" {
+    provide {
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, Images.Live, base.Settings.Fixed(base.Config {}),
+    } {
+        let dish_src: Vec<u8> = png_of(80u64, 40u64)
+        let dish: Vec<u8> = Images.normalize(dish_src.view_of(), DISH_PHOTO_FILTER, true)?
+        let (dw, dh): (u64, u64) = jpeg_size(dish.view_of())
+        assert dw == 600u64 && dh == 600u64
+        let note_src: Vec<u8> = png_of(1300u64, 650u64)
+        let note: Vec<u8> = Images.normalize(note_src.view_of(), NOTE_PHOTO_FILTER, false)?
+        let (nw, nh): (u64, u64) = jpeg_size(note.view_of())
+        assert nw == 1280u64 && nh == 640u64
+    }
+}
+
+test "supported image signatures are accepted and playlists or PPM are refused" {
+    assert library.image_demuxer(png().view_of()) == Option.Some { value: "png_pipe" }
+    let jpeg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0u8]
+    assert library.image_demuxer(jpeg.view_of()) == Option.Some { value: "jpeg_pipe" }
+    let gif: Vec<u8> = std.bytes.of_str("GIF89a")
+    assert library.image_demuxer(gif.view_of()) == Option.Some { value: "gif_pipe" }
+    let webp: Vec<u8> = std.bytes.of_str("RIFF0000WEBP")
+    assert library.image_demuxer(webp.view_of()) == Option.Some { value: "webp_pipe" }
+    let heic: Vec<u8> = std.bytes.of_str("0000ftypheic0000")
+    assert library.image_demuxer(heic.view_of()) == Option.Some { value: "mov" }
+    let avif: Vec<u8> = std.bytes.of_str("0000ftypavif0000")
+    assert library.image_demuxer(avif.view_of()) == Option.Some { value: "mov" }
+    let ppm: Vec<u8> = std.bytes.of_str("P6\n4 4\n255\n")
+    assert library.image_demuxer(ppm.view_of()) is Option.None
+    provide {
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, Images.Live, base.Settings.Fixed(base.Config {}),
+    } {
+        let playlist: Vec<u8> = std.bytes.of_str("#EXTM3U\n#EXTINF:5.0,\nfile:///data/secret.ts\n#EXT-X-ENDLIST\n")
+        let refused: bool = try {
+            let _ = Images.normalize(playlist.view_of(), NOTE_PHOTO_FILTER, false)?
+            false
+        } catch {
+            ImageError.BadImage => true,
+            ImageError.Internal(_) => false,
+        }
+        assert refused
+        let ppm_refused: bool = try {
+            let _ = Images.normalize(std.bytes.of_str("P6\n4 4\n255\n").view_of(), NOTE_PHOTO_FILTER, false)?
+            false
+        } catch {
+            ImageError.BadImage => true,
+            ImageError.Internal(_) => false,
+        }
+        assert ppm_refused
+    }
+}
+
+test "trailing data after the first image keeps every accepted format working" {
+    let jpeg: Vec<u8> = jpeg_fixture()
+    let png_bytes: Vec<u8> = png()
+    let webp: Vec<u8> = webp_fixture()
+    let gif: Vec<u8> = gif_fixture()
+    assert library.image_demuxer(jpeg.view_of()) == Option.Some { value: "jpeg_pipe" }
+    assert library.image_demuxer(png_bytes.view_of()) == Option.Some { value: "png_pipe" }
+    assert library.image_demuxer(webp.view_of()) == Option.Some { value: "webp_pipe" }
+    assert library.image_demuxer(gif.view_of()) == Option.Some { value: "gif_pipe" }
+    // First bytes decide only: motion photos and edits carry extra data behind the image.
+    let with_mp4: Vec<u8> = appended(jpeg.clone(), std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of())
+    let with_jpeg: Vec<u8> = appended(jpeg.clone(), jpeg.view_of())
+    let with_padding: Vec<u8> = appended(jpeg.clone(), [0u8, 0u8, 0u8, 0x55u8, 0xAAu8])
+    let without_eoi: Vec<u8> = jpeg[0..jpeg.len() - 2u64].to_vec()
+    let png_tail: Vec<u8> = appended(png_bytes.clone(), std.bytes.of_str("junk after png").view_of())
+    let webp_tail: Vec<u8> = appended(webp.clone(), std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of())
+    let gif_tail: Vec<u8> = appended(gif.clone(), std.bytes.of_str("trailing gif data").view_of())
+    for sample in [with_mp4.view_of(), with_jpeg.view_of(), with_padding.view_of(), without_eoi.view_of(), png_tail.view_of(), webp_tail.view_of(), gif_tail.view_of()] {
+        assert library.is_supported_image(sample)
+    }
+    provide {
+        std.sys.Host, proc.Runner.Live, proc.Observer.Silent, Images.Live, base.Settings.Fixed(base.Config {}),
+    } {
+        for sample in [with_mp4.view_of(), with_jpeg.view_of(), with_padding.view_of(), without_eoi.view_of(), png_tail.view_of(), webp_tail.view_of(), gif_tail.view_of()] {
+            let normalized: Vec<u8> = Images.normalize(sample, NOTE_PHOTO_FILTER, false)?
+            assert looks_like_jpeg(normalized.view_of())
+        }
+    }
+}

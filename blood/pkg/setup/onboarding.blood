@@ -1,0 +1,113 @@
+/// Guided AI setup routes (feature 13): API-key onboarding only.
+namespace setup
+
+priv const ONBOARDING: u32 = 13
+priv const O_PAGE: u32 = 1
+priv const O_API_KEY_PAGE: u32 = 2
+priv const O_ENDPOINT: u32 = 3
+priv const O_SKIP: u32 = 4
+priv const O_COMPLETE: u32 = 5
+priv const O_RESTART: u32 = 6
+
+/// The accounts hook that sends a first visit to `/onboarding`: unanswered guide
+/// and no API-key provider ready for the account.
+pub layer OnboardingCheck.ApiKey: accounts.OnboardingCheck needs { sqlite.Db } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn needs_onboarding(user_id: str) -> bool fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        needs_ai_onboarding(user_id)?
+
+        }}
+}
+
+fn set_onboarding_state(user_id: str, state: str) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let _ = db_ok("saving onboarding state", try {
+        settings.set_ai_onboarding_state(user_id, state)?
+    })?
+    ()
+}
+
+pub fn onboarding_page(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, SetupPages, std.Log } fails { web.Error } {
+    let view: views.OnboardingView = onboarding_view(call.session.user_id.clone(), "choose", call.ctx.flash(), "", "", "", "")?
+    SetupPages.onboarding(call, move view, 200u16)?
+}
+
+fn onboarding_api_key_page(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, SetupPages, std.Log } fails { web.Error } {
+    let view: views.OnboardingView = onboarding_view(call.session.user_id.clone(), "api-key", "", "", "", "", "")?
+    SetupPages.onboarding(call, move view, 200u16)?
+}
+
+fn onboarding_skip(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    set_onboarding_state(call.session.user_id.clone(), settings.AI_ONBOARDING_SKIPPED.clone())?
+    server.flash_redirect("/", "onboarding_skipped")
+}
+
+fn onboarding_complete(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    set_onboarding_state(call.session.user_id.clone(), settings.AI_ONBOARDING_COMPLETED.clone())?
+    server.flash_redirect("/", "onboarding_completed")
+}
+
+fn restart_onboarding(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    set_onboarding_state(call.session.user_id.clone(), "")?
+    server.flash_redirect("/onboarding", "onboarding_restarted")
+}
+
+fn onboarding_connect_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, base.Settings, SetupPages, std.Log } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["provider", "base_url", "api_key", "model"], ["provider"])?
+    let provider: str = form.need("provider")?
+    let base_url: str = form.get("base_url") ?? ""
+    let api_key: str = form.get("api_key") ?? ""
+    let model: str = form.get("model") ?? ""
+    let user_id: str = call.session.user_id.clone()
+    let created: Result<str, web.Error> = try { create_endpoint(user_id.clone(), provider.clone(), base_url.clone(), api_key.clone(), model.clone())? }
+    match created {
+        .Ok(_id) => {
+            set_onboarding_state(user_id, settings.AI_ONBOARDING_COMPLETED.clone())?
+            server.full_page_flash_redirect(call.ctx, "/onboarding", "onboarding_key_added")
+        }
+        .Err(web.Error.BadRequest(message)) => {
+            let view: views.OnboardingView = onboarding_view(
+                user_id,
+                "api-key",
+                "",
+                message,
+                trim_text(provider),
+                trim_text(base_url),
+                trim_text(model),
+            )?
+            SetupPages.onboarding(call, move view, 200u16)?
+        }
+        .Err(error) => fail error,
+    }
+}
+
+/// Onboarding routes: the guide, API-key form, connect, skip, complete and restart.
+pub layer Onboarding: web.Feature needs { web.Feature, SetupPages, sqlite.Db, base.Settings, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/onboarding", web.id(ONBOARDING, O_PAGE))?
+        web.route(mut b, .Get, "/onboarding/api-key", web.id(ONBOARDING, O_API_KEY_PAGE))?
+        web.route(mut b, .Post, "/onboarding/endpoint", web.id(ONBOARDING, O_ENDPOINT))?
+        web.route(mut b, .Post, "/onboarding/skip", web.id(ONBOARDING, O_SKIP))?
+        web.route(mut b, .Post, "/onboarding/complete", web.id(ONBOARDING, O_COMPLETE))?
+        web.route(mut b, .Post, "/settings/onboarding/restart", web.id(ONBOARDING, O_RESTART))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(ONBOARDING) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            O_PAGE => onboarding_page(call)?,
+            O_API_KEY_PAGE => onboarding_api_key_page(call)?,
+            O_ENDPOINT => onboarding_connect_endpoint(call)?,
+            O_SKIP => onboarding_skip(call)?,
+            O_COMPLETE => onboarding_complete(call)?,
+            O_RESTART => restart_onboarding(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

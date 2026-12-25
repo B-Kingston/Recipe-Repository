@@ -1,0 +1,269 @@
+namespace https
+
+priv fn header_value(req: Request, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return try {
+                Option.Some(std.text.from_utf8_slice(req.headers[i].value.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn test_reply(status: u16, move headers: Vec<Header>, body: str) -> StubReply {
+    let bytes: Vec<u8> = []
+    bytes.push_str(body)
+    StubReply { status, headers, body: bytes }
+}
+
+priv fn redirect_reply(status: u16, location: str) -> StubReply {
+    test_reply(status, [Header.text("Location", location)], "")
+}
+
+priv fn add_get_redirect(url: str, status: u16, location: str) needs { StubCtrl } {
+    StubCtrl.add_route(StubRoute {
+        method: Option.Some(Method.Get),
+        matcher: StubMatch.Exact { url: url.clone() },
+        reply: redirect_reply(status, location),
+    })
+}
+
+test "stub layer returns status headers body and records method URL headers" {
+    provide { std.sys.Clock.Live, Https.Stub(StubConfig.empty()) } {
+        let hdrs: Vec<Header> = [Header.text("X-One", "1"), Header.text("X-One", "2")]
+        StubCtrl.on(Method.Get, StubMatch.Exact { url: "https://example.test/a" }, test_reply(201u16, move hdrs, "hello"))
+        let req: Request = Request {
+            method: Method.Get,
+            url: "https://example.test/a",
+            headers: [Header.text("X-Send", "yes")],
+            body: [],
+        }
+        let resp: Response = send(req)?
+        assert resp.status == 201u16
+        assert resp.url == "https://example.test/a"
+        assert resp.header("content-type") is .None
+        assert resp.header("x-one") == .Some("1")
+        assert resp.header_all("x-one") == ["1", "2"]
+        assert resp.text()? == "hello"
+        assert StubCtrl.count() == 1u64
+        let seen: Vec<Request> = StubCtrl.requests()
+        assert seen[0u64].method is Method.Get
+        assert header_value(seen[0u64], "x-send") == .Some("yes")
+        assert resp.header_bytes("x-one") is .Some { .. }
+    }
+}
+
+test "stub redirects follow callback can stop and 303 turns POST into GET" {
+    provide { std.sys.Clock.Live, Https.Stub(StubConfig.empty()) } {
+        add_get_redirect("https://example.test/start", 302u16, "https://example.test/step")
+        add_get_redirect("https://example.test/step", 303u16, "https://example.test/end")
+        StubCtrl.on_get("https://example.test/end", 200u16, "done")
+
+        // Callback refuses the first hop: the 302 response itself is returned.
+        let stopped: Response = send_approved(
+            Request.get("https://example.test/start"),
+            5u32,
+            { hop => hop.to_url != "https://example.test/step" },
+        )?
+        assert stopped.status == 302u16
+        assert stopped.url == "https://example.test/start"
+        assert StubCtrl.count() == 1u64
+
+        // Callback approves both hops.
+        StubCtrl.clear()
+        let got: Response = send_following(Request.get("https://example.test/start"), 5u32)?
+        assert got.status == 200u16
+        assert got.url == "https://example.test/end"
+        assert got.text()? == "done"
+        assert StubCtrl.count() == 3u64
+
+        // 303 from POST becomes GET without body or representation headers.
+        StubCtrl.clear()
+        StubCtrl.add_route(StubRoute {
+            method: Option.Some(Method.Post),
+            matcher: StubMatch.Exact { url: "https://example.test/post" },
+            reply: test_reply(303u16, [Header.text("Location", "/getdone")], ""),
+        })
+        StubCtrl.on_get("https://example.test/getdone", 200u16, "after-post")
+        let posted: Request = Request.post("https://example.test/post", [] )
+            .with_header("Content-Type", "application/json")
+            .with_header("Authorization", "Bearer secret")
+            .with_text_body("{\"x\":1}")
+        let after: Response = send_following(posted, 5u32)?
+        assert after.status == 200u16
+        assert after.text()? == "after-post"
+        let seen: Vec<Request> = StubCtrl.requests()
+        assert seen.len() == 2u64
+        assert seen[1u64].method is Method.Get
+        assert seen[1u64].body.len() == 0u64
+        assert header_value(seen[1u64], "content-type") is .None
+        // Same origin keeps Authorization.
+        assert header_value(seen[1u64], "authorization") == .Some("Bearer secret")
+
+        // 307 preserves method, body, and representation headers.
+        StubCtrl.clear()
+        StubCtrl.add_route(StubRoute {
+            method: Option.Some(Method.Put),
+            matcher: StubMatch.Exact { url: "https://example.test/put" },
+            reply: redirect_reply(307u16, "/put-kept"),
+        })
+        StubCtrl.add_route(StubRoute {
+            method: Option.Some(Method.Put),
+            matcher: StubMatch.Exact { url: "https://example.test/put-kept" },
+            reply: test_reply(200u16, [], "kept"),
+        })
+        let put_req: Request = Request.put("https://example.test/put", [])
+            .with_header("Content-Type", "application/json")
+            .with_text_body("payload")
+        let put_resp: Response = send_following(put_req, 5u32)?
+        assert put_resp.text()? == "kept"
+        let put_seen: Vec<Request> = StubCtrl.requests()
+        assert put_seen.len() == 2u64
+        assert put_seen[1u64].method is Method.Put
+        assert put_seen[1u64].body.len() == 7u64
+        assert header_value(put_seen[1u64], "content-type") == .Some("application/json")
+    }
+}
+
+test "stub redirect loop and schemes are refused and cross-origin strips credentials" {
+    provide { std.sys.Clock.Live, Https.Stub(StubConfig.empty()) } {
+        add_get_redirect("https://example.test/loop", 302u16, "/loop")
+        let looped: bool = try { let _ = send_following(Request.get("https://example.test/loop"), 3u32)?; false }
+            catch { Error.TooManyRedirects { max: 3u32 } => true, e => { assert false; let _ = e; false } }
+        assert looped
+
+        StubCtrl.clear()
+        add_get_redirect("https://example.test/file-redirect", 302u16, "file:///etc/passwd")
+        let file_refused: bool = try { let _ = send_following(Request.get("https://example.test/file-redirect"), 3u32)?; false }
+            catch { Error.UnsupportedScheme | Error.BadRedirect => true, e => { assert false; let _ = e; false } }
+        assert file_refused
+
+        StubCtrl.clear()
+        add_get_redirect("https://example.test/downgrade", 302u16, "http://example.test/plain")
+        let downgrade_refused: bool = try { let _ = send_following(Request.get("https://example.test/downgrade"), 3u32)?; false }
+            catch { Error.Downgrade => true, e => { assert false; let _ = e; false } }
+        assert downgrade_refused
+
+        StubCtrl.clear()
+        add_get_redirect("https://example.test/cross", 302u16, "https://other.test/final")
+        StubCtrl.on_get("https://other.test/final", 200u16, "ok")
+        let req: Request = Request.get("https://example.test/cross")
+            .with_header("Authorization", "Bearer secret")
+            .with_header("x-api-key", "provider-secret")
+            .with_header("Cookie", "a=b")
+        let resp: Response = send_following(req, 3u32)?
+        assert resp.status == 200u16
+        let seen: Vec<Request> = StubCtrl.requests()
+        assert seen.len() == 2u64
+        assert header_value(seen[1u64], "authorization") is .None
+        assert header_value(seen[1u64], "x-api-key") is .None
+        assert header_value(seen[1u64], "cookie") is .None
+
+        let missing: bool = try { let _ = send(Request.get("https://example.test/none"))?; false }
+            catch { Error.NoStubReply => true, e => { assert false; let _ = e; false } }
+        assert missing
+    }
+}
+
+test "stub redirect counts previous hops duplicate locations and private policy" {
+    provide { std.sys.Clock.Live, Https.Stub(StubConfig.empty()) } {
+        for i in 0..10u64 {
+            let next: u64 = i + 1u64
+            add_get_redirect("https://example.test/c${i}", 302u16, "/c${next}")
+        }
+        StubCtrl.on_get("https://example.test/c10", 200u16, "done")
+        let looped: bool = try {
+            let _ = send_following(Request.get("https://example.test/c0"), 3u32)?; false
+        } catch { Error.TooManyRedirects { max: 3u32 } => true, e => { assert false; let _ = e; false } }
+        assert looped
+        assert StubCtrl.count() == 4u64
+
+        StubCtrl.clear()
+        add_get_redirect("https://example.test/loop2", 302u16, "/loop2")
+        let stopped: Response = send_approved(Request.get("https://example.test/loop2"), 10u32, { hop =>
+            hop.previous != 0u32 && hop.previous < 5u32
+        })?
+        assert stopped.status == 302u16
+        assert StubCtrl.count() == 5u64
+
+        StubCtrl.clear()
+        StubCtrl.on(Method.Get, StubMatch.Exact { url: "https://example.test/dup" }, test_reply(302u16, [
+            Header.text("Location", "/one"),
+            Header.text("Location", "/two"),
+        ], ""))
+        StubCtrl.on_get("https://example.test/two", 201u16, "two")
+        let dup: Response = send_approved(Request.get("https://example.test/dup"), 5u32, { _hop => true })?
+        assert dup.status == 302u16
+        assert StubCtrl.count() == 1u64
+
+        StubCtrl.clear()
+        add_get_redirect("https://a.test/start", 302u16, "https://b.test/end")
+        StubCtrl.on_get("https://b.test/end", 200u16, "cross")
+        let cross: Response = send_following(Request.get("https://a.test/start").allow_private(), 3u32)?
+        assert cross.status == 200u16
+        let seen_cross: Vec<Request> = StubCtrl.requests()
+        assert seen_cross.len() == 2u64
+        assert seen_cross[0u64].allow_private_ips
+        assert !seen_cross[1u64].allow_private_ips
+
+        StubCtrl.clear()
+        StubCtrl.on(Method.Post, StubMatch.Exact { url: "https://a.test/cross-post" }, test_reply(302u16, [
+            Header.text("Location", "https://b.test/end-post"),
+        ], ""))
+        StubCtrl.on_get("https://b.test/end-post", 200u16, "post-cross")
+        let post_cross: Response = send_following(
+            Request.post("https://a.test/cross-post", []).allow_private(),
+            3u32,
+        )?
+        assert post_cross.status == 200u16
+        let seen_post: Vec<Request> = StubCtrl.requests()
+        assert seen_post.len() == 2u64
+        assert seen_post[0u64].allow_private_ips
+        assert !seen_post[1u64].allow_private_ips
+        assert seen_post[1u64].method is Method.Get
+
+        StubCtrl.clear()
+        add_get_redirect("https://a.test:8443/port-start", 302u16, "https://a.test/port-end")
+        StubCtrl.on_get("https://a.test/port-end", 200u16, "port")
+        let port_req: Request = Request.get("https://a.test:8443/port-start")
+            .with_header("Authorization", "Bearer secret")
+            .allow_private()
+        let port_resp: Response = send_following(port_req, 3u32)?
+        assert port_resp.status == 200u16
+        let seen_port: Vec<Request> = StubCtrl.requests()
+        assert seen_port.len() == 2u64
+        assert seen_port[0u64].allow_private_ips
+        assert !seen_port[1u64].allow_private_ips
+        assert header_value(seen_port[1u64], "authorization") is .None
+
+        StubCtrl.clear()
+        add_get_redirect("https://a.test/same", 302u16, "/same-end")
+        StubCtrl.on_get("https://a.test/same-end", 200u16, "same")
+        let same: Response = send_following(Request.get("https://a.test/same").allow_private(), 3u32)?
+        assert same.status == 200u16
+        let seen_same: Vec<Request> = StubCtrl.requests()
+        assert seen_same.len() == 2u64
+        assert seen_same[1u64].allow_private_ips
+
+        StubCtrl.clear()
+        StubCtrl.on_get("https://example.test/max-timeout", 200u16, "ok")
+        let max_resp: Response = send_following(
+            Request.get("https://example.test/max-timeout").with_timeouts(0u64, std.u64.MAX),
+            3u32,
+        )?
+        assert max_resp.status == 200u16
+        assert max_resp.text()? == "ok"
+        let zero_resp: Response = send_following(
+            Request.get("https://example.test/max-timeout").with_timeouts(0u64, 0u64),
+            3u32,
+        )?
+        assert zero_resp.status == 200u16
+
+        let base_req: Request = Request.get("https://example.test/limit")
+        assert base_req.max_response_bytes == DEFAULT_MAX_RESPONSE_BYTES
+        assert base_req.with_max_response_bytes(123u64).max_response_bytes == 123u64
+    }
+}

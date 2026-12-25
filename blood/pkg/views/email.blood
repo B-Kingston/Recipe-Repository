@@ -1,0 +1,19 @@
+/// Recovery email settings page (templates/email.html).
+namespace views
+
+@derive(std.Json)
+pub struct EmailView {
+    pub account_menu: Option<AccountMenu>
+    pub status: EmailStatus
+    pub email: str
+    pub error: str
+}
+
+pub fn EmailView.to_value(move view: EmailView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("status", view.status.to_value()),
+        ("email", v_str(view.email)),
+        ("error", v_str(view.error)),
+    ])
+}

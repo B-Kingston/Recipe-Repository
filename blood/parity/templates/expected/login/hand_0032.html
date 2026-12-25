@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Sign in · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        <h1>Add an account</h1>
+        <p class="deck">Sign in to another account. This browser stays signed in to the ones it has, and the account menu switches between them.</p>
+      </div>
+      <div class="compact-panel">
+        <p class="notice" role="status">Account deleted.</p>
+        <form method="post" action="/login">
+          <input type="hidden" name="next" value="/x">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="alice" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+          <p class="error" role="alert">Wrong password</p>
+          <p class="actions"><a class="button" href="/">Cancel</a> <button class="button primary" type="submit">Sign in</button></p>
+        </form>
+        <p class="muted"><a href="/forgot">Forgot password?</a></p>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

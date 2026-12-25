@@ -1,0 +1,764 @@
+/// The recipe chat feature (32): routes, panel loading, ask/clear/drawer/keep/accept/deny and
+/// the background answer job.
+namespace chat;
+
+priv const CHAT: u32 = 32
+priv const R_CHAT_GET: u32 = 1
+priv const R_CHAT_POST: u32 = 2
+priv const R_DRAWER: u32 = 3
+priv const R_CLEAR: u32 = 4
+priv const R_NOTE: u32 = 5
+priv const R_ACCEPT: u32 = 6
+priv const R_DENY: u32 = 7
+priv const R_OFFER: u32 = 8
+priv const R_UNDO: u32 = 9
+
+/// Called after accepting a proposal to re-match the recipe's step moments.
+pub shareable service RecipeRefresh default RecipeRefresh.None {
+    fn refresh_recipe(user_id: str, recipe_id: str);
+}
+
+pub layer RecipeRefresh.None: RecipeRefresh {
+    fn refresh_recipe(_user_id: str, _recipe_id: str) {}
+}
+
+priv fn ensure_enabled(user_id: str) -> () needs { sql.Db } fails { web.Error } {
+    if !chat_enabled(user_id.clone())? { fail web.Error.NotFound }
+    ()
+}
+
+priv fn recipe_of(user_id: str, id: str) -> recipe.Recipe needs { sql.Db } fails { web.Error } {
+    try {
+        library.find_recipe(user_id, id)?
+    } catch {
+        sql.Error.NotFound => fail web.Error.NotFound,
+        e => fail base.db_error("reading a recipe", e),
+    }
+}
+
+priv fn parse_chat_proposal(text: str) -> Option<recipe.ChatProposal> {
+    try {
+        Option.Some(std.json.decode<recipe.ChatProposal>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn parse_sources_lenient(text: str) -> Vec<recipe.Source> {
+    try {
+        std.json.decode<Vec<recipe.Source>>(text)?
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+/// What the offer button under answer `offer_id` does, reading `thread` without copying rows.
+priv fn offer_state(thread: Vec<library.ChatMessage>, offer_id: str, current: recipe.Snapshot) -> str {
+    let saved_idx: Option<u64> = Option.None
+    let i: u64 = thread.len()
+    while i > 0u64 {
+        i -= 1u64
+        let row = match thread.get_view(i) {
+            Option.Some(r) => r,
+            Option.None => continue,
+        }
+        if row.offered_by != offer_id { continue }
+        if row.status == "pending" { return "working" }
+        if saved_idx is Option.None && !row.saved_json.is_empty() { saved_idx = Option.Some { value: i } }
+    }
+    match saved_idx {
+        Option.Some { value: idx } => offer_state_from_row(thread, idx, current),
+        Option.None => "offer",
+    }
+}
+
+/// The state of the offer that `thread[saved_idx]` last saved, against `current`.
+priv fn offer_state_from_row(thread: Vec<library.ChatMessage>, saved_idx: u64, current: recipe.Snapshot) -> str {
+    let saved_row = match thread.get_view(saved_idx) {
+        Option.Some(r) => r,
+        Option.None => return "offer",
+    }
+    let saved: Option<recipe.Snapshot> = try {
+        Option.Some(std.json.decode<recipe.Snapshot>(saved_row.saved_json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    match saved {
+        Option.Some { value } => if value == current { return "undo" },
+        Option.None => (),
+    }
+    match parse_chat_proposal(saved_row.proposal_json) {
+        Option.Some { value: p } => if p.before == current { "offer" } else { "changed" },
+        Option.None => "changed",
+    }
+}
+
+/// Offer states for every row in one reverse pass, keyed by the answer each run belongs to.
+priv fn offer_states_for(thread: Vec<library.ChatMessage>, current: recipe.Snapshot) -> Vec<str> {
+    let pending: Set<str> = Set.new<str>()
+    let saved: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = thread.len()
+    while i > 0u64 {
+        i -= 1u64
+        let row = match thread.get_view(i) {
+            Option.Some(r) => r,
+            Option.None => continue,
+        }
+        if row.offered_by.is_empty() { continue }
+        let key: str = row.offered_by.clone()
+        if row.status == "pending" { let _ = pending.insert(key.clone()) }
+        if !row.saved_json.is_empty() && !saved.contains(key.clone()) { saved.insert(key, i) }
+    }
+    let out: Vec<str> = Vec.with_capacity(thread.len())
+    let j: u64 = 0u64
+    while j < thread.len() {
+        if pending.is_empty() && saved.len() == 0u64 {
+            out.push("offer")
+        } else {
+            let id: str = match thread.get_view(j) {
+                Option.Some(row) => row.id.clone(),
+                Option.None => "",
+            }
+            if pending.contains(id.clone()) {
+                out.push("working")
+            } else {
+                match saved.lookup(id) {
+                    Option.Some { value: idx } => out.push(offer_state_from_row(thread, idx, current)),
+                    Option.None => out.push("offer"),
+                }
+            }
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Whether any saved chat offer needs the current recipe snapshot to derive its state.
+priv fn thread_needs_snapshot(thread: [library.ChatMessage]) -> bool {
+    for row in thread {
+        if !row.offered_by.is_empty() && !row.saved_json.is_empty() { return true }
+    }
+    false
+}
+
+priv fn empty_snapshot() -> recipe.Snapshot {
+    recipe.Snapshot {
+        schema_version: 1u8,
+        title: "",
+        plate_name: .None,
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+}
+
+/// The drawer for a recipe page, or None when the user has the chat off. The thread is always
+/// read so the closed drawer still renders the conversation and poll state.
+pub fn load_panel(
+    user_id: str,
+    rec: recipe.Recipe,
+    back: str,
+    notice_key: str,
+) -> Option<views.ChatPanel> needs { sql.Db } fails { web.Error } {
+    let (enabled, drawer): (bool, bool) = panel_prefs(user_id.clone())?
+    if !enabled { return Option.None }
+    let notice: str = notice_text(notice_key)
+    let open: bool = notice != "" || drawer
+    let thread: Vec<library.ChatMessage> = try { library.chat_thread(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading the chat thread", e) }
+    let kept: Set<str> = if thread.is_empty() {
+        Set.new<str>()
+    } else {
+        try { library.kept_chat_answers(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading kept chat answers", e) }
+    }
+    let poll_state: str = ""
+    let run: str = ""
+    let p: u64 = 0u64
+    while p < thread.len() {
+        let row = match thread.get_view(p) {
+            Option.Some(r) => r,
+            Option.None => { p += 1u64; continue },
+        }
+        if row.status == "pending" {
+            if poll_state.len() > 0u64 { poll_state.push(",") }
+            poll_state.push(row.id.clone())
+            if run == "" && !row.offered_by.is_empty() { run = "&run=${row.id}" }
+        }
+        p += 1u64
+    }
+    let needs_snapshot: bool = thread_needs_snapshot(thread)
+    let current: recipe.Snapshot = if needs_snapshot {
+        try { library.recipe_snapshot(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading a recipe snapshot for chat", e) }
+    } else {
+        empty_snapshot()
+    }
+    let offer_states: Vec<str> = offer_states_for(thread, current)
+    let quiet: Vec<bool> = Vec.with_capacity(thread.len())
+    let q: u64 = 0u64
+    while q < thread.len() {
+        match thread.get_view(q) {
+            Option.Some(row) => quiet.push(!row.offered_by.is_empty() && (row.status == "pending" || !row.saved_json.is_empty())),
+            Option.None => quiet.push(false),
+        }
+        q += 1u64
+    }
+    let messages: Vec<views.ChatView> = []
+    let index: u64 = 0u64
+    for row in move thread {
+        let quiet_here: bool = quiet[index]
+        let asked_by_button: bool = row.role == "user" && index + 1u64 < quiet.len() && quiet[index + 1u64]
+        if !quiet_here && !asked_by_button {
+            let proposal: Option<views.ProposalView> = if row.change_state == "ready" {
+                match parse_chat_proposal(row.proposal_json) {
+                    Option.Some { value: p } => match textdiff.proposal_view(p, row.proposal_base != rec.updated_at) {
+                        Option.Some { value: v } => Option.Some { value: convert_proposal_view(v) },
+                        Option.None => Option.None,
+                    },
+                    Option.None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+            let sources: Vec<views.Source> = convert_sources(parse_sources_lenient(row.sources_json))
+            let time: str = library.display_timestamp(row.created_at)
+            let kept_flag: bool = kept.contains(row.id.clone())
+            let state: str = offer_states[index].clone()
+            messages.push(views.ChatView {
+                id: row.id,
+                role: row.role,
+                content: row.content,
+                status: row.status,
+                change_state: row.change_state,
+                change_label: row.change_label,
+                proposal,
+                sources,
+                offer: row.offer,
+                offer_state: state,
+                time,
+                kept: kept_flag,
+            })
+        }
+        index += 1u64
+    }
+    let poll_url: str = "/recipes/${rec.id}/chat?back=${encode_query_value(back.clone())}$run"
+    let needs_api_key: bool = match (try { settings.ai_ready(user_id)? }) {
+        .Ok(ready) => !ready,
+        .Err(_) => true,
+    }
+    Option.Some { value: views.ChatPanel {
+        open,
+        messages,
+        poll_state,
+        notice,
+        back: back.clone(),
+        poll_url,
+        max_question: MAX_QUESTION_CHARS,
+        needs_api_key,
+    } }
+}
+
+/// The drawer panel for the recipe page feature.
+pub fn panel_for(
+    user_id: str,
+    rec: recipe.Recipe,
+    back: str,
+    notice_key: str,
+) -> Option<views.ChatPanel> needs { sql.Db } fails { web.Error } {
+    load_panel(user_id, rec, back, notice_key)?
+}
+
+priv fn fragment_response(
+    call: web.Call,
+    user_id: str,
+    rec: recipe.Recipe,
+    back: str,
+    notice_key: str,
+) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
+    let panel: views.ChatPanel = match load_panel(user_id, rec.clone(), back, notice_key)? {
+        Option.Some { value: p } => p,
+        Option.None => fail web.Error.NotFound,
+    }
+    let view: views.RecipeChatFragmentView = views.RecipeChatFragmentView {
+        recipe: convert_recipe(rec),
+        chat: panel,
+    }
+    pages.Pages.recipe_chat_fragment(call, move view)?
+}
+
+/// Answers a chat mutation: htmx requests get the drawer fragment, plain ones the redirect.
+priv fn chat_response(
+    call: web.Call,
+    user_id: str,
+    rec: recipe.Recipe,
+    back: str,
+    notice_key: str,
+) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
+    if call.ctx.is_htmx() {
+        return fragment_response(call, user_id, rec, back, notice_key)?
+    }
+    let to: str = "$back#recipe-chat"
+    if notice_key == "" {
+        server.Reply.redirect(to)
+    } else {
+        server.flash_redirect(to, notice_key)
+    }
+}
+
+/// `GET /recipes/{id}/chat`: the pending-answer poll, returning only the drawer fragment.
+pub fn panel_fragment(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let raw_back: str = call.ctx.query("back") ?? ""
+    let back: str = return_target(rec.id.clone(), raw_back)
+    let run: str = call.ctx.query("run") ?? ""
+    let saved: bool = false
+    if run != "" {
+        let thread: Vec<library.ChatMessage> = try { library.chat_thread(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading the chat thread", e) }
+        for row in thread { if row.id == run && !row.saved_json.is_empty() { saved = true } }
+    }
+    let panel: views.ChatPanel = match load_panel(user_id, rec.clone(), back, "")? {
+        Option.Some { value: p } => p,
+        Option.None => fail web.Error.NotFound,
+    }
+    let view: views.RecipeChatFragmentView = views.RecipeChatFragmentView {
+        recipe: convert_recipe(rec),
+        chat: panel,
+    }
+    let reply: server.Reply = pages.Pages.recipe_chat_fragment(call, move view)?
+    if saved {
+        match reply {
+            server.Reply.Response(res) => server.Reply.Response(res.with_header("hx-refresh", "true")),
+            other => other,
+        }
+    } else {
+        reply
+    }
+}
+
+/// Starts a background chat answer job, keyed by the answer it will write.
+priv fn spawn_answer(user_id: str, recipe_id: str, answer_id: str) -> web.Start needs { web.Jobs } {
+    let payload: str = aiwire.canonical_json(aiwire.json_obj([
+        ("user_id", aiwire.j_str(user_id.clone())),
+        ("recipe_id", aiwire.j_str(recipe_id.clone())),
+        ("answer_id", aiwire.j_str(answer_id.clone())),
+    ]))
+    web.Jobs.start(web.NewJob {
+        id: answer_id.clone(),
+        owner: user_id.clone(),
+        kind: "chat",
+        lane: web.Lane.Answers,
+        payload,
+        key: "chat/${answer_id}",
+    })
+}
+
+/// Starts an answer job or marks the pending answer failed when the job cannot start.
+priv fn start_answer(
+    call: web.Call,
+    user_id: str,
+    rec: recipe.Recipe,
+    back: str,
+    answer_id: str,
+) -> server.Reply needs { pages.Pages, sql.Db, web.Jobs } fails { web.Error } {
+    let outcome: web.Start = spawn_answer(user_id.clone(), rec.id.clone(), answer_id.clone())
+    if outcome is .Started {
+        return chat_response(call, user_id, rec, back, "")?
+    }
+    let (status, message): (str, str) = failure(web.Error.Ai)
+    try {
+        library.fail_chat_answer(user_id.clone(), rec.id.clone(), answer_id.clone(), status, message)?;
+    } catch {
+        e => fail base.db_error("recording a refused chat start", e),
+    }
+    chat_response(call, user_id, rec, back, "")?
+}
+
+/// `POST /recipes/{id}/chat`: asks a question; the answer runs as a background job.
+pub fn ask(call: web.Call) -> server.Reply needs {
+    pages.Pages, sql.Db, std.Log, std.sys.Clock, std.sys.Random, web.Jobs,
+} fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let raw_question: str = form.need("question")?
+    let question: str = base.required(raw_question, "Question")?
+    let qchars: u64 = 0u64
+    for _c: u32 in question.chars() { qchars += 1u64 }
+    if qchars > MAX_QUESTION_CHARS {
+        fail web.Error.BadRequest("Keep the question under 1000 characters.")
+    }
+    let raw_back: str = form.get("back") ?? ""
+    let back: str = return_target(rec.id.clone(), raw_back)
+    try { settings.set_app_setting(user_id.clone(), DRAWER_SETTING, "on")? } catch { e => fail base.db_error("saving the chat drawer", e) }
+    let started: Option<str> = try {
+        library.start_chat_turn(user_id.clone(), rec.id.clone(), question)?
+    } catch {
+        e => fail base.db_error("starting a chat turn", e),
+    }
+    let answer_id: str = match started {
+        Option.Some { value } => value,
+        Option.None => return chat_response(call, user_id, rec, back, "chat_busy")?,
+    }
+    start_answer(call, user_id, rec, back, answer_id)?
+}
+
+/// `POST /recipes/{id}/chat/drawer`: remembers that the cook opened or closed the chat panel.
+pub fn toggle_drawer(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let _ = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let open: bool = form.get("open") == Option.Some { value: "on" }
+    let value: str = if open { "on" } else { "off" }
+    try { settings.set_app_setting(user_id.clone(), DRAWER_SETTING, value)? } catch { e => fail base.db_error("saving the chat drawer", e) }
+    server.Reply.empty(204u16)
+}
+
+/// `POST /recipes/{id}/chat/{message_id}/offer`: asks for the change an answer offered.
+pub fn run_offer(call: web.Call) -> server.Reply needs {
+    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs,
+} fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let message_id: str = call.param("message_id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let thread: Vec<library.ChatMessage> = try { library.chat_thread(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading the chat thread", e) }
+    let offer: Option<str> = Option.None
+    for row in thread.clone() {
+        if row.id == message_id && !row.offer.is_empty() { offer = Option.Some { value: row.offer.clone() }; break }
+    }
+    let text_offer: str = match offer {
+        Option.Some { value } => value,
+        Option.None => fail web.Error.NotFound,
+    }
+    let current: recipe.Snapshot = try { library.recipe_snapshot(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading a recipe snapshot for chat", e) }
+    let form: web.Form = call.form()?
+    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
+    try { settings.set_app_setting(user_id.clone(), DRAWER_SETTING, "on")? } catch { e => fail base.db_error("saving the chat drawer", e) }
+    if offer_state(thread, message_id.clone(), current) != "offer" {
+        return chat_response(call, user_id, rec, back, "")?
+    }
+    let started: Option<str> = try {
+        library.start_offer_turn(user_id.clone(), rec.id.clone(), text_offer, message_id.clone())?
+    } catch {
+        e => fail base.db_error("starting an offered chat turn", e),
+    }
+    let answer_id: str = match started {
+        Option.Some { value } => value,
+        Option.None => return chat_response(call, user_id, rec, back, "chat_busy")?,
+    }
+    start_answer(call, user_id, rec, back, answer_id)?
+}
+
+/// `POST /recipes/{id}/chat/{message_id}/undo`: undoes what an offer's button saved.
+pub fn undo_offer(call: web.Call) -> server.Reply needs {
+    sql.Db, std.sys.Clock, std.sys.Random, RecipeRefresh,
+} fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let message_id: str = call.param("message_id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
+    let to: str = "$back#recipe-chat"
+    let outcome: library.AcceptOutcome = try {
+        library.undo_offered_change(user_id.clone(), rec.id.clone(), message_id)?
+    } catch {
+        e => fail base.db_error("undoing an offered change", e),
+    }
+    match outcome {
+        .Applied => {
+            RecipeRefresh.refresh_recipe(user_id, rec.id.clone())
+            server.flash_redirect(to, "change_undone")
+        }
+        .Stale => server.flash_redirect(to, "undo_stale"),
+        .Gone => server.Reply.redirect(to),
+    }
+}
+
+/// `POST /recipes/{id}/chat/clear`: deletes the user's conversation about this recipe.
+pub fn clear(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, web.Jobs } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let thread: Vec<library.ChatMessage> = try { library.chat_thread(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("reading the chat thread", e) }
+    for row in thread {
+        if row.role == "assistant" && row.status == "pending" {
+            let _ = web.Jobs.cancel(user_id.clone(), row.id.clone())
+        }
+    }
+    try { library.clear_chat(user_id.clone(), rec.id.clone())? } catch { e => fail base.db_error("clearing the chat", e) }
+    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
+    chat_response(call, user_id, rec, back, "chat_cleared")?
+}
+
+/// `POST /recipes/{id}/chat/{message_id}/note`: keeps an answer as a note on the recipe.
+pub fn keep_answer(call: web.Call) -> server.Reply needs {
+    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random,
+} fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let message_id: str = call.param("message_id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let text: str = match try { library.chat_answer_text(user_id.clone(), rec.id.clone(), message_id.clone())? } catch { e => fail base.db_error("reading a chat answer", e) } {
+        Option.Some { value } => value,
+        Option.None => fail web.Error.NotFound,
+    }
+    let body: str = textdiff.clip(text, library.MAX_NOTE_CHARS)
+    try {
+        library.insert_note(user_id.clone(), rec.id.clone(), Option.None, body, Option.None, Option.Some { value: message_id })?;
+    } catch {
+        e => fail base.db_error("keeping a chat answer as a note", e),
+    }
+    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
+    chat_response(call, user_id, rec, back, "note_kept")?
+}
+
+/// `POST /recipes/{id}/chat/{message_id}/accept`: applies the proposed change.
+pub fn accept_change(call: web.Call) -> server.Reply needs {
+    sql.Db, std.sys.Clock, std.sys.Random, RecipeRefresh,
+} fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let message_id: str = call.param("message_id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
+    let to: str = "$back#recipe-chat"
+    let outcome: library.AcceptOutcome = try {
+        library.accept_chat_proposal(user_id.clone(), rec.id.clone(), message_id)?
+    } catch {
+        e => fail base.db_error("accepting a chat proposal", e),
+    }
+    match outcome {
+        .Applied => {
+            RecipeRefresh.refresh_recipe(user_id, rec.id.clone())
+            server.flash_redirect(to, "change_applied")
+        }
+        .Stale => server.flash_redirect(to, "change_stale"),
+        .Gone => server.Reply.redirect(to),
+    }
+}
+
+/// `POST /recipes/{id}/chat/{message_id}/deny`: dismisses the proposed change.
+pub fn decline_change(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    ensure_enabled(user_id.clone())?
+    let id: str = call.param("id")?
+    let message_id: str = call.param("message_id")?
+    let rec: recipe.Recipe = recipe_of(user_id.clone(), id.clone())?
+    let form: web.Form = call.form()?
+    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
+    let declined: bool = try {
+        library.decline_chat_proposal(user_id.clone(), rec.id.clone(), message_id.clone())?
+    } catch {
+        e => fail base.db_error("declining a chat proposal", e),
+    }
+    let notice: str = if declined { "change_declined" } else { "" }
+    chat_response(call, user_id, rec, back, notice)?
+}
+
+/// Runs one answer turn: reads the recipe, notes and versions, calls the chat worker, stores
+/// the answer and its proposal, offer or refusal. A cleared thread stops the run quietly.
+pub fn answer_turn(
+    user_id: str,
+    recipe_id: str,
+    answer_id: str,
+    job_id: str,
+) -> () needs { sql.Db, std.Log, aiworker.Worker, std.sys.Clock, std.sys.Random, RecipeRefresh } fails { web.Error } {
+    let thread: Vec<library.ChatMessage> = try {
+        library.chat_thread(user_id.clone(), recipe_id.clone())?
+    } catch {
+        e => fail base.db_error("reading the chat thread", e),
+    }
+    let rec: recipe.Recipe = try {
+        library.find_recipe(user_id.clone(), recipe_id.clone())?
+    } catch {
+        sql.Error.NotFound => fail web.Error.NotFound,
+        e => fail base.db_error("reading a recipe for chat", e),
+    }
+    let snapshot: recipe.Snapshot = try {
+        library.recipe_snapshot(user_id.clone(), recipe_id.clone())?
+    } catch {
+        e => fail base.db_error("reading a recipe snapshot for chat", e),
+    }
+    let base_stamp: str = rec.updated_at.clone()
+    let recipe_json: str = std.json.encode(snapshot.clone())
+    let notes: Vec<library.ChatNoteRow> = try {
+        library.chat_notes(user_id.clone(), recipe_id.clone(), library.CHAT_NOTES)?
+    } catch {
+        e => fail base.db_error("reading notes for chat", e),
+    }
+    let versions: Vec<library.VersionListRow> = try {
+        library.recipe_versions(user_id.clone(), recipe_id.clone())?
+    } catch {
+        e => fail base.db_error("reading versions for chat", e),
+    }
+    let library_json: std.json.Value = chat_library(user_id.clone(), recipe_id.clone(), notes.clone(), versions.clone())?
+    let summary: str = library_summary(notes, versions)
+    let pressed: bool = false
+    for row in thread.clone() {
+        if row.id == answer_id && !row.offered_by.is_empty() { pressed = true; break }
+    }
+    let prompt: str = match chat_prompt(recipe_json, summary, thread, answer_id.clone()) {
+        Option.Some { value } => value,
+        Option.None => return,
+    }
+    let reply: aiwire.ChatReply = aiworker.Worker.chat(aiworker.ChatInput {
+        user_id: user_id.clone(),
+        prompt,
+        library: library_json,
+        snapshot: snapshot.clone(),
+        job: job_id.clone(),
+    })?
+    let reply_text: str = textdiff.clip(scale.trim_unicode(reply.reply.clone()), MAX_REPLY_CHARS)
+    if reply_text.is_empty() { fail web.Error.Ai }
+    let label: str = textdiff.model_label(reply.label.clone())
+    let sources_json: str = library.sources_json(reply.sources.view_of())
+    let ready: bool = false
+    match reply.proposal.clone() {
+        Option.None => {
+            let offer: str = offered(reply.offer.clone())
+            let answer_proposal: library.AnswerProposal = if offer.is_empty() {
+                library.AnswerProposal.NoChange
+            } else {
+                library.AnswerProposal.Offer(offer)
+            }
+            try {
+                library.finish_chat_answer(user_id.clone(), recipe_id.clone(), answer_id.clone(), reply_text, sources_json, answer_proposal)?;
+            } catch {
+                e => fail base.db_error("storing a chat answer", e),
+            }
+        }
+        Option.Some { value: after } => {
+            if textdiff.valid_proposal(snapshot.clone(), after.clone()) {
+                let proposal: recipe.ChatProposal = recipe.ChatProposal { before: snapshot.clone(), after }
+                let json: str = std.json.encode(proposal)
+                let row: library.ProposalRow = library.ProposalRow { label, json, base: base_stamp }
+                try {
+                    library.finish_chat_answer(user_id.clone(), recipe_id.clone(), answer_id.clone(), reply_text, sources_json, library.AnswerProposal.Ready(row))?;
+                } catch {
+                    e => fail base.db_error("storing a chat answer", e),
+                }
+                ready = true
+            } else {
+                std.Log.warn("recipe chat proposal was refused as invalid", [])
+                try {
+                    library.finish_chat_answer(user_id.clone(), recipe_id.clone(), answer_id.clone(), reply_text, sources_json, library.AnswerProposal.Refused)?;
+                } catch {
+                    e => fail base.db_error("storing a chat answer", e),
+                }
+            }
+        }
+    }
+    if pressed && ready {
+        let outcome: Result<library.AcceptOutcome, sql.Error> = try {
+            Result.Ok { value: library.accept_chat_proposal(user_id.clone(), recipe_id.clone(), answer_id.clone())? }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match outcome {
+            .Ok { value } => match value {
+                .Applied => RecipeRefresh.refresh_recipe(user_id.clone(), recipe_id.clone()),
+                _ => (),
+            },
+            .Err { error } => fail base.db_error("saving an offered change", error),
+        }
+    }
+}
+
+/// Background chat answers (`kind = "chat"`): a failed answer is recorded on its row with the
+/// reader-facing status and message.
+pub layer ChatWork: web.JobWork needs { web.JobWork, web.Jobs, sqlite.Db, std.Log, aiworker.Worker, std.sys.Clock, std.sys.Random, RecipeRefresh } {
+    fn run(job: web.Job) -> web.JobState {
+        provide { sqlite.SqlDb } {
+        if job.kind != "chat" { return web.JobWork.run(job) }
+        let payload: std.json.Value = match aiwire.parse_json(job.payload) {
+            .Some(v) => v,
+            .None => return web.JobState.Done(""),
+        }
+        let user_id: str = aiwire.json_string(aiwire.json_field_or_null(payload.clone(), "user_id")) ?? ""
+        let recipe_id: str = aiwire.json_string(aiwire.json_field_or_null(payload.clone(), "recipe_id")) ?? ""
+        let answer_id: str = aiwire.json_string(aiwire.json_field_or_null(payload, "answer_id")) ?? ""
+        let outcome: Result<(), web.Error> = try {
+            answer_turn(user_id.clone(), recipe_id.clone(), answer_id.clone(), job.id.clone())?;
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(error) => {
+                // A stop or cancel leaves the row pending for startup's interrupted message.
+                if web.Jobs.cancelled(job.id.clone()) { return web.JobState.Done("") }
+                std.Log.warn("recipe chat answer failed", [std.log.Field.Str("error", web.Error.detail(error))])
+                let (status, message): (str, str) = failure(error)
+                let recorded: Result<(), sql.Error> = try {
+                    library.fail_chat_answer(user_id, recipe_id, answer_id, status, message)?;
+                    Result.Ok { value: () }
+                } catch {
+                    e => Result.Err { error: e },
+                }
+                match recorded {
+                    .Ok(_) => (),
+                    .Err(e) => std.Log.error("could not record the failed chat answer", [std.log.Field.Str("error", std.text.show(e))]),
+                }
+            }
+        }
+        web.JobState.Done("")
+
+        }}
+}
+
+/// Feature 32: the recipe chat routes.
+pub layer Chat: web.Feature needs {
+    web.Feature, web.Jobs, pages.Pages, sqlite.Db, std.Log, std.sys.Clock, std.sys.Random,
+    aiworker.Worker, RecipeRefresh,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/recipes/{id}/chat", web.id(CHAT, R_CHAT_GET))?
+        web.route(mut b, .Post, "/recipes/{id}/chat", web.id(CHAT, R_CHAT_POST))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/drawer", web.id(CHAT, R_DRAWER))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/clear", web.id(CHAT, R_CLEAR))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/{message_id}/note", web.id(CHAT, R_NOTE))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/{message_id}/accept", web.id(CHAT, R_ACCEPT))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/{message_id}/deny", web.id(CHAT, R_DENY))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/{message_id}/offer", web.id(CHAT, R_OFFER))?
+        web.route(mut b, .Post, "/recipes/{id}/chat/{message_id}/undo", web.id(CHAT, R_UNDO))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(CHAT) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_CHAT_GET => panel_fragment(call)?,
+            R_CHAT_POST => ask(call)?,
+            R_DRAWER => toggle_drawer(call)?,
+            R_CLEAR => clear(call)?,
+            R_NOTE => keep_answer(call)?,
+            R_ACCEPT => accept_change(call)?,
+            R_DENY => decline_change(call)?,
+            R_OFFER => run_offer(call)?,
+            R_UNDO => undo_offer(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

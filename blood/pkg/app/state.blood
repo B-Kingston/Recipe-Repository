@@ -1,0 +1,121 @@
+/// Services the app owns: the hourly prune hook chain and the stop flag for background loops.
+namespace app
+
+/// Hourly prune hooks. `main` provides `PruneHooks.None`; each feature that needs an hourly
+/// cleanup adds one line in the marked feature list (a layer `needs { app.PruneHooks, ... }`
+/// that does its cleanup and calls `app.PruneHooks.run()` to continue the chain).
+pub shareable service PruneHooks default PruneHooks.None {
+    fn run();
+}
+
+pub layer PruneHooks.None: PruneHooks {
+    fn run() {}
+}
+
+/// Hourly cleanup for the groups tables, chained above `PruneHooks.None`.
+pub layer GroupsPrune: PruneHooks needs { PruneHooks, sqlite.Db, std.sys.Clock, std.Log } {
+    fn run() {
+        provide { sqlite.SqlDb } {
+        match (try { groups.prune_invites()? }) {
+            .Ok(0u64) => (),
+            .Ok(removed) => std.Log.info("Removed expired group invites", [std.log.Field.Uint("removed", removed)]),
+            .Err(error) => std.Log.warn("Expired group invites could not be removed", [std.log.Field.Str("error", std.text.show(error))]),
+        }
+        match (try { groups.prune_email_tokens()? }) {
+            .Ok(0u64) => (),
+            .Ok(removed) => std.Log.info("Removed expired email links", [std.log.Field.Uint("removed", removed)]),
+            .Err(error) => std.Log.warn("Expired email links could not be removed", [std.log.Field.Str("error", std.text.show(error))]),
+        }
+        PruneHooks.run()
+
+        }}
+}
+
+/// Hourly cleanup for expired session entries in `web.LiveTokens` (rows stay for sign-in), chained
+/// above `PruneHooks.None`.
+pub layer AccountsPrune: PruneHooks needs { PruneHooks, sqlite.Db, web.LiveTokens, std.sys.Clock, std.Log } {
+    fn run() {
+        provide { sqlite.SqlDb } {
+        match (try { accounts.prune_live_tokens()? }) {
+            .Ok(0u64) => (),
+            .Ok(removed) => std.Log.info("Removed expired live session tokens", [std.log.Field.Uint("removed", removed)]),
+            .Err(error) => std.Log.warn("Expired live session tokens could not be pruned", [std.log.Field.Str("error", std.text.show(error))]),
+        }
+        PruneHooks.run()
+
+        }}
+}
+
+/// Names of required hooks whose provided layer is not ready. `app.main` refuses to
+/// start while this list is non-empty; `app_preview` names them on stderr.
+pub fn missing_hooks() -> Vec<str> needs { accounts.GroupLeave, accounts.GroupInfo, accounts.OnboardingCheck, accounts.DeviceSessions, accounts.AccountCleanup, groups.SettingsPage, setup.EndpointModels, setup.DevicesPanel, photos.PhotoJobs, search.SearchRuntime, recipes.RecipeHooks } {
+    let out: Vec<str> = accounts.missing_hooks()
+    for name in groups.missing_hooks() { out.push(name.clone()) }
+    for name in setup.missing_hooks() { out.push(name.clone()) }
+    for name in search.missing_hooks() { out.push(name.clone()) }
+    if !photos.PhotoJobs.ready() { out.push("PhotoJobs") }
+    if !recipes.RecipeHooks.ready() { out.push("RecipeHooks") }
+    out
+}
+
+/// Stop flag shared by the reactor loop and the hourly background loop.
+pub shareable service Stop default Stop.None {
+    fn request();
+    fn requested() -> bool;
+}
+
+pub layer Stop.None: Stop {
+    fn request() {}
+    fn requested() -> bool { true }
+}
+
+pub layer Stop.Memory: Stop {
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn request() { stopped.store(true, std.sync.Ordering.Release) }
+    fn requested() -> bool { stopped.load(std.sync.Ordering.Acquire) }
+}
+
+/// Runs the prune hooks once at startup and then every hour, waking promptly on stop.
+pub fn prune_loop() needs { Stop, PruneHooks, std.sys.Clock } {
+    while !Stop.requested() {
+        PruneHooks.run()
+        let waited: u64 = 0u64
+        while waited < 3_600_000_000_000u64 && !Stop.requested() {
+            std.sys.Clock.sleep(std.time.millis(1000i64))
+            waited += 1_000_000_000u64
+        }
+    }
+}
+
+/// Publishes changed sync revisions to live streams on a tick, for browser edits and pushes alike.
+pub fn sync_live_loop() needs { Stop, sql.Db, web.Live, std.sys.Clock, std.Log } {
+    let last: Map<str, i64> = Map.new<str, i64>()
+    let initialized: bool = false
+    let last_counter: i64 = -1i64
+    while !Stop.requested() {
+        let counter: i64 = match (try { syncapi.watch_counter()? }) {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.Log.warn("Sync live revision check failed", [std.log.Field.Str("error", std.text.show(e))])
+                -1i64
+            },
+        }
+        if !initialized || counter != last_counter {
+            match (try { syncapi.watch_revisions(last.clone())? }) {
+                .Ok(next) => {
+                    last = next
+                    initialized = true
+                    last_counter = counter
+                },
+                .Err(e) => std.Log.warn("Sync live revision check failed", [std.log.Field.Str("error", std.text.show(e))]),
+            }
+        } else {
+            last_counter = counter
+        }
+        let waited: u64 = 0u64
+        while waited < 100_000_000u64 && !Stop.requested() {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+            waited += 10_000_000u64
+        }
+    }
+}

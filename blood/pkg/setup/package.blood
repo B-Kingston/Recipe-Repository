@@ -1,0 +1,31 @@
+/// `setup`: the Settings and guided AI setup pages and handlers, API-key only.
+/// Settings blocks owned by other packages (group data, devices/sync, library data,
+/// media debugger, cloud sync) reach the page through services or stay hidden.
+Package {
+    name: "setup"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "scale", caps: [] }
+        Dep { name: "settings", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "groups", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "accounts", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "views" }
+        Dep { name: "html_template", source: .Git { url: "https://github.com/grierj/blood-html-template.git", rev: "13947b71301f0e32fea7aa2f626661ea218e3be8" }, caps: [] }
+        Dep { name: "pages", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "secure", caps: [.Random] }
+    ]
+    batches: [
+        Batch { name: "setup", include: ["pkg/setup/*.blood"], exclude: ["pkg/setup/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/setup/*_tests.blood"] }
+    ]
+}

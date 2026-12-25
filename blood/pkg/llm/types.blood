@@ -1,0 +1,474 @@
+/// Provider-neutral model types shared by the Anthropic Messages client, the
+/// OpenAI-style client and the recipe layer. No I/O and no recipe knowledge.
+namespace llm;
+
+/// Whole-call deadline in milliseconds (Node worker: OPENAI_RESPONSE_TIMEOUT_MS).
+pub const DEFAULT_DEADLINE_MS: u64 = 600_000u64;
+
+@derive(Copy, Eq)
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// One ordered content block. `Provider` keeps a provider-only block verbatim
+/// (Anthropic search/thinking blocks, Responses reasoning items) for replay.
+pub enum Content {
+    Text { text: str }
+    Image { media_type: str, data: str }
+    ToolUse { id: str, name: str, input: std.json.Value }
+    ToolResult { tool_use_id: str, is_error: bool, content: Vec<Content> }
+    Refusal { text: str }
+    Thinking { text: str, signature: str }
+    Provider { kind: str, json: std.json.Value }
+}
+
+pub struct Message {
+    pub role: Role
+    pub content: Vec<Content>
+}
+
+pub struct Tool {
+    pub name: str
+    pub description: str
+    /// JSON Schema for the tool's input object.
+    pub schema: std.json.Value
+}
+
+@derive(Copy, Eq)
+pub enum ToolChoice {
+    Auto,
+    Required,
+    None,
+}
+
+/// Reasoning effort. `Default` omits the field and lets the provider decide.
+@derive(Copy, Eq)
+pub enum Effort {
+    Default,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+pub fn Effort.as_str(e: Effort) -> str {
+    match e {
+        .Default => ""
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .XHigh => "xhigh"
+        .Max => "max"
+    }
+}
+
+/// `normalizeEffort`: missing or blank -> low; case-insensitive; else input error.
+pub fn parse_effort(value: str) -> Result<Effort, Error> {
+    let lower: str = value.trim().lower()
+    if lower == "" { return .Ok(Effort.Low) }
+    if lower == "low" { return .Ok(Effort.Low) }
+    if lower == "medium" { return .Ok(Effort.Medium) }
+    if lower == "high" { return .Ok(Effort.High) }
+    if lower == "xhigh" { return .Ok(Effort.XHigh) }
+    if lower == "max" { return .Ok(Effort.Max) }
+    .Err(Error.input("Invalid reasoningEffort: $value"))
+}
+
+/// Response format. Plain text or JSON constrained by a schema.
+pub enum Output {
+    Text,
+    Json { schema: std.json.Value, name: str }
+}
+
+pub fn Output.json(move schema: std.json.Value, name: str) -> Output {
+    .Json { schema, name: name.clone() }
+}
+
+/// Hosted provider web search. `force` maps to OpenAI's required tool
+/// choice; Anthropic layers keep it off because forced tools and thinking
+/// cannot be combined. `max_uses == 0` leaves the provider default.
+@derive(Copy)
+pub struct Search {
+    pub enabled: bool = false
+    pub force: bool = false
+    pub max_uses: u64 = 0u64
+}
+
+pub fn Search.hosted() -> Search { Search { enabled: true } }
+pub fn Search.forced() -> Search { Search { enabled: true, force: true } }
+pub fn Search.limited(max_uses: u64) -> Search { Search { enabled: true, max_uses } }
+
+/// One model call. Provider layers map this onto their HTTP format; any
+/// provider-only option (Anthropic versions/budgets, OpenAI store/verbosity,
+/// per-provider compatibility flags) lives in that layer's own options.
+pub struct Request {
+    pub model: str
+    pub system: str = ""
+    pub messages: Vec<Message> = []
+    pub tools: Vec<Tool> = []
+    pub tool_choice: ToolChoice = ToolChoice.Auto
+    pub output: Output = Output.Text
+    pub effort: Effort = Effort.Default
+    /// 0: provider default. Anthropic layers compute it from effort.
+    pub max_tokens: u64 = 0u64
+    pub search: Search = Search { enabled: false, force: false, max_uses: 0u64 }
+    /// One wall-clock deadline for the whole call, including continuations
+    /// and retries.
+    pub deadline_ms: u64 = DEFAULT_DEADLINE_MS
+    /// Continue an Anthropic `pause_turn` inside the layer (true, generation);
+    /// false returns Stop.Pause so one-shot callers can refuse it.
+    pub follow_pause: bool = true
+    pub cancel: Option<std.tasks.CancelToken> = Option.None
+}
+
+@derive(Copy)
+pub struct Usage {
+    pub input_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cache_read_tokens: u64 = 0u64
+    pub cache_write_tokens: u64 = 0u64
+    pub reasoning_tokens: u64 = 0u64
+}
+
+pub struct Citation {
+    pub url: str
+    pub title: str = ""
+}
+
+@derive(Eq)
+pub enum Stop {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    StopSequence,
+    Refusal,
+    /// Anthropic `pause_turn`: the layer continues the turn itself.
+    Pause,
+    ContextLimit,
+    Incomplete { reason: str }
+    Other { raw: str }
+}
+
+pub struct Reply {
+    pub content: Vec<Content> = []
+    pub stop: Stop = Stop.EndTurn
+    pub usage: Usage = Usage {}
+    pub model: str = ""
+    /// A provider-hosted search ran and completed.
+    pub served_search: bool = false
+    /// Normalized URL and title from the provider's search or citations.
+    pub citations: Vec<Citation> = []
+    /// The provider's exact stop string when it is needed verbatim.
+    pub raw_stop: str = ""
+}
+
+/// A tool call extracted from a reply, ready to run.
+pub struct CalledTool {
+    pub id: str
+    pub name: str
+    pub input: std.json.Value
+}
+
+pub fn Content.text(text: str) -> Content { .Text { text: text.clone() } }
+pub fn Content.image(media_type: str, data: str) -> Content {
+    .Image { media_type: media_type.clone(), data: data.clone() }
+}
+pub fn Content.tool_use(id: str, name: str, move input: std.json.Value) -> Content {
+    .ToolUse { id: id.clone(), name: name.clone(), input }
+}
+pub fn Content.tool_result(tool_use_id: str, text: str, is_error: bool) -> Content {
+    .ToolResult {
+        tool_use_id: tool_use_id.clone(),
+        is_error,
+        content: [Content.Text { text: text.clone() }],
+    }
+}
+pub fn Content.tool_result_parts(tool_use_id: str, move content: Vec<Content>, is_error: bool) -> Content {
+    .ToolResult { tool_use_id: tool_use_id.clone(), is_error, content }
+}
+pub fn Content.provider(kind: str, move json: std.json.Value) -> Content {
+    .Provider { kind: kind.clone(), json }
+}
+pub fn Content.refusal(text: str) -> Content { .Refusal { text: text.clone() } }
+pub fn Content.thinking(text: str, signature: str) -> Content {
+    .Thinking { text: text.clone(), signature: signature.clone() }
+}
+
+pub fn Message.user(text: str) -> Message {
+    Message { role: Role.User, content: [Content.Text { text: text.clone() }] }
+}
+pub fn Message.assistant(move content: Vec<Content>) -> Message {
+    Message { role: Role.Assistant, content }
+}
+pub fn Message.with_tool_results(move content: Vec<Content>) -> Message {
+    Message { role: Role.User, content }
+}
+
+pub fn Reply.text(r: Reply) -> str {
+    let out: str = ""
+    for i in 0..r.content.len() {
+        match r.content[i] {
+            .Text { text } => out.push(text),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn Reply.tool_calls(r: Reply) -> Vec<CalledTool> {
+    let out: Vec<CalledTool> = []
+    for i in 0..r.content.len() {
+        match r.content[i] {
+            .ToolUse { id, name, input } => out.push(CalledTool {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            }),
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn Reply.has_tool_use(r: Reply) -> bool {
+    for i in 0..r.content.len() {
+        if r.content[i] is .ToolUse { return true }
+    }
+    false
+}
+
+pub fn Reply.is_refusal(r: Reply) -> bool {
+    if r.stop is .Refusal { return true }
+    for i in 0..r.content.len() {
+        if r.content[i] is .Refusal { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum ErrorKind {
+    Auth,
+    Config,
+    Input,
+    Output,
+    RateLimited,
+    Server,
+    Network,
+    Timeout,
+    Cancelled,
+    Refused,
+    BadReply,
+    Unsupported,
+    Rejected,
+    PrivateAddress,
+}
+
+/// A failure safe to show or log: the message is already redacted by its
+/// creator and never carries a key. Provider layers map HTTP failures here.
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub retryable: bool = false
+    pub retry_after_ms: Option<u64> = Option.None
+    pub status: Option<u16> = Option.None
+}
+
+pub fn Error.new(kind: ErrorKind, message: str, retryable: bool) -> Error {
+    Error { kind, message: message.clone(), retryable }
+}
+
+pub fn Error.auth(message: str) -> Error { Error.new(ErrorKind.Auth, message, false) }
+pub fn Error.config(message: str) -> Error { Error.new(ErrorKind.Config, message, false) }
+pub fn Error.input(message: str) -> Error { Error.new(ErrorKind.Input, message, false) }
+/// Output validation failures are worth one retry (Node worker code "output").
+pub fn Error.output(message: str) -> Error { Error.new(ErrorKind.Output, message, true) }
+pub fn Error.unsupported(message: str) -> Error { Error.new(ErrorKind.Unsupported, message, false) }
+pub fn Error.refused(message: str) -> Error { Error.new(ErrorKind.Refused, message, false) }
+pub fn Error.bad_reply(message: str) -> Error { Error.new(ErrorKind.BadReply, message, false) }
+pub fn Error.network(message: str, retryable: bool) -> Error {
+    Error.new(ErrorKind.Network, message, retryable)
+}
+pub fn Error.timeout(message: str) -> Error { Error.new(ErrorKind.Timeout, message, false) }
+pub fn Error.cancelled() -> Error { Error.new(ErrorKind.Cancelled, "The request was cancelled.", false) }
+pub fn Error.private_address(message: str) -> Error { Error.new(ErrorKind.PrivateAddress, message, false) }
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_boundary(s: str, at: u64) -> bool {
+    at >= s.len() || !is_word_byte(s.byte(at))
+}
+
+priv fn word_at(s: str, at: u64) -> bool {
+    at == 0u64 || !is_word_byte(s.byte(at - 1u64))
+}
+
+/// `\b401\b` occurrence with starts/ends word boundaries.
+priv fn has_401(s: str, from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at + 3u64 <= s.len() {
+        let found: Option<u64> = try {
+            Option.Some(s.find_from("401", at)?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        match found {
+            .None => return Option.None,
+            .Some(pos) => {
+                if word_at(s, pos) && is_boundary(s, pos + 3u64) { return Option.Some(pos) }
+                at = pos + 1u64
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn ascii_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// `unauthori[sz]ed` within `window` bytes after `from`, never crossing a newline.
+priv fn unauthorized_within(s: str, from: u64, window: u64) -> bool {
+    let end: u64 = if from + window > s.len() { s.len() } else { from + window }
+    let mut_at: u64 = from
+    while mut_at < end {
+        let b: u8 = s.byte(mut_at)
+        if b == '\n' { return false }
+        if mut_at + 12u64 <= end {
+            if ascii_at(s, mut_at, "unauthorized") || ascii_at(s, mut_at, "unauthorised") { return true }
+        }
+        mut_at += 1u64
+    }
+    false
+}
+
+/// `401` within `window` bytes after a unauthori[sz]ed occurrence, never crossing a newline.
+priv fn auth_word_401_after(s: str, from: u64, window: u64) -> bool {
+    let end: u64 = if from + window > s.len() { s.len() } else { from + window }
+    let mut_at: u64 = from
+    while mut_at < end {
+        let b: u8 = s.byte(mut_at)
+        if b == '\n' { return false }
+        if b == '4' && has_401(s, mut_at) == Option.Some(mut_at) { return true }
+        mut_at += 1u64
+    }
+    false
+}
+
+priv fn has_auth_401_pair(s: str) -> bool {
+    let start: u64 = 0u64
+    let at: u64 = start
+    while at < s.len() {
+        let b: u8 = s.byte(at)
+        if b == '4' {
+            match has_401(s, at) {
+                .Some(pos) if pos == at => {
+                    if unauthorized_within(s, pos + 3u64, 40u64) { return true }
+                },
+                _ => (),
+            }
+        }
+        if b == 'u' && at + 12u64 <= s.len() {
+            if ascii_at(s, at, "unauthorized") || ascii_at(s, at, "unauthorised") {
+                if auth_word_401_after(s, at + 12u64, 40u64) { return true }
+            }
+        }
+        at += 1u64
+    }
+    false
+}
+
+priv fn has_status_401(s: str) -> bool {
+    let from: u64 = 0u64
+    let at: u64 = from
+    while at < s.len() {
+        let found: Option<u64> = try {
+            Option.Some(s.find_from("status", at)?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        match found {
+            .None => return false,
+            .Some(pos) => {
+                if word_at(s, pos) {
+                    let mut_at: u64 = pos + 6u64
+                    let sep_start: u64 = mut_at
+                    while mut_at < s.len() {
+                        let b: u8 = s.byte(mut_at)
+                        if b == '=' || b == ':' || b == ' ' { mut_at += 1u64 } else { break }
+                    }
+                    if mut_at > sep_start && mut_at + 3u64 <= s.len() {
+                        if ascii_at(s, mut_at, "401") && is_boundary(s, mut_at + 3u64) { return true }
+                    }
+                }
+                at = pos + 6u64
+            },
+        }
+    }
+    false
+}
+
+priv fn has_invalid_api_key(s: str) -> bool {
+    let seps: [str; 4] = ["", " ", "_", "-"]
+    for sep1 in seps {
+        for x in ["", "x-"] {
+            for sep2 in seps {
+                let needle: str = "invalid${sep1}${x}api${sep2}key"
+                if s.contains(needle.clone()) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a provider error body names a refused credential (Node's
+/// AUTH_FAILURE_PATTERNS for API keys). `permission_error` / 403 is not one.
+priv fn is_auth_detail(detail: str) -> bool {
+    let low: str = detail.lower()
+    low.contains("oauth refresh failed")
+        || low.contains("invalid_grant")
+        || low.contains("http 401")
+        || has_status_401(low.clone())
+        || low.contains("authentication_error")
+        || has_invalid_api_key(low.clone())
+        || low.contains("incorrect api key")
+        || has_auth_401_pair(low.clone())
+        || low.contains("token_expired")
+        || low.contains("authentication token is expired")
+        || low.contains("authentication token has been invalidated")
+        || low.contains("try signing in again")
+}
+/// A non-2xx HTTP response. A 401, or any body that names a refused
+/// credential (`authentication_error`, invalid key...), is Auth; a 403
+/// `permission_error` is not. `detail` must already be redacted and bounded.
+pub fn http_error(status: u16, detail: str, retry_after_ms: Option<u64>) -> Error {
+    let code: u64 = status.to_u64()
+    let auth: bool = code == 401u64 || is_auth_detail(detail.clone())
+    let kind: ErrorKind = if auth {
+        ErrorKind.Auth
+    } else if code == 429u64 {
+        ErrorKind.RateLimited
+    } else if code >= 500u64 {
+        ErrorKind.Server
+    } else if code == 408u64 {
+        ErrorKind.Timeout
+    } else {
+        ErrorKind.Rejected
+    }
+    let base: str = "API returned HTTP $status"
+    let message: str = if detail.is_empty() { base } else { "$base: $detail" }
+    Error {
+        kind,
+        message,
+        retryable: status_retryable(status),
+        retry_after_ms,
+        status: Option.Some(status),
+    }
+}

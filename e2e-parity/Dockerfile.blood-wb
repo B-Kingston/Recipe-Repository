@@ -1,0 +1,12 @@
+# Blood parity image for the browser suite: the Rust parity runtime with the
+# Blood branch's binary, its own built browser assets (the branch's
+# web/src/add-recipe.ts differs from main), certs and backup helpers.
+FROM wb-rust:main
+ARG BINARY
+COPY ${BINARY} /usr/local/bin/kindle-recipes
+COPY static/app.js static/htmx.js /app/static/
+USER root
+COPY blood/parity/certs/ca.pem /usr/local/share/ca-certificates/parity-ca.crt
+RUN update-ca-certificates
+USER app
+COPY pi/backup-db.py pi/check-db.py /app/pi/

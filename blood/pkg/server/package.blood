@@ -1,0 +1,12 @@
+/// `server`: the thin base for the Kindle Recipes Blood backend: routing with path parameters,
+/// request context (peer, headers, cookies, body), response helpers, per-route body limits,
+/// the Rust middleware order, static files, live event streams, background jobs and graceful stop.
+Package {
+    name: "server"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["getpeername"] }
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

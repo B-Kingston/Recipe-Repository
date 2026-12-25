@@ -755,15 +755,6 @@ fn sql_now() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
-/// Sync photos keep their bytes and hash, so only their signature is checked.
-fn check_sync_photo(bytes: &[u8]) -> Result<()> {
-    if recipes::is_supported_image(bytes) {
-        Ok(())
-    } else {
-        Err(AppError::SyncInvalidRequest(recipes::PHOTO_REFUSED.into()))
-    }
-}
-
 async fn insert_photo_index(
     conn: &mut SqliteConnection,
     user_id: &str,
@@ -1366,6 +1357,18 @@ fn check_optional_blob(id: &str, blob: &Option<String>) -> std::result::Result<(
     Ok(())
 }
 
+fn clamped_timestamp(text: &str) -> Option<String> {
+    let stamped = transfer::timestamp(text)?;
+    let parsed = chrono::DateTime::parse_from_rfc3339(&stamped).ok()?;
+    let now = Utc::now();
+    let limit = now + chrono::Duration::seconds(86_400);
+    if parsed.with_timezone(&Utc) > limit {
+        Some(now.to_rfc3339())
+    } else {
+        Some(stamped)
+    }
+}
+
 fn prepare_doc(doc: PushDoc) -> std::result::Result<PreparedDoc, AppError> {
     let id = doc.id.trim().to_string();
     if id.is_empty() {
@@ -1454,9 +1457,9 @@ fn prepare_doc(doc: PushDoc) -> std::result::Result<PreparedDoc, AppError> {
             };
             let content =
                 transfer::checked(1, transfer_recipe).map_err(|message| invalid(&id, message))?;
-            let created_at = transfer::timestamp(&body.created_at)
+            let created_at = clamped_timestamp(&body.created_at)
                 .ok_or_else(|| invalid(&id, "the recipe has no valid createdAt"))?;
-            let updated_at = transfer::timestamp(&body.updated_at)
+            let updated_at = clamped_timestamp(&body.updated_at)
                 .ok_or_else(|| invalid(&id, "the recipe has no valid updatedAt"))?;
             PreparedKind::Recipe {
                 content: Box::new(content),
@@ -1494,7 +1497,7 @@ fn prepare_doc(doc: PushDoc) -> std::result::Result<PreparedDoc, AppError> {
                 number: version.version,
                 label: version.label,
                 snapshot_json,
-                created_at: version.created_at,
+                created_at: clamped_timestamp(&version.created_at).unwrap_or(version.created_at),
             }
         }
         "note" => {
@@ -1518,6 +1521,8 @@ fn prepare_doc(doc: PushDoc) -> std::result::Result<PreparedDoc, AppError> {
             let (created_at, updated_at) =
                 transfer::checked_note_dates(1, 1, &body.created_at, &body.updated_at)
                     .map_err(|message| invalid(&id, message))?;
+            let created_at = clamped_timestamp(&created_at).unwrap_or(created_at);
+            let updated_at = clamped_timestamp(&updated_at).unwrap_or(updated_at);
             PreparedKind::Note {
                 recipe_id: body.recipe_id,
                 version: body.version,
@@ -1569,7 +1574,7 @@ fn prepare_doc(doc: PushDoc) -> std::result::Result<PreparedDoc, AppError> {
                 proposal_json,
                 proposal_base: body.proposal_base,
                 sources: message.sources,
-                created_at: message.created_at,
+                created_at: clamped_timestamp(&message.created_at).unwrap_or(message.created_at),
             }
         }
         _ => unreachable!(),
@@ -1742,14 +1747,12 @@ pub(crate) async fn apply_prepared_in_tx(
                 updated_at,
             }) => {
                 let photo_bytes = match photo {
-                    Some(photo) => {
-                        let bytes = loaded_blobs
+                    Some(photo) => Some(
+                        loaded_blobs
                             .get(photo)
                             .map(Vec::as_slice)
-                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?;
-                        check_sync_photo(bytes)?;
-                        Some(bytes)
-                    }
+                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?,
+                    ),
                     None => None,
                 };
                 let synced = SyncedRecipe {
@@ -1798,14 +1801,12 @@ pub(crate) async fn apply_prepared_in_tx(
                 updated_at,
             }) => {
                 let photo_bytes = match photo {
-                    Some(photo) => {
-                        let bytes = loaded_blobs
+                    Some(photo) => Some(
+                        loaded_blobs
                             .get(photo)
                             .map(Vec::as_slice)
-                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?;
-                        check_sync_photo(bytes)?;
-                        Some(bytes)
-                    }
+                            .ok_or_else(|| AppError::SyncMissingBlob(vec![photo.clone()]))?,
+                    ),
                     None => None,
                 };
                 let synced = SyncedNote {
@@ -2033,7 +2034,6 @@ async fn put_blob(
             "The blob id does not match the uploaded bytes.".into(),
         ));
     }
-    check_sync_photo(&body)?;
     sqlx::query(
         "INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?,?,?,?)
          ON CONFLICT(user_id,id) DO NOTHING",

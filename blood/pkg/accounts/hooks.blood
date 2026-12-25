@@ -1,0 +1,132 @@
+/// Cross-package account hooks. Production layers must be wired explicitly; `.Missing`
+/// placeholders report `ready() == false` and fail destructive operations. Tests may provide
+/// their own no-op or recording layers.
+namespace accounts
+
+/// `groups::leave_group_in`: removes the user's grants both ways, the membership, and unsets
+/// `recipes.shared`; dissolves a group left with one or no members. Runs inside delete_user's
+/// transaction through `provide { sql.InTx(tx_id) }`.
+pub shareable service GroupLeave {
+    fn ready() -> bool;
+    fn leave_group_in(tx_id: u64, user_id: str) fails { sql.Error };
+}
+pub layer GroupLeave.Missing: GroupLeave {
+    fn ready() -> bool { false }
+    fn leave_group_in(_tx_id: u64, _user_id: str) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+/// `groups::ai_dependents`: usernames of group members whose generations use this account's
+/// AI logins now (the delete-account warning).
+pub shareable service GroupInfo {
+    fn ready() -> bool;
+    fn ai_dependents(user_id: str) -> Vec<str> fails { sql.Error };
+}
+pub layer GroupInfo.Missing: GroupInfo {
+    fn ready() -> bool { false }
+    fn ai_dependents(_user_id: str) -> Vec<str> fails { sql.Error } { fail sql.Error.Internal }
+}
+
+/// `needs_ai_onboarding`: whether signing in to `user_id` with next "/" should land on
+/// `/onboarding` first. The real layer reads the settings tables.
+pub shareable service OnboardingCheck {
+    fn ready() -> bool;
+    fn needs_onboarding(user_id: str) -> bool fails { sql.Error };
+}
+pub layer OnboardingCheck.Missing: OnboardingCheck {
+    fn ready() -> bool { false }
+    fn needs_onboarding(_user_id: str) -> bool fails { sql.Error } { fail sql.Error.Internal }
+}
+pub layer OnboardingCheck.Settings: OnboardingCheck needs { sqlite.Db } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn needs_onboarding(user_id: str) -> bool fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        settings.needs_ai_onboarding(user_id)?
+
+        }}
+}
+
+/// `sync::revoke_devices`: deletes the account's device tokens and pairing codes, and removes
+/// device-token hashes from the live-token filter.
+pub shareable service DeviceSessions {
+    fn ready() -> bool;
+    fn revoke_devices(user_id: str) fails { sql.Error };
+    /// Deletes inside caller's transaction and returns the removed `sync_devices.token_hash`
+    /// values so the caller can remove them from `web.LiveTokens` after commit.
+    fn revoke_devices_in(tx_id: u64, user_id: str) -> Vec<str> fails { sql.Error };
+}
+pub layer DeviceSessions.Missing: DeviceSessions {
+    fn ready() -> bool { false }
+    fn revoke_devices(_user_id: str) fails { sql.Error } { fail sql.Error.Internal }
+    fn revoke_devices_in(_tx_id: u64, _user_id: str) -> Vec<str> fails { sql.Error } { fail sql.Error.Internal }
+}
+
+@derive(sql.Row)
+priv struct DeviceHashRow {
+    priv token_hash: str,
+}
+
+priv fn device_hashes_of(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<DeviceHashRow> = sql.query_as<DeviceHashRow>(
+        "SELECT token_hash FROM sync_devices WHERE user_id = ?1",
+        [sql.text(user_id)],
+    )?
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.token_hash.clone()) }
+    out
+}
+
+/// Runs inside the current transaction (`sql.InTx` binds `sql.Db`).
+priv fn revoke_devices_db(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let device_hashes: Vec<str> = device_hashes_of(user_id.clone())?
+    let _ = sql.exec("DELETE FROM sync_devices WHERE user_id = ?1", [sql.text(user_id.clone())])?
+    let _ = sql.exec("DELETE FROM sync_pair_codes WHERE user_id = ?1", [sql.text(user_id.clone())])?
+    let _ = sql.exec("DELETE FROM sync_pair_invalidations WHERE user_id = ?1", [sql.text(user_id)])?
+    device_hashes
+}
+
+pub layer DeviceSessions.Database: DeviceSessions needs { sqlite.Db, web.LiveTokens } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn revoke_devices(user_id: str) fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        let hashes: Vec<str> = sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
+            provide { sql.InTx(tx.id()) } {
+                revoke_devices_db(user_id.clone())?
+            }
+        })?
+        for hash in hashes { web.LiveTokens.remove(.Device, hash) }
+
+        }}
+    fn revoke_devices_in(tx_id: u64, user_id: str) -> Vec<str> fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx_id) } {
+            revoke_devices_db(user_id)?
+        }
+
+        }}
+}
+
+/// In-memory and best-effort cleanups after an account is deleted (cloud runner, AI
+/// catalogues, media runs, cloud token revocation).
+pub shareable service AccountCleanup {
+    fn ready() -> bool;
+    fn forget_account(user_id: str);
+    fn forget_recipes(endpoints: Vec<str>, recipes: Vec<str>);
+    fn revoke_cloud_token(hub_url: str, token: str);
+}
+pub layer AccountCleanup.Missing: AccountCleanup {
+    fn ready() -> bool { false }
+    fn forget_account(_user_id: str) {}
+    fn forget_recipes(_endpoints: Vec<str>, _recipes: Vec<str>) {}
+    fn revoke_cloud_token(_hub_url: str, _token: str) {}
+}
+
+/// Names of required hooks whose provided layer is not ready.
+pub fn missing_hooks() -> Vec<str> needs { GroupLeave, GroupInfo, OnboardingCheck, DeviceSessions, AccountCleanup } {
+    let out: Vec<str> = []
+    if !GroupLeave.ready() { out.push("GroupLeave") }
+    if !GroupInfo.ready() { out.push("GroupInfo") }
+    if !OnboardingCheck.ready() { out.push("OnboardingCheck") }
+    if !DeviceSessions.ready() { out.push("DeviceSessions") }
+    if !AccountCleanup.ready() { out.push("AccountCleanup") }
+    out
+}

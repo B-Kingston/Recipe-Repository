@@ -1,0 +1,19 @@
+Package {
+    name: "aiclient"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "llm", caps: [] }
+        Dep { name: "prompts", caps: [] }
+        Dep { name: "aiwire", caps: [] }
+        Dep { name: "recipe", caps: [] }
+        Dep { name: "mediatext", caps: [] }
+        Dep { name: "https", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "openai", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    batches: [
+        Batch { name: "aiclient", include: ["pkg/aiclient/*.blood"], exclude: ["pkg/aiclient/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/aiclient/*_tests.blood"] }
+    ]
+}

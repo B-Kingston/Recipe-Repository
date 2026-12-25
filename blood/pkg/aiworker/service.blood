@@ -1,0 +1,291 @@
+/// The AI worker service: replaceable in features and tests. `Live` runs the real
+/// provider clients through `pkg/aiclient` and `setup.EndpointModels`; `Unavailable`
+/// fails every call.
+namespace aiworker;
+
+@derive(Eq)
+priv struct CacheEntry {
+    pub models: Vec<str>
+    pub refreshed_ns: u64
+}
+
+priv struct CacheState {
+    pub entries: Map<str, CacheEntry>
+}
+
+
+/// The operations features use: generation, chat, media cleaning, model discovery and
+/// login checks.
+pub shareable service Worker default Worker.Unavailable {
+    fn generate(input: GenerateInput) -> GenerateReply fails { web.Error };
+    fn chat(input: ChatInput) -> aiwire.ChatReply fails { web.Error };
+    fn clean(input: CleanInput) -> str fails { web.Error };
+    fn list_models(source: ModelSource, job: str) -> Vec<str> fails { web.Error };
+    fn check_subscription(user_id: str, pi_provider: str, job: str) -> aiwire.LoginCheck fails { web.Error };
+    fn check_endpoint(endpoint: settings.Endpoint, job: str) -> aiwire.LoginCheck fails { web.Error };
+    fn cached_models(key: str) -> Vec<str>;
+    fn discover_models(source: ModelSource, job: str) -> Vec<str>;
+    fn rediscover_models(source: ModelSource, job: str) -> Vec<str>;
+    fn forget_models(key: str);
+}
+
+pub layer Worker.Unavailable: Worker {
+    fn generate(_input: GenerateInput) -> GenerateReply fails { web.Error } { fail web.Error.Ai }
+    fn chat(_input: ChatInput) -> aiwire.ChatReply fails { web.Error } { fail web.Error.Ai }
+    fn clean(_input: CleanInput) -> str fails { web.Error } { fail web.Error.Ai }
+    fn list_models(_source: ModelSource, _job: str) -> Vec<str> fails { web.Error } { fail web.Error.Ai }
+    fn check_subscription(_user_id: str, _pi_provider: str, _job: str) -> aiwire.LoginCheck fails { web.Error } { fail web.Error.Ai }
+    fn check_endpoint(_endpoint: settings.Endpoint, _job: str) -> aiwire.LoginCheck fails { web.Error } { fail web.Error.Ai }
+    fn cached_models(_key: str) -> Vec<str> { [] }
+    fn discover_models(_source: ModelSource, _job: str) -> Vec<str> { [] }
+    fn rediscover_models(_source: ModelSource, _job: str) -> Vec<str> { [] }
+    fn forget_models(_key: str) {}
+}
+
+priv fn cache_get(cache: std.sync.Mutex<CacheState>, key: str) -> Vec<str> {
+    std.sync.Mutex.with<CacheState, Vec<str>>(cache, |mut st: CacheState| -> Vec<str> {
+        match st.entries.lookup(key) {
+            .Some(entry) => entry.models.clone(),
+            .None => [],
+        }
+    })
+}
+
+priv fn cache_fresh(cache: std.sync.Mutex<CacheState>, key: str) -> Option<Vec<str>> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    std.sync.Mutex.with<CacheState, Option<Vec<str>>>(cache, |mut st: CacheState| -> Option<Vec<str>> {
+        match st.entries.lookup(key) {
+            .Some(entry) => if std.u64.saturating_sub(now, entry.refreshed_ns) < MODEL_CATALOGUE_TTL_NS {
+                .Some(entry.models.clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    })
+}
+
+priv fn cache_set(cache: std.sync.Mutex<CacheState>, key: str, models: Vec<str>) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    std.sync.Mutex.with<CacheState, ()>(cache, |mut st: CacheState| {
+        st.entries.insert(key.clone(), CacheEntry { models: models.clone(), refreshed_ns: now })
+    })
+}
+
+priv fn cache_forget(cache: std.sync.Mutex<CacheState>, key: str) {
+    std.sync.Mutex.with<CacheState, ()>(cache, |mut st: CacheState| {
+        let _ = st.entries.remove(key)
+    })
+}
+
+priv fn generate_step(input: GenerateInput, timeouts: Timeouts) -> Result<GenerateReply, web.Error> needs {
+    sql.Db, base.Settings, https.Https, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs,
+} {
+    let prepared: Result<GeneratePrepared, web.Error> = try {
+        .Ok { value: prepare_generate(input, timeouts)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    match prepared {
+        .Ok { value: prep } => try { .Ok { value: execute_generate(prep)? } } catch { e => .Err { error: e } },
+        .Err { error } => .Err { error },
+    }
+}
+
+priv fn chat_step(input: ChatInput, timeouts: Timeouts) -> Result<aiwire.ChatReply, web.Error> needs {
+    sql.Db, base.Settings, https.Https, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs,
+} {
+    let prepared: Result<ChatPrepared, web.Error> = try {
+        .Ok { value: prepare_chat(input, timeouts)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    match prepared {
+        .Ok { value: prep } => try { .Ok { value: execute_chat(prep)? } } catch { e => .Err { error: e } },
+        .Err { error } => .Err { error },
+    }
+}
+
+priv fn clean_step(input: CleanInput, timeouts: Timeouts) -> Result<str, web.Error> needs {
+    sql.Db, base.Settings, https.Https, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs,
+} {
+    let prepared: Result<CleanPrepared, web.Error> = try {
+        .Ok { value: prepare_clean(input, timeouts)? }
+    } catch {
+        e => .Err { error: e },
+    }
+    match prepared {
+        .Ok { value: prep } => try { .Ok { value: execute_clean(prep)? } } catch { e => .Err { error: e } },
+        .Err { error } => .Err { error },
+    }
+}
+
+priv fn fetch_source_models(source: ModelSource) -> Result<Vec<str>, llm.Error> needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
+    match source {
+        .Subscription { .. } => .Ok { value: [] },
+        .Endpoint(ep) => list_endpoint_models(ep),
+    }
+}
+
+priv fn list_source_models(source: ModelSource, job: str) -> Result<Vec<str>, web.Error> needs {
+    base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, std.Log, sql.Db,
+} {
+    let endpoint_opt: Option<settings.Endpoint> = match source {
+        .Subscription { .. } => return .Ok { value: [] },
+        .Endpoint(ep) => Option.Some { value: ep.clone() },
+    }
+    let ep: settings.Endpoint = match endpoint_opt { .Some(e) => e, .None => return .Ok { value: [] } }
+    let key: str = ep.id.clone()
+    let _ = job
+    let fetched: Result<Vec<str>, llm.Error> = list_endpoint_models(ep)
+    match fetched {
+        .Ok { value: models } => {
+            try { settings.mark_login_refused(settings.Login.Endpoint { id: ep.id.clone() }, false)? } catch { e => return .Err { error: db_web("clearing a refused login", e) } }
+            .Ok { value: models }
+        },
+        .Err { error } => {
+            if error.kind is .Auth {
+                std.Log.error("AI provider refused the login", [
+                    std.log.Field.Str("login", ep.name.clone()),
+                    std.log.Field.Str("message", error.message.clone()),
+                ])
+                try { settings.mark_login_refused(settings.Login.Endpoint { id: ep.id.clone() }, true)? } catch { e => return .Err { error: db_web("recording a refused login", e) } }
+                return .Err { error: web.Error.AiLoginRefused(settings.login_refused_message(settings.Login.Endpoint { id: ep.id.clone() }, ep.name)) }
+            }
+            std.Log.error("Model discovery failed", [
+                std.log.Field.Str("status", "failed"),
+                std.log.Field.Str("source", key),
+                std.log.Field.Str("code", failure_code(error)),
+                std.log.Field.Str("message", llm.redact(error.message, ep.api_key)),
+            ])
+            .Ok { value: [] }
+        },
+    }
+}
+
+priv fn rediscover_live(
+    cache: std.sync.Mutex<CacheState>,
+    source: ModelSource,
+    job: str,
+) -> Vec<str> needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let key: str = ModelSource.key(source)
+    let fetched: Result<Vec<str>, llm.Error> = match source {
+        .Subscription { .. } => .Ok { value: [] },
+        .Endpoint(ep) => list_endpoint_models(ep),
+    }
+    let models: Vec<str> = match fetched {
+        .Ok { value } => value,
+        .Err { error } => {
+            let key_for_log: str = key.clone()
+            let _ = job
+            std.Log.warn("Model discovery failed; keeping cached list", [
+                std.log.Field.Str("error", error.message.clone()),
+                std.log.Field.Str("source", key_for_log),
+            ])
+            []
+        },
+    }
+    if models.is_empty() { return cache_get(cache, key) }
+    cache_set(cache, key, models)
+    models
+}
+
+priv fn check_endpoint_impl(endpoint: settings.Endpoint) -> aiwire.LoginCheck needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, std.Log, sql.Db } fails { web.Error } {
+    let check: setup.LoginCheck = check_endpoint_key(endpoint.clone())
+    match check {
+        .Works => {
+            try { settings.mark_login_refused(settings.Login.Endpoint { id: endpoint.id.clone() }, false)? } catch { e => fail db_web("clearing a refused login", e) }
+            .Works
+        },
+        .Refused => {
+            std.Log.warn("Login check failed", [
+                std.log.Field.Str("login", endpoint.name.clone()),
+                std.log.Field.Str("code", aiwire.CODE_AUTH.clone()),
+                std.log.Field.Str("message", "The provider refused that API key.".clone()),
+                std.log.Field.Str("status", "auth".clone()),
+            ])
+            try { settings.mark_login_refused(settings.Login.Endpoint { id: endpoint.id.clone() }, true)? } catch { e => fail db_web("recording a refused login", e) }
+            .Refused { code: aiwire.CODE_AUTH.clone(), message: "The provider refused that API key.".clone() }
+        },
+        .Unverified => .Failed { code: "worker".clone(), message: "The server answered; the key itself could not be checked.".clone() },
+        .Failed => .Failed { code: "worker".clone(), message: "The API key could not be checked right now.".clone() },
+    }
+}
+
+pub layer Worker.Live(timeouts: Timeouts): Worker needs {
+    sqlite.Db, base.Settings, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs, https.Https,
+} {
+    let cache: std.sync.Mutex<CacheState> = std.sync.Mutex.new<CacheState>(CacheState { entries: Map.new<str, CacheEntry>() })
+
+    fn generate(input: GenerateInput) -> GenerateReply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = input.job.clone()
+        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        generate_step(input, timeouts.clone())?
+
+        }}
+
+    fn chat(input: ChatInput) -> aiwire.ChatReply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = input.job.clone()
+        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        chat_step(input, timeouts.clone())?
+
+        }}
+
+    fn clean(input: CleanInput) -> str fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = input.job.clone()
+        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        clean_step(input, timeouts.clone())?
+
+        }}
+
+    fn list_models(source: ModelSource, job: str) -> Vec<str> fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = job.clone()
+        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        list_source_models(source, job)?
+
+        }}
+
+    fn check_subscription(_user_id: str, _pi_provider: str, _job: str) -> aiwire.LoginCheck fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        .Failed {
+            code: aiwire.CODE_CONFIGURATION.clone(),
+            message: "AI needs an API key. Add one from OpenRouter, OpenAI, Anthropic or another service.",
+        }
+
+        }}
+
+    fn check_endpoint(endpoint: settings.Endpoint, _job: str) -> aiwire.LoginCheck fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        check_endpoint_impl(endpoint)?
+
+        }}
+
+    fn cached_models(key: str) -> Vec<str> { provide { sqlite.SqlDb } { cache_get(cache, key)  }}
+
+    fn discover_models(source: ModelSource, job: str) -> Vec<str> {
+        provide { sqlite.SqlDb } {
+        let key: str = ModelSource.key(source)
+        match cache_fresh(cache, key.clone()) {
+            .Some(models) => return models,
+            .None => (),
+        }
+        rediscover_live(cache, source, job)
+
+        }}
+
+    fn rediscover_models(source: ModelSource, job: str) -> Vec<str> {
+        provide { sqlite.SqlDb } {
+        rediscover_live(cache, source, job)
+
+        }}
+
+    fn forget_models(key: str) { provide { sqlite.SqlDb } { cache_forget(cache, key)  }}
+}

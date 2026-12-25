@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>AI Draft · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: alice">
+            <span class="account-avatar" aria-hidden="true">A</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: alice</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">A</span>
+                <p><span class="account-name">alice</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="u2">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">B</span>
+                      <span class="account-name">bob</span>
+                    </button>
+                  </form>
+                </li>
+                
+              </ul>
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of alice</button>
+                </form>
+                
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Draft for review · not saved yet</p>
+    <h1>Lemon Pancakes</h1>
+    <p class="deck">Fluffy &#38; sweet</p>
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Serves</dt><dd>4</dd></div>
+    <div><dt>Prep</dt><dd>10 min</dd></div>
+    <div><dt>Cook</dt><dd>20 min</dd></div>
+  </dl>
+  
+
+<details class="source-disclosure">
+  <summary>1 source</summary>
+  <ol class="source-popover">
+    
+    <li><a href="https://example.com/recipe?a=1&#38;b=2" target="_blank" rel="noopener noreferrer">Original recipe</a></li>
+    
+  </ol>
+</details>
+
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    
+    <form class="inline" method="post" action="/ai/drafts/d1/cancel" data-confirm="Discard this draft? You will need to research it again to get it back." data-busy-label="Discarding…"><button class="quiet danger">Discard</button></form>
+  </div>
+</div>
+
+<form class="panel thumb-picker" method="post" action="/ai/drafts/d1/apply" data-busy-label="Saving…">
+  <h2 class="section-label">Dish photo</h2>
+  <p class="muted">Choose the photo for this recipe's card, then save.</p>
+  <div class="thumb-options">
+    
+    <label class="thumb-option">
+      <input type="radio" name="thumbnail" value="0" checked>
+      <img src="/ai/drafts/d1/thumb/0" alt="Dish photo candidate 1, about 3 seconds into the video">
+      <span>~3s</span>
+    </label>
+    
+    <label class="thumb-option">
+      <input type="radio" name="thumbnail" value="1">
+      <img src="/ai/drafts/d1/thumb/1" alt="Dish photo candidate 2, about 7 seconds into the video">
+      <span>~7s</span>
+    </label>
+    
+  </div>
+  <p class="actions form-actions"><button class="primary">Save recipe</button></p>
+</form>
+
+<div class="card-body draft-panel">
+  <section class="recipe-section ingredients-section">
+    <h2 class="section-label">Ingredients</h2>
+    <ul class="ingredient-list">
+<li class="ingredient-row"><span class="ingredient-qty">200 g</span><span class="block-text">Flour</span></li>
+<li class="ingredient-row"><span class="ingredient-qty">2</span><span class="block-text">Eggs <em>(optional)</em></span></li></ul>
+  </section>
+  <section class="recipe-section method-section">
+    <h2 class="section-label">Method</h2>
+    <ol class="step-list">
+    
+    <li class="step-group">
+      <div class="block step-block"><span class="block-index">1</span><span class="block-text">Mix well.</span></div>
+      
+
+<div class="step-ingredients" role="group" aria-label="Ingredients used in step 1">
+  <span class="step-ingredients-label">Add</span>
+  <span class="step-ingredient">200 g flour</span>
+</div>
+
+      <div class="step-moment">
+  <span class="step-moment-source" title="spoken">0:12 in the video</span>
+  <span class="step-moment-stills"><a href="/recipes/r1/still/1" data-still-viewer hx-boost="false"><img src="/recipes/r1/still/1" alt="Video frame near 0:12" loading="lazy"></a><a href="/recipes/r1/still/2" data-still-viewer hx-boost="false"><img src="/recipes/r1/still/2" alt="Video frame near 0:12" loading="lazy"></a></span>
+</div>
+    </li>
+    
+    <li class="step-group">
+      <div class="block step-block"><span class="block-index">2</span><span class="block-text">Cook golden.</span></div>
+      
+
+      
+    </li>
+    
+    </ol>
+  </section>
+</div>
+</article>
+
+<details class="panel evidence-panel">
+  <summary>From the video <span class="muted">· 2 notes</span></summary>
+  <p class="muted">The caption, speech, and on-screen text from the first 42 seconds were reduced to recipe-only facts before this draft was written. <a href="https://www.instagram.com/reel/abc/" target="_blank" rel="noopener noreferrer">Open the original post</a></p>
+  <details class="cleaned-evidence"><summary>Recipe-only evidence sent to the final model</summary><p class="evidence-text">Recipe facts</p></details>
+  <details><summary>Raw post description (cleaner input only)</summary><p class="evidence-text">Post description</p></details>
+  <details><summary>Raw audio transcript (cleaner input only)</summary><p class="evidence-text">Spoken words</p></details>
+  <details><summary>2 on-screen text captures (cleaner input only)</summary><ul class="evidence-ocr"><li><span class="muted">~1s</span> OCR one</li><li><span class="muted">~2s</span> OCR two</li></ul></details>
+  <p class="evidence-warning"><strong>Extraction notes:</strong> warn one warn two</p>
+</details>
+
+<form class="panel form-panel top-spacer" method="post" action="/ai/drafts/d1/alter" data-busy-label="Generating">
+  <h2>Alter this draft</h2>
+  <label>What should change?<textarea name="prompt" required maxlength="4000" placeholder="e.g. make it vegetarian, swap the chicken for tofu, cut the servings in half…">Make it vegan</textarea></label>
+  <p class="muted">The assistant returns a complete replacement draft for review. This draft stays untouched until you save one.</p>
+  <p class="actions form-actions"><button class="primary">Create altered draft</button></p>
+</form>
+
+    </div>
+  </main>
+</body>
+</html>

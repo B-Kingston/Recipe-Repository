@@ -1,0 +1,97 @@
+/// Ported `src/tests/model_updates.rs` tests plus the stub-only catalog check.
+namespace model_updates
+
+priv const CATALOG_JSON: str = r#"{"anthropic": {"models": {
+    "claude-opus-5-5": {"family": "claude-opus", "release_date": "2026-09-22", "tool_call": true},
+    "claude-opus-5-6": {"family": "claude-opus", "release_date": "2026-12-22", "tool_call": true},
+    "claude-opus-5-7-fast": {"family": "claude-opus", "release_date": "2026-12-23", "tool_call": true},
+    "claude-sonnet-5-6": {"family": "claude-sonnet", "release_date": "2026-12-21", "tool_call": true}
+}}}"#
+
+priv fn catalog() -> Catalog {
+    match parse_catalog(CATALOG_JSON) {
+        .Ok(c) => c,
+        .Err(_) => Catalog { providers: Map.new<str, Provider>() },
+    }
+}
+
+test "a_newer_model_is_the_same_line_only" {
+    let c: Catalog = catalog()
+    assert newer_model(c.clone(), "anthropic", "claude-opus-5-5") == .Some("claude-opus-5-6")
+    assert newer_model(c.clone(), "anthropic", "claude-opus-5-6") is .None
+    assert newer_model(c, "anthropic", "an-unknown-model") is .None
+}
+
+priv fn test_call(user_id: str) -> web.Call {
+    web.Call {
+        ctx: server.Ctx.new(http.RequestMeta {}, http.Request.from_wire(
+            http.WireRequest {
+                head: http.RequestHead {
+                    method: http.Method.Get, target: std.bytes.Span { off: 0u32, len: 0u32 }, path_len: 0u32, minor: 1u8,
+                    headers: std.bytes.Span { off: 0u32, len: 0u32 }, header_count: 0u32, content_length: 0u64,
+                    chunked: false, keep_alive: false,
+                },
+                body: std.bytes.Span { off: 0u32, len: 0u32 },
+            },
+            std.bytes.Bytes.new(),
+        ), .None, false),
+        session: web.Session { user_id: user_id.clone(), menu: .None, cookies: [] },
+    }
+}
+
+priv fn seed_account() needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x','2026-01-01T00:00:00+00:00')", [])?
+    let _ = sql.exec(
+        "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at) VALUES('e1','u1','Anthropic','anthropic','https://api.anthropic.com','sk-test','claude-opus-5-5','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')", [])?
+    settings.set_app_setting("u1", "ai_provider", "e1")?
+    ()
+}
+
+test "the_notice_follows_the_chosen_model_and_can_be_dismissed" {
+    provide { std.sys.Host, sqlite.Memory, std.Log.Null } {
+        let _ = sqlite.migrate_embedded()?
+        seed_account()?
+        settings.set_app_setting("u1", FOUND_SETTING, "{\"current\":\"claude-opus-5-5\",\"newer\":\"claude-opus-5-6\",\"rebuild\":false}")?
+        assert pending("u1")? is .Some { .. }
+        settings.update_endpoint_model("u1", "e1", "claude-opus-5-6")?
+        assert pending("u1")? is .None
+        settings.update_endpoint_model("u1", "e1", "claude-opus-5-5")?
+        let _ = dismiss(test_call("u1"))?
+        assert pending("u1")? is .None
+    }
+}
+
+test "the daily check reads a stub catalog and tolerates hostile replies" {
+    provide {
+        std.sys.Host, sqlite.Memory, std.Log.Null,
+        https.Https.Stub(https.StubConfig.empty()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_account()?
+        https.StubCtrl.on_get(CATALOG_URL, 200u16, CATALOG_JSON)
+        https.StubCtrl.on_get("https://api.anthropic.com/v1/models?limit=1000", 200u16,
+            "{\"data\":[{\"id\":\"claude-opus-5-6\"}],\"has_more\":false}")
+        assert check() is .Ok(_)
+        let shown: Option<Update> = pending("u1")?
+        assert shown is .Some(u) && u.newer == "claude-opus-5-6" && !u.rebuild
+        // Malformed catalog JSON is a reported failure, never a trap.
+        let _ = settings.set_app_setting("u1", FOUND_SETTING, "")?
+        let bad: Result<Catalog, str> = parse_catalog("not json")
+        assert bad is .Err(_)
+        let huge: str = ""
+        huge.push("{")
+        while huge.len() <= MAX_RESPONSE_BYTES { huge.push("x") }
+        assert parse_catalog(huge) is .Err(_)
+    }
+}
+
+test "a malformed catalog reply fails cleanly through the HTTPS stub" {
+    provide {
+        std.sys.Host, sqlite.Memory, std.Log.Null,
+        https.Https.Stub(https.StubConfig { default_reply: .Some(https.StubReply.text(200u16, "not json")) }),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        assert check() is .Err(_)
+    }
+}

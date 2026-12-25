@@ -1,0 +1,592 @@
+/// The accounts feature: setup, sign-in, sign-out, account creation/switching, password
+/// change and account deletion, ported from `src/auth.rs`.
+namespace accounts
+
+priv const ACCOUNTS: u32 = 10
+priv const R_SETUP_GET: u32 = 1
+priv const R_SETUP_POST: u32 = 2
+priv const R_LOGIN_GET: u32 = 3
+priv const R_LOGIN_POST: u32 = 4
+priv const R_LOGOUT: u32 = 5
+priv const R_LOGOUT_ALL: u32 = 6
+priv const R_NEW_ACCOUNT_GET: u32 = 7
+priv const R_NEW_ACCOUNT_POST: u32 = 8
+priv const R_SWITCH: u32 = 9
+priv const R_PASSWORD_GET: u32 = 10
+priv const R_PASSWORD_POST: u32 = 11
+priv const R_DELETE_GET: u32 = 12
+priv const R_DELETE_POST: u32 = 13
+
+pub const USERNAME_TAKEN: str = "That username is taken."
+const MIN_PASSWORD_CHARS: u64 = 8u64
+const MAX_PASSWORD_CHARS: u64 = 1024u64
+const MAX_USERNAME_CHARS: u64 = 40u64
+
+/// Rules for a password being set (Rust `check_new_password`).
+pub fn check_new_password(password: str, confirm: str, blank_message: str) fails { web.Error } {
+    if trim(password) == "" { fail web.Error.BadRequest(blank_message.clone()) }
+    if password != confirm { fail web.Error.BadRequest("Passwords do not match.") }
+    if char_count(password) < MIN_PASSWORD_CHARS {
+        fail web.Error.BadRequest("Password must be at least 8 characters.")
+    }
+    if char_count(password) > MAX_PASSWORD_CHARS {
+        fail web.Error.BadRequest("Password must be at most 1024 characters.")
+    }
+}
+
+priv fn busy_reply() -> server.Reply {
+    server.Reply.text(503u16, "The sign-in service is busy. Try again in a minute.")
+}
+
+/// Validates the form fields without hashing, so callers can count the attempt first and
+/// forgive invalid forms.
+priv fn check_account_fields(username: str, password: str, confirm: str, blank_message: str) -> (str, str) fails { web.Error } {
+    let name: str = check_new_username(username)?
+    check_new_password(password, confirm, blank_message)?
+    (name, password.clone())
+}
+
+/// Inserts an account whose password was already validated and hashed; `first` refuses once any
+/// account exists.
+priv fn store_account(name: str, password_hash: str, first: bool) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let id: str = base.new_id()?
+    let created: i64 = db_ok("creating account", try { insert_user(id.clone(), name, password_hash, base.stamp(), first)? })?
+    if created == 0i64 {
+        let refusal: str = if first { "A user already exists." } else { USERNAME_TAKEN }
+        fail web.Error.BadRequest(refusal)
+    }
+    id
+}
+
+/// A new account's username, trimmed and checked (Rust `check_new_username`).
+pub fn check_new_username(username: str) -> str fails { web.Error } {
+    let name: str = trim(username)
+    if name == "" { fail web.Error.BadRequest("Username is required.") }
+    for cp in name.chars() {
+        if is_control(cp) {
+            fail web.Error.BadRequest("Username must be on one line, without tabs or control characters.")
+        }
+    }
+    if char_count(name) > MAX_USERNAME_CHARS {
+        fail web.Error.BadRequest("Username must be at most 40 characters.")
+    }
+    name
+}
+
+priv fn redirect_with(location: str, cookies: Vec<str>) -> server.Reply {
+    let res: http.Response = http.Response.empty(303u16).with_header("Location", location)
+    for cookie in cookies { res = res.with_added_header("Set-Cookie", cookie) }
+    server.Reply.Response(move res)
+}
+
+priv fn two_cookies(first: str, second: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(2u64)
+    out.push(first.clone())
+    out.push(second.clone())
+    out
+}
+
+priv fn three_cookies(first: str, second: str, third: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(3u64)
+    out.push(first.clone())
+    out.push(second.clone())
+    out.push(third.clone())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+
+priv fn setup_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
+    let count: i64 = db_ok("counting users", try { user_count()? })?
+    if count > 0i64 { return server.Reply.redirect("/") }
+    pages.Pages.setup(call, move views.SetupView { error: "", username: "" }, 200u16)?
+}
+
+priv fn setup_create(call: web.Call) -> server.Reply needs { Passwords, pages.Pages, sql.Db, web.LiveTokens, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["username", "password", "confirm_password"], ["username", "password"])?
+    let username: str = form.need("username")?
+    let password: str = form.need("password")?
+    let confirm: str = form.get("confirm_password") ?? ""
+    let count: i64 = db_ok("counting users", try { user_count()? })?
+    if count > 0i64 { return server.Reply.redirect("/") }
+    let checked: Result<(str, str), web.Error> = try { check_account_fields(username.clone(), password, confirm, "Password is required.")? }
+    let (name, password_text): (str, str) = match move checked {
+        .Ok(v) => v,
+        .Err(web.Error.BadRequest(message)) => return pages.Pages.setup(call, move views.SetupView { error: message.clone(), username: trim(username) }, 200u16)?,
+        .Err(e) => fail e,
+    }
+    let hash: str = match (try { Passwords.hash(password_text)? }) {
+        .Ok(h) => h,
+        .Err(secure.CryptoError.Busy) => return busy_reply(),
+        .Err(_) => fail web.Error.Internal("password hashing failed"),
+    }
+    let outcome: Result<str, web.Error> = try { store_account(name, hash, true)? }
+    match move outcome {
+        .Ok(user_id) => {
+            let cookie: str = create_session_cookie(user_id)?
+            let cookies: Vec<str> = []
+            cookies.push(cookie)
+            // The first account lands in the guided AI setup.
+            redirect_with("/onboarding", cookies)
+        },
+        .Err(web.Error.BadRequest(message)) => pages.Pages.setup(call, move views.SetupView { error: message.clone(), username: trim(username) }, 200u16)?,
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sign in / out
+// ---------------------------------------------------------------------------
+
+priv fn login_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, base.Settings, std.sys.Clock } fails { web.Error } {
+    let count: i64 = db_ok("counting users", try { user_count()? })?
+    if count == 0i64 { return server.Reply.redirect("/setup") }
+    let fields: server.Fields = call.ctx.query_fields()
+    web.validate_query(fields, ["next", "username"], [])?
+    let next_raw: str = fields.get("next") ?? "/"
+    let user_raw: str = fields.get("username") ?? ""
+    let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
+    let cfg: base.Config = base.Settings.config()
+    let forgot: bool = mail_recovery_enabled(cfg)
+    let notice: str = if call.ctx.flash() == "account_deleted" { "Account deleted." } else { "" }
+    pages.Pages.login(call, move views.LoginView {
+        error: "",
+        username: trim(user_raw),
+        next: local_target(next_raw),
+        adding: sessions.len() > 0u64,
+        forgot,
+        notice,
+    }, 200u16)?
+}
+
+priv fn login_again(call: web.Call, status: u16, error: str, username: str, next: str) -> server.Reply needs { pages.Pages, sql.Db, base.Settings, std.sys.Clock } fails { web.Error } {
+    let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
+    let cfg: base.Config = base.Settings.config()
+    pages.Pages.login(call, move views.LoginView {
+        error: error.clone(),
+        username: username.clone(),
+        next: next.clone(),
+        adding: sessions.len() > 0u64,
+        forgot: mail_recovery_enabled(cfg),
+        notice: "",
+    }, status)?
+}
+
+priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pages.Pages, sql.Db, base.Settings, web.LiveTokens, OnboardingCheck, std.sys.Clock, std.sys.Random, std.Log } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["username", "password", "next"], ["username", "password"])?
+    let username_field: str = form.need("username")?
+    let password: str = form.need("password")?
+    let next_raw: str = form.get("next") ?? ""
+    let next: str = local_target(next_raw)
+    let username: str = trim(username_field)
+    let user_key: LimitKey = username_key(username.clone())
+    let address_key: LimitKey = key(.LoginAddress, call.ctx.client_address())
+    let keys: Vec<LimitKey> = two_keys(address_key.clone(), user_key.clone())
+    match RateLimits.attempt(keys) {
+        .Err(wait) => {
+            let message: str = "Too many sign-in attempts. ${try_again(wait)}"
+            std.Log.warn("Sign-in attempts limited", [std.log.Field.Str("address", address_key.key.clone())])
+            return login_again(call, 429u16, message, username, next)?
+        },
+        .Ok(_) => (),
+    }
+    // Letter case is ignored, as it is when a username is taken.
+    let auth: Option<AuthRow> = db_ok("loading account", try { find_auth(username.clone())? })?
+    let user_id: Option<str> = match auth { .Some(r) => .Some(r.id.clone()), .None => .None }
+    let stored: Option<str> = match auth { .Some(r) => .Some(r.password_hash.clone()), .None => .None }
+    let expected_hash: Option<str> = stored.clone()
+    let verified: bool = match (try { Passwords.verify_or_dummy(stored, password.clone())? }) {
+        .Ok(v) => v,
+        .Err(secure.CryptoError.Busy) => {
+            // Busy is not a failed sign-in: take back both rate-limit hits and answer 503.
+            RateLimits.forgive(address_key)
+            RateLimits.forgive(user_key)
+            std.Log.warn("Sign-in password check busy", [])
+            return busy_reply()
+        },
+        .Err(_) => false,
+    }
+    let signed_in: Option<str> = match user_id {
+        .Some(id) => if verified { .Some(id) } else { .None },
+        .None => .None,
+    }
+    let .Some(user_id) = signed_in else {
+        return login_again(call, 200u16, "Username or password is incorrect.", username, next)?
+    }
+    let .Some(password_hash) = expected_hash else {
+        return login_again(call, 200u16, "Username or password is incorrect.", username, next)?
+    }
+    // Delete expired sessions (and their live-token entries) before signing in.
+    let now: str = base.stamp()
+    let expired: Vec<str> = db_ok("loading expired sessions", try { expired_session_hashes(now.clone())? })?
+    let _ = db_ok("deleting expired sessions", try { delete_expired_sessions(now)? })?
+    for hash in expired { web.LiveTokens.remove(.Session, hash) }
+    let signed: Option<(str, str)> = sign_in_browser_checked(call.ctx, user_id.clone(), password_hash)?
+    let .Some((session_cookie_text, accounts_cookie_text)) = signed else {
+        return login_again(call, 200u16, "Username or password is incorrect.", username, next)?
+    }
+    RateLimits.clear(user_key)
+    RateLimits.forgive(address_key)
+    let onboarding: bool = if next == "/" {
+        db_ok("checking onboarding", try { OnboardingCheck.needs_onboarding(user_id.clone())? })?
+    } else {
+        false
+    }
+    let destination: str = if onboarding { "/onboarding" } else { next }
+    redirect_with(destination, two_cookies(session_cookie_text, accounts_cookie_text))
+}
+
+priv fn two_keys(first: LimitKey, second: LimitKey) -> Vec<LimitKey> {
+    let out: Vec<LimitKey> = Vec.with_capacity(2u64)
+    out.push(first.clone())
+    out.push(second.clone())
+    out
+}
+
+priv fn logout(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens, std.sys.Clock } fails { web.Error } {
+    let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
+    let ending: Option<str> = session_token(call.ctx)
+    match ending {
+        .Some(t) => end_session(t)?,
+        .None => (),
+    }
+    let others: Vec<str> = []
+    for s in sessions {
+        let is_ending: bool = match ending { .Some(t) => s.token == t, .None => false }
+        if !is_ending { others.push(s.token.clone()) }
+    }
+    if others.len() > 0u64 {
+        let next: str = others[0u64].clone()
+        let rest: Vec<str> = others[1u64..others.len()].to_vec()
+        let (session_cookie_text, accounts_cookie_text): (str, str) = browser_cookies(next, rest)
+        return redirect_with("/", two_cookies(session_cookie_text, accounts_cookie_text))
+    }
+    let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
+    redirect_with("/login", two_cookies(session_cookie_text, accounts_cookie_text))
+}
+
+priv fn logout_all(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens, DeviceSessions, std.sys.Clock } fails { web.Error } {
+    let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
+    let tokens: Vec<str> = []
+    match session_token(call.ctx) {
+        .Some(t) => tokens.push(t),
+        .None => (),
+    }
+    for t in remembered_tokens(call.ctx) { tokens.push(t.clone()) }
+    for token in tokens { end_session(token)? }
+    for s in sessions {
+        let _ = db_ok("revoking devices", try { DeviceSessions.revoke_devices(s.user_id.clone())? })?
+    }
+    let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
+    redirect_with("/login", two_cookies(session_cookie_text, accounts_cookie_text))
+}
+
+// ---------------------------------------------------------------------------
+// New account / switch
+// ---------------------------------------------------------------------------
+
+priv fn new_account_again(call: web.Call, status: u16, error: str, username: str) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    pages.Pages.account_new(call, move views.AccountNewView { account_menu: .None, error: error.clone(), username: username.clone() }, status)?
+}
+
+priv fn new_account_page(call: web.Call) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    pages.Pages.account_new(call, move views.AccountNewView { account_menu: .None, error: "", username: "" }, 200u16)?
+}
+
+priv fn create_account(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pages.Pages, sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["username", "password", "confirm_password"], ["username", "password"])?
+    let username: str = form.need("username")?
+    let password: str = form.need("password")?
+    let confirm: str = form.get("confirm_password") ?? ""
+    let address_key: LimitKey = key(.NewAccount, call.ctx.client_address())
+    let one: Vec<LimitKey> = Vec.with_capacity(1u64)
+    one.push(address_key.clone())
+    match RateLimits.attempt(one) {
+        .Err(wait) => {
+            let message: str = "Too many accounts were created from this network. ${try_again(wait)}"
+            return new_account_again(call, 429u16, message, trim(username.clone()))?
+        },
+        .Ok(_) => (),
+    }
+    let checked: Result<(str, str), web.Error> = try { check_account_fields(username.clone(), password, confirm, "Password is required.")? }
+    let (name, password_text): (str, str) = match move checked {
+        .Ok(v) => v,
+        .Err(web.Error.BadRequest(message)) => {
+            RateLimits.forgive(address_key.clone())
+            return new_account_again(call, 200u16, message, trim(username))?
+        },
+        .Err(e) => {
+            RateLimits.forgive(address_key.clone())
+            fail e
+        },
+    }
+    let hash: str = match (try { Passwords.hash(password_text)? }) {
+        .Ok(h) => h,
+        .Err(secure.CryptoError.Busy) => {
+            RateLimits.forgive(address_key.clone())
+            return busy_reply()
+        },
+        .Err(_) => {
+            RateLimits.forgive(address_key.clone())
+            fail web.Error.Internal("password hashing failed")
+        },
+    }
+    let created: Result<str, web.Error> = try { store_account(name, hash, false)? }
+    let counted: bool = match created.clone() {
+        .Ok(_) => true,
+        .Err(web.Error.BadRequest(message)) => message == USERNAME_TAKEN,
+        _ => false,
+    }
+    if !counted { RateLimits.forgive(address_key.clone()) }
+    match move created {
+        .Ok(user_id) => {
+            let (session_cookie_text, accounts_cookie_text): (str, str) = sign_in_browser(call.ctx, user_id)?
+            redirect_with("/", two_cookies(session_cookie_text, accounts_cookie_text))
+        },
+        .Err(web.Error.BadRequest(message)) => new_account_again(call, 200u16, message, trim(username))?,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn switch_account(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["user_id"], ["user_id"])?
+    let target_id: str = form.need("user_id")?
+    if target_id == call.session.user_id { return server.Reply.redirect("/") }
+    let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
+    let target: Option<BrowserSession> = .None
+    for s in sessions.clone() {
+        if s.user_id == target_id { target = .Some(s.clone()); break }
+    }
+    let .Some(found) = target else { return server.Reply.redirect("/login") }
+    let others: Vec<str> = []
+    for s in sessions.clone() {
+        if s.token != found.token { others.push(s.token.clone()) }
+    }
+    let (session_cookie_text, accounts_cookie_text): (str, str) = browser_cookies(found.token.clone(), others)
+    redirect_with("/", two_cookies(session_cookie_text, accounts_cookie_text))
+}
+
+// ---------------------------------------------------------------------------
+// Password change
+// ---------------------------------------------------------------------------
+
+priv fn password_reset_again(call: web.Call, status: u16, error: str) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    pages.Pages.password_reset(call, move views.PasswordResetView { account_menu: .None, error: error.clone() }, status)?
+}
+
+priv fn reset_password_page(call: web.Call) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    password_reset_again(call, 200u16, "")?
+}
+
+priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pages.Pages, sql.Db, web.LiveTokens, DeviceSessions, std.sys.Clock, std.sys.Random, std.Log } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["current_password", "new_password", "confirm_password"], ["current_password", "new_password"])?
+    let current_password: str = form.need("current_password")?
+    let new_password: str = form.need("new_password")?
+    let confirm_password: str = form.get("confirm_password") ?? ""
+    let user_id: str = call.session.user_id.clone()
+    let limit_key: LimitKey = key(.Password, user_id.clone())
+    let one: Vec<LimitKey> = []
+    one.push(limit_key.clone())
+    match RateLimits.attempt(one) {
+        .Err(wait) => {
+            let message: str = "Too many password attempts. ${try_again(wait)}"
+            std.Log.warn("Password checks limited", [std.log.Field.Str("user_id", user_id.clone())])
+            return password_reset_again(call, 429u16, message)?
+        },
+        .Ok(_) => (),
+    }
+    let stored: Option<str> = db_ok("loading password", try { password_hash_of(user_id.clone())? })?
+    let .Some(stored_hash) = stored else { fail web.Error.NotFound }
+    let current_ok: bool = match (try { Passwords.verify_or_dummy(.Some(stored_hash.clone()), current_password.clone())? }) {
+        .Ok(v) => v,
+        .Err(secure.CryptoError.Busy) => {
+            RateLimits.forgive(limit_key.clone())
+            return busy_reply()
+        },
+        .Err(_) => false,
+    }
+    if !current_ok {
+        return password_reset_again(call, 200u16, "Current password is incorrect.")?
+    }
+    RateLimits.clear(limit_key)
+    match (try { check_new_password(new_password.clone(), confirm_password, "New password is required.")? }) {
+        .Ok(_) => (),
+        .Err(web.Error.BadRequest(message)) => return password_reset_again(call, 200u16, message)?,
+        .Err(e) => fail e,
+    }
+    let password_hash: str = match (try { Passwords.hash(new_password)? }) {
+        .Ok(h) => h,
+        .Err(secure.CryptoError.Busy) => return busy_reply(),
+        .Err(_) => fail web.Error.Internal("password hashing failed"),
+    }
+    let token: str = new_token()?
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_text: str = base.stamp_of(now)
+    let expires_text: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
+    let new_hash: str = token_hash(token.clone())
+    let old_hashes: Vec<str> = []
+    let device_hashes: Vec<str> = []
+    let tx_result: Result<bool, sql.Error> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            provide { sql.InTx(tx.id()) } {
+                let changed: i64 = update_password_hash(user_id.clone(), password_hash.clone(), stored_hash.clone())?
+                if changed == 0i64 {
+                    false
+                } else {
+                    let sessions_now: Vec<str> = session_hashes_for_user(user_id.clone())?
+                    for hash in sessions_now { old_hashes.push(hash.clone()) }
+                    let devices_now: Vec<str> = DeviceSessions.revoke_devices_in(tx.id(), user_id.clone())?
+                    for hash in devices_now { device_hashes.push(hash.clone()) }
+                    let _ = sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(user_id.clone())])?
+                    let _ = sql.exec("DELETE FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'", [sql.text(user_id.clone())])?
+                    let _ = insert_session(new_hash.clone(), user_id.clone(), now_text.clone(), expires_text.clone())?
+                    true
+                }
+            }
+        })?
+    }
+    let changed: bool = db_ok("changing password", tx_result)?
+    if !changed {
+        return password_reset_again(call, 200u16, "Current password is incorrect.")?
+    }
+    for hash in old_hashes { web.LiveTokens.remove(.Session, hash) }
+    for hash in device_hashes { web.LiveTokens.remove(.Device, hash) }
+    web.LiveTokens.add_owned(.Session, new_hash, user_id.clone())
+    redirect_with("/settings#settings-account", two_cookies(session_cookie(token), server.flash_cookie("password_changed")))
+}
+
+// ---------------------------------------------------------------------------
+// Delete account
+// ---------------------------------------------------------------------------
+
+priv fn delete_account_page(call: web.Call) -> server.Reply needs { sql.Db, GroupInfo, pages.Pages } fails { web.Error } {
+    let username: Option<str> = db_ok("loading username", try { username_of(call.session.user_id.clone())? })?
+    let .Some(name) = username else { fail web.Error.NotFound }
+    let sharing: Vec<str> = db_ok("loading group dependents", try { GroupInfo.ai_dependents(call.session.user_id.clone())? })?
+    pages.Pages.account_delete(call, move views.AccountDeleteView { account_menu: .None, username: name, sharing }, 200u16)?
+}
+
+priv fn delete_account(call: web.Call) -> server.Reply needs { sql.Db, GroupLeave, DeviceSessions, AccountCleanup, web.LiveTokens, std.sys.Clock, std.Log } fails { web.Error } {
+    let user_id: str = call.session.user_id.clone()
+    let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
+    AccountCleanup.forget_account(user_id.clone())
+    let cloud: Option<CloudLinkRow> = db_ok("loading cloud link", try { cloud_link(user_id.clone())? })?
+    let deleted: DeletedAccount = db_ok("deleting account", try { delete_user(user_id.clone())? })?
+    AccountCleanup.forget_account(user_id.clone())
+    for hash in deleted.session_hashes.clone() { web.LiveTokens.remove(.Session, hash) }
+    for hash in deleted.device_hashes.clone() { web.LiveTokens.remove(.Device, hash) }
+    AccountCleanup.forget_recipes(deleted.endpoints.clone(), deleted.recipes.clone())
+    match cloud {
+        .Some(link) => AccountCleanup.revoke_cloud_token(link.hub_url, link.token),
+        .None => (),
+    }
+    std.Log.info("Account deleted", [std.log.Field.Str("user_id", user_id.clone())])
+    let others: Vec<str> = []
+    for s in sessions {
+        if s.user_id != user_id { others.push(s.token.clone()) }
+    }
+    let flash: str = server.flash_cookie("account_deleted")
+    if others.len() > 0u64 {
+        let next: str = others[0u64].clone()
+        let rest: Vec<str> = others[1u64..others.len()].to_vec()
+        let (session_cookie_text, accounts_cookie_text): (str, str) = browser_cookies(next, rest)
+        return redirect_with("/", three_cookies(session_cookie_text, accounts_cookie_text, flash))
+    }
+    let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
+    redirect_with("/login", three_cookies(session_cookie_text, accounts_cookie_text, flash))
+}
+
+// ---------------------------------------------------------------------------
+// Feature and Gate layers
+// ---------------------------------------------------------------------------
+
+/// Accounts routes: setup, sign-in/out, account new/switch, password, delete account.
+pub layer Accounts: web.Feature needs { web.Feature, pages.Pages, Passwords, RateLimits, base.Settings, GroupInfo, GroupLeave, OnboardingCheck, DeviceSessions, AccountCleanup, sqlite.Db, web.LiveTokens, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/setup", web.id(ACCOUNTS, R_SETUP_GET, .Public))?
+        web.route(mut b, .Post, "/setup", web.id(ACCOUNTS, R_SETUP_POST, .Public))?
+        web.route(mut b, .Get, "/login", web.id(ACCOUNTS, R_LOGIN_GET, .Public))?
+        web.route(mut b, .Post, "/login", web.id(ACCOUNTS, R_LOGIN_POST, .Public))?
+        web.route(mut b, .Post, "/logout", web.id(ACCOUNTS, R_LOGOUT, .Public))?
+        web.route(mut b, .Post, "/logout/all", web.id(ACCOUNTS, R_LOGOUT_ALL, .Public))?
+        web.route(mut b, .Get, "/accounts/new", web.id(ACCOUNTS, R_NEW_ACCOUNT_GET))?
+        web.route(mut b, .Post, "/accounts/new", web.id(ACCOUNTS, R_NEW_ACCOUNT_POST))?
+        web.route(mut b, .Post, "/accounts/switch", web.id(ACCOUNTS, R_SWITCH))?
+        web.route(mut b, .Get, "/settings/password", web.id(ACCOUNTS, R_PASSWORD_GET))?
+        web.route(mut b, .Post, "/settings/password", web.id(ACCOUNTS, R_PASSWORD_POST))?
+        web.route(mut b, .Get, "/settings/delete-account", web.id(ACCOUNTS, R_DELETE_GET))?
+        web.route(mut b, .Post, "/settings/delete-account", web.id(ACCOUNTS, R_DELETE_POST))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(ACCOUNTS) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_SETUP_GET => setup_page(call)?,
+            R_SETUP_POST => setup_create(call)?,
+            R_LOGIN_GET => login_page(call)?,
+            R_LOGIN_POST => login(call)?,
+            R_LOGOUT => logout(call)?,
+            R_LOGOUT_ALL => logout_all(call)?,
+            R_NEW_ACCOUNT_GET => new_account_page(call)?,
+            R_NEW_ACCOUNT_POST => create_account(call)?,
+            R_SWITCH => switch_account(call)?,
+            R_PASSWORD_GET => reset_password_page(call)?,
+            R_PASSWORD_POST => reset_password(call)?,
+            R_DELETE_GET => delete_account_page(call)?,
+            R_DELETE_POST => delete_account(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}
+
+/// `web.Gate` over the cookie sessions: reads the active and remembered sessions, promotes a
+/// remembered account when the active cookie ended, extends a session once a day, sets the
+/// account menu for `base.html`, and attaches session/accounts cookies unless the handler
+/// already set that cookie.
+pub layer CookieGate: web.Gate needs { sqlite.Db, web.LiveTokens, std.sys.Clock } {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let sessions: Vec<BrowserSession> = browser_sessions(ctx)?
+        if sessions.len() == 0u64 {
+            let count: i64 = db_ok("counting users", try { user_count()? })?
+            if count == 0i64 { return web.Admit.Answer(server.full_page_redirect(ctx, "/setup")) }
+            return web.Admit.Answer(login_redirect(ctx))
+        }
+        let active: BrowserSession = sessions[0u64].clone()
+        let others: Vec<str> = []
+        for i in 1u64..sessions.len() { others.push(sessions[i].token.clone()) }
+        let cookies: Vec<(str, str)> = Vec.with_capacity(2u64)
+        let promoted: bool = match session_token(ctx) {
+            .Some(t) => t != active.token,
+            .None => true,
+        }
+        if promoted || !extended_recently(active.expires_at) {
+            extend_session(active.token.clone())?
+            cookies.push((SESSION_COOKIE, session_cookie(active.token.clone())))
+        }
+        if others != remembered_tokens(ctx) {
+            cookies.push((ACCOUNTS_COOKIE, accounts_cookie(others)))
+        }
+        let menu: web.AccountMenu = load_account_menu(active.user_id.clone(), sessions.clone())?
+        web.Admit.Pass(web.Session { user_id: active.user_id, menu: .Some(menu), cookies })
+
+        }}
+    fn finish(call: web.Call, move res: http.Response) -> http.Response {
+        provide { sqlite.SqlDb } {
+        web.keep_recipe_view_response(call, move res)
+
+        }}
+}
+

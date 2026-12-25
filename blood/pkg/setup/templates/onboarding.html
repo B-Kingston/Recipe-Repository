@@ -1,0 +1,125 @@
+{{template "base" .}}{{define "title"}}Connect your AI · Recipe Repository{{end}}{{define "content"}}
+<section class="onboarding" aria-labelledby="onboarding-title">
+  <header class="onboarding-hero">
+    <div class="onboarding-hero-copy">
+      <p class="eyebrow">{{if (eq $.view "success")}}Step 3 of 3 · Start cooking{{else if (eq $.view "api-key")}}Step 2 of 3 · Connect{{else}}Step 1 of 3 · Choose your AI{{end}}</p>
+      <h1 id="onboarding-title">{{if (eq $.view "success")}}Your provider is ready to cook{{else if (eq $.view "api-key")}}Add an API key{{else}}Let’s connect your AI{{end}}</h1>
+      <p class="deck">{{if (eq $.view "success")}}Everything is set up. Recipe Repository will use it to research recipes, clean up video imports, and answer questions in the recipe chat.{{else if (eq $.view "api-key")}}Pick any supported provider or point to a server of your own. Once the key is saved it becomes your active provider.{{else}}Recipe Repository uses an AI provider to research recipes, read videos, and power the recipe chat. Choose the one that suits you — you can switch or disconnect it anytime in Settings.{{end}}</p>
+    </div>
+    <ol class="onboarding-steps" aria-label="Setup progress">
+      <li class="onboarding-step{{if (eq $.view "choose")}} is-current{{else}} is-done{{end}}"{{if (eq $.view "choose")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">{{if (eq $.view "choose")}}1{{else}}&#10003;{{end}}</span>
+        <span class="onboarding-step-copy"><strong>Choose provider</strong><em>A service and its key</em></span>
+      </li>
+      <li class="onboarding-step{{if (eq $.view "api-key")}} is-current{{else if (eq $.view "success")}} is-done{{end}}"{{if (eq $.view "api-key")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">{{if (eq $.view "api-key")}}2{{else if (eq $.view "success")}}&#10003;{{else}}2{{end}}</span>
+        <span class="onboarding-step-copy"><strong>Connect</strong><em>Paste an API key</em></span>
+      </li>
+      <li class="onboarding-step{{if (eq $.view "success")}} is-current{{end}}"{{if (eq $.view "success")}} aria-current="step"{{end}}>
+        <span class="onboarding-step-marker" aria-hidden="true">3</span>
+        <span class="onboarding-step-copy"><strong>Start cooking</strong><em>Open your library</em></span>
+      </li>
+    </ol>
+  </header>
+
+  {{if (ne $.notice "")}}<p class="notice onboarding-message" role="status">{{$.notice}}</p>{{end}}
+  {{if (ne $.error "")}}<p class="error onboarding-message" role="alert">{{$.error}}</p>{{end}}
+
+  {{if (eq $.view "success")}}
+  <div class="onboarding-success">
+    <div class="onboarding-success-seal" aria-hidden="true">&#10003;</div>
+    <div class="onboarding-success-copy">
+      <p class="eyebrow">Connected</p>
+      <h2>Your provider is connected</h2>
+      {{if (ne $.active_summary "")}}<p class="onboarding-success-summary"><span class="muted">Generating with</span> <strong>{{$.active_summary}}</strong></p>{{end}}
+      <p class="deck">Add a recipe whenever you are ready, or browse your library. You can change provider, model, or reasoning effort in Settings at any time.</p>
+      <ul class="onboarding-points onboarding-points--row">
+        <li>Research recipes with AI</li>
+        <li>Clean up video imports</li>
+        <li>Ask questions in recipe chat</li>
+      </ul>
+      <div class="onboarding-actions">
+        <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+          <button class="primary" type="submit">Start cooking</button>
+        </form>
+        <a class="button" href="/onboarding">Connect another provider</a>
+        <a class="button quiet" href="/settings#settings-ai">Review in Settings</a>
+      </div>
+    </div>
+  </div>
+  {{else if (eq $.view "api-key")}}
+  <div class="onboarding-panel">
+    <p class="breadcrumb onboarding-back"><a href="/onboarding"><span aria-hidden="true">←</span> Choose a different provider</a></p>
+    <h2>Connect with an API key</h2>
+    <p class="muted block-note">Pick a provider and paste its key. The key is stored in this server’s database and only ever shown masked in Settings.</p>
+    <form method="post" action="/onboarding/endpoint" data-add-provider data-busy-label="Connecting…">
+      <label for="add_provider">Provider</label>
+      <select id="add_provider" name="provider">
+        {{range $.presets}}
+        <option value="{{.key}}" data-custom="{{.custom}}"{{if (eq .key $.selected_preset)}} selected{{end}}>{{.label}}</option>
+        {{end}}
+      </select>
+      <div data-custom-fields>
+        <label for="add_base_url">Server URL <span class="muted">(other servers only)</span></label>
+        <input type="url" id="add_base_url" name="base_url" value="{{$.custom_base_url}}" placeholder="http://localhost:11434/v1">
+        <label for="add_model">Model <span class="muted">(other servers only)</span></label>
+        <input type="text" id="add_model" name="model" value="{{$.custom_model}}" placeholder="llama3.3" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <label for="add_api_key">API key</label>
+      <input type="password" id="add_api_key" name="api_key" autocomplete="off" aria-describedby="onboarding-key-hint">
+      <p class="muted" id="onboarding-key-hint">Paste the key alone, without spaces. A custom server that needs no key can leave this empty.</p>
+      <div class="onboarding-actions">
+        <button class="primary" type="submit">Connect provider</button>
+        <a class="button" href="/onboarding">Back</a>
+      </div>
+    </form>
+  </div>
+  {{else}}
+  {{if $.ai_ready}}
+  <div class="onboarding-current">
+    <div>
+      <p class="eyebrow">{{if (ne $.shared_ai_owner "")}}Shared setup ready{{else}}Already connected{{end}}</p>
+      <h2>{{if (ne $.shared_ai_owner "")}}You’re using {{$.shared_ai_owner}}’s AI logins{{else}}You’re ready to cook{{end}}</h2>
+      <p class="muted">{{if (ne $.shared_ai_owner "")}}Your group shares {{$.active_summary}} with you. Connect your own provider below if you would rather use one of your own.{{else}}Recipes will generate with {{$.active_summary}}. You can change this anytime.{{end}}</p>
+    </div>
+    <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+      <button class="primary" type="submit">Start cooking</button>
+    </form>
+  </div>
+  {{end}}
+
+  <div class="onboarding-provider-grid">
+    <article class="onboarding-provider">
+      <div class="onboarding-provider-head">
+        <span class="onboarding-provider-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H20M16.5 12v3M19 12v2.5"/></svg>
+        </span>
+        <span class="onboarding-provider-badges">
+          {{if $.api_key_active}}<span class="codex-status codex-status--connected">In use</span>
+          {{else if (gt $.endpoint_count 0)}}<span class="codex-status codex-status--connected">Connected</span>{{end}}
+        </span>
+      </div>
+      <h2>API key</h2>
+      <p class="deck">Connect OpenAI, Anthropic, Gemini, Mistral, DeepSeek, OpenRouter, Groq, or another provider — including a server on your own network.</p>
+      <ul class="onboarding-points">
+        <li>Any major provider or a custom server</li>
+        <li>{{if (eq $.endpoint_count 1)}}1 key saved{{else if (gt $.endpoint_count 1)}}{{$.endpoint_count}} keys saved{{else}}Keys stay on this server{{end}}</li>
+      </ul>
+      <div class="onboarding-provider-action">
+        <a class="button primary" href="/onboarding/api-key">{{if (gt $.endpoint_count 0)}}Add another key{{else}}Use an API key{{end}}</a>
+      </div>
+    </article>
+  </div>
+  {{end}}
+
+  {{if (ne $.view "success")}}
+  <div class="onboarding-footer">
+    <p class="muted">No rush — you can connect or change your provider anytime in Settings. API keys stay on this server.</p>
+    <form method="post" action="/onboarding/skip" data-busy-label="Skipping for now…">
+      <button class="quiet" type="submit">{{if (eq $.view "api-key")}}Skip for now{{else}}Skip for now — connect later in Settings{{end}}</button>
+    </form>
+  </div>
+  {{end}}
+</section>
+
+{{end}}

@@ -1,0 +1,167 @@
+/// Draft generation as a background job, and the reusable function media imports call to
+/// store a draft from an already-built prompt and evidence.
+namespace drafts;
+
+/// Called after a draft is stored so the media/embedding packages can match its step moments.
+pub shareable service MomentMatcher default MomentMatcher.None {
+    fn on_new_draft(user_id: str, draft_id: str);
+}
+
+pub layer MomentMatcher.None: MomentMatcher {
+    fn on_new_draft(_user_id: str, _draft_id: str) {}
+}
+
+/// The JSON payload of a draft job. `draft_id` is the id the stored draft must use (empty to
+/// generate a fresh one); `alter_from` is the source draft for alteration post-processing.
+pub fn job_payload(
+    user_id: str,
+    prompt: str,
+    evidence_json: str,
+    attribution: Option<recipe.Source>,
+    draft_id: str,
+    alter_from: str,
+) -> str {
+    let title: str = ""
+    let url: str = ""
+    match attribution {
+        .Some(source) => {
+            title = source.title.clone()
+            url = source.url.clone()
+        },
+        .None => (),
+    }
+    aiwire.canonical_json(aiwire.json_obj([
+        ("user_id", aiwire.j_str(user_id)),
+        ("prompt", aiwire.j_str(prompt)),
+        ("evidence_json", aiwire.j_str(evidence_json)),
+        ("attribution_title", aiwire.j_str(title)),
+        ("attribution_url", aiwire.j_str(url)),
+        ("draft_id", aiwire.j_str(draft_id)),
+        ("alter_from", aiwire.j_str(alter_from)),
+    ]))
+}
+
+priv fn field_str(payload: std.json.Value, key: str) -> str {
+    let value: std.json.Value = aiwire.json_field_or_null(payload, key)
+    aiwire.json_string(value) ?? ""
+}
+
+/// One string field of a draft job payload (for the polling page).
+pub fn job_field(payload: str, key: str) -> str {
+    match aiwire.parse_json(payload) {
+        .Some(value) => field_str(value, key),
+        .None => "",
+    }
+}
+
+/// Generates a recipe through the AI worker, stores it as a new draft of the user's and
+/// returns the draft id. The caller builds the prompt (and any attribution source).
+pub fn create_generated_draft(
+    user_id: str,
+    prompt: str,
+    evidence_json: str,
+    attribution: Option<recipe.Source>,
+    job: str,
+) -> str needs {
+    sql.Db, std.Log, std.sys.Clock, std.sys.Random, aiworker.Worker,
+} fails { web.Error } {
+    create_generated_draft_as(user_id, prompt, evidence_json, attribution, job, "")?
+}
+
+/// As [[create_generated_draft]], storing the draft under `draft_id` when it is not empty.
+pub fn create_generated_draft_as(
+    user_id: str,
+    prompt: str,
+    evidence_json: str,
+    attribution: Option<recipe.Source>,
+    job: str,
+    draft_id: str,
+) -> str needs {
+    sql.Db, std.Log, std.sys.Clock, std.sys.Random, aiworker.Worker,
+} fails { web.Error } {
+    let evidence: bool = !scale.trim_unicode(evidence_json.clone()).is_empty()
+    let input: aiworker.GenerateInput = aiworker.GenerateInput {
+        user_id: user_id.clone(),
+        prompt: prompt.clone(),
+        evidence,
+        job: job.clone(),
+    }
+    let reply: aiworker.GenerateReply = aiworker.Worker.generate(input)?
+    let all_sources: Vec<recipe.Source> = []
+    for source in reply.sources.clone() { all_sources.push(source.clone()) }
+    match attribution {
+        .Some(source) => all_sources.push(source.clone()),
+        .None => (),
+    }
+    let sources: Vec<recipe.Source> = aiwire.dedupe_sources(all_sources)
+    let recipe_json: str = std.json.encode(reply.recipe)
+    let sources_json: str = std.json.encode(sources)
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let now: str = base.stamp_of(wall)
+    let added: std.time.Timestamp = try {
+        std.time.add(wall, std.time.seconds(DRAFT_HOURS * 3600i64))?
+    } catch {
+        _ => fail web.Error.Internal("could not compute a draft expiry"),
+    }
+    let expires_at: str = base.stamp_of(added)
+    let id: str = try {
+        if draft_id == "" {
+            library.create_draft(user_id, recipe_json, sources_json, evidence_json, now, expires_at)?
+        } else {
+            library.create_draft_as(user_id, draft_id.clone(), recipe_json, sources_json, evidence_json, now, expires_at)?
+        }
+    } catch {
+        sql.Error.NotFound => fail web.Error.NotFound,
+        e => fail base.db_error("storing a draft", e),
+    }
+    id
+}
+
+priv fn run_draft_job(job: web.Job) -> str needs {
+    sql.Db, std.Log, std.sys.Clock, std.sys.Random, aiworker.Worker, MomentMatcher,
+} fails { web.Error } {
+    let payload: std.json.Value = match aiwire.parse_json(job.payload) {
+        .Some(v) => v,
+        .None => fail web.Error.Internal("a draft job payload was not JSON"),
+    }
+    let user_id: str = field_str(payload.clone(), "user_id")
+    let prompt: str = field_str(payload.clone(), "prompt")
+    let evidence_json: str = field_str(payload.clone(), "evidence_json")
+    let title: str = field_str(payload.clone(), "attribution_title")
+    let url: str = field_str(payload.clone(), "attribution_url")
+    let draft_id: str = field_str(payload.clone(), "draft_id")
+    let alter_from: str = field_str(payload, "alter_from")
+    let attribution: Option<recipe.Source> = if title.is_empty() && url.is_empty() {
+        Option.None
+    } else {
+        Option.Some { value: recipe.Source { title, url } }
+    }
+    let id: str = create_generated_draft_as(user_id.clone(), prompt, evidence_json, attribution, job.id.clone(), draft_id)?
+    if alter_from != "" {
+        try { library.copy_draft_thumbnails(alter_from.clone(), id.clone())? } catch { e => fail base.db_error("copying draft thumbnails", e) }
+        try { library.copy_draft_moment_pool(alter_from, id.clone())? } catch { e => fail base.db_error("copying draft moments", e) }
+        MomentMatcher.on_new_draft(user_id, id.clone())
+    }
+    encode_ok(id)
+}
+
+/// Runs draft generation jobs (`kind = "draft"`); the result is a JSON envelope carrying the
+/// new draft id or the encoded failure so the waiting handler keeps the exact error kind.
+pub layer DraftWork: web.JobWork needs {
+    web.JobWork, sqlite.Db, std.Log, std.sys.Clock, std.sys.Random, aiworker.Worker, MomentMatcher,
+} {
+    fn run(job: web.Job) -> web.JobState {
+        provide { sqlite.SqlDb } {
+        if job.kind != "draft" { return web.JobWork.run(job) }
+        let outcome: Result<str, web.Error> = try {
+            Result.Ok { value: run_draft_job(job)? }
+        } catch {
+            e => Result.Ok { value: encode_error(e) },
+        }
+        match outcome {
+            .Ok(text) => web.JobState.Done(text),
+            .Err(error) => web.JobState.Failed(web.Error.user_message(error)),
+        }
+
+        }}
+}

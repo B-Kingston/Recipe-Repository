@@ -1,0 +1,105 @@
+namespace search
+
+/// The real database layer of `IndexStore`, over `pkg/library`'s SQL accessors.
+/// Patch for review-e1: production wiring for `IndexStore` when `sql.Db` is provided.
+pub layer IndexStore.Library: IndexStore needs { sqlite.Db } {
+    fn index_sources(user_id: Option<str>) -> Vec<library.IndexSource> fails { Error } {
+        provide { sqlite.SqlDb } {
+        try {
+            let rows: Vec<library.IndexSource> = library.index_sources(user_id)?
+            rows
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+
+        }}
+
+    fn index_candidates(user_id: Option<str>, all: bool) -> Vec<library.IndexCandidate> fails { Error } {
+        provide { sqlite.SqlDb } {
+        try {
+            let rows: Vec<library.IndexCandidate> = library.index_candidates(user_id, all)?
+            rows
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+
+        }}
+
+    fn store_embedding(recipe_id: str, document: str, vector: Vec<f32>, built_from: str) fails { Error } {
+        provide { sqlite.SqlDb } {
+        let result: () = try {
+            library.store_embedding(recipe_id, document, vector.view_of(), built_from)?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+        let _ = result
+
+        }}
+
+    fn confirm_embedding(recipe_id: str, document: str, built_from: str) fails { Error } {
+        provide { sqlite.SqlDb } {
+        let result: () = try {
+            library.confirm_embedding(recipe_id, document, built_from)?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+        let _ = result
+
+        }}
+
+    fn newest_embedding() -> Option<(str, Vec<f32>)> fails { Error } {
+        provide { sqlite.SqlDb } {
+        try {
+            library.newest_embedding()?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+
+        }}
+
+    fn clear_embeddings() fails { Error } {
+        provide { sqlite.SqlDb } {
+        let result: () = try {
+            library.clear_embeddings()?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+        let _ = result
+
+        }}
+
+    fn indexed_recipes(user_id: str) -> Vec<Indexed> fails { Error } {
+        provide { sqlite.SqlDb } {
+        let rows: Vec<library.Indexed> = try {
+            library.indexed_recipes(user_id)?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+        let out: Vec<Indexed> = Vec.with_capacity<Indexed>(rows.len())
+        for row in move rows {
+            out.push(Indexed { id: row.id, title: row.title, vector: row.vector })
+        }
+        out
+
+        }}
+
+    fn recipe_vector(recipe_id: str) -> Option<Vec<f32>> fails { Error } {
+        provide { sqlite.SqlDb } {
+        try {
+            library.recipe_vector(recipe_id)?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+
+        }}
+
+    fn keyword_search_selected(user_id: str) -> bool fails { Error } {
+        provide { sqlite.SqlDb } {
+        try {
+            settings.keyword_search_selected(user_id)?
+        } catch {
+            e => fail Error { message: "${std.text.show(e)}" },
+        }
+
+        }}
+}

@@ -1,0 +1,2351 @@
+/// Ported `src/tests/auth.rs` tests plus the security rules of AGENTS.md "Accounts and auth".
+/// Test-only password layer uses `std.crypto` directly (production uses `pkg/secure`).
+namespace accounts
+
+// Test-only hashes use the minimum Argon2id parameters (still valid PHC strings accepted by
+// the Rust argon2 crate) so the ported suite stays fast; compatibility with production
+// 19456/2/1 hashes is proved against a real Rust-generated fixture separately.
+const TEST_PHC_MEM: u32 = 8u32
+const TEST_PHC_ITERS: u32 = 1u32
+const TEST_PHC_PAR: u32 = 1u32
+const TEST_PHC_TAG: u64 = 32u64
+
+priv struct TestPhc {
+    priv salt: Vec<u8>,
+    priv tag: Vec<u8>,
+    priv mem_kib: u32,
+    priv iterations: u32,
+    priv parallelism: u32,
+}
+
+priv fn test_phc_decimal(text: str) -> Option<u64> {
+    if text.len == 0u64 || text.len > 20u64 { return .None }
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { return .None }
+    }
+    let n: u64 = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+priv fn test_phc_parse(stored: str) -> Option<TestPhc> {
+    if stored.len == 0u64 || stored.len > 2048u64 { return .None }
+    let parts: Vec<str> = stored.split("$")
+    if parts.len() != 6u64 { return .None }
+    if parts[0u64] != "" || parts[1u64] != "argon2id" || parts[2u64] != "v=19" { return .None }
+    let params: Vec<str> = parts[3u64].split(",")
+    if params.len() != 3u64 { return .None }
+    let mem: Option<u64> = .None
+    let iters: Option<u64> = .None
+    let par: Option<u64> = .None
+    for item in params {
+        let eq: u64 = match (try { item.find("=")? }) {
+            .Ok(i) => i,
+            .Err(_) => return .None,
+        }
+        if eq == 0u64 || eq + 1u64 >= item.len { return .None }
+        let key: str = item[0u64..eq].clone()
+        let val: str = item[eq + 1u64..item.len()].clone()
+        let n: u64 = match test_phc_decimal(val) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if key == "m" { if mem is .Some(_) { return .None }; mem = .Some(n) }
+        else if key == "t" { if iters is .Some(_) { return .None }; iters = .Some(n) }
+        else if key == "p" { if par is .Some(_) { return .None }; par = .Some(n) }
+        else { return .None }
+    }
+    let (mv, iv, pv): (u64, u64, u64) = match (mem, iters, par) {
+        (.Some(a), .Some(b), .Some(c)) => (a, b, c),
+        _ => return .None,
+    }
+    if mv == 0u64 || mv > 262_144u64 || iv == 0u64 || iv > 16u64 || pv == 0u64 || pv > 16u64 || mv < pv * 8u64 {
+        return .None
+    }
+    let salt: Vec<u8> = match (try { std.enc.base64_decode_vec(parts[4u64], std.enc.Base64.StandardNoPad)? }) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let tag: Vec<u8> = match (try { std.enc.base64_decode_vec(parts[5u64], std.enc.Base64.StandardNoPad)? }) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if salt.len() < 8u64 || salt.len() > 64u64 || tag.len() < 4u64 || tag.len() > 64u64 { return .None }
+    .Some(TestPhc { salt, tag, mem_kib: mv.to_u32(), iterations: iv.to_u32(), parallelism: pv.to_u32() })
+}
+
+priv fn test_argon2(password: str, salt: [u8], mem: u32, iters: u32, par: u32, len: u64) -> Option<Vec<u8>> {
+    match (try { std.crypto.argon2id(password, salt, mem, iters, par, len)? }) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn test_verify_password(password: str, stored: str) -> bool {
+    let parsed: TestPhc = match test_phc_parse(stored) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let computed: Vec<u8> = match test_argon2(password, parsed.salt.view_of(), parsed.mem_kib, parsed.iterations, parsed.parallelism, parsed.tag.len()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    std.crypto.ct_eq(computed.view_of(), parsed.tag.view_of())
+}
+
+/// Test stand-in for `groups::leave_group_in`: removes the user's grants both ways, the
+/// membership, and unsets shared recipes; dissolves a group left with one member.
+/// Test-only no-op hook layers: production never provides these.
+pub layer GroupLeave.None: GroupLeave {
+    fn ready() -> bool { true }
+    fn leave_group_in(_tx_id: u64, _user_id: str) fails { sql.Error } {}
+}
+pub layer GroupInfo.None: GroupInfo {
+    fn ready() -> bool { true }
+    fn ai_dependents(_user_id: str) -> Vec<str> fails { sql.Error } { [] }
+}
+pub layer OnboardingCheck.None: OnboardingCheck {
+    fn ready() -> bool { true }
+    fn needs_onboarding(_user_id: str) -> bool fails { sql.Error } { false }
+}
+pub layer DeviceSessions.None: DeviceSessions {
+    fn ready() -> bool { true }
+    fn revoke_devices(_user_id: str) fails { sql.Error } {}
+    fn revoke_devices_in(_tx_id: u64, _user_id: str) -> Vec<str> fails { sql.Error } { [] }
+}
+pub layer AccountCleanup.None: AccountCleanup {
+    fn ready() -> bool { true }
+    fn forget_account(_user_id: str) {}
+    fn forget_recipes(_endpoints: Vec<str>, _recipes: Vec<str>) {}
+    fn revoke_cloud_token(_hub_url: str, _token: str) {}
+}
+
+pub layer GroupLeave.Test: GroupLeave needs { sqlite.Db } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn leave_group_in(tx_id: u64, user_id: str) fails { sql.Error } {
+        provide { sqlite.SqlDb } {
+        provide { sql.InTx(tx_id) } {
+            let group: Option<str> = sql.scalar_opt<str>("SELECT group_id FROM group_members WHERE user_id = ?1", [sql.text(user_id.clone())])?
+            let .Some(group_id) = group else { return }
+            let _ = sql.exec("DELETE FROM ai_grants WHERE granter_id = ?1 OR grantee_id = ?1", [sql.text(user_id.clone())])?
+            let _ = sql.exec("DELETE FROM group_members WHERE user_id = ?1", [sql.text(user_id.clone())])?
+            let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE user_id = ?1 AND shared <> 0", [sql.text(user_id.clone())])?
+            let left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM group_members WHERE group_id = ?1", [sql.text(group_id.clone())])?
+            if left <= 1i64 {
+                let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE shared <> 0 AND user_id IN (SELECT user_id FROM group_members WHERE group_id = ?1)", [sql.text(group_id.clone())])?
+                let _ = sql.exec("DELETE FROM account_groups WHERE id = ?1", [sql.text(group_id)])?
+            }
+        }
+
+        }}
+}
+
+priv fn test_hash_phc(password: str) -> str needs { std.sys.Random } fails { secure.CryptoError } {
+    let salt: Vec<u8> = match (try { std.sys.Random.bytes(16u64)? }) {
+        .Ok(b) => b,
+        .Err(_) => fail secure.CryptoError.RandomFailed,
+    }
+    let tag: Vec<u8> = match test_argon2(password, salt.view_of(), TEST_PHC_MEM, TEST_PHC_ITERS, TEST_PHC_PAR, TEST_PHC_TAG) {
+        .Some(v) => v,
+        .None => fail secure.CryptoError.Argon2Failed,
+    }
+    let salt_b64: str = std.enc.base64_str(salt.view_of(), std.enc.Base64.StandardNoPad)
+    let tag_b64: str = std.enc.base64_str(tag.view_of(), std.enc.Base64.StandardNoPad)
+    let out: str = std.text.with_capacity(96u64 + salt_b64.len + tag_b64.len)
+    out.push("$$argon2id$$v=19$$m=8,t=1,p=1$$")
+    out.push(salt_b64)
+    out.push("$$")
+    out.push(tag_b64)
+    out
+}
+
+/// Test-only password layer: Argon2id PHC strings identical in format to the Rust `argon2` crate
+/// and `pkg/secure`; hashing uses the production parameters.
+pub layer Passwords.Test: Passwords needs { std.sys.Random } {
+    fn hash(password: str) -> str fails { secure.CryptoError } { test_hash_phc(password)? }
+
+    fn verify(password: str, stored: str) -> bool { test_verify_password(password, stored) }
+
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        match stored {
+            .Some(hash) => test_verify_password(password, hash),
+            .None => {
+                let dummy: [u8; 16] = [0u8; 16]
+                let _ = test_argon2(password, dummy, TEST_PHC_MEM, TEST_PHC_ITERS, TEST_PHC_PAR, TEST_PHC_TAG)
+                false
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+
+priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
+    out
+}
+
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    let all: Vec<str> = headers_of(r, name)
+    if all.len() == 0u64 { "" } else { all[0u64].clone() }
+}
+
+priv fn location(r: http.TestRes) -> str { header_of(r, "Location") }
+
+/// Every `name=value` part of the `Set-Cookie` headers, in order.
+priv fn set_cookies(r: http.TestRes) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in headers_of(r, "Set-Cookie") {
+        let pair: str = line.split(";")[0u64].clone()
+        out.push(pair)
+    }
+    out
+}
+
+priv fn cookie_set(r: http.TestRes, name: str) -> Option<str> {
+    let prefix: str = "${name}="
+    for pair in set_cookies(r) {
+        let got: str = pair[0u64..pair.len()].clone()
+        let _ = got
+        if pair.starts_with(prefix) {
+            return .Some(pair[prefix.len()..pair.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn set_cookie(r: http.TestRes) -> Option<str> {
+    let all: Vec<str> = set_cookies(r)
+    if all.len() == 0u64 { .None } else { .Some(all[0u64].clone()) }
+}
+
+priv fn get_req(path: str, cookie: Option<str>) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.get(path)
+    match cookie { .Some(c) => if c != "" { r.header("Cookie", c) } else { r }, .None => r }
+}
+
+priv fn head_req(path: str, cookie: Option<str>) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.head(path)
+    match cookie { .Some(c) => if c != "" { r.header("Cookie", c) } else { r }, .None => r }
+}
+
+priv fn post_form(path: str, cookie: Option<str>, body: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path).header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+    match cookie { .Some(c) => if c != "" { r.header("Cookie", c) } else { r }, .None => r }
+}
+
+priv fn post_empty(path: str, cookie: Option<str>) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path).body_bytes([])
+    match cookie { .Some(c) => if c != "" { r.header("Cookie", c) } else { r }, .None => r }
+}
+
+priv fn token_of(cookie: str) -> str { cookie[15u64..cookie.len()].clone() }
+
+/// The browser header for an active session and remembered ones.
+priv fn browser(active: str, remembered: Vec<str>) -> str {
+    let joined: str = ""
+    for i in 0u64..remembered.len() {
+        if i > 0u64 { joined.push(".") }
+        joined.push(remembered[i].clone())
+    }
+    "recipe_session=${active}; recipe_accounts=${joined}"
+}
+
+priv fn user_id_of(db_username: str) -> str needs { sql.Db } fails { web.Error } {
+    match db_ok("looking up test user", try { username_of_by_name(db_username)? })? {
+        .Some(id) => id,
+        .None => fail web.Error.Internal("test user missing"),
+    }
+}
+
+priv fn username_of_by_name(username: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT id FROM users WHERE username = ?1", [sql.text(username)])?
+}
+
+priv fn add_account(db_username: str, password: str) -> str needs { Passwords, sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let id: str = base.new_id()?
+    let hash: str = match (try { Passwords.hash(password)? }) {
+        .Ok(h) => h,
+        .Err(_) => fail web.Error.Internal("test password hash failed"),
+    }
+    let _ = db_ok("adding test account", try { insert_user(id.clone(), db_username.clone(), hash, base.stamp(), false)? })?
+    id
+}
+
+priv fn setup_alice() -> str needs { http.Exchange, sql.Db, std.sys.Clock } fails { web.Error } {
+    let res: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=secret-pass&confirm_password=secret-pass"))
+    if res.status != 303u16 { fail web.Error.Internal("setup did not redirect: ${res.status} ${text_of(res)}") }
+    match set_cookie(res) { .Some(c) => c, .None => fail web.Error.Internal("setup set no session cookie") }
+}
+
+priv fn sign_in_via(username: str, password: str) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(post_form("/login", .None, "username=${username}&password=${password}"))
+}
+
+/// Inserts a session row directly and returns the browser cookie carrying it.
+priv fn give_session(user_id: str, token: str) -> str needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_text: str = base.stamp_of(now)
+    let expires: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
+    let _ = db_ok("inserting test session", try { insert_session(token_hash(token), user_id.clone(), now_text, expires)? })?
+    "recipe_session=${token}"
+}
+
+/// Raw HTTP request bytes parsed into a `server.Ctx` with the given loopback/bits peer.
+priv fn raw_ctx(raw: str, peer: Option<u32>, trust_proxy: bool) -> server.Ctx {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let (wire, req): (http.WireRequest, http.Request) = match http.next_request(rx.view_of(), mut scan, 20_000_000u64) {
+        http.Parsed.Whole { req: w } => (w, http.Request.from_wire(w, rx.clone())),
+        _ => return server.Ctx.new(http.RequestMeta {}, http.Request.from_wire(http.WireRequest {
+            head: http.RequestHead { method: http.Method.Get, target: std.bytes.Span { off: 0u32, len: 0u32 }, path_len: 0u32, minor: 1u8,
+                headers: std.bytes.Span { off: 0u32, len: 0u32 }, header_count: 0u32, content_length: 0u64, chunked: false, keep_alive: false },
+            body: std.bytes.Span { off: 0u32, len: 0u32 },
+        }, std.bytes.Bytes.new()), .None, trust_proxy),
+    }
+    let _ = wire
+    let p: Option<server.Peer> = match peer { .Some(bits) => .Some(server.Peer.from_bits(bits)), .None => .None }
+    server.Ctx.new(http.RequestMeta {}, req, p, trust_proxy)
+}
+
+priv fn reply_response(move r: server.Reply) -> http.Response {
+    match move r {
+        .Response(res) => res,
+        .Sse { head, .. } => http.Response.text(599u16, "sse"),
+    }
+}
+
+priv fn response_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        .Bytes(v) => std.bytes.to_str(v.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+// A tiny session route so auth tests can observe the account menu and redirects.
+pub layer TestHome: web.Feature needs { web.Feature, pages.Pages } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        web.route(mut b, .Get, "/", web.id(4000u32, 1u32))?
+        web.route(mut b, .Get, "/recipes/{id}", web.id(4000u32, 2u32))?
+        web.route(mut b, .Post, "/settings/step-moments", web.id(4000u32, 3u32))?
+        web.Feature.routes(mut b)?
+    }
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        if !call.is_for(4000u32) { return web.Feature.handle(mut call)? }
+        pages.Pages.account_new(call, move views.AccountNewView { account_menu: .None, error: "", username: "" }, 200u16)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Passwords, setup, login and the sign-in wall
+// ---------------------------------------------------------------------------
+
+/// From `src/tests/auth.rs`: password_hashes_verify_and_reject.
+test "Passwords: hashes verify and reject" {
+    provide { std.sys.Random.Live, Passwords.Test } {
+        let hash: str = Passwords.hash("hunter2")?
+        assert Passwords.verify("hunter2", hash.clone())
+        assert !Passwords.verify("nope", hash.clone())
+        assert !Passwords.verify("hunter2", "not a password hash")
+        assert !Passwords.verify("hunter2", "")
+        // Different hashes for the same password (fresh salt), both verify.
+        let hash2: str = Passwords.hash("hunter2")?
+        assert hash != hash2 && Passwords.verify("hunter2", hash2.clone())
+        // Unknown account goes through the dummy path and always false.
+        assert !Passwords.verify_or_dummy(.None, "hunter2")?
+        assert Passwords.verify_or_dummy(.Some(hash), "hunter2")?
+        // Malformed PHC strings never trap.
+        for bad in ["$$argon2id$$v=19$$m=19456,t=2,p=1$$!!$$!!", "$$argon2id$$v=18$$m=1,t=1,p=1$$YWJjZGVmZw$$YWJjZA", "$$$$$$$$", "$$argon2id$$v=19$$m=0,t=2,p=1$$YWJjZGVmZ2hpamts$$YWJjZGVmZ2hpamts"] {
+            assert !Passwords.verify("x", bad.clone())
+        }
+    }
+}
+
+/// From `src/tests/auth.rs`: whitespace_only_passwords_are_rejected_and_stored_exactly.
+test "setup rejects whitespace-only passwords and stores a spaced one exactly" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory, Passwords.Test } {
+        let _ = sqlite.migrate_embedded()?
+        match (try { check_new_password("   ", "   ", "Password is required.")? }) {
+            .Ok(_) => assert false,
+            .Err(web.Error.BadRequest(m)) => assert m == "Password is required.",
+            .Err(_) => assert false,
+        }
+        assert Passwords.verify(" spaced ", Passwords.hash(" spaced ")?)
+        assert !Passwords.verify("spaced", Passwords.hash(" spaced ")?)
+        // Also through the password change rules.
+        check_new_password(" spaced ", " spaced ", "New password is required.")?
+    }
+}
+
+/// From `src/tests/auth.rs`: setup_creates_the_first_user_only.
+test "setup creates the first user only" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let first: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=password-1&confirm_password=password-1"))
+        assert first.status == 303u16
+        assert location(first) == "/onboarding"
+        assert cookie_set(first, "recipe_session") is .Some(_)
+        let second: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=bob&password=anything&confirm_password=anything"))
+        assert second.status == 303u16 && location(second) == "/"
+        assert set_cookies(second).len() == 0u64
+        let users: i64 = user_count()?
+        assert users == 1i64
+    }
+}
+
+/// From `src/tests/auth.rs`: setup_requires_matching_passwords_of_at_least_eight_characters.
+test "setup requires matching passwords of at least eight characters" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let cases: Vec<(str, str, str, str)> = [
+            ("alice", "password-1", "password-2", "Passwords do not match."),
+            ("alice", "short", "short", "Password must be at least 8 characters."),
+            ("alice", "      ", "      ", "Password is required."),
+        ]
+        for c in cases {
+            let res: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=${c.0}&password=${c.1}&confirm_password=${c.2}"))
+            assert res.status == 200u16
+            assert text_of(res).contains(c.3)
+        }
+        let users: i64 = user_count()?
+        assert users == 0i64
+    }
+}
+
+/// From `src/tests/auth.rs`: signed_out_visitors_go_to_setup_then_to_the_login_page.
+test "signed-out visitors go to setup, then to the login page with next" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        for path in ["/", "/login"] {
+            let res: http.TestRes = http.call_exchange(get_req(path, .None))
+            assert res.status == 303u16
+            assert location(res) == "/setup"
+        }
+        let _alice: str = setup_alice()?
+        let cases: Vec<(http.TestReq, str)> = [
+            (get_req("/", .None), "/login"),
+            (get_req("/recipes/r1?view=chart&step=2", .None), "/login?next=/recipes/r1%3Fview%3Dchart%26step%3D2"),
+            (post_form("/settings/step-moments", .None, "enabled=on"), "/login"),
+            (get_req("/", .Some("recipe_session=not-a-session")), "/login"),
+        ]
+        for c in cases {
+            let res: http.TestRes = http.call_exchange(c.0)
+            assert res.status == 303u16
+            assert location(res) == c.1
+            assert set_cookies(res).len() == 0u64
+        }
+        let health: http.TestRes = http.call_exchange(head_req("/", .None))
+        assert health.status == 303u16
+    }
+}
+
+/// From `src/tests/auth.rs`: login_checks_credentials_and_returns_to_the_requested_page.
+test "login checks credentials and returns to the requested page" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = setup_alice()?
+        for c in [("/login?next=/recipes/r1%3Fview%3Dchart", "/recipes/r1?view=chart"), ("/login?next=//evil.example", "/")] {
+            let res: http.TestRes = http.call_exchange(get_req(c.0, .None))
+            assert res.status == 200u16
+            let html: str = text_of(res)
+            assert html.contains("name=\"next\" value=\"${c.1}\"")
+        }
+        for form in ["username=alice&password=wrong-pass", "username=mallory&password=secret-pass"] {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, form))
+            assert res.status == 200u16
+            assert set_cookie(res) is .None
+            assert text_of(res).contains("Username or password is incorrect.")
+        }
+        let nexts: Vec<(str, str)> = [
+            ("%2Frecipes%2Fr1%3Fview%3Dchart", "/recipes/r1?view=chart"),
+            ("", "/"),
+            ("%2F%2Fevil.example", "/"),
+            ("%2F%5Cevil.example", "/"),
+            ("https%3A%2F%2Fevil.example", "/"),
+        ]
+        for c in nexts {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=+alice+&password=secret-pass&next=${c.0}"))
+            assert res.status == 303u16
+            assert location(res) == c.1
+            let headers: Vec<str> = headers_of(res, "Set-Cookie")
+            assert headers.len() == 2u64
+            assert headers[0].contains("HttpOnly") && headers[0].contains("SameSite=Lax")
+            let cookie: str = set_cookie(res) ?? ""
+            let token: str = token_of(cookie.clone())
+            assert token_hash(token.clone()).len() == 64u64
+            // The sessions table keeps only the token hash.
+            let stored: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(token_hash(token.clone()))])?
+            assert stored == 1i64
+            let raw_rows: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(token)])?
+            assert raw_rows == 0i64
+            let page: http.TestRes = http.call_exchange(get_req("/", .Some("theme=dark; ${cookie}")))
+            assert page.status == 200u16
+        }
+        // Letter case is ignored: ALICE signs in to alice.
+        let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=ALICE&password=secret-pass"))
+        assert res.status == 303u16
+        assert cookie_set(res, "recipe_session") is .Some(_)
+    }
+}
+
+/// From `src/tests/auth.rs`: sessions_scope_items_and_end_on_logout_or_expiry (session parts;
+/// recipe ownership scoping is ported by the recipes package).
+test "sessions expire, extend once a day, and end on logout" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = setup_alice()?
+        let _bob_id: str = add_account("bob", "bob-secret")?
+        let bob_res: http.TestRes = sign_in_via("bob", "bob-secret")
+        assert bob_res.status == 303u16
+        let bob: str = set_cookie(bob_res) ?? ""
+        let bob_token: str = token_of(bob.clone())
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(bob.clone())))
+        assert page.status == 200u16
+
+        // A session not extended for a day gets a full new lifetime and the cookie again.
+        let future: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, 2i64) })
+        let _ = sql.exec("UPDATE sessions SET expires_at = ?1 WHERE user_id = (SELECT id FROM users WHERE username = 'bob')", [sql.text(future)])?
+        let extended: http.TestRes = http.call_exchange(get_req("/", .Some(bob.clone())))
+        assert extended.status == 200u16
+        assert cookie_set(extended, "recipe_session") == .Some(bob_token.clone())
+        let header_cookie: str = headers_of(extended, "Set-Cookie")[0u64].clone()
+        assert header_cookie.contains("Max-Age=2592000")
+        let expires: str = sql.scalar<str>("SELECT expires_at FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = 'bob')", [])?
+        let parsed: std.time.Timestamp = match (try { std.time.parse_rfc3339(expires)? }) { .Ok(t) => t, .Err(_) => { assert false; std.time.Timestamp { ns: 0 } } }
+        assert parsed.ns > add_days_ns(std.sys.Clock.wall().ns, 29i64)
+        // Within a day of that extension the session is only read.
+        let read_only: http.TestRes = http.call_exchange(get_req("/", .Some(bob.clone())))
+        assert read_only.status == 200u16
+        assert set_cookies(read_only).len() == 0u64
+
+        let past: str = base.stamp_of(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000i64 })
+        let _ = sql.exec("UPDATE sessions SET expires_at = ?1 WHERE user_id = (SELECT id FROM users WHERE username = 'bob')", [sql.text(past)])?
+        let expired: http.TestRes = http.call_exchange(get_req("/", .Some(bob.clone())))
+        assert expired.status == 303u16 && location(expired) == "/login"
+
+        let logged_out: http.TestRes = http.call_exchange(post_empty("/logout", .Some(alice.clone())))
+        assert logged_out.status == 303u16 && location(logged_out) == "/login"
+        let clear: Vec<str> = headers_of(logged_out, "Set-Cookie")
+        assert clear[0u64].starts_with("recipe_session=;") && clear[0u64].contains("Max-Age=0")
+        let after: http.TestRes = http.call_exchange(get_req("/", .Some(alice.clone())))
+        assert after.status == 303u16 && location(after) == "/login"
+    }
+}
+
+/// From `src/tests/auth.rs`: reset_password_requires_current_password_and_updates_login.
+test "reset password requires the current password and updates login" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let setup_cookie: str = setup_alice()?
+        let other_device_res: http.TestRes = sign_in_via("alice", "secret-pass")
+        let other_device: str = set_cookie(other_device_res) ?? ""
+        let alice_id: str = user_id_of("alice")?
+        let page: http.TestRes = http.call_exchange(get_req("/settings/password", .Some(setup_cookie.clone())))
+        assert page.status == 200u16 && text_of(page).contains("Reset password")
+
+        let wrong: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=wrong&new_password=reset-secret&confirm_password=reset-secret"))
+        assert wrong.status == 200u16 && text_of(wrong).contains("Current password is incorrect.")
+        let stored: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id.clone())])?
+        assert Passwords.verify("secret-pass", stored.clone())
+
+        let blank: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=secret-pass&new_password=+++&confirm_password=+++"))
+        assert blank.status == 200u16 && text_of(blank).contains("New password is required.")
+        for c in [("reset-secret", "reset-secres", "Passwords do not match."), ("short", "short", "Password must be at least 8 characters.")] {
+            let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=secret-pass&new_password=${c.0}&confirm_password=${c.1}"))
+            assert res.status == 200u16 && text_of(res).contains(c.2)
+        }
+        let stored_again: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id.clone())])?
+        assert Passwords.verify("secret-pass", stored_again)
+
+        let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
+        assert changed.status == 303u16 && location(changed) == "/settings#settings-account"
+        let flash_lines: Vec<str> = headers_of(changed, "Set-Cookie")
+        let has_flash: bool = false
+        for line in flash_lines { if line.starts_with("recipe_flash=password_changed;") { has_flash = true } }
+        assert has_flash
+        let new_cookie: str = set_cookie(changed) ?? ""
+        let new_stored: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id.clone())])?
+        assert Passwords.verify("reset-secret", new_stored.clone())
+        assert !Passwords.verify("secret-pass", new_stored)
+
+        for old in [setup_cookie.clone(), other_device.clone()] {
+            let res: http.TestRes = http.call_exchange(get_req("/", .Some(old.clone())))
+            assert res.status == 303u16 && location(res) == "/login"
+        }
+        let me: http.TestRes = http.call_exchange(get_req("/", .Some(new_cookie)))
+        assert me.status == 200u16
+        let old_login: http.TestRes = sign_in_via("alice", "secret-pass")
+        assert old_login.status == 200u16 && set_cookie(old_login) is .None
+        let new_login: http.TestRes = sign_in_via("alice", "reset-secret")
+        assert new_login.status == 303u16
+    }
+}
+
+/// From `src/tests/auth.rs`: the_account_menu_creates_accounts_and_switches_between_them.
+test "the account menu creates accounts and switches between them" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice_cookie: str = setup_alice()?
+        let alice: str = token_of(alice_cookie.clone())
+        let alice_id: str = user_id_of("alice")?
+
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), []))))
+        let body: str = text_of(page)
+        assert body.contains("data-account-menu")
+        assert body.contains("<p><span class=\"account-name\">alice</span>")
+        assert body.contains("href=\"/accounts/new\"")
+        assert !body.contains("Sign out of all accounts")
+        let new_page: http.TestRes = http.call_exchange(get_req("/accounts/new", .Some(browser(alice.clone(), []))))
+        assert new_page.status == 200u16
+
+        let bad_forms: Vec<(str, str)> = [
+            ("username=Alice&password=bob-secret&confirm_password=bob-secret", "That username is taken."),
+            ("username=bob&password=short&confirm_password=short", "Password must be at least 8 characters."),
+            ("username=+&password=bob-secret&confirm_password=bob-secret", "Username is required."),
+            ("username=bob%0Aevil&password=bob-secret&confirm_password=bob-secret", "Username must be on one line, without tabs or control characters."),
+        ]
+        for c in bad_forms {
+            let res: http.TestRes = http.call_exchange(post_form("/accounts/new", .Some(browser(alice, [])), c.0))
+            assert res.status == 200u16
+            assert set_cookies(res).len() == 0u64
+            assert text_of(res).contains(c.1)
+        }
+
+        let created: http.TestRes = http.call_exchange(post_form("/accounts/new", .Some(browser(alice.clone(), [])), "username=+bob+&password=bob-secret&confirm_password=bob-secret"))
+        assert created.status == 303u16 && location(created) == "/"
+        let bob: str = cookie_set(created, "recipe_session") ?? ""
+        assert bob != alice
+        assert cookie_set(created, "recipe_accounts") == .Some(alice.clone())
+        assert web.LiveTokens.has(.Session, token_hash(bob.clone()))
+        let bob_id: str = user_id_of("bob")?
+
+        let bob_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(bob.clone(), [alice.clone()]))))
+        assert set_cookies(bob_page).len() == 0u64
+        let body2: str = text_of(bob_page)
+        assert body2.contains("<p><span class=\"account-name\">bob</span>")
+        assert body2.contains("name=\"user_id\" value=\"${alice_id}\"")
+        assert body2.contains("Sign out of all accounts")
+
+        let switched: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(bob.clone(), [alice.clone()])), "user_id=${alice_id}"))
+        assert switched.status == 303u16 && location(switched) == "/"
+        assert cookie_set(switched, "recipe_session") == .Some(alice.clone())
+        assert cookie_set(switched, "recipe_accounts") == .Some(bob.clone())
+        let alice_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), [bob.clone()]))))
+        assert alice_page.status == 200u16
+
+        let _carol_id: str = add_account("carol", "carol-secret")?
+        for unknown in ["carol-id", "nobody"] {
+            let res: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(alice, [bob.clone()])), "user_id=${unknown}"))
+            assert res.status == 303u16 && location(res) == "/login"
+            assert set_cookies(res).len() == 0u64
+        }
+        let menu_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), [bob.clone()]))))
+        let menu_body: str = text_of(menu_page)
+        assert menu_body.contains("name=\"user_id\" value=\"${bob_id}\"")
+        assert menu_body.contains("<span class=\"account-name\">bob</span>")
+        assert menu_body.contains("href=\"/login\">Sign in to another account</a>")
+        assert !menu_body.contains("carol")
+        let single: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), []))))
+        let single_body: str = text_of(single)
+        assert !single_body.contains("Switch account")
+        assert !single_body.contains("bob") && !single_body.contains("carol")
+        assert single_body.contains("Sign in to another account")
+    }
+}
+
+/// From `src/tests/auth.rs`: signing_in_adds_an_account_and_signing_out_falls_back_to_the_next.
+test "signing in adds an account and signing out falls back to the next" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let _carol_id: str = add_account("carol", "carol-secret")?
+
+        let add_page: http.TestRes = http.call_exchange(get_req("/login?username=carol", .Some(browser(alice.clone(), []))))
+        let add_body: str = text_of(add_page)
+        assert add_body.contains("Add an account")
+        assert add_body.contains("name=\"username\" type=\"text\" value=\"carol\"")
+        let plain: http.TestRes = http.call_exchange(get_req("/login", .None))
+        let plain_body: str = text_of(plain)
+        assert !plain_body.contains("Add an account")
+        assert !plain_body.contains("data-account-menu")
+
+        let added: http.TestRes = http.call_exchange(post_form("/login", .Some(browser(alice.clone(), [])), "username=carol&password=carol-secret"))
+        assert added.status == 303u16
+        let carol: str = cookie_set(added, "recipe_session") ?? ""
+        assert cookie_set(added, "recipe_accounts") == .Some(alice.clone())
+
+        let again: http.TestRes = http.call_exchange(post_form("/login", .Some(browser(carol.clone(), [alice.clone()])), "username=carol&password=carol-secret"))
+        let carol_again: str = cookie_set(again, "recipe_session") ?? ""
+        assert carol_again != carol
+        assert cookie_set(again, "recipe_accounts") == .Some(alice.clone())
+        let sessions: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE user_id = (SELECT id FROM users WHERE username='carol')", [])?
+        assert sessions == 1i64
+        let carol: str = carol_again
+
+        let out: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(carol.clone(), [alice.clone()]))))
+        assert out.status == 303u16 && location(out) == "/"
+        let out_cookies: Vec<str> = set_cookies(out)
+        assert out_cookies.len() == 2u64
+        assert out_cookies[0u64] == "recipe_session=${alice}" && out_cookies[1u64] == "recipe_accounts="
+        let gone: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol.clone(), []))))
+        assert location(gone) == "/login"
+
+        let last: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(alice.clone(), []))))
+        assert location(last) == "/login"
+        assert set_cookies(last) == ["recipe_session=", "recipe_accounts="]
+    }
+}
+
+/// From `src/tests/auth.rs`: an_ended_session_hands_over_to_a_remembered_account.
+test "an ended session hands over to a remembered account" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let _carol_id: str = add_account("carol", "carol-secret")?
+        let _dave_id: str = add_account("dave", "dave-secret")?
+        let carol: str = token_of(set_cookie(sign_in_via("carol", "carol-secret")) ?? "")
+        let dave: str = token_of(set_cookie(sign_in_via("dave", "dave-secret")) ?? "")
+
+        let past: str = base.stamp_of(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000i64 })
+        let _ = sql.exec("UPDATE sessions SET expires_at = ?1 WHERE user_id = (SELECT id FROM users WHERE username = 'carol')", [sql.text(past)])?
+        let res: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol.clone(), [alice.clone(), "junk", dave.clone(), carol.clone()]))))
+        assert res.status == 200u16
+        let cookies: Vec<str> = set_cookies(res)
+        assert cookies.len() == 2u64
+        assert cookies[0u64] == "recipe_session=${alice}" && cookies[1u64] == "recipe_accounts=${dave}"
+        assert text_of(res).contains("<p><span class=\"account-name\">alice</span>")
+
+        let all: http.TestRes = http.call_exchange(post_empty("/logout/all", .Some(browser(alice.clone(), [dave.clone()]))))
+        assert location(all) == "/login"
+        assert set_cookies(all) == ["recipe_session=", "recipe_accounts="]
+        let left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE user_id <> (SELECT id FROM users WHERE username = 'carol')", [])?
+        assert left == 0i64
+    }
+}
+
+/// From `src/tests/auth.rs`: signing_out_of_an_account_that_already_ended_keeps_the_others.
+test "signing out of an account that already ended keeps the others" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let _carol_id: str = add_account("carol", "carol-secret")?
+        let carol: str = token_of(set_cookie(sign_in_via("carol", "carol-secret")) ?? "")
+        let _ = sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(alice_id)])?
+        let res: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(alice.clone(), [carol.clone()]))))
+        assert location(res) == "/"
+        assert set_cookies(res) == ["recipe_session=${carol}", "recipe_accounts="]
+        let still: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol.clone(), []))))
+        assert still.status == 200u16
+    }
+}
+
+/// From `src/tests/auth.rs`: a_handler_that_sets_the_session_cookie_is_not_undone_by_the_daily_extension.
+test "a handler that sets the session cookie is not undone by the daily extension" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let _bob_id: str = add_account("bob", "bob-secret")?
+        let bob: str = token_of(set_cookie(sign_in_via("bob", "bob-secret")) ?? "")
+        let due: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, 2i64) })
+        let _ = sql.exec("UPDATE sessions SET expires_at = ?1", [sql.text(due.clone())])?
+
+        let switched: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(bob.clone(), [alice.clone()])), "user_id=${alice_id}"))
+        assert location(switched) == "/"
+        assert set_cookies(switched) == ["recipe_session=${alice}", "recipe_accounts=${bob}"]
+
+        let _ = sql.exec("UPDATE sessions SET expires_at = ?1", [sql.text(due)])?
+        let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(browser(alice.clone(), [bob.clone()])), "current_password=secret-pass&new_password=newer-pass&confirm_password=newer-pass"))
+        assert location(changed) == "/settings#settings-account"
+        let session_lines: Vec<str> = headers_of(changed, "Set-Cookie")
+        let new_session: Option<str> = .None
+        for line in session_lines {
+            if line.starts_with("recipe_session=") { new_session = .Some(line.split(";")[0u64].clone()) }
+        }
+        let pair: str = match new_session { .Some(p) => p, .None => { assert false; "".clone() } }
+        assert pair != "recipe_session=${alice}"
+        let fresh_token: str = pair[15u64..pair.len()].clone()
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(fresh_token, [bob.clone()]))))
+        assert page.status == 200u16
+    }
+}
+
+/// From `src/tests/auth.rs`: a_browser_remembers_no_more_accounts_than_fit_behind_the_active_one.
+test "a browser remembers no more accounts than fit behind the active one" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let now_text: str = base.stamp_of(now)
+        let expires: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, 30i64) })
+        let remembered: Vec<str> = []
+        for n in 1u64..=8u64 {
+            let id: str = "user${n}"
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,?1,'x',?2)", [sql.text(id.clone()), sql.text(now_text)])?
+            let token: str = "$n"
+            token.push("t".repeat(42u64))
+            let _ = sql.exec("INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,?2,?3,?4)", [sql.text(token_hash(token.clone())), sql.text(id.clone()), sql.text(now_text), sql.text(expires)])?
+            remembered.push(token)
+        }
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), remembered))))
+        let body: str = text_of(page)
+        assert body.contains("name=\"user_id\" value=\"user7\"")
+        assert !body.contains("user8")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account deletion (seed every per-account table, delete in one transaction)
+// ---------------------------------------------------------------------------
+
+priv const OWNED_TABLES: Vec<(str, str)> = [
+    ("recipes", "id"),
+    ("recipe_blocks", "id"),
+    ("recipe_step_ingredients", "id"),
+    ("recipe_sources", "id"),
+    ("recipe_versions", "id"),
+    ("recipe_version_counters", "recipe_id"),
+    ("recipe_embeddings", "recipe_id"),
+    ("recipe_thumbnail_candidates", "recipe_id"),
+    ("recipe_moment_vectors", "recipe_id"),
+    ("recipe_moment_stills", "recipe_id"),
+    ("recipe_step_moments", "step_id"),
+    ("recipe_chat_messages", "id"),
+    ("recipe_notes", "id"),
+    ("ai_drafts", "id"),
+    ("draft_thumbnails", "draft_id"),
+    ("draft_moment_vectors", "draft_id"),
+    ("draft_moment_stills", "draft_id"),
+    ("draft_step_moments", "draft_id"),
+    ("app_settings", "user_id"),
+    ("ai_endpoints", "id"),
+    ("pi_credentials", "user_id"),
+    ("web_search_keys", "user_id"),
+    ("sessions", "user_id"),
+    ("account_groups", "id"),
+    ("group_members", "user_id"),
+    ("ai_grants", "granter_id"),
+    ("group_invites", "id"),
+    ("group_invite_sends", "user_id"),
+    ("email_tokens", "token_hash"),
+    ("sync_docs", "user_id"),
+    ("sync_devices", "user_id"),
+    ("sync_pair_codes", "user_id"),
+    ("sync_pair_invalidations", "user_id"),
+    ("sync_blobs", "user_id"),
+    ("sync_photo_index", "user_id"),
+    ("sync_tombstone_horizon", "user_id"),
+    ("cloud_links", "user_id"),
+    ("cloud_link_docs", "user_id"),
+    ("users", "id"),
+]
+
+priv fn seed_account(user_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = base.stamp()
+    let statements: Vec<str> = [
+        "INSERT INTO recipes(id,title,created_at,updated_at,user_id,thumbnail_jpeg) VALUES(?1||'-recipe','Soup',?2,?2,?1,x'ffd8')",
+        "INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES(?1||'-ingredient',?1||'-recipe','ingredient',0,'salt')",
+        "INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES(?1||'-step',?1||'-recipe','step',0,'stir')",
+        "INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES(?1||'-use',?1||'-step',0,'salt')",
+        "INSERT INTO recipe_sources(id,recipe_id,position,url) VALUES(?1||'-source',?1||'-recipe',0,'https://example.com/'||?1)",
+        "INSERT INTO recipe_versions(id,recipe_id,version,snapshot,created_at) VALUES(?1||'-version',?1||'-recipe',1,'{}',?2)",
+        "INSERT INTO recipe_version_counters(recipe_id,last_version) VALUES(?1||'-recipe',1)",
+        "INSERT INTO recipe_embeddings(recipe_id,document,vector,updated_at) VALUES(?1||'-recipe','Soup',x'00',?2)",
+        "INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES(?1||'-recipe',0,1,x'ffd8')",
+        "INSERT INTO recipe_moment_vectors(recipe_id,kind,seconds,vector) VALUES(?1||'-recipe','frame',1.0,x'00')",
+        "INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) VALUES(?1||'-recipe',1,x'ffd8')",
+        "INSERT INTO recipe_step_moments(step_id,seconds,source) VALUES(?1||'-step',1,'frame')",
+        "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,created_at) VALUES(?1||'-chat',?1,?1||'-recipe','user','More salt?',?2)",
+        "INSERT INTO recipe_notes(id,user_id,recipe_id,body,photo_jpeg,chat_message_id,created_at,updated_at) VALUES(?1||'-note',?1,?1||'-recipe','Good',x'ffd8',?1||'-chat',?2,?2)",
+        "INSERT INTO ai_drafts(id,recipe_json,sources_json,created_at,expires_at,user_id) VALUES(?1||'-alter','{}','[]',?2,?2,?1)",
+        "INSERT INTO ai_drafts(id,recipe_json,sources_json,created_at,expires_at,user_id) VALUES(?1||'-draft','{}','[]',?2,?2,?1)",
+        "INSERT INTO draft_thumbnails(draft_id,idx,seconds,jpeg) VALUES(?1||'-draft',0,1,x'ffd8')",
+        "INSERT INTO draft_thumbnails(draft_id,idx,seconds,jpeg) VALUES(?1||'-alter',0,1,x'ffd8')",
+        "INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector) VALUES(?1||'-draft','audio',1.0,x'00')",
+        "INSERT INTO draft_moment_stills(draft_id,seconds,jpeg) VALUES(?1||'-draft',1,x'ffd8')",
+        "INSERT INTO draft_step_moments(draft_id,step_index,seconds,source) VALUES(?1||'-draft',0,1,'audio')",
+        "INSERT INTO app_settings(user_id,key,value,updated_at) VALUES(?1,'recipe_chat','on',?2)",
+        "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,created_at,updated_at) VALUES(?1||'-endpoint',?1,'OpenAI API','openai','https://api.openai.com/v1','sk-test',?2,?2)",
+        "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES(?1,'openai-codex','{}',?2)",
+        "INSERT INTO web_search_keys(user_id,provider,api_key,created_at,updated_at) VALUES(?1,'brave','search-key',?2,?2)",
+        "INSERT INTO account_groups(id,created_at) VALUES(?1||'-group',?2)",
+        "INSERT INTO group_members(user_id,group_id,joined_at) VALUES(?1,?1||'-group',?2)",
+        "INSERT INTO ai_grants(group_id,granter_id,grantee_id,created_at) VALUES(?1||'-group',?1,?1,?2)",
+        "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at) VALUES(?1||'-invite',?1||'-token',?1,'hash','j***@example.com',?2,?2)",
+        "INSERT INTO group_invite_sends(id,user_id,sent_at) VALUES(?1||'-send',?1,?2)",
+        "INSERT INTO email_tokens(token_hash,user_id,purpose,email,created_at,expires_at) VALUES(?1||'-verify',?1,'verify','jane@example.com',?2,?2)",
+        "INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES(?1||'-reset',?1,'reset',?2,?2)",
+        "INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES(?1||'-device',?1,'tok-'||?1,'Phone',?2,?2)",
+        "INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('code-'||?1,?1,?2)",
+        "INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES(?1,?2)",
+        "INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES(?1,?1||'-blob',x'ffd8',?2)",
+        "INSERT INTO sync_photo_index(user_id,blob_id,kind,doc_id) VALUES(?1,?1||'-blob','recipe',?1||'-recipe')",
+        "INSERT INTO sync_tombstone_horizon(user_id,seq) VALUES(?1,1)",
+        "INSERT INTO cloud_links(user_id,hub_url,token,library_key,email,last_rev,status,last_error,synced_at,devices,has_passphrase,notice) VALUES(?1,'https://cloud.example',?1||'-token',?1||'-key',?1||'@example.com',0,'idle','',?2,2,0,'')",
+        "INSERT INTO cloud_link_docs(user_id,doc_id,hub_rev,applied_seq,base_deleted,base_body) VALUES(?1,?1||'-cdoc',1,1,0,'{}')",
+    ]
+    for statement in statements {
+        let params: Vec<sql.Val> = Vec.with_capacity(2u64)
+        params.push(sql.text(user_id))
+        if statement.contains("?2") { params.push(sql.text(now)) }
+        let _ = sql.exec(statement, params.view_of())?
+    }
+}
+
+priv fn owned_rows(user_id: str) -> Vec<(str, i64)> needs { sql.Db } fails { sql.Error } {
+    let counts: Vec<(str, i64)> = []
+    for pair in OWNED_TABLES {
+        let query: str = "SELECT COUNT(*) FROM ${pair.0} WHERE ${pair.1} LIKE ?1 || '%'"
+        let count: i64 = sql.scalar<i64>(query, [sql.text(user_id)])?
+        counts.push((pair.0.clone(), count))
+    }
+    counts
+}
+
+/// From `src/tests/auth.rs`: deleting_an_account_removes_everything_it_owns_and_nothing_else
+/// (session/row deletion and browser hand-over; in-memory AI/media cleanup is delegated to
+/// AccountCleanup in the owning packages).
+test "deleting an account removes everything it owns and nothing else" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.Test, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let bob_id: str = add_account("bob", "bob-secret")?
+        let bob: str = token_of(set_cookie(sign_in_via("bob", "bob-secret")) ?? "")
+        let alice_elsewhere_res: http.TestRes = sign_in_via("alice", "secret-pass")
+        let alice_elsewhere: str = set_cookie(alice_elsewhere_res) ?? ""
+        seed_account(alice_id.clone())?
+        seed_account(bob_id.clone())?
+        let alice_before: Vec<(str, i64)> = owned_rows(alice_id.clone())?
+        let bob_before: Vec<(str, i64)> = owned_rows(bob_id.clone())?
+        for c in alice_before.clone() { assert c.1 > 0i64 }
+        for c in bob_before.clone() { assert c.1 > 0i64 }
+
+        let page: http.TestRes = http.call_exchange(get_req("/settings/delete-account", .Some(browser(alice.clone(), [bob.clone()]))))
+        assert page.status == 200u16
+        let body: str = text_of(page)
+        assert body.contains("Delete account alice</button>")
+        assert body.contains("action=\"/settings/delete-account\" hx-boost=\"false\" data-confirm=")
+        assert body.contains("href=\"/settings\">Cancel</a>")
+        assert !body.contains("current_password")
+        assert owned_rows(alice_id.clone())? == alice_before
+
+        let deleted: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(browser(alice.clone(), [bob.clone()]))))
+        assert deleted.status == 303u16 && location(deleted) == "/"
+        assert cookie_set(deleted, "recipe_session") == .Some(bob.clone())
+        assert cookie_set(deleted, "recipe_accounts") == .Some("")
+        assert cookie_set(deleted, "recipe_flash") == .Some("account_deleted")
+        for c in owned_rows(alice_id.clone())? {
+            assert c.1 == 0i64
+        }
+        let orphans: i64 = sql.scalar<i64>(
+            "SELECT (SELECT COUNT(*) FROM recipe_blocks WHERE recipe_id NOT IN (SELECT id FROM recipes))
+                  + (SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id NOT IN (SELECT id FROM ai_drafts))
+                  + (SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id NOT IN (SELECT id FROM recipes))",
+            [],
+        )?
+        assert orphans == 0i64
+        assert owned_rows(bob_id.clone())? == bob_before
+
+        // The login page shows the deleted notice (the home page's notice belongs to recipes).
+        let notice: http.TestRes = http.call_exchange(get_req("/login", .Some("recipe_session=${bob}; recipe_flash=account_deleted")))
+        assert notice.status == 200u16
+        let notice_body: str = text_of(notice)
+        assert notice_body.contains("Account deleted.")
+        assert !notice_body.contains("data-account-menu")
+        let out: http.TestRes = http.call_exchange(get_req("/", .Some(alice_elsewhere)))
+        assert out.status == 303u16 && location(out) == "/login"
+        let login: http.TestRes = sign_in_via("alice", "secret-pass")
+        assert login.status == 200u16
+    }
+}
+
+/// From `src/tests/auth.rs`: deleting_the_last_account_signs_out_and_leads_to_setup.
+test "deleting the last account signs out and leads to setup" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.Test, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        seed_account(alice_id.clone())?
+        let res: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(browser(alice.clone(), []))))
+        assert res.status == 303u16 && location(res) == "/login"
+        assert cookie_set(res, "recipe_session") == .Some("")
+        assert cookie_set(res, "recipe_accounts") == .Some("")
+        for c in owned_rows(alice_id)? { assert c.1 == 0i64 }
+        let setup: http.TestRes = http.call_exchange(get_req("/login", .Some("recipe_flash=account_deleted")))
+        assert setup.status == 303u16 && location(setup) == "/setup"
+        let gone: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), []))))
+        assert gone.status == 303u16 && location(gone) == "/setup"
+    }
+}
+
+/// From `src/tests/auth.rs`: deleting_an_account_that_shares_ai_warns_the_members_who_lose_it.
+/// Uses a mock `GroupInfo` (the group/AI computation belongs to the groups package).
+pub layer GroupInfo.Mock(move names: Vec<str>): GroupInfo {
+    fn ready() -> bool { true }
+    fn ai_dependents(_user_id: str) -> Vec<str> fails { sql.Error } { names.clone() }
+}
+
+test "deleting an account warns about members sharing its AI logins" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.Mock(["bob"]),
+        OnboardingCheck.None, DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let page: http.TestRes = http.call_exchange(get_req("/settings/delete-account", .Some(browser(alice.clone(), []))))
+        let body: str = text_of(page)
+        assert body.contains("This account shares its AI logins with your group.")
+        assert body.contains("bob generates recipes with them now and loses them with this account.")
+        assert body.contains("Delete account alice</button>")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security rule tests: rate limits, CSRF, dummy hash, live tokens, password rules
+// ---------------------------------------------------------------------------
+
+/// From `src/tests/auth.rs`: limits_slide_with_their_window_and_hold_a_bounded_number_of_keys.
+test "limits slide with their window and hold a bounded number of keys" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, RateLimits.Memory } {
+        let start: u64 = 1_000_000_000_000u64
+        let minute: u64 = 60_000_000_000u64
+        let window: u64 = 15u64 * minute
+        let key: LimitKey = LimitKey { limit: .LoginUsername, key: "alice" }
+        for n in 0u64..10u64 {
+            let one: Vec<LimitKey> = [key.clone()]
+            assert RateLimits.attempt_at(one, start + minute * n) is .Ok(_)
+        }
+        let one: Vec<LimitKey> = [key.clone()]
+        let wait: u64 = match RateLimits.attempt_at(one, start + minute * 10u64) {
+            .Err(w) => w,
+            .Ok(_) => { assert false; 0u64 },
+        }
+        assert wait == window - minute * 10u64
+        assert try_again(wait) == "Try again in 5 minutes."
+        assert try_again(61_000_000_000u64) == "Try again in 2 minutes."
+        assert try_again(1_000_000_000u64) == "Try again in 1 minute."
+        let one: Vec<LimitKey> = [key.clone()]
+        assert RateLimits.attempt_at(one, start + window) is .Ok(_)
+        let one: Vec<LimitKey> = [key.clone()]
+        assert RateLimits.attempt_at(one, start + window) is .Err(_)
+
+        let address: LimitKey = LimitKey { limit: .LoginAddress, key: "192.0.2.1" }
+        let both: Vec<LimitKey> = [address.clone(), key.clone()]
+        assert RateLimits.attempt_at(both, start + window) is .Err(_)
+        assert RateLimits.blocked(address) is .None
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, RateLimits.Memory } {
+        let start: u64 = 1_000_000_000_000u64
+        let window: u64 = 15u64 * 60u64 * 1_000_000_000u64
+        for n in 0u64..MAX_LIMIT_KEYS + 50u64 {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "user$n" }]
+            assert RateLimits.attempt_at(one, start) is .Ok(_)
+        }
+        // Eviction drops the oldest tenth when full, so the cap is a bound, not an exact fill.
+        assert RateLimits.key_count() <= MAX_LIMIT_KEYS
+        assert RateLimits.key_count() > MAX_LIMIT_KEYS - MAX_LIMIT_KEYS / 5u64
+        let filler: u64 = 0u64
+        while RateLimits.key_count() < MAX_LIMIT_KEYS {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "extra$filler" }]
+            assert RateLimits.attempt_at(one, start) is .Ok(_)
+            filler += 1u64
+        }
+        let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "fresh" }]
+        assert RateLimits.attempt_at(one, start + window) is .Ok(_)
+        assert RateLimits.key_count() == 1u64
+    }
+}
+
+test "eviction keeps PairGlobal and a recently hit username at its limit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, RateLimits.Memory } {
+        let start: u64 = 2_000_000_000_000u64
+        let victim: LimitKey = LimitKey { limit: .LoginUsername, key: "victim" }
+        // Fill the table with 9,998 older names and PairGlobal at its limit.
+        for n in 0u64..9_998u64 {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "old$n" }]
+            assert RateLimits.attempt_at(one, start + n) is .Ok(_)
+        }
+        let pair: LimitKey = LimitKey { limit: .PairGlobal, key: "global" }
+        for n in 0u64..20u64 {
+            let one: Vec<LimitKey> = [pair.clone()]
+            assert RateLimits.attempt_at(one, start + n) is .Ok(_)
+        }
+        let one: Vec<LimitKey> = [pair.clone()]
+        assert RateLimits.attempt_at(one, start + 25u64) is .Err(_)
+        // The victim is tried last before the table fills: its hits are the newest in the table.
+        for _ in 0u64..10u64 {
+            let one: Vec<LimitKey> = [victim.clone()]
+            assert RateLimits.attempt_at(one, start + 10_000u64) is .Ok(_)
+        }
+        let one: Vec<LimitKey> = [victim.clone()]
+        assert RateLimits.attempt_at(one, start + 10_001u64) is .Err(_)
+        assert RateLimits.key_count() == 10_000u64
+        // 8,000 new names arrive; eviction must not remove the victim or PairGlobal.
+        for n in 0u64..8_000u64 {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "new$n" }]
+            assert RateLimits.attempt_at(one, start + 20_000u64 + n) is .Ok(_)
+        }
+        let one: Vec<LimitKey> = [victim.clone()]
+        assert RateLimits.attempt_at(one, start + 30_000u64) is .Err(_)
+        let one: Vec<LimitKey> = [pair.clone()]
+        assert RateLimits.attempt_at(one, start + 30_000u64) is .Err(_)
+        let one: Vec<LimitKey> = [victim.clone()]
+        assert RateLimits.attempt_at(one, start + 30_001u64) is .Err(_)
+        let one: Vec<LimitKey> = [pair.clone()]
+        assert RateLimits.attempt_at(one, start + 30_001u64) is .Err(_)
+    }
+}
+
+test "eviction drops a live tenth only when expired keys make no room" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, RateLimits.Memory } {
+        let start: u64 = 3_000_000_000_000u64
+        let window: u64 = 15u64 * 60u64 * 1_000_000_000u64
+        // 9,984 keys are expired at `start + window`; 16 fresh keys fill the map to the cap.
+        for n in 0u64..9_984u64 {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "old$n" }]
+            assert RateLimits.attempt_at(one, start) is .Ok(_)
+        }
+        for n in 0u64..16u64 {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "fresh$n" }]
+            assert RateLimits.attempt_at(one, start + window) is .Ok(_)
+        }
+        assert RateLimits.key_count() == MAX_LIMIT_KEYS
+        let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "fresh16" }]
+        assert RateLimits.attempt_at(one, start + window) is .Ok(_)
+        assert RateLimits.key_count() == 17u64
+    }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, RateLimits.Memory } {
+        let start: u64 = 4_000_000_000_000u64
+        // A full map of live keys still drops the oldest tenth for the new key.
+        for n in 0u64..MAX_LIMIT_KEYS {
+            let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "live$n" }]
+            assert RateLimits.attempt_at(one, start) is .Ok(_)
+        }
+        assert RateLimits.key_count() == MAX_LIMIT_KEYS
+        let one: Vec<LimitKey> = [LimitKey { limit: .LoginUsername, key: "new" }]
+        assert RateLimits.attempt_at(one, start) is .Ok(_)
+        assert RateLimits.key_count() == MAX_LIMIT_KEYS - MAX_LIMIT_KEYS / 10u64 + 1u64
+    }
+}
+
+// From `src/tests/auth.rs`: addresses_are_bucketed_per_ipv4_address_and_ipv6_64 is covered by
+// `pkg/server/server_tests.blood` (same source test).
+
+priv fn raw_login_call(peer: Option<u32>, xff: Option<str>, trust_proxy: bool, form: str) -> server.Ctx {
+    let extra: str = match xff { .Some(v) => "X-Forwarded-For: ${v}\r\n", .None => "" }
+    let head: str = "POST /login HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/x-www-form-urlencoded\r\n${extra}Content-Length: ${form.len}\r\n\r\n"
+    raw_ctx("${head}${form}", peer, trust_proxy)
+}
+
+priv fn raw_status(reply: server.Reply) -> u16 {
+    match reply {
+        .Response(res) => res.status,
+        .Sse { .. } => 599u16,
+    }
+}
+
+priv fn raw_header(reply: server.Reply, name: str) -> str {
+    match reply {
+        .Response(res) => {
+            let vals: Vec<str> = server.response_header_all(res, name)
+            if vals.len() == 0u64 { "" } else { vals[0u64].clone() }
+        },
+        .Sse { .. } => "",
+    }
+}
+
+priv fn raw_body(reply: server.Reply) -> str {
+    match reply {
+        .Response(res) => response_text(res),
+        .Sse { .. } => "",
+    }
+}
+
+/// From `src/tests/auth.rs`: failed_sign_ins_are_limited_per_username_known_or_not.
+test "failed sign-ins are limited per username, known or not" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = setup_alice()?
+        let _carol_id: str = add_account("carol", "carol-secret")?
+        let variants: Vec<str> = ["alice", "ALICE", "+Alice+"]
+        for n in 0u64..10u64 {
+            let username: str = variants[n % 3u64].clone()
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=${username}&password=wrong-password"))
+            assert res.status == 200u16
+            assert text_of(res).contains("Username or password is incorrect.")
+        }
+        let limited: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=secret-pass"))
+        assert limited.status == 429u16
+        assert set_cookies(limited).len() == 0u64
+        let limited_body: str = text_of(limited)
+        assert limited_body.contains("Too many sign-in attempts. Try again in 15 minutes.")
+        assert limited_body.contains("name=\"username\" type=\"text\" value=\"alice\"")
+
+        for _ in 0..10u64 {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=nobody&password=wrong-password"))
+            assert res.status == 200u16
+        }
+        let limited_nobody_res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=nobody&password=wrong-password"))
+        assert limited_nobody_res.status == 429u16
+        let limited_nobody: str = text_of(limited_nobody_res).replace("value=\"nobody\"", "value=\"alice\"")
+        assert limited_nobody == limited_body
+        let carol: http.TestRes = sign_in_via("carol", "carol-secret")
+        assert carol.status == 303u16
+    }
+}
+
+/// From `src/tests/auth.rs`: a_successful_sign_in_forgets_the_usernames_misses.
+test "a successful sign-in forgets the username's misses" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = setup_alice()?
+        for _ in 0..9u64 {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=wrong-password"))
+            assert res.status == 200u16
+        }
+        let ok: http.TestRes = http.call_exchange(post_form("/login", .None, "username=Alice&password=secret-pass"))
+        assert ok.status == 303u16
+        for _ in 0..10u64 {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=wrong-password"))
+            assert res.status == 200u16
+        }
+        let limited: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=wrong-password"))
+        assert limited.status == 429u16
+    }
+}
+
+/// From `src/tests/auth.rs`: failed_sign_ins_are_limited_per_address and
+/// behind_a_trusted_proxy_the_forwarded_address_is_limited.
+test "failed sign-ins are limited per client address, forwarded only behind a trusted proxy" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = setup_alice()?
+        let peer_a: u32 = 0xc000_0201u32 // 192.0.2.1
+        let peer_b: u32 = 0xc000_0202u32 // 192.0.2.2
+        for n in 0u64..30u64 {
+            if n == 15u64 {
+                let ctx: server.Ctx = raw_login_call(.Some(peer_a), .None, false, "username=alice&password=secret-pass")
+                let reply: server.Reply = login(web.Call { ctx, session: web.Session {} })?
+                assert raw_status(reply) == 303u16
+            }
+            let ctx: server.Ctx = raw_login_call(.Some(peer_a), .None, false, "username=user${n}&password=wrong-password")
+            let reply: server.Reply = login(web.Call { ctx, session: web.Session {} })?
+            assert raw_status(reply) == 200u16
+        }
+        let ctx: server.Ctx = raw_login_call(.Some(peer_a), .None, false, "username=alice&password=secret-pass")
+        let reply: server.Reply = login(web.Call { ctx, session: web.Session {} })?
+        assert raw_status(reply) == 429u16
+        assert raw_body(reply).contains("Too many sign-in attempts. Try again in 15 minutes.")
+        let ctx_b: server.Ctx = raw_login_call(.Some(peer_b), .None, false, "username=alice&password=secret-pass")
+        let reply_b: server.Reply = login(web.Call { ctx: ctx_b, session: web.Session {} })?
+        assert raw_status(reply_b) == 303u16
+        // Forged X-Forwarded-For without trust is ignored.
+        let ctx_forged: server.Ctx = raw_login_call(.Some(peer_a), .Some("203.0.113.9"), false, "username=alice&password=secret-pass")
+        let reply_forged: server.Reply = login(web.Call { ctx: ctx_forged, session: web.Session {} })?
+        assert raw_status(reply_forged) == 429u16
+    }
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(true),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = setup_alice()?
+        let proxy: u32 = 0x0a00_0001u32 // 10.0.0.1
+        for n in 0u64..30u64 {
+            let ctx: server.Ctx = raw_login_call(.Some(proxy), .Some("198.51.100.7, 10.0.0.1"), true, "username=user${n}&password=wrong-password")
+            let reply: server.Reply = login(web.Call { ctx, session: web.Session {} })?
+            assert raw_status(reply) == 200u16
+        }
+        let ctx: server.Ctx = raw_login_call(.Some(proxy), .Some("198.51.100.7"), true, "username=alice&password=secret-pass")
+        let reply: server.Reply = login(web.Call { ctx, session: web.Session {} })?
+        assert raw_status(reply) == 429u16
+        let ctx2: server.Ctx = raw_login_call(.Some(proxy), .Some("198.51.100.8"), true, "username=alice&password=secret-pass")
+        let reply2: server.Reply = login(web.Call { ctx: ctx2, session: web.Session {} })?
+        assert raw_status(reply2) == 303u16
+    }
+}
+
+/// From `src/tests/auth.rs`: wrong_current_passwords_are_limited_per_user.
+test "wrong current passwords are limited per user" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _first: str = setup_alice()?
+        let alice_id: str = user_id_of("alice")?
+        let token: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let cookie: str = give_session(alice_id.clone(), token)?
+        for _ in 0..10u64 {
+            let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(cookie.clone()), "current_password=wrong&new_password=reset-secret&confirm_password=reset-secret"))
+            assert res.status == 200u16
+        }
+        let limited: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(cookie.clone()), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
+        assert limited.status == 429u16
+        assert text_of(limited).contains("Too many password attempts. Try again in 15 minutes.")
+        // Password unchanged, session still works.
+        let ok_login: http.TestRes = sign_in_via("alice", "secret-pass")
+        assert ok_login.status == 303u16
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(cookie)))
+        assert page.status == 200u16
+        // Another account has its own allowance.
+        let carol_id: str = add_account("carol", "carol-secret")?
+        let carol_token: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let carol_cookie: str = give_session(carol_id, carol_token)?
+        let carol_res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(carol_cookie), "current_password=wrong&new_password=reset-secret&confirm_password=reset-secret"))
+        assert carol_res.status == 200u16
+    }
+}
+
+priv fn raw_create_ctx(peer: u32, form: str) -> server.Ctx {
+    let head: str = "POST /accounts/new HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${form.len}\r\n\r\n"
+    raw_ctx("${head}${form}", .Some(peer), false)
+}
+
+/// From `src/tests/auth.rs`: one_address_creates_a_limited_number_of_accounts.
+test "one address creates a limited number of accounts per hour" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let peer_a: u32 = 0xc000_0201u32
+        let peer_b: u32 = 0xc000_0202u32
+        let bad_form: str = "username=short&password=short&confirm_password=short"
+        let ctx0: server.Ctx = raw_create_ctx(peer_a, bad_form)
+        let reply0: server.Reply = create_account(web.Call { ctx: ctx0, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
+        assert raw_status(reply0) == 200u16
+        for n in 0u64..9u64 {
+            let form: str = "username=cook${n}&password=new-secret&confirm_password=new-secret"
+            let ctx: server.Ctx = raw_create_ctx(peer_a, form)
+            let reply: server.Reply = create_account(web.Call { ctx, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
+            assert raw_status(reply) == 303u16
+        }
+        let taken_form: str = "username=ALICE&password=new-secret&confirm_password=new-secret"
+        let ctx_taken: server.Ctx = raw_create_ctx(peer_a, taken_form)
+        let reply_taken: server.Reply = create_account(web.Call { ctx: ctx_taken, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
+        assert raw_body(reply_taken).contains("That username is taken.")
+        let form9: str = "username=cook9&password=new-secret&confirm_password=new-secret"
+        let ctx9: server.Ctx = raw_create_ctx(peer_a, form9.clone())
+        let reply9: server.Reply = create_account(web.Call { ctx: ctx9, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
+        assert raw_status(reply9) == 429u16
+        let body9: str = raw_body(reply9)
+        assert body9.contains("Too many accounts were created from this network. Try again in 60 minutes.")
+        let users: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM users WHERE username = 'cook9'", [])?
+        assert users == 0i64
+        let ctx_other: server.Ctx = raw_create_ctx(peer_b, form9)
+        let reply_other: server.Reply = create_account(web.Call { ctx: ctx_other, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
+        assert raw_status(reply_other) == 303u16
+    }
+}
+
+/// From `src/tests/auth.rs`: a_limited_request_renders_the_429_error_page_for_too_many_requests.
+test "a limited request renders the 429 error page" {
+    provide {
+        std.Log.Null, std.sys.Clock.Live, std.sys.Random.Live, pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+    } {
+        let call: web.Call = web.Call {
+            ctx: raw_ctx("GET / HTTP/1.1\r\nHost: x\r\n\r\n", .None, false),
+            session: web.Session { user_id: "u1", menu: .None, cookies: [] },
+        }
+        let res: http.Response = pages.Pages.error(call, web.Error.TooManyRequests("Too many sign-in attempts. Try again in 3 minutes."))
+        assert res.status == 429u16
+        let body: str = response_text(res)
+        assert body.contains("Too many attempts")
+        assert body.contains("Try again in 3 minutes.")
+    }
+}
+
+/// From `src/tests/auth.rs`: forms_sent_from_another_origin_are_refused.
+test "forms sent from another origin are refused" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let cookie: str = setup_alice()?
+        let bad_headers: Vec<Vec<(str, str)>> = [
+            [("sec-fetch-site", "cross-site")].to_vec(),
+            [("sec-fetch-site", "same-site")].to_vec(),
+            [("origin", "http://minibuntu:8082"), ("host", "minibuntu:3000")].to_vec(),
+            [("origin", "null"), ("host", "minibuntu:3000")].to_vec(),
+            [("origin", "http://minibuntu:3000")].to_vec(),
+        ]
+        for headers in bad_headers {
+            let req: http.TestReq = post_empty("/logout", .Some(cookie.clone()))
+            let r: http.TestReq = req
+            for h in headers { r = r.header(h.0, h.1) }
+            let res: http.TestRes = http.call_exchange(r)
+            assert res.status == 403u16
+            assert set_cookies(res).len() == 0u64
+            assert text_of(res).contains("sent from another site")
+        }
+        let alive: http.TestRes = http.call_exchange(get_req("/", .Some(cookie.clone())))
+        assert alive.status == 200u16
+        let login_req: http.TestReq = post_form("/login", .None, "username=alice&password=secret-pass").header("sec-fetch-site", "cross-site")
+        let refused_login: http.TestRes = http.call_exchange(login_req)
+        assert refused_login.status == 403u16 && set_cookies(refused_login).len() == 0u64
+        let page_req: http.TestReq = get_req("/", .Some(cookie.clone())).header("sec-fetch-site", "cross-site")
+        assert http.call_exchange(page_req).status == 200u16
+        let good_headers: Vec<Vec<(str, str)>> = [
+            [("sec-fetch-site", "same-origin")].to_vec(),
+            [("sec-fetch-site", "none")].to_vec(),
+            [("origin", "http://minibuntu:3000"), ("host", "minibuntu:3000")].to_vec(),
+            [("origin", "https://Recipes.example"), ("host", "recipes.example")].to_vec(),
+            Vec.new<(str, str)>(),
+        ]
+        for headers in good_headers {
+            let ok: http.TestRes = sign_in_via("alice", "secret-pass")
+            let session_cookie: str = set_cookie(ok) ?? ""
+            let r: http.TestReq = post_empty("/logout", .Some(session_cookie.clone()))
+            for h in headers { r = r.header(h.0, h.1) }
+            let res: http.TestRes = http.call_exchange(r)
+            assert res.status == 303u16
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Additional AGENTS.md "Accounts and auth" rule tests
+// ---------------------------------------------------------------------------
+
+/// Rule: passwords are Argon2 hashes only (a real Rust `argon2` hash verifies), and a
+/// whitespace password is refused while a spaced password is stored exactly.
+test "rule: passwords are Argon2 PHC hashes matching Rust and stored exactly" {
+    provide { std.sys.Random.Live, Passwords.Test } {
+        // Real Rust-generated PHC hash from pkg/secure/testdata/rust_fixtures.txt.
+        let rust_phc: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$CU7c6U3pMDHN4sklFs/yWQ$$NMAYQGSptTOKVxQ2XVPSRAnaNdgJJ4VEpLFDLX3Qp1M"
+        assert Passwords.verify("correct horse battery staple", rust_phc.clone())
+        assert !Passwords.verify("wrong password", rust_phc)
+    }
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let res: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=+spaced+&confirm_password=+spaced+"))
+        assert res.status == 303u16
+        let hash: str = sql.scalar<str>("SELECT password_hash FROM users WHERE username='alice'", [])?
+        assert hash.starts_with("$$argon2id$$v=19$$m=")
+        assert !hash.contains("spaced")
+        assert Passwords.verify(" spaced ", hash.clone())
+        assert !Passwords.verify("spaced", hash)
+        let login: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=+spaced+"))
+        assert login.status == 303u16
+    }
+}
+
+priv shareable service PasswordCalls {
+    fn calls() -> Vec<Option<str>>;
+}
+
+/// Records every `verify_or_dummy` call. `hash`/`verify` are never used by the login rule test.
+pub layer Passwords.Spy: Passwords, PasswordCalls {
+    let seen: std.sync.Mutex<Vec<Option<str>>> = std.sync.Mutex.new<Vec<Option<str>>>([])
+    fn hash(_password: str) -> str fails { secure.CryptoError } { fail secure.CryptoError.Argon2Failed }
+    fn verify(_password: str, _stored: str) -> bool { false }
+    fn verify_or_dummy(stored: Option<str>, _password: str) -> bool fails { secure.CryptoError } {
+        std.sync.Mutex.with<Vec<Option<str>>, ()>(seen, |mut v: Vec<Option<str>>| { v.push(stored.clone()) })
+        false
+    }
+    fn calls() -> Vec<Option<str>> {
+        std.sync.Mutex.with<Vec<Option<str>>, Vec<Option<str>>>(seen, |mut v: Vec<Option<str>>| -> Vec<Option<str>> { v.clone() })
+    }
+}
+
+/// Rule: an unknown username still goes through the dummy Argon2 check (`verify_or_dummy`
+/// with `None`) and gets the same failure text as a known username.
+test "rule: unknown usernames go through the dummy password check" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Spy, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let id: str = base.new_id()?
+        let _ = insert_user(id, "alice", "stored-hash", base.stamp(), false)?
+        let known: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=wrong"))
+        assert known.status == 200u16
+        let unknown: http.TestRes = http.call_exchange(post_form("/login", .None, "username=nobody&password=wrong"))
+        assert unknown.status == 200u16
+        assert text_of(known).contains("Username or password is incorrect.")
+        assert text_of(unknown).contains("Username or password is incorrect.")
+        let calls: Vec<Option<str>> = PasswordCalls.calls()
+        assert calls.len() == 2u64
+        assert calls[0u64] == .Some("stored-hash")
+        assert calls[1u64] is .None
+    }
+}
+
+/// Rules: session tokens are 32 random bytes base64url (43 chars); the sessions table keeps
+/// only their SHA-256; every session cookie has Path, Max-Age, HttpOnly and SameSite=Lax (no
+/// Secure); LiveTokens is kept in step with session creation, logout, password change and
+/// deletion, and loaded at start.
+test "rule: session tokens, cookies and LiveTokens stay in step" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.Test, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.Database, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        // Random 32-byte base64url tokens: 43 chars, valid shape, unique.
+        let first: str = new_token()?
+        assert first.len() == 43u64 && is_token(first.clone())
+        let second: str = new_token()?
+        assert second.len() == 43u64 && second != first
+        assert !is_token("short") && !is_token("!".repeat(43u64)) && !is_token("a".repeat(44u64))
+
+        let setup: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=secret-pass&confirm_password=secret-pass"))
+        let cookie: str = set_cookie(setup) ?? ""
+        let token: str = token_of(cookie.clone())
+        let hash: str = token_hash(token.clone())
+        assert hash.len() == 64u64
+        let line: str = headers_of(setup, "Set-Cookie")[0u64].clone()
+        assert line.starts_with("recipe_session=") && line.contains("; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax")
+        assert !line.contains("Secure")
+        assert web.LiveTokens.has(.Session, hash.clone())
+        let rows: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(hash.clone())])?
+        assert rows == 1i64
+
+        // Login creates a session and adds its hash to LiveTokens.
+        let login: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=secret-pass"))
+        let login_cookie: str = set_cookie(login) ?? ""
+        let login_token: str = token_of(login_cookie)
+        let login_hash: str = token_hash(login_token.clone())
+        assert web.LiveTokens.has(.Session, login_hash.clone())
+        // Logout deletes the row and removes the hash.
+        let out: http.TestRes = http.call_exchange(post_empty("/logout", .Some(login_cookie)))
+        assert out.status == 303u16
+        assert !web.LiveTokens.has(.Session, login_hash.clone())
+        let rows2: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(login_hash.clone())])?
+        assert rows2 == 0i64
+
+        // Password change ends all sessions (removing their live hashes), deletes reset links
+        // and device creds, and adds the new session hash.
+        let alice_id: str = user_id_of("alice")?
+        let _ = sql.exec("INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES('reset-one',?1,'reset',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES('verify-one',?1,'verify',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('dev1',?1,'devtok','Phone',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('code1',?1,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES(?1,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(cookie.clone()), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
+        assert changed.status == 303u16
+        assert !web.LiveTokens.has(.Session, hash.clone())
+        let new_cookie: str = set_cookie(changed) ?? ""
+        let new_hash: str = token_hash(token_of(new_cookie.clone()))
+        assert web.LiveTokens.has(.Session, new_hash.clone())
+        let reset_left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'", [sql.text(alice_id.clone())])?
+        assert reset_left == 0i64
+        let verify_left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = 'verify'", [sql.text(alice_id.clone())])?
+        assert verify_left == 1i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_devices WHERE user_id = ?1", [sql.text(alice_id.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_codes WHERE user_id = ?1", [sql.text(alice_id.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_invalidations WHERE user_id = ?1", [sql.text(alice_id.clone())])? == 0i64
+
+        // Deleting removes the live hashes of every session and sync device.
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('dev-del',?1,'dev-del-hash','Phone',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        web.LiveTokens.add(.Device, "dev-del-hash")
+        let deleted: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(new_cookie)))
+        assert deleted.status == 303u16
+        assert !web.LiveTokens.has(.Session, new_hash)
+        assert !web.LiveTokens.has(.Device, "dev-del-hash")
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_devices WHERE user_id = ?1", [sql.text(alice_id)])? == 0i64
+    }
+    // load_live_tokens loads every existing session hash before the server listens.
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, sqlite.Memory, web.LiveTokens.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "hash", base.stamp(), false)?
+        let future: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, 30i64) })
+        let token_hash_text: str = token_hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let _ = insert_session(token_hash_text.clone(), "u1", base.stamp(), future)?
+        let n: u64 = load_live_tokens()?
+        assert n == 1u64
+        assert web.LiveTokens.has(.Session, token_hash_text)
+    }
+}
+
+/// Rule: each brute-force limit has the exact allowance and sliding window of `auth::RateLimits`.
+test "rule: limit allowances, windows and username keys match auth.rs" {
+    assert allowance(.LoginAddress) == 30u64 && window_ns(.LoginAddress) == 15u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.LoginUsername) == 10u64 && window_ns(.LoginUsername) == 15u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.Password) == 10u64 && window_ns(.Password) == 15u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.NewAccount) == 10u64 && window_ns(.NewAccount) == 60u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.ForgotAddress) == 20u64 && window_ns(.ForgotAddress) == 60u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.AccountMail) == 5u64 && window_ns(.AccountMail) == 60u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.PairAddress) == 5u64 && window_ns(.PairAddress) == 10u64 * 60u64 * 1_000_000_000u64
+    assert allowance(.PairGlobal) == 20u64 && window_ns(.PairGlobal) == 10u64 * 60u64 * 1_000_000_000u64
+    assert MAX_LIMIT_KEYS == 10_000u64
+    let key: LimitKey = username_key("  +Alice  ")
+    assert key.limit is .LoginUsername && key.key == "+alice"
+    let long: str = "A".repeat(70u64)
+    let key2: LimitKey = username_key(long)
+    assert key2.key == "a".repeat(64u64)
+    let unicode_name: str = "É"
+    unicode_name.push("B".repeat(70u64))
+    let key3: LimitKey = username_key(unicode_name)
+    assert char_count(key3.key) == 64u64 && key3.key.starts_with("É")
+    assert char_count("éé") == 2u64
+    assert is_control(0x1fu32) && is_control(0x7fu32) && is_control(0x9fu32) && !is_control(0xa0u32)
+    assert local_target("/recipes?x=1") == "/recipes?x=1"
+    assert local_target("//evil.example") == "/"
+    assert local_target("/\\evil.example") == "/"
+    assert local_target("https://evil.example") == "/"
+    assert local_target("/ok\n") == "/"
+    assert encode_query_value("/recipes/r1?view=chart&step=2") == "/recipes/r1%3Fview%3Dchart%26step%3D2"
+    assert encode_query_value("é") == "%C3%A9"
+}
+
+pub layer GroupLeave.Fail: GroupLeave {
+    fn ready() -> bool { true }
+    fn leave_group_in(_tx_id: u64, _user_id: str) fails { sql.Error } { fail sql.Error.Internal }
+}
+
+/// Rule: deleting an account is one transaction; a failure in a hook leaves every row intact.
+test "rule: account deletion rolls back when a hook fails" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, sqlite.Memory,
+        GroupLeave.Fail, DeviceSessions.None,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("alice", "alice", "hash", base.stamp(), false)?
+        let _ = insert_user("bob", "bob", "hash", base.stamp(), false)?
+        seed_account("alice")?
+        let before: Vec<(str, i64)> = owned_rows("alice")?
+        let outcome: Result<DeletedAccount, sql.Error> = try { delete_user("alice")? }
+        assert outcome is .Err(_)
+        let after: Vec<(str, i64)> = owned_rows("alice")?
+        assert after == before
+        let users: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM users WHERE id = 'alice'", [])?
+        assert users == 1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security review regressions: missed breaks, busy service, races, low findings
+// ---------------------------------------------------------------------------
+
+/// Password layer whose every sign-in check reports Busy (queue full).
+pub layer Passwords.Busy: Passwords {
+    fn hash(_password: str) -> str fails { secure.CryptoError } { fail secure.CryptoError.Argon2Failed }
+    fn verify(_password: str, _stored: str) -> bool { false }
+    fn verify_or_dummy(_stored: Option<str>, _password: str) -> bool fails { secure.CryptoError } { fail secure.CryptoError.Busy }
+}
+
+test "busy password service answers 503 and sets no session cookie" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Busy, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "stored-hash", base.stamp(), false)?
+        let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=whatever"))
+        assert res.status == 503u16
+        assert text_of(res) == "The sign-in service is busy. Try again in a minute."
+        assert set_cookies(res).len() == 0u64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 0i64
+    }
+}
+
+/// First 11 sign-in checks report Busy, then a fixed right password verifies.
+pub layer Passwords.BusyFirst: Passwords {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn hash(_password: str) -> str fails { secure.CryptoError } { fail secure.CryptoError.Argon2Failed }
+    fn verify(_password: str, _stored: str) -> bool { false }
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        let n: u64 = calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if n < 11u64 { fail secure.CryptoError.Busy }
+        match stored {
+            .Some(hash) => hash == "stored-hash" && password == "right-pass",
+            .None => false,
+        }
+    }
+}
+
+test "busy password checks do not use up the sign-in limits" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.BusyFirst, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "stored-hash", base.stamp(), false)?
+        for _ in 0..11u64 {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=wrong-pass"))
+            assert res.status == 503u16
+        }
+        let ok: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=right-pass"))
+        assert ok.status == 303u16
+        assert set_cookie(ok) is .Some(_)
+    }
+}
+
+test "Passwords.Secure charges Argon2 for an unknown username (dummy check)" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, secure.Crypto.Live, Passwords.Secure } {
+        let before: u64 = std.sys.Clock.now()
+        assert !Passwords.verify_or_dummy(.None, "unknown-account-password")?
+        let elapsed: u64 = std.sys.Clock.now() - before
+        assert elapsed >= 1_000_000u64
+        let hash: str = Passwords.hash("right-pass")?
+        assert Passwords.verify_or_dummy(.Some(hash.clone()), "right-pass")?
+        assert !Passwords.verify_or_dummy(.Some(hash), "wrong-pass")?
+    }
+}
+
+test "new session tokens decode to 32 bytes with no zero tail" {
+    provide { std.sys.Random.Live } {
+        let first: str = new_token()?
+        let second: str = new_token()?
+        let a: Vec<u8> = std.enc.base64_decode_vec(first, std.enc.Base64.UrlNoPad)?
+        let b: Vec<u8> = std.enc.base64_decode_vec(second, std.enc.Base64.UrlNoPad)?
+        assert a.len() == 32u64 && b.len() == 32u64
+        let non_zero: u64 = 0u64
+        for byte in a { if byte != 0u8 { non_zero += 1u64 } }
+        assert non_zero >= 24u64
+        assert a != b
+    }
+}
+
+pub shareable service TestLogText { fn text() -> str; }
+
+/// Captures structured log messages and fields for secret-leak assertions.
+pub layer TestLog: std.Log, TestLogText {
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sync.Mutex.with<str, ()>(lines, |mut l: str| {
+            l.push("${level.as_str()} $msg")
+            for f in fields {
+                match f {
+                    .Str(k, v) => { l.push(" $k="); l.push(v) },
+                    .Uint(k, v) => { l.push(" $k="); l.push_u64(v) },
+                    _ => (),
+                }
+            }
+            l.push("\n")
+        })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn text() -> str { std.sync.Mutex.with<str, str>(lines, |mut l: str| -> str { l.clone() }) }
+}
+
+test "a limited sign-in never logs the submitted password" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, TestLog, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "stored-hash", base.stamp(), false)?
+        let secret: str = "leak-me-not-987"
+        for _ in 0..10u64 {
+            let res: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=${secret}"))
+            assert res.status == 200u16
+        }
+        let limited: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=${secret}"))
+        assert limited.status == 429u16
+        let logs: str = TestLogText.text()
+        assert logs.contains("Sign-in attempts limited")
+        assert !logs.contains(secret)
+    }
+}
+
+test "minimum password length boundary is exactly eight" {
+    let six: Result<(), web.Error> = try { check_new_password("123456", "123456", "Password is required.")?; () }
+    assert six is .Err(_)
+    let seven: Result<(), web.Error> = try { check_new_password("1234567", "1234567", "Password is required.")?; () }
+    assert seven is .Err(_)
+    let eight: Result<(), web.Error> = try { check_new_password("12345678", "12345678", "Password is required.")?; () }
+    assert eight is .Ok(_)
+}
+
+pub shareable service RevokedDevices { fn users() -> Vec<str>; }
+
+pub layer DeviceSessions.Recording: DeviceSessions, RevokedDevices {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn ready() -> bool { true }
+    fn revoke_devices(user_id: str) fails { sql.Error } {
+        std.sync.Mutex.with<Vec<str>, ()>(seen, |mut v: Vec<str>| { v.push(user_id.clone()) })
+    }
+    fn revoke_devices_in(_tx_id: u64, user_id: str) -> Vec<str> fails { sql.Error } {
+        std.sync.Mutex.with<Vec<str>, ()>(seen, |mut v: Vec<str>| { v.push(user_id.clone()) })
+        []
+    }
+    fn users() -> Vec<str> { std.sync.Mutex.with<Vec<str>, Vec<str>>(seen, |mut v: Vec<str>| -> Vec<str> { v.clone() }) }
+}
+
+test "sign out everywhere revokes device sessions for every held account and clears live tokens" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.Recording, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let bob_id: str = add_account("bob", "bob-secret")?
+        let bob: str = token_of(set_cookie(sign_in_via("bob", "bob-secret")) ?? "")
+        let bob_hash: str = token_hash(bob.clone())
+        let alice_hash: str = token_hash(alice.clone())
+        assert web.LiveTokens.has(.Session, alice_hash.clone())
+        assert web.LiveTokens.has(.Session, bob_hash.clone())
+        let res: http.TestRes = http.call_exchange(post_empty("/logout/all", .Some(browser(alice.clone(), [bob.clone()]))))
+        assert res.status == 303u16
+        assert !web.LiveTokens.has(.Session, alice_hash)
+        assert !web.LiveTokens.has(.Session, bob_hash)
+        let users: Vec<str> = RevokedDevices.users()
+        assert users.len() == 2u64 && users.contains(alice_id) && users.contains(bob_id)
+    }
+}
+
+pub shareable service CleanupCalls {
+    fn accounts() -> Vec<str>;
+    fn token_calls() -> Vec<(str, str)>;
+    fn recipe_calls() -> u64;
+}
+
+pub layer AccountCleanup.Recording: AccountCleanup, CleanupCalls {
+    let accounts_seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let recipes_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let tokens: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
+    fn ready() -> bool { true }
+    fn forget_account(user_id: str) { std.sync.Mutex.with<Vec<str>, ()>(accounts_seen, |mut v: Vec<str>| { v.push(user_id.clone()) }) }
+    fn forget_recipes(_endpoints: Vec<str>, _recipes: Vec<str>) { let _ = recipes_seen.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn revoke_cloud_token(hub_url: str, token: str) {
+        std.sync.Mutex.with<Vec<(str, str)>, ()>(tokens, |mut v: Vec<(str, str)>| { v.push((hub_url.clone(), token.clone())) })
+    }
+    fn accounts() -> Vec<str> { std.sync.Mutex.with<Vec<str>, Vec<str>>(accounts_seen, |mut v: Vec<str>| -> Vec<str> { v.clone() }) }
+    fn token_calls() -> Vec<(str, str)> { std.sync.Mutex.with<Vec<(str, str)>, Vec<(str, str)>>(tokens, |mut v: Vec<(str, str)>| -> Vec<(str, str)> { v.clone() }) }
+    fn recipe_calls() -> u64 { recipes_seen.load(std.sync.Ordering.Acquire) }
+}
+
+test "deleting an account calls the in-memory cleanup hook" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.Recording, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let res: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some("recipe_session=${alice}")))
+        assert res.status == 303u16
+        let calls: Vec<str> = CleanupCalls.accounts()
+        assert calls.len() == 2u64 && calls[0u64] == alice_id && calls[1u64] == alice_id
+        assert CleanupCalls.recipe_calls() == 1u64
+    }
+}
+
+test "deleting an account revokes its cloud token best effort" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.Recording, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice: str = token_of(setup_alice()?)
+        let alice_id: str = user_id_of("alice")?
+        let _ = sql.exec(
+            "INSERT INTO cloud_links(user_id,hub_url,token,library_key) VALUES(?1,'https://hub.example','cloud-secret-token','library-key')",
+            [sql.text(alice_id)],
+        )?
+        let res: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some("recipe_session=${alice}")))
+        assert res.status == 303u16
+        let calls: Vec<(str, str)> = CleanupCalls.token_calls()
+        assert calls.len() == 1u64 && calls[0u64].0 == "https://hub.example" && calls[0u64].1 == "cloud-secret-token"
+    }
+}
+
+test "expired session hashes leave LiveTokens when the next sign-in cleans them" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice_cookie: str = setup_alice()?
+        let alice: str = token_of(alice_cookie)
+        let old_hash: str = token_hash(alice.clone())
+        assert web.LiveTokens.has(.Session, old_hash.clone())
+        let _ = sql.exec("UPDATE sessions SET expires_at = '2000-01-01T00:00:00+00:00'", [])?
+        let login: http.TestRes = sign_in_via("alice", "secret-pass")
+        assert login.status == 303u16
+        assert !web.LiveTokens.has(.Session, old_hash)
+    }
+}
+
+test "prune_live_tokens drops expired session hashes while keeping live ones" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, sqlite.Memory, web.LiveTokens.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "hash", base.stamp(), false)?
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let future: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, 30i64) })
+        let past: str = base.stamp_of(std.time.Timestamp { ns: now.ns - 60_000_000_000i64 })
+        let _ = insert_session("old-hash", "u1", past.clone(), past)?
+        let _ = insert_session("live-hash", "u1", past, future)?
+        web.LiveTokens.add_owned(.Session, "old-hash", "u1")
+        web.LiveTokens.add_owned(.Session, "live-hash", "u1")
+        let pruned: u64 = prune_live_tokens()?
+        assert pruned == 1u64
+        assert !web.LiveTokens.has(.Session, "old-hash")
+        assert web.LiveTokens.has(.Session, "live-hash")
+        // The hourly prune leaves rows for the sign-in cleanup, as documented.
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 2i64
+    }
+}
+
+test "setup first-user insert refuses a second user with first=true" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        let now: str = base.stamp()
+        assert insert_user("u1", "alice", "hash-a", now.clone(), false)? == 1i64
+        assert insert_user("u2", "bob", "hash-b", now, true)? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM users", [])? == 1i64
+    }
+}
+
+/// A password layer that slips an account in while setup is hashing: the handler's count
+/// check already passed, so only `insert_user(first = true)` can refuse the second account.
+pub layer Passwords.SetupRace: Passwords needs { sqlite.Db, std.sys.Random, std.sys.Clock } {
+    fn hash(password: str) -> str fails { secure.CryptoError } {
+        provide { sqlite.SqlDb } {
+        let inserted: Result<i64, sql.Error> = try {
+            insert_user("intruder", "intruder", "hash", base.stamp(), false)?
+        }
+        if inserted is .Err(_) { fail secure.CryptoError.Argon2Failed }
+        test_hash_phc(password)?
+
+        }}
+    fn verify(password: str, stored: str) -> bool { provide { sqlite.SqlDb } { test_verify_password(password, stored)  }}
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        provide { sqlite.SqlDb } {
+        match stored {
+            .Some(hash) => test_verify_password(password, hash),
+            .None => false,
+        }
+
+        }}
+}
+
+test "setup stays the first user only when another account appears during hashing" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.SetupRace, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let res: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=password-1&confirm_password=password-1"))
+        assert res.status == 200u16
+        assert text_of(res).contains("A user already exists.")
+        assert set_cookies(res).len() == 0u64
+        assert user_count()? == 1i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM users WHERE username = 'alice'", [])? == 0i64
+    }
+}
+
+/// A password layer whose sign-in check changes the stored hash after verifying it: the
+/// handler must not insert a session for the old password.
+pub layer Passwords.StaleOnVerify: Passwords needs { sqlite.Db, std.sys.Random } {
+    fn hash(password: str) -> str fails { secure.CryptoError } { provide { sqlite.SqlDb } { test_hash_phc(password)?  }}
+    fn verify(password: str, stored: str) -> bool { provide { sqlite.SqlDb } { test_verify_password(password, stored)  }}
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        provide { sqlite.SqlDb } {
+        let ok: bool = match stored {
+            .Some(hash) => {
+                let matched: bool = password == "secret-pass" && test_verify_password(password, hash.clone())
+                if matched {
+                    let changed: Result<i64, sql.Error> = try { update_password_hash("u1", "changed-hash", hash)? }
+                    if changed is .Err(_) { fail secure.CryptoError.Argon2Failed }
+                }
+                matched
+            },
+            .None => false,
+        }
+        ok
+
+        }}
+}
+
+test "sign-in refuses a session when the password changed after the check" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.StaleOnVerify, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let hash: str = test_hash_phc("secret-pass")?
+        let _ = insert_user("u1", "alice", hash, base.stamp(), false)?
+        let res: http.TestRes = sign_in_via("alice", "secret-pass")
+        assert res.status == 200u16
+        assert text_of(res).contains("Username or password is incorrect.")
+        assert set_cookies(res).len() == 0u64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 0i64
+        assert password_hash_of("u1")? == .Some("changed-hash")
+    }
+}
+
+/// A password layer whose current-password check lets another device change the password:
+/// the handler's conditional write must lose and answer "Current password is incorrect."
+pub layer Passwords.StaleOnPasswordChange: Passwords needs { sqlite.Db, std.sys.Random } {
+    fn hash(password: str) -> str fails { secure.CryptoError } { provide { sqlite.SqlDb } { test_hash_phc(password)?  }}
+    fn verify(password: str, stored: str) -> bool { provide { sqlite.SqlDb } { test_verify_password(password, stored)  }}
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
+        provide { sqlite.SqlDb } {
+        let ok: bool = match stored {
+            .Some(hash) => password == "secret-pass" && test_verify_password(password, hash),
+            .None => false,
+        }
+        if ok {
+            let user_id: Option<str> = match (try { sql.scalar_opt<str>("SELECT id FROM users WHERE username = 'alice'", [])? }) {
+                .Ok(v) => v,
+                .Err(_) => fail secure.CryptoError.Argon2Failed,
+            }
+            let .Some(uid) = user_id else { fail secure.CryptoError.Argon2Failed }
+            let current: Option<str> = match (try { password_hash_of(uid.clone())? }) {
+                .Ok(v) => v,
+                .Err(_) => fail secure.CryptoError.Argon2Failed,
+            }
+            let .Some(expected) = current else { fail secure.CryptoError.Argon2Failed }
+            let changed: Result<i64, sql.Error> = try { update_password_hash(uid, "changed-hash", expected)? }
+            match changed {
+                .Ok(n) => if n != 1i64 { fail secure.CryptoError.Argon2Failed },
+                .Err(_) => fail secure.CryptoError.Argon2Failed,
+            }
+        }
+        ok
+
+        }}
+}
+
+test "password change loses to a concurrent change and answers wrong current password" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.StaleOnPasswordChange, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice_cookie: str = setup_alice()?
+        let alice_id: str = user_id_of("alice")?
+        let before_sessions: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])?
+        let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(alice_cookie.clone()), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
+        assert res.status == 200u16 && text_of(res).contains("Current password is incorrect.")
+        assert password_hash_of(alice_id)? == .Some("changed-hash")
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == before_sessions
+        assert set_cookie(res) is .None
+        // The winning change left this session alive; the losing form changed nothing.
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(alice_cookie)))
+        assert page.status == 200u16
+        let login: http.TestRes = sign_in_via("alice", "reset-secret")
+        assert login.status == 200u16 && set_cookie(login) is .None
+    }
+}
+
+test "session insert is conditional on the checked password hash" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, sqlite.Memory, web.LiveTokens.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let now: str = base.stamp()
+        let _ = insert_user("u1", "alice", "hash-a", now.clone(), false)?
+        let bad: Option<str> = start_session_checked("u1", "wrong-hash")?
+        assert bad is .None
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 0i64
+        let good: Option<str> = start_session_checked("u1", "hash-a")?
+        assert good is .Some(_)
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 1i64
+        let _ = update_password_hash("u1", "hash-b", "hash-a")?
+        let lost: i64 = update_password_hash("u1", "hash-c", "hash-a")?
+        assert lost == 0i64 && password_hash_of("u1")? == .Some("hash-b")
+        let stale: Option<str> = start_session_checked("u1", "hash-a")?
+        assert stale is .None
+        let current: Option<str> = start_session_checked("u1", "hash-b")?
+        assert current is .Some(_)
+    }
+}
+
+test "the real device hook deletes sync devices and removes their live hashes" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, sqlite.Memory,
+        web.LiveTokens.Memory, DeviceSessions.Database,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "hash", base.stamp(), false)?
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('d1','u1','dev-hash','Phone',?1,?1)", [sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('pair','u1',?1)", [sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES('u1',?1)", [sql.text(base.stamp())])?
+        web.LiveTokens.add(.Device, "dev-hash")
+        DeviceSessions.revoke_devices("u1")?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_devices", [])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_codes", [])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_invalidations", [])? == 0i64
+        assert !web.LiveTokens.has(.Device, "dev-hash")
+    }
+}
+
+test "password change removes old session and device live hashes and adds the new session" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
+        Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
+        DeviceSessions.Database, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let alice_cookie: str = setup_alice()?
+        let alice: str = token_of(alice_cookie.clone())
+        let alice_id: str = user_id_of("alice")?
+        let old_hash: str = token_hash(alice.clone())
+        let extra_cookie: str = give_session(alice_id.clone(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        let extra: str = token_of(extra_cookie)
+        let extra_hash: str = token_hash(extra)
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('d1',?1,'device-hash','Phone',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        web.LiveTokens.add(.Device, "device-hash")
+        let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some("recipe_session=${alice}"), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
+        assert res.status == 303u16
+        assert !web.LiveTokens.has(.Session, old_hash)
+        assert !web.LiveTokens.has(.Session, extra_hash)
+        assert !web.LiveTokens.has(.Device, "device-hash")
+        let new_cookie: str = set_cookie(res) ?? ""
+        let new_hash: str = token_hash(token_of(new_cookie))
+        assert web.LiveTokens.has(.Session, new_hash)
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_devices", [])? == 0i64
+    }
+}
+
+test "the real onboarding check follows the settings tables" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, sqlite.Memory, OnboardingCheck.Settings,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = insert_user("u1", "alice", "hash", base.stamp(), false)?
+        assert OnboardingCheck.needs_onboarding("u1")?
+        let _ = sql.exec(
+            "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','openai-codex','{}',?1)",
+            [sql.text(base.stamp())],
+        )?
+        assert !OnboardingCheck.needs_onboarding("u1")?
+    }
+}
+
+
+test "missing production hook layers report not ready and fail destructive operations" {
+    provide {
+        GroupLeave.Missing, GroupInfo.Missing, OnboardingCheck.Missing,
+        DeviceSessions.Missing, AccountCleanup.Missing,
+    } {
+        assert missing_hooks() == ["GroupLeave", "GroupInfo", "OnboardingCheck", "DeviceSessions", "AccountCleanup"]
+        let leave_failed: bool = match (try { GroupLeave.leave_group_in(0u64, "u1")? }) {
+            .Err(sql.Error.Internal) => true,
+            _ => false,
+        }
+        assert leave_failed
+        let devices_failed: bool = match (try { DeviceSessions.revoke_devices("u1")? }) {
+            .Err(sql.Error.Internal) => true,
+            _ => false,
+        }
+        assert devices_failed
+        let onboard_failed: bool = match (try { OnboardingCheck.needs_onboarding("u1")? }) {
+            .Err(sql.Error.Internal) => true,
+            _ => false,
+        }
+        assert onboard_failed
+    }
+}

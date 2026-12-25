@@ -1,0 +1,27 @@
+/// `chat`: recipe chat drawer, questions, polling, proposals (accept, deny), keep as note,
+/// clearing and the background answer job (feature 32, from `src/chat.rs`).
+Package {
+    name: "chat"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "aiworker", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "library", caps: [.Clock, .Random] }
+        Dep { name: "settings", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "recipe", caps: [] }
+        Dep { name: "aiwire", caps: [] }
+        Dep { name: "textdiff", caps: [] }
+        Dep { name: "views", caps: [] }
+        Dep { name: "pages", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "chat", include: ["pkg/chat/*.blood"], exclude: ["pkg/chat/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/chat/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,170 @@
+namespace library
+
+@derive(crip.SqlRival)
+priv fn foe() needs { sql.Db } fails { sql.Error } {}
+
+priv fn crip_setup() -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let migrated: bool = match (try { let _ = sqlite.migrate_embedded()?; true }) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !migrated { return false }
+    let seeded: bool = match (try {
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','u1','','2026-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('r','Dish','u1','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')", [])?
+        true
+    }) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    seeded
+}
+
+priv fn text_of_note(recipe_id: str, note_id: str) -> Option<str> needs { sql.Db } {
+    match (try {
+        let note: RecipeNote = find_note("u1", recipe_id, note_id)?
+        Option.Some(note.body)
+    }) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+test "crip note editing and deleting keep the note whole and retryable" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("note edit", .{ depth: 1 }) {
+            provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
+                if !crip_setup() { return .Some("setup failed") }
+                let made: bool = match (try { insert_note("u1", "r", .None, "old", .None, .None)?; true }) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if !made { return .Some("insert_note failed") }
+                let note_id: str = match (try {
+                    sql.scalar<str>("SELECT id FROM recipe_notes WHERE recipe_id='r'", [])?
+                }) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Some("no note id"),
+                }
+                provide { foe.Db } {
+                    let first_ok: bool = match (try { update_note("u1", "r", note_id, "new", .None)?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    let body: Option<str> = text_of_note("r", note_id)
+                    let shown: str = match body { .Some(v) => v, .None => "<missing>" }
+                    if shown != "old" && shown != "new" {
+                        return .Some("note body became \"$shown\"")
+                    }
+                    if first_ok && shown != "new" {
+                        return .Some("said saved, note still \"$shown\"")
+                    }
+                    let retry_ok: bool = match (try { update_note("u1", "r", note_id, "newer", .None)?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    if !retry_ok { return .Some("retry update failed") }
+                    let after: Option<str> = text_of_note("r", note_id)
+                    match after {
+                        .Some(v) => if v != "newer" { return .Some("after retry body is \"$v\"") },
+                        .None => return .Some("note disappeared after retry"),
+                    }
+                    let del_ok: bool = match (try { delete_note("u1", "r", note_id)?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    let gone: bool = match text_of_note("r", note_id) { .Some(_) => false, .None => true }
+                    if del_ok && !gone { return .Some("said deleted, note still there") }
+                    // Retrying after a lie (delete worked, reported error) yields NotFound, never a trap.
+                    let retry_del_ok: bool = match (try { delete_note("u1", "r", note_id)?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    if !gone && !retry_del_ok { return .Some("could neither delete nor report missing") }
+                    let gone2: bool = match text_of_note("r", note_id) { .Some(_) => false, .None => true }
+                    if !gone2 { return .Some("note still there after retry delete") }
+                    .None
+                }
+            }
+        }
+        dbg(report.render())
+        report.assert_survived()
+    }
+}
+
+priv fn has_photo() -> bool needs { sql.Db } {
+    match (try {
+        let stored: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r'", [])?
+        match stored {
+            .Some(v) => v.len() > 0u64,
+            .None => false,
+        }
+    }) {
+        .Ok(v) => v,
+        .Err(_) => true,
+    }
+}
+
+test "crip photo upload never loses the dish photo" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("photo upload", .{ depth: 1 }) {
+            provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
+                if !crip_setup() { return .Some("setup failed") }
+                let prepared: bool = match (try {
+                    let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=x'010203' WHERE id='r'", [])?
+                    let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r',0,1,x'0A0B')", [])?
+                    true
+                }) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if !prepared { return .Some("prepare failed") }
+                provide { foe.Db } {
+                    let new_photo: Vec<u8> = [9u8, 8u8, 7u8]
+                    let ok: bool = match (try { set_uploaded_thumbnail("u1", "r", new_photo)?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    if !has_photo() { return .Some("the dish photo was lost") }
+                    let current: Option<Vec<u8>> = match (try { sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r'", [])? }) {
+                        .Ok(v) => v,
+                        .Err(_) => .None,
+                    }
+                    match current {
+                        .Some(v) => {
+                            if ok && (v.len() != 3u64 || v[0u64] != 9u8) { return .Some("said uploaded, photo is not the new one") }
+                        },
+                        .None => return .Some("photo missing"),
+                    }
+                    let retry: bool = match (try { set_uploaded_thumbnail("u1", "r", new_photo)?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    if !retry { return .Some("retry upload failed") }
+                    let after: Option<Vec<u8>> = match (try { sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id='r'", [])? }) {
+                        .Ok(v) => v,
+                        .Err(_) => .None,
+                    }
+                    match after {
+                        .Some(v) => if v.len() != 3u64 || v[0u64] != 9u8 { return .Some("retry did not store the new photo") },
+                        .None => return .Some("retry lost the photo"),
+                    }
+                    let cands: i64 = match (try { sql.scalar<i64>("SELECT COUNT(*) FROM recipe_thumbnail_candidates WHERE recipe_id='r'", [])? }) {
+                        .Ok(v) => v,
+                        .Err(_) => -1i64,
+                    }
+                    if cands != 0i64 { return .Some("retry left $cands candidate rows") }
+                    .None
+                }
+            }
+        }
+        dbg(report.render())
+        report.assert_survived()
+    }
+}

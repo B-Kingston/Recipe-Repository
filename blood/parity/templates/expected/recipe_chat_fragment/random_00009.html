@@ -1,0 +1,29 @@
+
+
+<section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{.x}}" hx-indicator="this">
+  <details class="chat-disclosure" open>
+  <summary data-chat-toggle><h2 id="recipe-chat-title" class="section-label">Recipe chat</h2></summary>
+  <div class="chat-head">
+    <details class="chat-help">
+      <summary title="About recipe chat" aria-label="About recipe chat"><svg class="chat-help-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="8.25"/><path d="M7.6 7.7a2.5 2.5 0 1 1 4 2c-.9.6-1.6 1-1.6 2.1"/><circle class="chat-help-dot" cx="10" cy="14.3" r=".95"/></svg></summary>
+      <p class="chat-help-text">Ask about substitutions, timing, or scaling, or request a change to accept or deny.</p>
+    </details>
+    <div class="chat-head-actions">
+    
+    <button type="button" class="quiet compact" data-chat-expand hidden>Expand</button>
+    </div>
+  </div>
+  
+  
+  
+  
+  <p class="muted chat-waiting">The assistant is working on it. <a href="http://é.com/#recipe-chat">Check again</a><span hidden data-chat-state="other" hx-get="&#38;lt" hx-trigger="every 1500ms" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone='[data-chat-state="other"]' data-poll-unless-editing></span></p>
+  
+  <form class="chat-ask" method="post" action="/recipes/{{.x}}/chat" data-busy-label="Asking…" hx-target="#recipe-chat" hx-select="#recipe-chat" hx-swap="outerHTML show:none">
+    <input type="hidden" name="back" value="http://é.com/">
+    <label class="visually-hidden" for="chat-question">Question about this recipe</label>
+    <textarea id="chat-question" name="question" rows="2" maxlength="1000" required placeholder="Ask a question, or ask for a change" data-chat-question disabled></textarea>
+    <button class="primary" disabled>Ask</button>
+  </form>
+  </details>
+</section>

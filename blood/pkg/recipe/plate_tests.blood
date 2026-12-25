@@ -1,0 +1,149 @@
+namespace recipe;
+
+// src/tests/recipes.rs: library_card_shows_servings_and_total_time (total_time)
+test "src/tests/recipes.rs library_card_shows_servings_and_total_time" {
+    assert total_time(.None, .None) == ""
+    assert total_time(.Some(15i64), .Some(20i64)) == "35 min"
+    assert total_time(.Some(15i64), .Some(55i64)) == "1 h 10 min"
+    assert total_time(.None, .Some(120i64)) == "2 h"
+}
+
+// src/tests/recipes.rs: recipe_plates_without_a_photo_show_the_first_letter_or_digit
+test "src/tests/recipes.rs recipe_plates_without_a_photo_show_the_first_letter_or_digit" {
+    assert clean_plate_name("  Pad   thai ") == "Pad thai"
+    assert clean_plate_name("Soft wholemeal roti") == ""
+    assert clean_plate_name("Supercalifragilistic") == ""
+    assert plate_name_scale("S") == 1.0f32
+    assert plate_name_scale("Roti") > plate_name_scale("Banana bread")
+    assert plate_name_scale("Roti") <= 0.62f32
+    assert plate_initial("chicken adobo") == "C"
+    assert plate_initial("  \u{201c}éclairs\u{201d}") == "É"
+    assert plate_initial("10-minute soup") == "1"
+    assert plate_initial("--") == ""
+}
+
+// src/tests/recipes.rs: a_chat_proposal_that_only_drops_the_plate_name_changes_nothing
+test "src/tests/recipes.rs a_chat_proposal_that_only_drops_the_plate_name_changes_nothing" {
+    let before = Snapshot {
+        schema_version: 1u8,
+        title: "Roti",
+        plate_name: .Some("Roti"),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+    let same = Proposal {
+        title: "Roti",
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+    assert !same.changes(before)
+}
+
+test "plate rim and library order helpers" {
+    let recipe = Recipe {
+        id: "r",
+        title: "  pad thai  ",
+        plate_name: "",
+        has_photo: false,
+        shared: false,
+        description: "",
+        servings: .Some(2i64),
+        serving_choices_json: "",
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(25i64),
+        chart_json: "",
+        updated_at: "",
+    }
+    assert plate_text(recipe) == "P"
+    assert plate_text_scale(recipe) == "1.00"
+    assert rim_title("  pad thai ") == "PAD THAI"
+    assert rim_title("123456789012345678901234567") == ""
+    assert rim_facts(.Some(4i64), .Some(10i64), .Some(25i64)) == "SERVES 4  ★  35 MIN"
+    assert rim_facts(.None, .None, .None) == ""
+    assert file_letter("a b") == "A"
+    assert file_letter("123") == "#"
+    assert file_letter("é") == "#"
+    assert a_to_z_key("Äpfel").0 == "#"
+    assert a_to_z_key("Zebra").0 == "Z"
+}
+
+test "view block scaling and proposal snapshot helpers" {
+    let s = scale.Scale.for_recipe(.Some(4i64), .Some(2i64), [])
+    assert s.quantity("200", "g") == "100"
+    assert s.line("200 g flour") == "100 g flour"
+    let vb = ViewBlock.from_block(Block { id: "i", section: "ingredient", position: 0i64, text: "flour", quantity: "200", unit: "g", optional: 1i64 }, .Some("i"), s)
+    assert vb.shown_quantity == "100 g" && vb.editing && vb.optional
+    let vb2 = ViewBlock.from_block(Block { id: "i", section: "ingredient", position: 0i64, text: "flour", quantity: "200", unit: "g", optional: 0i64 }, .None, scale.Scale.none())
+    assert vb2.shown_quantity == "200 g" && !vb2.editing && !vb2.optional
+
+    let proposal = Proposal {
+        title: "T",
+        description: "d",
+        servings: .Some(2i64),
+        prep_minutes: .Some(1i64),
+        cook_minutes: .Some(2i64),
+        ingredients: [ProposedIngredient { from: .Some(0u64), name: "x", quantity: "1", unit: "g", optional: true }],
+        steps: [ProposedStep { from: .None, text: "s", ingredients: ["1 g x"] }],
+    }
+    let snap = proposal.snapshot()
+    assert snap.schema_version == 1u8
+    assert snap.plate_name == .Some("")
+    assert snap.ingredients[0].name == "x" && snap.ingredients[0].optional
+    assert snap.steps[0].ingredients == ["1 g x"]
+    let before = snap.clone()
+    before.plate_name = .Some("Roti")
+    assert !proposal.changes(before)
+    let changed = before.clone()
+    changed.description = "other"
+    assert proposal.changes(changed)
+}
+
+test "i64 extremes in totals and validation follow Rust release wrapping" {
+    assert total_time(.Some(std.i64.MAX), .Some(std.i64.MAX)) == "-2 min"
+    assert total_time(.Some(std.i64.MAX), .Some(0i64)) == "153722867280912930 h 7 min"
+    assert total_time(.Some(std.i64.MAX), .Some(1i64)) == "-153722867280912930 h -8 min"
+    assert total_time(.Some(std.i64.MIN), .Some(1i64)) == "1 min"
+    assert total_time(.Some(std.i64.MIN), .Some(std.i64.MIN)) == ""
+    assert rim_facts(.Some(std.i64.MAX), .Some(std.i64.MAX), .Some(std.i64.MAX)) == "SERVES 9223372036854775807  ★  -2 MIN"
+}
+
+test "plate and time boundaries match Rust" {
+    // P1: a one-minute prep is shown.
+    assert total_time(.Some(1i64), .None) == "1 min"
+    assert total_time(.Some(1i64), .Some(0i64)) == "1 min"
+    assert total_time(.Some(0i64), .Some(1i64)) == "1 min"
+    // P3: 16-character plate names fit; 17 do not.
+    assert clean_plate_name("abcdefghijklmnop") == "abcdefghijklmnop"
+    assert clean_plate_name("abcdefghijklmnopq") == ""
+    assert clean_plate_name("éééééééééééééééé") == "éééééééééééééééé"
+    assert clean_plate_name("ééééééééééééééééé") == ""
+    assert clean_plate_name("Pad thai") == "Pad thai"
+    assert clean_plate_name("one two three") == ""
+    // P4: the scale clamps at 0.62.
+    assert plate_name_scale("Tea") == 0.62f32
+    assert plate_name_scale("RB") == 0.62f32
+    assert plate_name_scale("R") == 1.0f32
+    // P5: rim title allows 26 characters, refuses 27.
+    let t26: str = std.text.repeat("a", 26u64)
+    let t27: str = std.text.repeat("a", 27u64)
+    assert rim_title(t26) == std.text.repeat("A", 26u64)
+    assert rim_title(t27) == ""
+    // P6: zero servings still print.
+    assert rim_facts(.Some(0i64), .None, .None) == "SERVES 0"
+    // P7: a_to_z_key lower-cases the title.
+    assert a_to_z_key("Zebra") == ("Z", "zebra")
+    assert a_to_z_key("ÄPFEL") == ("#", "äpfel")
+    // T1: Block.optional is optional != 0, so negative is true.
+    assert !Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: 0i64 })
+    assert Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: 1i64 })
+    assert Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: -1i64 })
+    assert Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: 2i64 })
+}

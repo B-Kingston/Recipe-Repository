@@ -1,0 +1,320 @@
+/// I/O pieces of `src/tests/media_pipeline.rs`: container probe, metadata-only extraction
+/// and the event/warning stream through a recording `DebugEvents` layer.
+namespace media;
+
+priv shareable service Recorded {
+    fn record(event: std.json.Value);
+    fn events() -> Vec<std.json.Value>;
+}
+
+priv layer Recorded.Memory: Recorded {
+    let saved: std.sync.Shared<std.sync.Mutex<Vec<std.json.Value>>> =
+        std.sync.Shared.new_mutex<Vec<std.json.Value>>(Vec.new<std.json.Value>())
+    fn record(event: std.json.Value) {
+        std.sync.Shared.with_mutex<Vec<std.json.Value>, ()>(saved, |mut v: Vec<std.json.Value>| { v.push(event.clone()) })
+    }
+    fn events() -> Vec<std.json.Value> {
+        std.sync.Shared.with_mutex<Vec<std.json.Value>, Vec<std.json.Value>>(saved, |mut v: Vec<std.json.Value>| -> Vec<std.json.Value> { v.clone() })
+    }
+}
+
+priv layer RecordSink: DebugEvents needs { Recorded } {
+    fn emit(_topic: str, event: std.json.Value) { Recorded.record(event) }
+}
+
+priv fn fake_root(token: str) -> str needs { std.sys.Env } {
+    std.path.join(proc.system_temp_dir(), "kr-media-${token}")
+}
+
+priv fn cleanup_token(token: str) needs { std.sys.Env, std.sys.Fs } {
+    let root: str = fake_root(token)
+    let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn script_path() -> str needs { std.sys.Fs } {
+    let ok: bool = try { std.sys.Fs.exists("pkg/media/testdata/fake-ytdlp.sh")? } catch { std.sys.IoError { .. } => false }
+    if ok { "pkg/media/testdata/fake-ytdlp.sh" } else { "testdata/fake-ytdlp.sh" }
+}
+
+// src/tests/media_pipeline.rs: probe_reads_the_container_duration
+test "probe_reads_the_container_duration" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None, MediaEnv.Default,
+    } {
+        let root: str = std.path.join(MediaEnv.values().temp_dir, "kindle-recipes-probe-test")
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+        }
+        let video: str = std.path.join(root.clone(), "clip.mp4")
+        let args: Vec<str> = [
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-pix_fmt", "yuv420p", video.clone(),
+        ]
+        match run_ffmpeg(args.view_of(), 60_000_000_000u64, 1_048_576u64) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let probe = match probe_video(video) {
+            std.Result.Ok { value: p } => p,
+            std.Result.Err { error: _ } => {
+                assert false
+                mediatext.VideoProbe { width: 0u32, height: 0u32, frame_rate: 0.0f64, duration_seconds: Option.None }
+            },
+        }
+        let duration: f64 = match probe.duration_seconds {
+            Option.Some { value: d } => d,
+            Option.None => { assert false; 0.0f64 },
+        }
+        assert duration >= 2.9f64 && duration <= 3.2f64
+        let resolved: Option<u64> = mediatext.resolve_duration(Option.None, probe.duration_seconds)
+        match resolved {
+            Option.Some { value: n } => assert n == 3u64,
+            Option.None => assert false,
+        }
+    }
+}
+
+// Metadata-only extraction is the debugger/import description channel path: one metadata
+// call, no video download, a description event and no extras plan.
+test "metadata only extraction emits description and no extras" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None, MediaEnv.Default, Ranker.None,
+        Workers.Live, Recorded.Memory, RecordSink,
+    } {
+        let token: str = "EXTRACT_META"
+        let root: str = fake_root(token)
+        defer cleanup_token(token)
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        std.sys.write_text(std.path.join(root.clone(), "mode"), "ok")?
+        let work: str = std.path.join(root.clone(), "work")
+        match create_private_dir(work.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        let channels: mediatext.MediaChannels = mediatext.MediaChannels { description: true, audio: false, ocr: false }
+        let debug: MediaDebug = MediaDebug.new("extract-meta-job", 0u64, std.path.join(root.clone(), "frames"))
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), MAX_MEDIA_JOB_NS)
+        let extras_plan_none: VideoExtras = VideoExtras.none()
+        let script: str = script_path()
+        let out = extract_in_workdir_with(
+            "extract-meta-job",
+            "https://www.instagram.com/p/${token}/".clone(),
+            PageMetadata { title: "", description: "Fallback description" },
+            channels,
+            work.clone(),
+            debug,
+            extras_plan_none,
+            deadline,
+            script,
+        )
+        let extracted = match out {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: _ } => { assert false; ExtractedWork {
+                evidence: mediatext.MediaEvidence { source_url: "", title: "", description: "", duration_seconds: Option.None,
+                    audio_transcript: "", audio_segments: [], ocr: [], warnings: [], cleaned_recipe_text: "" },
+                extras: Option.None,
+            } },
+        }
+        assert extracted.evidence.title == "Meta only"
+        assert extracted.evidence.description == "D"
+        assert extracted.evidence.warnings.is_empty()
+        assert extracted.extras is Option.None
+        let log_path: str = std.path.join(root.clone(), "calls.log")
+        let text: str = try { std.sys.Fs.read_text(log_path)? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let lines: Vec<str> = mediatext.uni_lines(text)
+        assert lines.len() == 1u64
+        assert lines[0].contains("--skip-download")
+        let events: Vec<std.json.Value> = Recorded.events()
+        let saw_description: bool = false
+        for i in 0..events.len() {
+            let is_desc: bool = match jstr(events[i].clone(), "kind") {
+                Option.Some { value: k } => k == "description",
+                Option.None => false,
+            }
+            if is_desc {
+                match jstr(events[i].clone(), "title") {
+                    Option.Some { value: t } => if t == "Meta only" { saw_description = true },
+                    Option.None => (),
+                }
+            }
+        }
+        assert saw_description
+    }
+}
+
+// B1 regression: real ffmpeg writes audio.wav and frame-0001.jpg, and both
+// extraction lanes return them in order (no pre-run file checks).
+test "real clip audio and frames extract successfully" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None, MediaEnv.Default,
+    } {
+        let root: str = std.path.join(MediaEnv.values().temp_dir, "kindle-recipes-extract-real")
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+        let clip: str = std.path.join(root.clone(), "clip.mp4")
+        let args: Vec<str> = [
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-pix_fmt", "yuv420p", "-shortest", clip.clone(),
+        ]
+        match run_ffmpeg(args.view_of(), 60_000_000_000u64, 1_048_576u64) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error: _ } => assert false,
+        }
+        let work: str = std.path.join(root.clone(), "work")
+        match create_private_dir(work.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        let warnings: Vec<str> = Vec.new()
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 120_000_000_000u64)
+        let audio = extract_audio(clip.clone(), work.clone(), mut warnings, deadline)
+        match audio {
+            Option.Some { value: path } => assert path == std.path.join(work.clone(), "audio.wav"),
+            Option.None => assert false,
+        }
+        let wav_ok: bool = try { std.sys.Fs.stat(std.path.join(work.clone(), "audio.wav"))?.len > 44u64 } catch { std.sys.IoError { .. } => false }
+        assert wav_ok
+        let work2: str = std.path.join(root.clone(), "work2")
+        match create_private_dir(work2.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        let warnings2: Vec<str> = Vec.new()
+        let frames = extract_frames(clip, work2.clone(), 10.0f64, Option.Some { value: 2.0f64 }, mut warnings2, deadline)
+        match frames {
+            Option.Some { value: sample } => {
+                assert sample.interval == 10u64
+                assert sample.dir == std.path.join(work2.clone(), "frames")
+            },
+            Option.None => assert false,
+        }
+        let first: bool = try { std.sys.Fs.stat(std.path.join(std.path.join(work2.clone(), "frames"), "frame-0001.jpg"))?.len > 2u64 } catch { std.sys.IoError { .. } => false }
+        let second: bool = try { std.sys.Fs.stat(std.path.join(std.path.join(work2.clone(), "frames"), "frame-0002.jpg"))?.len > 2u64 } catch { std.sys.IoError { .. } => false }
+        assert first && second
+        assert warnings.is_empty() && warnings2.is_empty()
+    }
+}
+
+// Whisper request has no caption prompt/hotwords and transcript segments are kept.
+test "transcribe request omits prompt and hotwords and keeps segments" {
+    let root: str = "/tmp/kindle-recipes-transcribe-test"
+    let script: str = r#"
+log="$1"
+IFS= read -r line
+printf '%s\n' "$line" >> "$log"
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"text":"chop the onions","segments":[{"start":0.5,"end":1.5,"text":" chop the onions "},{"start":-1,"text":"bad"}]}}\n' "$id"
+"#
+    let spec: WorkerSpec = WorkerSpec { label: "transcription", program: "/bin/sh", args: ["-c", script.clone(), "sh", std.path.join(root.clone(), "req.log")], max_response_bytes: 4096u64 }
+    let env: MediaEnvValues = MediaEnvValues {
+        temp_dir: root.clone(), cookies_file: Option.None, whisper_model: "tiny".clone(),
+        whisper_task: "translate".clone(), thumbnails_enabled: true, ytdlp: "yt-dlp".clone(),
+    }
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None, MediaEnv.Fixed(env),
+        Workers.TestSpec(spec.clone(), spec),
+    } {
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+        let warnings: Vec<str> = Vec.new()
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 20_000_000_000u64)
+        let transcript: Transcript = transcribe_audio("/tmp/audio.wav".clone(), mut warnings, deadline)
+        assert transcript.text == "chop the onions"
+        assert transcript.segments.len() == 1u64
+        assert transcript.segments[0].start_seconds == 0.5f64
+        assert transcript.segments[0].end_seconds == 1.5f64
+        assert transcript.segments[0].text == "chop the onions"
+        let log: str = try { std.sys.Fs.read_text(std.path.join(root.clone(), "req.log"))? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert log.contains("\"command\":\"transcribe\"")
+        assert log.contains("\"model\":\"tiny\"")
+        assert log.contains("\"task\":\"translate\"")
+        assert !log.contains("prompt") && !log.contains("hotwords")
+        assert warnings.is_empty()
+    }
+}
+
+// OCR sampling retains the frames it sends to the worker under f0000.jpg.
+test "ocr sampling copies retained frames into the debug directory" {
+    let root: str = "/tmp/kindle-recipes-ocr-retain-test"
+    let sample_dir: str = std.path.join(root.clone(), "frames")
+    let debug_dir: str = std.path.join(root.clone(), "debug")
+    let script: str = r#"
+IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+printf '{"id":%s,"ok":true,"result":{"frames":[{"text":"cup flour"}]}}\n' "$id"
+"#
+    let spec: WorkerSpec = WorkerSpec { label: "OCR", program: "/bin/sh", args: ["-c", script.clone()], max_response_bytes: 4096u64 }
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None, MediaEnv.Default, Workers.TestSpec(spec.clone(), spec),
+        DebugEvents.None,
+    } {
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+        match create_private_dir(sample_dir.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        match create_private_dir(debug_dir.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+        std.sys.write_text(std.path.join(sample_dir.clone(), "frame-0001.jpg"), "jpeg")?
+        let debug: MediaDebug = MediaDebug.new("ocr-job", 0u64, debug_dir.clone())
+        let warnings: Vec<str> = Vec.new()
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 20_000_000_000u64)
+        let snippets: Vec<mediatext.OcrSnippet> = read_video_text(
+            FrameSample { dir: sample_dir, interval: 10u64 }, 10.0f64, mut warnings, deadline, debug,
+        )
+        assert !snippets.is_empty()
+        let kept: bool = try { std.sys.Fs.exists(std.path.join(debug_dir.clone(), "f0000.jpg"))? } catch { std.sys.IoError { .. } => false }
+        assert kept
+    }
+}
+
+// H1 regression: page metadata requests carry the media User-Agent.
+test "page metadata fetch sets the media user agent" {
+    let html: str = "<html><head><meta property=\"og:title\" content=\"Soup\"><meta property=\"og:description\" content=\"Warm\"></head></html>"
+    let cfg: https.StubConfig = https.StubConfig {
+        routes: [https.StubRoute.reply_any(.Get, https.StubReply.text(200u16, html))],
+        default_reply: Option.None,
+    }
+    provide { std.sys.Clock.Fixed, https.Https.Stub(cfg) } {
+        let meta: PageMetadata = fetch_page_metadata("https://www.instagram.com/p/X/")
+        assert meta.title == "Soup" && meta.description == "Warm"
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64
+        let found: bool = false
+        for h in seen[0].headers {
+            if h.name == "User-Agent" {
+                found = std.text.from_utf8_lossy(h.value.view_of()) == https.MEDIA_USER_AGENT
+            }
+        }
+        assert found
+    }
+}
+
+// M6: create_private_dir refuses an existing regular file and dotfile/uppercase extensions behave.
+test "create private dir refuses an existing file and frame listing is case sensitive" {
+    provide { std.sys.Host } {
+        let root: str = "/tmp/kr-private-dir-test"
+        let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
+        let file: str = std.path.join(root.clone(), "plain.txt")
+        std.sys.write_text(file.clone(), "x")?
+        let res: std.Result<(), std.sys.IoError> = try { std.Result.Ok(create_private_dir(file.clone())?) } catch { e => std.Result.Err { error: e } }
+        match res {
+            std.Result.Ok { value: _ } => assert false,
+            std.Result.Err { error: e } => assert e.kind is std.sys.IoKind.Exists,
+        }
+        let work: str = std.path.join(root.clone(), "work")
+        match create_private_dir(work.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => assert false }
+        std.sys.write_text(std.path.join(work.clone(), ".mp4"), "x")?
+        std.sys.write_text(std.path.join(work.clone(), "ok.JPG"), "x")?
+        let warnings: Vec<str> = Vec.new()
+        assert find_downloaded_video(work.clone(), mut warnings) is Option.None
+        assert !warnings.is_empty()
+        std.sys.write_text(std.path.join(work.clone(), "ok.jpg"), "x")?
+        assert find_downloaded_video(work.clone(), mut warnings) is Option.None
+        assert list_ocr_frames(work.clone(), mut warnings) == [std.path.join(work.clone(), "ok.jpg")]
+    }
+}

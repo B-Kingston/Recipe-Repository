@@ -1,0 +1,744 @@
+/// A JSON value that behaves like serde_json::Value with the default (BTreeMap) map:
+/// object members are sorted by key and duplicate keys keep the last value; numbers keep
+/// serde_json's PosInt/NegInt/Float kinds and its f64 parsing/formatting.
+namespace syncmerge
+
+/// A number in serde_json's representation: non-negative integer, negative integer, or a
+/// finite f64 stored by bit pattern.
+@derive(Copy)
+pub enum Number {
+    Pos(u64)
+    Neg(i64)
+    Float(u64)
+}
+
+impl std.Eq for Number {
+    fn eq(a: Number, b: Number) -> bool {
+        match (a, b) {
+            (.Pos(x), .Pos(y)) => x == y,
+            (.Neg(x), .Neg(y)) => x == y,
+            (.Float(x), .Float(y)) => {
+                if x == y { true } else {
+                    let fa: f64 = std.f64.from_bits(x)
+                    let fb: f64 = std.f64.from_bits(y)
+                    fa == fb
+                }
+            },
+            _ => false,
+        }
+    }
+}
+
+/// A JSON value matching serde_json::Value's order, equality, and number semantics.
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Number { value: Number }
+    Str { value: str }
+    List { items: Vec<Value> }
+    Object { keys: Vec<str>, values: Vec<Value> }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match (a, b) {
+            (.Null, .Null) => true,
+            (.Bool { value: x }, .Bool { value: y }) => x == y,
+            (.Number { value: x }, .Number { value: y }) => x == y,
+            (.Str { value: x }, .Str { value: y }) => x == y,
+            (.List { items: x }, .List { items: y }) => list_eq(x, y),
+            (.Object { keys: ka, values: va }, .Object { keys: kb, values: vb }) => object_eq(ka, va, kb, vb),
+            _ => false,
+        }
+    }
+}
+
+priv fn list_eq(a: [Value], b: [Value]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+priv fn object_eq(ka: [str], va: [Value], kb: [str], vb: [Value]) -> bool {
+    if ka.len != kb.len || va.len != vb.len || ka.len != va.len { return false }
+    for i in 0..ka.len {
+        if ka[i] != kb[i] || !(va[i] == vb[i]) { return false }
+    }
+    true
+}
+
+/// The error from parsing JSON text. `at` is the byte offset where parsing stopped.
+@derive(std.Show)
+pub struct JsonError {
+    pub at: u64
+    pub message: str
+}
+
+/// Builds a non-negative or negative integer number from `n`.
+pub fn Value.from_i64(n: i64) -> Value {
+    if n >= 0 {
+        .Number { value: .Pos(n.to_u64()) }
+    } else {
+        .Number { value: .Neg(n) }
+    }
+}
+
+/// Builds a non-negative integer number from `n`.
+pub fn Value.from_u64(n: u64) -> Value {
+    .Number { value: .Pos(n) }
+}
+
+/// Builds a float number as serde_json::Value::from(f64) does: non-finite becomes null.
+pub fn Value.from_f64(n: f64) -> Value {
+    if !std.f64.is_finite(n) { .Null } else { .Number { value: .Float(n.to_bits()) } }
+}
+
+pub fn Value.from_bool(b: bool) -> Value { .Bool { value: b } }
+
+pub fn Value.from_str(s: str) -> Value { .Str { value: s.clone() } }
+
+pub fn Value.from_list(items: Vec<Value>) -> Value { .List { items: items.clone() } }
+
+/// Builds an object value, sorting keys and keeping the last value of a duplicate key.
+pub fn Value.object(pairs: Vec<(str, Value)>) -> Value {
+    let map: Map<str, Value> = Map.new<str, Value>()
+    for i in 0..pairs.len() {
+        let k: str = pairs[i].0.clone()
+        let v: Value = pairs[i].1.clone()
+        map.insert(k, move v)
+    }
+    let entries: Vec<(str, Value)> = map.into_entries()
+    entries.sort_by { a, b =>
+        let (ka, _): (str, Value) = a
+        let (kb, _): (str, Value) = b
+        ka.cmp(kb)
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let values: Vec<Value> = Vec.new<Value>()
+    for entry in move entries {
+        let (k, v): (str, Value) = entry
+        keys.push(k)
+        values.push(move v)
+    }
+    .Object { keys, values }
+}
+
+/// Looks up `key` in an object value, returning the value last inserted for it.
+pub fn Value.get_view(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+/// Returns the string when `v` is a JSON string.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Returns the bool when `v` is a JSON boolean.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns the signed integer when `v` is an integer number in i64 range.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Number { value: .Pos(x) } => {
+            if x <= 9223372036854775807u64 { .Some(x.to_i64()) } else { .None }
+        },
+        .Number { value: .Neg(x) } => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Returns the unsigned integer when `v` is a non-negative integer number.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Number { value: .Pos(x) } => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Returns the float when `v` is a floating-point number.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Number { value: .Float(bits) } => .Some(std.f64.from_bits(bits)),
+        _ => .None,
+    }
+}
+
+/// Returns the array items when `v` is a JSON array.
+pub fn Value.as_array(v: Value) -> Option<Vec<Value>> {
+    match v {
+        .List { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+/// Replaces or inserts `key` in an object's sorted members, matching BTreeMap::insert.
+priv fn object_insert(v: Value, key: str, value: Value) -> Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
+            for i in 0..n {
+                pairs.push((keys[i].clone(), values[i].clone()))
+            }
+            pairs.push((key.clone(), value.clone()))
+            Value.object(pairs)
+        },
+        other => other.clone(),
+    }
+}
+// ---------------------------------------------------------------------------
+// serde_json number grammar and conversion
+// ---------------------------------------------------------------------------
+
+priv const MAX_POW10: [f64; 309] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23,
+    1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31,
+    1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39,
+    1e40, 1e41, 1e42, 1e43, 1e44, 1e45, 1e46, 1e47,
+    1e48, 1e49, 1e50, 1e51, 1e52, 1e53, 1e54, 1e55,
+    1e56, 1e57, 1e58, 1e59, 1e60, 1e61, 1e62, 1e63,
+    1e64, 1e65, 1e66, 1e67, 1e68, 1e69, 1e70, 1e71,
+    1e72, 1e73, 1e74, 1e75, 1e76, 1e77, 1e78, 1e79,
+    1e80, 1e81, 1e82, 1e83, 1e84, 1e85, 1e86, 1e87,
+    1e88, 1e89, 1e90, 1e91, 1e92, 1e93, 1e94, 1e95,
+    1e96, 1e97, 1e98, 1e99, 1e100, 1e101, 1e102, 1e103,
+    1e104, 1e105, 1e106, 1e107, 1e108, 1e109, 1e110, 1e111,
+    1e112, 1e113, 1e114, 1e115, 1e116, 1e117, 1e118, 1e119,
+    1e120, 1e121, 1e122, 1e123, 1e124, 1e125, 1e126, 1e127,
+    1e128, 1e129, 1e130, 1e131, 1e132, 1e133, 1e134, 1e135,
+    1e136, 1e137, 1e138, 1e139, 1e140, 1e141, 1e142, 1e143,
+    1e144, 1e145, 1e146, 1e147, 1e148, 1e149, 1e150, 1e151,
+    1e152, 1e153, 1e154, 1e155, 1e156, 1e157, 1e158, 1e159,
+    1e160, 1e161, 1e162, 1e163, 1e164, 1e165, 1e166, 1e167,
+    1e168, 1e169, 1e170, 1e171, 1e172, 1e173, 1e174, 1e175,
+    1e176, 1e177, 1e178, 1e179, 1e180, 1e181, 1e182, 1e183,
+    1e184, 1e185, 1e186, 1e187, 1e188, 1e189, 1e190, 1e191,
+    1e192, 1e193, 1e194, 1e195, 1e196, 1e197, 1e198, 1e199,
+    1e200, 1e201, 1e202, 1e203, 1e204, 1e205, 1e206, 1e207,
+    1e208, 1e209, 1e210, 1e211, 1e212, 1e213, 1e214, 1e215,
+    1e216, 1e217, 1e218, 1e219, 1e220, 1e221, 1e222, 1e223,
+    1e224, 1e225, 1e226, 1e227, 1e228, 1e229, 1e230, 1e231,
+    1e232, 1e233, 1e234, 1e235, 1e236, 1e237, 1e238, 1e239,
+    1e240, 1e241, 1e242, 1e243, 1e244, 1e245, 1e246, 1e247,
+    1e248, 1e249, 1e250, 1e251, 1e252, 1e253, 1e254, 1e255,
+    1e256, 1e257, 1e258, 1e259, 1e260, 1e261, 1e262, 1e263,
+    1e264, 1e265, 1e266, 1e267, 1e268, 1e269, 1e270, 1e271,
+    1e272, 1e273, 1e274, 1e275, 1e276, 1e277, 1e278, 1e279,
+    1e280, 1e281, 1e282, 1e283, 1e284, 1e285, 1e286, 1e287,
+    1e288, 1e289, 1e290, 1e291, 1e292, 1e293, 1e294, 1e295,
+    1e296, 1e297, 1e298, 1e299, 1e300, 1e301, 1e302, 1e303,
+    1e304, 1e305, 1e306, 1e307, 1e308,
+]
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn mul10_overflows(sig: u64, digit: u64, max: u64) -> bool {
+    let lim: u64 = max / 10u64
+    sig >= lim && (sig > lim || digit > max % 10u64)
+}
+
+priv fn exp_overflows(exp: i32, digit: i32) -> bool {
+    let e: u64 = exp.to_u64()
+    let d: u64 = digit.to_u64()
+    let max: u64 = 2147483647u64
+    let lim: u64 = max / 10u64
+    e >= lim && (e > lim || d > max % 10u64)
+}
+
+priv fn u64_as_i64(x: u64) -> i64 { std.u64.cast_signed(x) }
+
+priv fn f64_neg(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() ^ 0x8000_0000_0000_0000u64)
+}
+
+priv fn f64_from_parts(positive: bool, sig: u64, starting: i32) -> f64 fails { JsonError } {
+    let f: f64 = sig.to_f64()
+    let v: f64 = f
+    let exp: i32 = starting
+    loop {
+        let mag: u64 = if exp < 0 { (0i64 - exp.to_i64()).to_u64() } else { exp.to_u64() }
+        if mag < 309u64 {
+            let pow: f64 = MAX_POW10[mag]
+            if exp >= 0 {
+                v = v * pow
+                if std.f64.is_infinite(v) {
+                    fail JsonError { at: 0u64, message: "number out of range" }
+                }
+            } else {
+                v = v / pow
+            }
+            break
+        }
+        if v == 0.0 { break }
+        if exp >= 0 {
+            fail JsonError { at: 0u64, message: "number out of range" }
+        }
+        v = v / 1e308
+        exp = exp + 308
+    }
+    if positive { v } else { f64_neg(v) }
+}
+
+priv fn parse_exponent_overflow(positive: bool, zero_sig: bool, positive_exp: bool) -> Value fails { JsonError } {
+    if !zero_sig && positive_exp {
+        fail JsonError { at: 0u64, message: "number out of range" }
+    }
+    let z: f64 = if positive { 0.0 } else { std.f64.from_bits(0x8000_0000_0000_0000u64) }
+    .Number { value: .Float(z.to_bits()) }
+}
+
+priv fn float_value(positive: bool, f: f64) -> Value {
+    let v: f64 = if positive { f } else { f64_neg(f) }
+    .Number { value: .Float(v.to_bits()) }
+}
+
+priv fn parse_decimal(
+    raw: [u8], n: u64, mut i: u64, positive: bool, sig_in: u64, exp_before: i32,
+) -> Value fails { JsonError } {
+    // raw[i] is '.'
+    let sig: u64 = sig_in
+    i += 1
+    let exp_after: i32 = 0i32
+    let over: bool = false
+    while i < n && is_digit(raw[i]) {
+        let d: u64 = (raw[i] - '0').to_u64()
+        if mul10_overflows(sig, d, std.u64.MAX) {
+            over = true
+            break
+        }
+        sig = sig * 10u64 + d
+        exp_after = std.i32.wrapping_sub(exp_after, 1i32)
+        i += 1
+    }
+    let exponent: i32 = std.i32.wrapping_add(exp_before, exp_after)
+    if over {
+        // serde_json's non-float_roundtrip path ignores digits past overflow.
+        while i < n && is_digit(raw[i]) { i += 1 }
+        if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+            return parse_exponent(raw, n, mut i, positive, sig, exponent)?
+        }
+        let f: f64 = f64_from_parts(positive, sig, exponent)?
+        return float_value(true, f)
+    }
+    if exp_after == 0 {
+        fail JsonError { at: i, message: "invalid number" }
+    }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        return parse_exponent(raw, n, mut i, positive, sig, exponent)?
+    }
+    let f: f64 = f64_from_parts(positive, sig, exponent)?
+    float_value(true, f)
+}
+
+priv fn parse_exponent(
+    raw: [u8], n: u64, mut i: u64, positive: bool, sig: u64, starting: i32,
+) -> Value fails { JsonError } {
+    // raw[i] is e/E
+    i += 1
+    let positive_exp: bool = true
+    if i < n && raw[i] == '+' {
+        i += 1
+    } else if i < n && raw[i] == '-' {
+        positive_exp = false
+        i += 1
+    }
+    if i >= n || !is_digit(raw[i]) {
+        fail JsonError { at: i, message: "invalid number" }
+    }
+    let exp: i32 = (raw[i] - '0').to_i32()
+    i += 1
+    while i < n && is_digit(raw[i]) {
+        let d: i32 = (raw[i] - '0').to_i32()
+        i += 1
+        if exp_overflows(exp, d) {
+            return parse_exponent_overflow(positive, sig == 0u64, positive_exp)?
+        }
+        exp = exp * 10i32 + d
+    }
+    let final_exp: i32 = if positive_exp {
+        std.i32.saturating_add(starting, exp)
+    } else {
+        std.i32.saturating_sub(starting, exp)
+    }
+    let f: f64 = f64_from_parts(positive, sig, final_exp)?
+    float_value(true, f)
+}
+
+priv fn parse_long_integer(
+    raw: [u8], n: u64, mut i: u64, positive: bool, sig: u64,
+) -> Value fails { JsonError } {
+    let exponent: i32 = 0i32
+    while i < n {
+        let c: u8 = raw[i]
+        if is_digit(c) {
+            i += 1
+            exponent = std.i32.wrapping_add(exponent, 1i32)
+        } else if c == '.' {
+            return parse_decimal(raw, n, mut i, positive, sig, exponent)?
+        } else if c == 'e' || c == 'E' {
+            return parse_exponent(raw, n, mut i, positive, sig, exponent)?
+        } else {
+            break
+        }
+    }
+    let f: f64 = f64_from_parts(positive, sig, exponent)?
+    float_value(true, f)
+}
+
+priv fn parse_after_integer(
+    raw: [u8], n: u64, mut i: u64, positive: bool, sig: u64, exp_before: i32,
+) -> Value fails { JsonError } {
+    if i < n && raw[i] == '.' {
+        return parse_decimal(raw, n, mut i, positive, sig, exp_before)?
+    }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        return parse_exponent(raw, n, mut i, positive, sig, exp_before)?
+    }
+    if positive {
+        .Number { value: .Pos(sig) }
+    } else {
+        let neg: i64 = std.i64.wrapping_neg(u64_as_i64(sig))
+        if neg >= 0i64 {
+            let f: f64 = f64_neg(sig.to_f64())
+            .Number { value: .Float(f.to_bits()) }
+        } else {
+            .Number { value: .Neg(neg) }
+        }
+    }
+}
+
+/// Parses a complete RFC 8259 number text exactly as serde_json's default parser does.
+priv fn parse_number(raw: [u8]) -> Value fails { JsonError } {
+    let n: u64 = raw.len
+    if n == 0 { fail JsonError { at: 0u64, message: "invalid number" } }
+    let i: u64 = 0
+    let positive: bool = true
+    if raw[0] == '-' {
+        positive = false
+        i = 1
+    }
+    if i >= n { fail JsonError { at: i, message: "invalid number" } }
+    let c: u8 = raw[i]
+    if c == '0' {
+        i += 1
+        if i < n && is_digit(raw[i]) {
+            fail JsonError { at: i, message: "invalid number" }
+        }
+        return parse_after_integer(raw, n, mut i, positive, 0u64, 0i32)?
+    }
+    if c < '1' || c > '9' {
+        fail JsonError { at: i, message: "invalid number" }
+    }
+    let sig: u64 = (c - '0').to_u64()
+    i += 1
+    while i < n && is_digit(raw[i]) {
+        let d: u64 = (raw[i] - '0').to_u64()
+        if mul10_overflows(sig, d, std.u64.MAX) {
+            return parse_long_integer(raw, n, mut i, positive, sig)?
+        }
+        sig = sig * 10u64 + d
+        i += 1
+    }
+    parse_after_integer(raw, n, mut i, positive, sig, 0i32)?
+}
+
+// ---------------------------------------------------------------------------
+// Parsing: std.json.Pull with surrogates rejected, canonicalized to serde_json::Value
+// ---------------------------------------------------------------------------
+
+priv fn bad_error(at: u64, message: str) -> JsonError {
+    JsonError { at, message: message.clone() }
+}
+
+priv fn read_value_depth(mut p: std.json.Pull, depth: u64) -> Value fails { std.json.Bad, JsonError } {
+    let kind: std.json.Kind = p.peek_kind()?
+    match kind {
+        .Null => {
+            p.read_null()?
+            .Null
+        },
+        .Bool => .Bool { value: p.read_bool()? },
+        .Str => .Str { value: p.read_str()? },
+        .Number => {
+            let raw: [u8] = p.read_raw()?
+            parse_number(raw)?
+        },
+        .Array => {
+            if depth >= 127u64 {
+                fail bad_error(p.offset(), "recursion limit exceeded")
+            }
+            p.enter_array()?
+            let items: Vec<Value> = Vec.new<Value>()
+            while p.next_elem_kind()? is .Some(_) {
+                let item: Value = read_value_depth(mut p, depth + 1u64)?
+                items.push(move item)
+            }
+            .List { items }
+        },
+        .Object => {
+            if depth >= 127u64 {
+                fail bad_error(p.offset(), "recursion limit exceeded")
+            }
+            p.enter_object()?
+            let map: Map<str, Value> = Map.new<str, Value>()
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            while true {
+                let key_opt: Option<[u8]> = p.next_field_key_bytes(mut scratch)?
+                let .Some(kb) = key_opt else { break }
+                let key: str = try { std.text.from_utf8_slice(kb)? } catch { std.Malformed { .. } => fail bad_error(p.offset(), "invalid UTF-8 in key") }
+                let val: Value = read_value_depth(mut p, depth + 1u64)?
+                map.insert(key, move val)
+            }
+            let entries: Vec<(str, Value)> = map.into_entries()
+            entries.sort_by { a, b =>
+                let (ka, _): (str, Value) = a
+                let (kb, _): (str, Value) = b
+                ka.cmp(kb)
+            }
+            let keys: Vec<str> = Vec.new<str>()
+            let values: Vec<Value> = Vec.new<Value>()
+            for entry in move entries {
+                let (k, v): (str, Value) = entry
+                keys.push(k)
+                values.push(move v)
+            }
+            .Object { keys, values }
+        },
+    }
+}
+
+priv fn read_value(mut p: std.json.Pull) -> Value fails { std.json.Bad, JsonError } {
+    read_value_depth(mut p, 0u64)?
+}
+
+/// Parses one JSON value from `bytes`, skipping leading/trailing RFC 8259 whitespace.
+/// At most 127 nested containers are accepted (serde_json's recursion limit).
+pub fn parse_json_bytes(bytes: [u8]) -> Value fails { JsonError } {
+    try {
+        let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+        let _kind: Option<std.json.Kind> = p.next_doc()?
+        let value: Value = read_value(mut p)?
+        if !p.at_end() {
+            fail bad_error(p.offset(), "trailing characters")
+        }
+        value
+    } catch {
+        std.json.Bad { at, expected, .. } => fail JsonError { at, message: "invalid JSON: expected ${expected}" },
+        e => fail e,
+    }
+}
+
+/// Parses one JSON value from `text` (at most 127 nested containers).
+pub fn parse_json(text: str) -> Value fails { JsonError } {
+    let bytes: [u8] = text
+    parse_json_bytes(bytes)?
+}
+
+pub fn Value.parse(text: str) -> Value fails { JsonError } { parse_json(text)? }
+
+pub fn Value.parse_bytes(bytes: [u8]) -> Value fails { JsonError } { parse_json_bytes(bytes)? }
+
+// ---------------------------------------------------------------------------
+// Encoding matching serde_json's compact output
+// ---------------------------------------------------------------------------
+
+priv fn push_number(mut out: std.bytes.Bytes, num: Number) {
+    match num {
+        .Pos(x) => out.push_u64(x),
+        .Neg(x) => out.push_i64(x),
+        .Float(bits) => {
+            let f: f64 = std.f64.from_bits(bits)
+            let text: str = std.json.encode(f)
+            out.push_str(text)
+        },
+    }
+}
+
+/// Appends the compact JSON encoding of `v` to `out`.
+priv fn push_json(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => push_number(mut out, value),
+        .Str { value } => std.json.push_str(mut out, value),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                let item: Value = items[i].clone()
+                push_json(mut out, item)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys[i])
+                out.push_byte(':')
+                let item: Value = values[i].clone()
+                push_json(mut out, item)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Encodes `v` as compact JSON text matching serde_json's compact output.
+pub fn encode_json(v: Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_json(mut out, v)
+    out.to_str() ?? "null"
+}
+
+pub fn Value.encode(v: Value) -> str { encode_json(v) }
+
+// ---------------------------------------------------------------------------
+// Typed struct field helpers
+// ---------------------------------------------------------------------------
+
+/// Appends `"key":` to JSON notation.
+priv fn push_key(mut out: std.bytes.Bytes, key: str) {
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+/// Reads a required bool from an object value, failing as serde_json would on a wrong type.
+priv fn parse_bool_value(v: Value) -> bool fails { JsonError } {
+    match v {
+        .Bool { value } => value,
+        _ => fail JsonError { at: 0u64, message: "expected a boolean" },
+    }
+}
+
+priv fn parse_str_value(v: Value) -> str fails { JsonError } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => fail JsonError { at: 0u64, message: "expected a string" },
+    }
+}
+
+priv fn parse_i64_value(v: Value) -> i64 fails { JsonError } {
+    match v {
+        .Number { value: .Pos(x) } => {
+            if x > 9223372036854775807u64 {
+                fail JsonError { at: 0u64, message: "number out of range for i64" }
+            }
+            x.to_i64()
+        },
+        .Number { value: .Neg(x) } => x,
+        _ => fail JsonError { at: 0u64, message: "expected an integer" },
+    }
+}
+
+priv fn parse_u64_value(v: Value) -> u64 fails { JsonError } {
+    match v {
+        .Number { value: .Pos(x) } => x,
+        _ => fail JsonError { at: 0u64, message: "expected a non-negative integer" },
+    }
+}
+
+priv fn parse_i64_option(v: Value) -> Option<i64> fails { JsonError } {
+    match v {
+        .Null => .None,
+        other => .Some(parse_i64_value(other)?),
+    }
+}
+
+priv fn parse_str_option(v: Value) -> Option<str> fails { JsonError } {
+    match v {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        _ => fail JsonError { at: 0u64, message: "expected a string or null" },
+    }
+}
+
+priv fn push_option_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .None => out.push_str("null"),
+        .Some(s) => std.json.push_str(mut out, s),
+    }
+}
+
+priv fn push_option_i64(mut out: std.bytes.Bytes, value: Option<i64>) {
+    match value {
+        .None => out.push_str("null"),
+        .Some(x) => out.push_i64(x),
+    }
+}
+
+/// Appends a JSON array of strings.
+priv fn push_str_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Appends a JSON array of i64 numbers.
+priv fn push_i64_list(mut out: std.bytes.Bytes, items: Vec<i64>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn parse_i64_list(v: Value) -> Vec<i64> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let result: Vec<i64> = Vec.new<i64>()
+            for i in 0..items.len() {
+                let item: Value = items[i].clone()
+                let n: i64 = parse_i64_value(item)?
+                result.push(n)
+            }
+            result
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}
+
+priv fn parse_str_list(v: Value) -> Vec<str> fails { JsonError } {
+    match v {
+        .List { items } => {
+            let result: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                let item: Value = items[i].clone()
+                let s: str = parse_str_value(item)?
+                result.push(s)
+            }
+            result
+        },
+        _ => fail JsonError { at: 0u64, message: "expected an array" },
+    }
+}

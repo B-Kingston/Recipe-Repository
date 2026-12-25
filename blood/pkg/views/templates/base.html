@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>{{block "title" .}}Recipe Repository{{end}}</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  {{block "head" .}}{{end}}
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        {{template "brand_mark" .}}
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end{{if (ne $.account_menu nil)}} has-account{{end}}">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/"{{block "nav_library" .}}{{end}}>Library</a>
+          <a href="/recipes/new"{{block "nav_add" .}}{{end}}>Add recipe</a>
+          <a class="nav-settings" href="/settings"{{block "nav_settings" .}}{{end}}>Settings</a>
+        </nav>
+        {{if (ne $.account_menu nil)}}
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: {{$.account_menu.username}}">
+            <span class="account-avatar" aria-hidden="true">{{$.account_menu.initial}}</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: {{$.account_menu.username}}</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">{{$.account_menu.initial}}</span>
+                <p><span class="account-name">{{$.account_menu.username}}</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              {{if (not (not $.account_menu.others))}}
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                {{range $.account_menu.others}}
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="{{.id}}">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">{{.initial}}</span>
+                      <span class="account-name">{{.username}}</span>
+                    </button>
+                  </form>
+                </li>
+                {{end}}
+              </ul>
+              {{end}}
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of {{$.account_menu.username}}</button>
+                </form>
+                {{if $.account_menu.several_signed_in}}
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                {{end}}
+              </div>
+            </div>
+          </div>
+        </details>
+        {{end}}
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      {{block "content" .}}{{end}}
+    </div>
+  </main>
+</body>
+</html>

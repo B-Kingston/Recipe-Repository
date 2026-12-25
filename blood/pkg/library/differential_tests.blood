@@ -1,0 +1,1214 @@
+namespace library
+
+priv layer DiffRandom: std.sys.Random {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let c: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut x: u64| -> u64 {
+            let v: u64 = x
+            x = x + 1u64
+            v
+        })
+        let state: u64 = c + 1u64
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        let i: u64 = 0u64
+        while i < n {
+            state = std.u64.wrapping_mul(state, 6364136223846793005u64)
+            state = std.u64.wrapping_add(state, 1442695040888963407u64)
+            out.push((state >> 56u64).to_u8())
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn diff_hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        let hi: u64 = (b >> 4u8).to_u64()
+        let lo: u64 = (b & 15u8).to_u64()
+        out.push(hex_digit(hi))
+        out.push(hex_digit(lo))
+    }
+    out
+}
+
+priv fn hex_digit(n: u64) -> str {
+    if n < 10u64 { "${n}" } else { std.text.from_scalar(87u32 + n.to_u32()) }
+}
+
+priv fn diff_opti(v: Option<i64>) -> str {
+    match v { .Some(n) => "S$n", .None => "N" }
+}
+
+priv fn diff_opts(v: Option<str>) -> str {
+    match v { .Some(s) => "S$s", .None => "N" }
+}
+
+priv fn diff_optb(v: Option<Vec<u8>>) -> str {
+    match v { .Some(b) => "S(${diff_hex(b.view_of())})", .None => "N" }
+}
+
+priv fn diff_err(e: sql.Error) -> str {
+    match e {
+        sql.Error.NotFound => "Err(NotFound)",
+        sql.Error.UniqueViolation => "Err(UniqueViolation)",
+        sql.Error.ForeignKeyViolation => "Err(ForeignKey)",
+        sql.Error.Decode => "Err(Decode)",
+        sql.Error.Constraint => "Err(Constraint)",
+        _ => "Err(Sql)",
+    }
+}
+
+priv fn diff_hash_str(s: str) -> (u64, u64) {
+    let h: u64 = 14695981039346656037u64
+    let len: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        h = std.u64.wrapping_mul(h ^ s.byte(i).to_u64(), 1099511628211u64)
+        len += 1u64
+        i += 1u64
+    }
+    (h, len)
+}
+
+priv fn diff_vector(v: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(768u64)
+    for _ in 0u64..768u64 { out.push(v) }
+    out
+}
+
+@derive(sql.Row)
+priv struct DiffIdRow { priv id: str }
+
+priv fn enc_recipe(r: recipe.Recipe) -> str {
+    "${r.id}/${r.title}/${r.description}/${diff_opti(r.servings)}/${r.serving_choices_json}/${diff_opti(r.prep_minutes)}/${diff_opti(r.cook_minutes)}/${r.chart_json}/${r.updated_at}/${r.plate_name}/${r.has_photo}/${r.shared}"
+}
+
+priv fn enc_block(b: recipe.Block) -> str {
+    "${b.id}:${b.section}:${b.position}:${b.text}:${b.quantity}:${b.unit}:${b.optional}"
+}
+
+priv fn enc_blocks(bs: Vec<recipe.Block>) -> str {
+    let out: str = ""
+    for i in 0u64..bs.len() {
+        if i > 0u64 { out.push(";") }
+        out.push(enc_block(bs[i].clone()))
+    }
+    out
+}
+
+priv fn enc_source(s: recipe.Source) -> str { "${s.title}|${s.url}" }
+
+priv fn enc_sources(ss: Vec<recipe.Source>) -> str {
+    let out: str = ""
+    for i in 0u64..ss.len() {
+        if i > 0u64 { out.push(";") }
+        out.push(enc_source(ss[i].clone()))
+    }
+    out
+}
+
+priv fn enc_version_list(vs: Vec<VersionListRow>) -> str {
+    let out: str = ""
+    for i in 0u64..vs.len() {
+        if i > 0u64 { out.push(";") }
+        let v = vs[i].clone()
+        out.push("${v.version}|${v.label}|${v.created_at}|${v.created_display}")
+    }
+    out
+}
+
+priv fn enc_version(v: VersionDetail) -> str {
+    "${v.version}|${v.label}|${v.created_at}|${std.json.encode(v.snapshot)}"
+}
+
+priv fn enc_card(c: LibraryCard) -> str {
+    "${c.id}|${c.title}|${c.description}|${diff_opti(c.servings)}|${diff_opti(c.prep_minutes)}|${diff_opti(c.cook_minutes)}|${c.has_thumbnail}|${c.created_at}|${c.owner}|${enc_blocks(c.ingredients)}|${c.added}"
+}
+
+priv fn enc_note(n: RecipeNote) -> str {
+    "${n.id}|${diff_opti(n.version)}|${n.body}|${n.has_photo}|${diff_opts(n.chat_message_id)}|${n.created_at}"
+}
+
+priv fn enc_chat(c: ChatMessage) -> str {
+    "${c.id}|${c.role}|${c.content}|${c.status}|${c.change_label}|${c.change_state}|${c.proposal_json}|${c.proposal_base}|${c.sources_json}|${c.offer}|${c.offered_by}|${c.saved_json}|${c.created_at}"
+}
+
+priv fn enc_mv(m: MomentVector) -> str {
+    let blob: Vec<u8> = to_blob(m.vector)
+    "${m.kind.as_str()}|${m.seconds}|${diff_hex(blob.view_of())}"
+}
+
+priv fn enc_step_moment(s: StepMoment) -> str {
+    "${s.step_index}|${s.seconds}|${s.source.as_str()}"
+}
+
+priv fn debug_i64s(vs: Vec<i64>) -> str {
+    let out: str = "["
+    for i in 0u64..vs.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("${vs[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn enc_recipe_data(d: RecipeData) -> str {
+    let ing_s: Vec<str> = []
+    for i in 0u64..d.ingredients.len() {
+        let x = d.ingredients[i].clone()
+        ing_s.push("${x.name}|${x.quantity}|${x.unit}|${x.optional}")
+    }
+    let step_s: Vec<str> = []
+    for i in 0u64..d.steps.len() {
+        let x = d.steps[i].clone()
+        step_s.push("${x.text}|${std.text.join(x.ingredients, ",")}")
+    }
+    let ver_s: Vec<str> = []
+    for i in 0u64..d.versions.len() {
+        let v = d.versions[i].clone()
+        ver_s.push("${v.version}|${v.label}|${v.created_at}|${std.json.encode(v.snapshot)}")
+    }
+    let chat_s: Vec<str> = []
+    for i in 0u64..d.chat.len() {
+        let c = d.chat[i].clone()
+        chat_s.push("${c.role}|${c.content}|${c.status}|${c.change_label}|${c.change_state}|${enc_sources(c.sources)}|${c.created_at}")
+    }
+    let note_s: Vec<str> = []
+    for i in 0u64..d.notes.len() {
+        let n = d.notes[i].clone()
+        let cm: str = match n.chat_message { .Some(x) => "$x", .None => "N" }
+        note_s.push("${diff_opti(n.version)}|${n.body}|${diff_optb(n.photo)}|$cm|${n.created_at}|${n.updated_at}")
+    }
+    "${d.title}|${d.plate_name}|${d.description}|${diff_opti(d.servings)}|${debug_i64s(d.serving_choices)}|${diff_opti(d.prep_minutes)}|${diff_opti(d.cook_minutes)}|${d.folder}|${d.cuisine}|${std.text.join(ing_s, "~")}|${std.text.join(step_s, "~")}|${enc_sources(d.sources)}|${diff_optb(d.photo)}|${std.text.join(ver_s, "~")}|${std.text.join(chat_s, "~")}|${std.text.join(note_s, "~")}"
+}
+
+const DIFF_SNAP: str = "{\"schemaVersion\":1,\"title\":\"One\",\"plateName\":\"\",\"description\":\"desc\",\"servings\":4,\"prepMinutes\":5,\"cookMinutes\":10,\"ingredients\":[{\"name\":\"i1\",\"quantity\":\"1\",\"unit\":\"g\",\"optional\":false}],\"steps\":[{\"text\":\"Mix.\",\"ingredients\":[\"1 g i1\"]}]}"
+const DIFF_GEN: str = "{\"title\":\"Toast\",\"plateName\":\"\",\"description\":\"d\",\"prepMinutes\":1,\"cookMinutes\":2,\"servings\":2,\"servingChoices\":[1,2,4],\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\",\"optional\":false}],\"steps\":[{\"text\":\"Heat.\",\"chartLabel\":\"heat\",\"timerSeconds\":0,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1 slice\"}],\"inputSteps\":[],\"ingredients\":[]},{\"text\":\"Toast.\",\"chartLabel\":\"toast\",\"timerSeconds\":60,\"ingredientUses\":[],\"inputSteps\":[0],\"ingredients\":[]}]}"
+
+priv fn diff_seed() -> () needs { sql.Db } fails { sql.Error } {
+    let s: str = ""
+    s.push("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','u1','x','2026-01-01T00:00:00+00:00'),('u2','u2','x','2026-01-01T00:00:00+00:00'),('u3','u3','x','2026-01-01T00:00:00+00:00');")
+    s.push("INSERT INTO account_groups(id,created_at) VALUES('g1','2026-01-01T00:00:00+00:00');")
+    s.push("INSERT INTO group_members(user_id,group_id,joined_at) VALUES('u1','g1','2026-01-01T00:00:00+00:00'),('u2','g1','2026-01-01T00:00:00+00:00');")
+    s.push("INSERT INTO recipes(id,title,description,servings,prep_minutes,cook_minutes,created_at,updated_at,chart_json,user_id,thumbnail_jpeg,plate_name,folder,cuisine,serving_choices_json,shared) VALUES('r1','One','desc',4,5,10,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','', 'u1',NULL,'','','','[2,4,6]',0),('r2','Two','',NULL,NULL,NULL,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','', 'u1',X'FFD8FF51','','','','',0),('r3','Three','',2,NULL,NULL,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','', 'u2',NULL,'','','','',1),('r4','Four','',NULL,NULL,NULL,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','', 'u2',NULL,'','','','',0);")
+    s.push("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i1','r1','ingredient',0,'i1','1','g',0),('i2','r1','ingredient',1,'i2','2','g',0),('s1','r1','step',0,'Mix.', '', '',0),('s2','r1','step',1,'Cook.', '', '',0),('i3','r2','ingredient',0,'i3','3','g',0),('s3','r2','step',0,'Stir.', '', '',0),('i4','r3','ingredient',0,'i4','4','g',0),('s4','r3','step',0,'Bake.', '', '',0),('i5','r4','ingredient',0,'i5','5','g',0),('s5','r4','step',0,'Fry.', '', '',0);")
+    s.push("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'1 g i1'),('u2','s2',0,'2 g i2');")
+    s.push("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src1','r1',0,'Reel','https://example.com/reel');")
+    s.push("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v1','r1',1,'Original recipe','")
+    s.push(DIFF_SNAP)
+    s.push("','2026-01-01T00:00:00+00:00'),('v3','r3',1,'Original recipe','${DIFF_SNAP}','2026-01-01T00:00:00+00:00');")
+    s.push("INSERT INTO recipe_version_counters(recipe_id,last_version) VALUES('r1',1),('r3',1);")
+    s.push("INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at) VALUES('n1','u1','r1',1,'seed',X'FFD8FF01',NULL,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00'),('n2','u2','r3',1,'other',NULL,NULL,'2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00');")
+    for did in ["d1", "d2", "d3", "d4"] {
+        let uid: str = if did == "d4" { "u2" } else { "u1" }
+        let exp: str = if did == "d3" { "1960-01-01T00:00:00+00:00" } else { "2030-01-01T00:00:00+00:00" }
+        s.push("INSERT INTO ai_drafts(id,user_id,recipe_json,sources_json,evidence_json,created_at,expires_at) VALUES('$did','$uid','")
+        s.push(DIFF_GEN)
+        s.push("','")
+        if did == "d1" { s.push("[{\"title\":\"Reel\",\"url\":\"https://example.com/reel\"}]") }
+        else { s.push("[]") }
+        s.push("','','2026-01-01T00:00:00+00:00','$exp');")
+    }
+    s.push("INSERT INTO draft_thumbnails(draft_id,idx,seconds,jpeg) VALUES('d1',0,3,X'FFD8FF61'),('d1',1,5,X'FFD8FF62');")
+    s.push("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES('r1',0,1,X'FFD8FF11'),('r1',1,2,X'FFD8FF12');")
+    s.push("INSERT INTO draft_moment_stills(draft_id,seconds,jpeg) VALUES('d1',2,X'FFD8FF71');")
+    s.push("INSERT INTO draft_step_moments(draft_id,step_index,seconds,source) VALUES('d1',0,5,'audio');")
+    s.push("INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) VALUES('r1',2,X'FFD8FF21'),('r1',4,X'FFD8FF22');")
+    sql.exec_script(s)?
+    ()
+}
+
+@derive(sql.Row)
+priv struct DiffLineRow { priv line: str }
+
+priv fn diff_rng(s: u64) -> (u64, u64) {
+    let n: u64 = std.u64.wrapping_add(std.u64.wrapping_mul(s, 6364136223846793005u64), 1442695040888963407u64)
+    (n, n)
+}
+
+priv fn diff_pick(v: u64, n: u64) -> u64 { (v >> 33u64) % n }
+
+priv fn diff_advance() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+}
+
+priv fn diff_enc_snapshot(s: recipe.Snapshot) -> str { std.json.encode(s) }
+
+test "differential proof 20000 operations" {
+    provide { std.sys.Clock.Test, DiffRandom, std.sys.SystemFs, sqlite.Memory, std.Log.Null } {
+        // The full 20,000-operation transcript is written when /proof_out is mounted
+        // (the parity/proof command); the gate runs a short 500-operation pass.
+        let full_run: bool = std.sys.Fs.exists("/proof_out")?
+        let total_steps: u64 = if full_run { 20_000u64 } else { 500u64 }
+        let _ = sqlite.migrate_embedded()?
+        diff_seed()?
+        let out: str = "START\n"
+        let rng: u64 = 0x9e3779b97f4a7c15u64
+        let users: Vec<str> = ["u1", "u2", "u3", "missing"]
+        let recipes_pool: Vec<str> = ["r1", "r2", "r3", "r4", "missing"]
+        let blocks_pool: Vec<str> = ["i1", "i2", "i3", "i4", "i5", "s1", "s2", "s3", "s4", "s5", "missing"]
+        let drafts_pool: Vec<str> = ["d1", "d2", "d3", "d4", "missing"]
+        let answers: Vec<str> = []
+        let step: u64 = 0u64
+        while step < total_steps {
+            let (r1, v1) = diff_rng(rng); rng = r1
+            let op: u64 = diff_pick(v1, 32u64)
+            let (r2, v2) = diff_rng(rng); rng = r2
+            let u: str = users[diff_pick(v2, users.len())].clone()
+            let (r3, v3) = diff_rng(rng); rng = r3
+            let rid: str = recipes_pool[diff_pick(v3, recipes_pool.len())].clone()
+            let (r4, v4) = diff_rng(rng); rng = r4
+            let bid: str = blocks_pool[diff_pick(v4, blocks_pool.len())].clone()
+            let (r5, v5) = diff_rng(rng); rng = r5
+            let did: str = drafts_pool[diff_pick(v5, drafts_pool.len())].clone()
+            let res: str = match op {
+                0 => try { enc_recipe(find_recipe(u, rid)?) } catch { e => diff_err(e) },
+                1 => try {
+                    let (r, o) = find_readable_recipe(u, rid)?
+                    let own: str = match o { .Some(x) => "S:${x.id}:${x.username}", .None => "N" }
+                    "${enc_recipe(r)}/$own"
+                } catch { e => diff_err(e) },
+                2 => try { enc_blocks(blocks(rid)?) } catch { e => diff_err(e) },
+                3 => try {
+                    let m = step_ingredients_by_step(rid)?
+                    let ks: Vec<str> = []
+                    for k in m.keys_view() { ks.push(k.clone()) }
+                    ks.sort()
+                    let buf: str = ""
+                    for i in 0u64..ks.len() {
+                        if i > 0u64 { buf.push(";") }
+                        let lines: Vec<str> = m.lookup(ks[i].clone()) ?? []
+                        buf.push("${ks[i]}=${std.text.join(lines, ",")}")
+                    }
+                    buf
+                } catch { e => diff_err(e) },
+                4 => try { enc_sources(sources(u, rid)?) } catch { e => diff_err(e) },
+                5 => try { enc_version_list(recipe_versions(u, rid)?) } catch { e => diff_err(e) },
+                6 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let ver: i64 = diff_pick(v6, 5u64).to_i64()
+                    try { enc_version(find_version(u, rid, ver)?) } catch { e => diff_err(e) }
+                },
+                7 => try { diff_enc_snapshot(recipe_snapshot(u, rid)?) } catch { e => diff_err(e) },
+                8 => try {
+                    let cards = library_cards(u)?
+                    attach_ingredients(u, mut cards)?
+                    let buf: str = ""
+                    for i in 0u64..cards.len() {
+                        if i > 0u64 { buf.push(";") }
+                        buf.push(enc_card(cards[i].clone()))
+                    }
+                    buf
+                } catch { e => diff_err(e) },
+                9 => try {
+                    let cards = group_cards(u)?
+                    let buf: str = ""
+                    for i in 0u64..cards.len() {
+                        if i > 0u64 { buf.push(";") }
+                        buf.push(enc_card(cards[i].clone()))
+                    }
+                    buf
+                } catch { e => diff_err(e) },
+                10 => try {
+                    let ps = recipe_pins(u)?
+                    let buf: str = ""
+                    for i in 0u64..ps.len() {
+                        if i > 0u64 { buf.push(";") }
+                        let p = ps[i].clone()
+                        buf.push("${p.id}:${p.folder}:${p.cuisine}")
+                    }
+                    buf
+                } catch { e => diff_err(e) },
+                11 => try {
+                    let p = recipe_pin(u, rid)?
+                    "${p.id}:${p.folder}:${p.cuisine}"
+                } catch { e => diff_err(e) },
+                12 => try {
+                    match recipe_vector(rid)? {
+                        .Some(x) => "S(${diff_hex(to_blob(x).view_of())})",
+                        .None => "N",
+                    }
+                } catch { e => diff_err(e) },
+                13 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let x: i64 = diff_pick(v6, 4u64).to_i64()
+                    let extreme: bool = diff_pick(v6, 17u64) == 0u64
+                    let servings: i64 = if extreme {
+                        if x == 0i64 { std.i64.MIN } else if x == 1i64 { std.i64.MAX } else { x }
+                    } else { x }
+                    let title: str = match diff_pick(v6, 5u64) { 0u64 => "Updated", 1u64 => "One", 2u64 => "T", 3u64 => "Éclairs", _ => "Renamed" }
+                    let plate: str = match diff_pick(v6, 5u64) { 0u64 => "Roti", 2u64 => "A B", 3u64 => "Éclairs", _ => "" }
+                    let desc: str = match diff_pick(v6, 5u64) { 0u64 => "d1", 2u64 => "x", 3u64 => "crème", 4u64 => "long", _ => "" }
+                    if servings < 0i64 {
+                        try {
+                            let _ = find_recipe(u, rid)?
+                            "Err(BadRequest:Times and servings cannot be negative.)"
+                        } catch { e => diff_err(e) }
+                    } else {
+                        try {
+                            let changed: bool = update_recipe(u, rid, RecipeDetails {
+                                title: title, plate_name: plate, description: desc,
+                                servings: .Some(servings), prep_minutes: .Some(x), cook_minutes: .Some(x + 1i64),
+                            })?
+                            "Ok($changed)"
+                        } catch { e => diff_err(e) }
+                    }
+                },
+                14 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let sec: str = if diff_pick(v6, 2u64) == 0u64 { "step" } else { "ingredient" }
+                    let text: str = "T${diff_pick(v6, 7u64)}"
+                    let q: Option<str> = if sec == "ingredient" { Option.Some("2") } else { Option.None }
+                    try {
+                        let id: str = add_block(u, rid, sec, text, q, q, diff_pick(v6, 2u64) == 0u64, Option.Some("1 g x"))?
+                        id
+                    } catch { e => diff_err(e) }
+                },
+                15 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let text: str = "E${diff_pick(v6, 5u64)}"
+                    let uses: Option<str> = if diff_pick(v6, 2u64) == 0u64 { Option.Some("1 a,2 b") } else { Option.None }
+                    try {
+                        let b: bool = update_block(u, rid, bid, text, Option.Some("3"), Option.Some("g"), diff_pick(v6, 2u64) == 0u64, uses)?
+                        "Ok($b)"
+                    } catch { e => diff_err(e) }
+                },
+                16 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let dir: str = if diff_pick(v6, 2u64) == 0u64 { "up" } else { "down" }
+                    let text: Option<str> = if diff_pick(v6, 3u64) == 0u64 { Option.Some("Moved edit") } else { Option.None }
+                    let edit: Option<BlockEdit> = match text {
+                        .Some(t) => Option.Some(BlockEdit { text: t, quantity: .None, unit: .None, optional: false, step_ingredients: Option.Some("2 x") }),
+                        .None => Option.None,
+                    }
+                    try {
+                        let b: bool = move_block(u, rid, bid, dir, edit)?
+                        "Ok($b)"
+                    } catch { e => diff_err(e) }
+                },
+                17 => try { delete_block(u, rid, bid)?; "Ok" } catch { e => diff_err(e) },
+                18 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let ver: i64 = diff_pick(v6, 4u64).to_i64() + 1i64
+                    try { let b: bool = restore_version(u, rid, ver)?; "Ok($b)" } catch { e => diff_err(e) }
+                },
+                19 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let ver: i64 = diff_pick(v6, 5u64).to_i64()
+                    try {
+                        match delete_version(u, rid, ver)? {
+                            VersionDeleteOutcome.Deleted => "Deleted",
+                            VersionDeleteOutcome.Newest => "Newest",
+                            VersionDeleteOutcome.NotFound => "NotFound",
+                        }
+                    } catch { e => diff_err(e) }
+                },
+                20 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    if diff_pick(v6, 2u64) == 0u64 {
+                        try {
+                            set_recipe_shared(u, rid, diff_pick(v6, 2u64) == 0u64)?
+                            "Ok"
+                        } catch { e => diff_err(e) }
+                    } else {
+                        let folders: Vec<str> = ["", "breakfast", "desserts"]
+                        let cuisines: Vec<str> = ["", "thai", "french"]
+                        let folder: str = folders[diff_pick(v6, 3u64)].clone()
+                        let cuisine: str = cuisines[diff_pick(v6, 3u64)].clone()
+                        try { set_recipe_pin(u, rid, folder, cuisine)?; "Ok" } catch { e => diff_err(e) }
+                    }
+                },
+                21 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    if diff_pick(v6, 2u64) == 0u64 {
+                        try { copy_recipe(u, rid)? } catch { e => diff_err(e) }
+                    } else {
+                        try { delete_recipe(u, rid)?; "Ok" } catch { e => diff_err(e) }
+                    }
+                },
+                22 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 8u64)
+                    let sec: u64 = diff_pick(v6, 100u64)
+                    if action == 0u64 {
+                        let cands: Vec<ThumbCandidate> = [
+                            ThumbCandidate { seconds: sec, jpeg: [0xFFu8, 0xD8u8, 0xFFu8, 0x11u8] },
+                            ThumbCandidate { seconds: sec + 1u64, jpeg: [0xFFu8, 0xD8u8, 0xFFu8, 0x12u8] },
+                        ]
+                        try { store_recipe_thumbnails(rid, cands)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        try { delete_recipe_thumbnails(rid)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        try { choose_thumbnail(u, rid, diff_pick(v6, 3u64).to_i64())?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        try { remove_recipe_thumbnail(u, rid)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        try { let _ = find_recipe(u, rid)?; delete_recipe_thumbnails(rid)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 5u64 {
+                        try {
+                            let rs = find_recipe_thumbnails(u, rid)?
+                            let buf: str = ""
+                            for i in 0u64..rs.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let r = rs[i]
+                                buf.push("${r.idx}:${r.seconds}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 6u64 {
+                        try { match find_recipe_thumbnail_jpeg(u, rid, diff_pick(v6, 3u64).to_i64())? { .Some(b) => diff_optb(Option.Some(b)), .None => "N" } } catch { e => diff_err(e) }
+                    } else {
+                        try { diff_optb(find_recipe_thumbnail(u, rid)?) } catch { e => diff_err(e) }
+                    }
+                },
+                23 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 7u64)
+                    if action == 0u64 {
+                        try { let d = find_draft(u, did)?; "${d.recipe_json}|${d.sources_json}|${d.evidence_json}" } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        let cands: Vec<ThumbCandidate> = [ThumbCandidate { seconds: 4u64, jpeg: [0xFFu8, 0xD8u8, 0xFFu8, 0x21u8] }]
+                        try { store_draft_thumbnails(did, cands)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        try { copy_draft_thumbnails(did, "d2")?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        try { delete_draft_thumbnails(did)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        try {
+                            let rs = find_draft_thumbnails(u, did)?
+                            let buf: str = ""
+                            for i in 0u64..rs.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let r = rs[i]
+                                buf.push("${r.idx}:${r.seconds}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 5u64 {
+                        try { diff_optb(find_draft_thumbnail_jpeg(u, did, diff_pick(v6, 2u64).to_i64())?) } catch { e => diff_err(e) }
+                    } else {
+                        try { "${delete_expired_drafts("2026-01-01T00:00:00+00:00")?}" } catch { e => diff_err(e) }
+                    }
+                },
+                24 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 6u64)
+                    if action == 0u64 {
+                        let pool = MomentPool {
+                            vectors: [MomentVector { kind: MomentKind.Audio, seconds: 1.5f64, vector: diff_vector(0.25f32) }],
+                            stills: [
+                                MomentStill { seconds: 2u64, jpeg: [0xFFu8, 0xD8u8, 0xFFu8, 0x71u8] },
+                                MomentStill { seconds: 6u64, jpeg: [0xFFu8, 0xD8u8, 0xFFu8, 0x72u8] },
+                            ],
+                        }
+                        try { store_draft_moment_pool(did, pool)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        if step == 4321u64 {
+                            try { copy_draft_moment_pool(did, "d2")?; "Ok" } catch { e => diff_err(e) }
+                        } else {
+                            try { copy_draft_moment_pool("missing", "missing")?; "Ok" } catch { e => diff_err(e) }
+                        }
+                    } else if action == 2u64 {
+                        try {
+                            replace_draft_step_moments(did, [StepMoment { step_index: 1u64, seconds: 9u64, source: MomentKind.Audio }])?
+                            "Ok"
+                        } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        try {
+                            let vs = draft_moment_vectors(did)?
+                            let buf: str = ""
+                            for i in 0u64..vs.len() {
+                                if i > 0u64 { buf.push(";") }
+                                buf.push(enc_mv(vs[i].clone()))
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        try {
+                            let ms = draft_step_moments(did)?
+                            let buf: str = ""
+                            for i in 0u64..ms.len() {
+                                if i > 0u64 { buf.push(";") }
+                                buf.push(enc_step_moment(ms[i]))
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else {
+                        if diff_pick(v6, 2u64) == 0u64 {
+                            try {
+                                let ss = draft_still_seconds(did)?
+                                let buf: str = ""
+                                for i in 0u64..ss.len() {
+                                    if i > 0u64 { buf.push(",") }
+                                    buf.push("${ss[i]}")
+                                }
+                                buf
+                            } catch { e => diff_err(e) }
+                        } else {
+                            try { diff_optb(find_draft_still(u, did, 6i64)?) } catch { e => diff_err(e) }
+                        }
+                    }
+                },
+                25 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 9u64)
+                    let nids: Vec<str> = ["n1", "n2", "missing"]
+                    let nid: str = nids[diff_pick(v6, 3u64)].clone()
+                    let ver: Option<i64> = if diff_pick(v6, 2u64) == 0u64 { Option.Some(1i64) } else { Option.None }
+                    let body: str = "note${diff_pick(v6, 4u64)}"
+                    if action == 0u64 {
+                        try {
+                            let ns = recipe_notes(u, rid)?
+                            let buf: str = ""
+                            for i in 0u64..ns.len() {
+                                if i > 0u64 { buf.push(";") }
+                                buf.push(enc_note(ns[i].clone()))
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        try { enc_note(find_note(u, rid, nid)?) } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        let photo: Option<Vec<u8>> = if diff_pick(v6, 2u64) == 0u64 {
+                            let v: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0x31u8]
+                            Option.Some(v)
+                        } else { Option.None }
+                        let chat: Option<str> = if diff_pick(v6, 2u64) == 0u64 && !answers.is_empty() { Option.Some(answers[diff_pick(v6, answers.len())].clone()) } else { Option.None }
+                        try {
+                            let _ = find_recipe(u, rid)?
+                            insert_note(u, rid, ver, body, photo, chat)?
+                            "Ok"
+                        } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        try { update_note(u, rid, nid, body, ver)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        try { delete_note(u, rid, nid)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 5u64 {
+                        try { diff_optb(note_photo_jpeg(u, rid, nid)?) } catch { e => diff_err(e) }
+                    } else if action == 6u64 {
+                        try {
+                            let ns = chat_notes(u, rid, 40i64)?
+                            let buf: str = ""
+                            for i in 0u64..ns.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let n = ns[i].clone()
+                                buf.push("${diff_opti(n.version)}|${n.body}|${diff_optb(n.photo_jpeg)}|${n.created_at}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 7u64 {
+                        try {
+                            let set = kept_chat_answers(u, rid)?
+                            let xs: Vec<str> = []
+                            for x in set.items_view() { xs.push(x.clone()) }
+                            xs.sort()
+                            std.text.join(xs, ",")
+                        } catch { e => diff_err(e) }
+                    } else {
+                        try { "${current_version(u, rid)?}" } catch { e => diff_err(e) }
+                    }
+                },
+                26 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 13u64)
+                    if action == 0u64 {
+                        try {
+                            let ms = chat_thread(u, rid)?
+                            let buf: str = ""
+                            for i in 0u64..ms.len() {
+                                if i > 0u64 { buf.push(";") }
+                                buf.push(enc_chat(ms[i].clone()))
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        let q: str = "q${diff_pick(v6, 5u64)}"
+                        try {
+                            match start_chat_turn(u, rid, q)? {
+                                .Some(id) => { answers.push(id.clone()); "S($id)" },
+                                .None => "N",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        if answers.is_empty() { "NoAnswers" } else {
+                            let aid: str = answers[diff_pick(v6, answers.len())].clone()
+                            try {
+                                let before = recipe_snapshot(u, rid)?
+                                let rec = find_recipe(u, rid)?
+                                let after = diff_make_proposal(before)
+                                let json: str = std.json.encode(recipe.ChatProposal { before: before, after: after })
+                                let labels: Vec<str> = ["Made vegan", "Serves 6", ""]
+                                let label: str = labels[diff_pick(v6, 3u64)].clone()
+                                finish_chat_answer(u, rid, aid, "Done.", "", AnswerProposal.Ready(ProposalRow { label: label, json: json, base: rec.updated_at }))?
+                                "Ok"
+                            } catch { e => diff_err(e) }
+                        }
+                    } else if action == 3u64 {
+                        if answers.is_empty() { "NoAnswers" } else {
+                            let aid: str = answers[diff_pick(v6, answers.len())].clone()
+                            try { fail_chat_answer(u, rid, aid, "failed", "bad")?; "Ok" } catch { e => diff_err(e) }
+                        }
+                    } else if action == 4u64 {
+                        if answers.is_empty() { "NoAnswers" } else {
+                            let aid: str = answers[diff_pick(v6, answers.len())].clone()
+                            try { let b: bool = decline_chat_proposal(u, rid, aid)?; "Ok($b)" } catch { e => diff_err(e) }
+                        }
+                    } else if action == 5u64 {
+                        if answers.is_empty() { "NoAnswers" } else {
+                            let aid: str = answers[diff_pick(v6, answers.len())].clone()
+                            try {
+                                match accept_chat_proposal(u, rid, aid)? {
+                                    AcceptOutcome.Applied => "Applied",
+                                    AcceptOutcome.Stale => "Stale",
+                                    AcceptOutcome.Gone => "Gone",
+                                }
+                            } catch { e => diff_err(e) }
+                        }
+                    } else if action == 6u64 {
+                        try { clear_chat(u, rid)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 7u64 {
+                        try { fail_interrupted_chats()?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 8u64 {
+                        if answers.is_empty() { "NoAnswers" } else {
+                            let aid: str = answers[diff_pick(v6, answers.len())].clone()
+                            try {
+                                match chat_answer_text(u, rid, aid)? { .Some(s) => "S($s)", .None => "N" }
+                            } catch { e => diff_err(e) }
+                        }
+                    } else if action == 9u64 {
+                        let sec: str = if diff_pick(v6, 2u64) == 0u64 { "step" } else { "ingredient" }
+                        try { park_section(rid, sec)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 10u64 {
+                        let q: str = "offer${diff_pick(v6, 5u64)}"
+                        let offered_by: str = if answers.is_empty() { "missing" } else { answers[diff_pick(v6, answers.len())].clone() }
+                        try {
+                            match start_offer_turn(u, rid, q, offered_by)? {
+                                .Some(id) => { answers.push(id.clone()); "S($id)" },
+                                .None => "N",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 11u64 {
+                        if answers.is_empty() { "NoAnswers" } else {
+                            let aid: str = answers[diff_pick(v6, answers.len())].clone()
+                            let offers: Vec<str> = ["Make it vegan", "Serves 6", ""]
+                            let offer: str = offers[diff_pick(v6, 3u64)].clone()
+                            try { finish_chat_answer(u, rid, aid, "No.", "", AnswerProposal.Offer(offer))?; "Ok" } catch { e => diff_err(e) }
+                        }
+                    } else {
+                        let offer_id: str = if answers.is_empty() { "missing" } else { answers[diff_pick(v6, answers.len())].clone() }
+                        try {
+                            match undo_offered_change(u, rid, offer_id)? {
+                                AcceptOutcome.Applied => "Applied",
+                                AcceptOutcome.Stale => "Stale",
+                                AcceptOutcome.Gone => "Gone",
+                            }
+                        } catch { e => diff_err(e) }
+                    }
+                },
+                27 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 9u64)
+                    let opt_user: Option<str> = if diff_pick(v6, 3u64) == 0u64 { Option.None } else { Option.Some(u.clone()) }
+                    if action == 0u64 {
+                        try {
+                            let ss = index_sources(opt_user)?
+                            let buf: str = ""
+                            for i in 0u64..ss.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let s = ss[i].clone()
+                                buf.push("${s.id}|${s.title}|${s.description}|${enc_blocks(s.blocks)}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        try {
+                            let cs = index_candidates(opt_user, diff_pick(v6, 2u64) == 0u64)?
+                            let buf: str = ""
+                            for i in 0u64..cs.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let c = cs[i].clone()
+                                buf.push("${c.source.id}|${c.source.title}|${c.source.description}|${enc_blocks(c.source.blocks)}|${c.updated_at}|${diff_opts(c.stored)}|${diff_opts(c.built_from)}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        let doc: str = "doc${diff_pick(v6, 4u64)}"
+                        let built: str = if diff_pick(v6, 2u64) == 0u64 {
+                            try { find_recipe(u, rid)?.updated_at } catch { sql.Error.NotFound => "no", e => diff_err(e) }
+                        } else { "stale" }
+                        let vec: Vec<f32> = diff_vector(diff_pick(v6, 10u64).to_f32())
+                        try { store_embedding(rid, doc, vec.view_of(), built)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        let doc: str = "doc${diff_pick(v6, 4u64)}"
+                        try { confirm_embedding(rid, doc, "later")?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        try {
+                            match newest_embedding()? {
+                                .Some(pair) => {
+                                    let (d, v) = pair
+                                    "${d}|${diff_hex(to_blob(v).view_of())}"
+                                },
+                                .None => "N",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 5u64 {
+                        try {
+                            let xs = indexed_recipes(u)?
+                            let buf: str = ""
+                            for i in 0u64..xs.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let x = xs[i].clone()
+                                buf.push("${x.id}|${x.title}|${diff_hex(to_blob(x.vector).view_of())}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 6u64 {
+                        try { clear_embeddings()?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 7u64 {
+                        try { let n = indexed_recipes(u)?.len(); "$n" } catch { e => diff_err(e) }
+                    } else {
+                        try { let n = index_candidates(opt_user, true)?.len(); "$n" } catch { e => diff_err(e) }
+                    }
+                },
+                28 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 8u64)
+                    if action == 0u64 {
+                        let pool = MomentPool {
+                            vectors: [MomentVector { kind: MomentKind.Frame, seconds: 4.0f64, vector: diff_vector(0.3f32) }],
+                            stills: [MomentStill { seconds: 2u64, jpeg: [0xFFu8, 0xD8u8, 0xFFu8, 0x21u8] }],
+                        }
+                        try { store_recipe_moment_pool(rid, pool)?; "Ok" } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        try {
+                            let vs = recipe_moment_vectors(rid)?
+                            let buf: str = ""
+                            for i in 0u64..vs.len() {
+                                if i > 0u64 { buf.push(";") }
+                                buf.push(enc_mv(vs[i].clone()))
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        try { let b = recipe_has_moment_pool(rid)?; "$b" } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        try {
+                            replace_recipe_step_moments(rid, [StepMomentEntry { step_id: "s1", moment: StepMoment { step_index: 0u64, seconds: 7u64, source: MomentKind.Audio } }])?
+                            "Ok"
+                        } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        try {
+                            let m = recipe_step_moments(rid)?
+                            let ks: Vec<str> = []
+                            for k in m.keys_view() { ks.push(k.clone()) }
+                            ks.sort()
+                            let buf: str = ""
+                            for i in 0u64..ks.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let mm = m.lookup(ks[i].clone()) ?? StepMoment { step_index: 0u64, seconds: 0u64, source: MomentKind.Audio }
+                                buf.push("${ks[i]}=${enc_step_moment(mm)}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 5u64 {
+                        try {
+                            let ts = recipe_step_texts(rid)?
+                            let buf: str = ""
+                            for i in 0u64..ts.len() {
+                                if i > 0u64 { buf.push(";") }
+                                let t = ts[i].clone()
+                                buf.push("${t.id}:${t.text}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else if action == 6u64 {
+                        try {
+                            let ss = recipe_still_seconds(rid)?
+                            let buf: str = ""
+                            for i in 0u64..ss.len() {
+                                if i > 0u64 { buf.push(",") }
+                                buf.push("${ss[i]}")
+                            }
+                            buf
+                        } catch { e => diff_err(e) }
+                    } else {
+                        try { diff_optb(find_recipe_still(u, rid, diff_pick(v6, 8u64).to_i64())?) } catch { e => diff_err(e) }
+                    }
+                },
+                29 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let branch: u64 = diff_pick(v6, 3u64)
+                    if branch == 0u64 {
+                        try { std.text.join(library_ids(u)?, ",") } catch { e => diff_err(e) }
+                    } else if branch == 1u64 {
+                        try { enc_recipe_data(recipe_data(u, rid)?) } catch { e => diff_err(e) }
+                    } else {
+                        try { import_recipes(u, [diff_import_data()])?; "Ok" } catch { e => diff_err(e) }
+                    }
+                },
+                30 => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let action: u64 = diff_pick(v6, 9u64)
+                    if action == 0u64 {
+                        let other: bool = diff_pick(v6, 3u64) == 0u64
+                        let synced = SyncedRecipe {
+                            id: if other { "r3" } else { "syn1" },
+                            content: diff_sync_content(if other { "Other" } else { "Synced" }),
+                            ingredient_ids: ["si1"],
+                            step_ids: ["ss1"],
+                            chart_json: "",
+                            photo: .None,
+                            created_at: "2026-01-01T00:00:00+00:00",
+                            updated_at: "2026-01-02T00:00:00+00:00",
+                        }
+                        try {
+                            let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+                                apply_synced_recipe(tx, u, synced)?
+                            })?
+                            match out {
+                                SyncApplyOutcome.Applied => "Applied",
+                                SyncApplyOutcome.Invalid(msg) => "Invalid:$msg",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 1u64 {
+                        let number: i64 = diff_pick(v6, 4u64).to_i64()
+                        let id: str = if number % 2i64 == 0i64 { "sv2" } else { "sv1" }
+                        let num: i64 = if number == 0i64 { 1i64 } else { number }
+                        try {
+                            let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+                                apply_synced_version(tx, u, id, "r1", num, "Label", DIFF_SNAP, "2026-01-01T00:00:00+00:00")?
+                            })?
+                            match out {
+                                SyncApplyOutcome.Applied => "Applied",
+                                SyncApplyOutcome.Invalid(msg) => "Invalid:$msg",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 2u64 {
+                        let flag: bool = diff_pick(v6, 3u64) == 0u64
+                        let id: str = if flag { "sv1" } else { "missing" }
+                        try { let b = sql.tx_write(|mut tx: sql.Tx| -> bool { delete_synced_version(tx, u, id)? })?; "$b" } catch { e => diff_err(e) }
+                    } else if action == 3u64 {
+                        let other: bool = diff_pick(v6, 3u64) == 0u64
+                        let synced = SyncedNote {
+                            id: "sn1",
+                            recipe_id: if other { "r3" } else { "r1" },
+                            version: .Some(1i64),
+                            body: "synced note",
+                            photo: .None,
+                            chat_message_id: .None,
+                            created_at: "2026-01-01T00:00:00+00:00",
+                            updated_at: "2026-01-02T00:00:00+00:00",
+                        }
+                        try {
+                            let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+                                apply_synced_note(tx, u, synced)?
+                            })?
+                            match out {
+                                SyncApplyOutcome.Applied => "Applied",
+                                SyncApplyOutcome.Invalid(msg) => "Invalid:$msg",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 4u64 {
+                        let flag: bool = diff_pick(v6, 3u64) == 0u64
+                        let id: str = if flag { "sn1" } else { "n1" }
+                        try { let b = sql.tx_write(|mut tx: sql.Tx| -> bool { delete_synced_note(tx, u, id)? })?; "$b" } catch { e => diff_err(e) }
+                    } else if action == 5u64 {
+                        let other: bool = diff_pick(v6, 3u64) == 0u64
+                        let synced = SyncedChat {
+                            id: "sc1",
+                            recipe_id: if other { "r3" } else { "r1" },
+                            role: "assistant",
+                            content: "Hi",
+                            status: "done",
+                            change_label: "",
+                            change_state: "",
+                            proposal_json: "",
+                            proposal_base: "",
+                            sources: [recipe.Source { title: "T", url: "https://x.test" }],
+                            created_at: "2026-01-01T00:00:00+00:00",
+                        }
+                        try {
+                            let out = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
+                                apply_synced_chat(tx, u, synced)?
+                            })?
+                            match out {
+                                SyncApplyOutcome.Applied => "Applied",
+                                SyncApplyOutcome.Invalid(msg) => "Invalid:$msg",
+                            }
+                        } catch { e => diff_err(e) }
+                    } else if action == 6u64 {
+                        let flag: bool = diff_pick(v6, 3u64) == 0u64
+                        let id: str = if flag { "sc1" } else { "missing" }
+                        try { let b = sql.tx_write(|mut tx: sql.Tx| -> bool { delete_synced_chat(tx, u, id)? })?; "$b" } catch { e => diff_err(e) }
+                    } else if action == 7u64 {
+                        let flag: bool = diff_pick(v6, 4u64) == 0u64
+                        let id: str = if flag { "syn1" } else { "missing" }
+                        try { let b = sql.tx_write(|mut tx: sql.Tx| -> bool { delete_synced_recipe(tx, u, id)? })?; "$b" } catch { e => diff_err(e) }
+                    } else {
+                        try { std.text.join(library_ids(u)?, ",") } catch { e => diff_err(e) }
+                    }
+                },
+                _ => {
+                    let (r6, v6) = diff_rng(rng); rng = r6
+                    let choice: i64 = diff_pick(v6, 3u64).to_i64()
+                    diff_apply_draft(u, did, choice)
+                },
+            }
+            let (hres, rlen) = diff_hash_str(res)
+            out.push("${step} ${op} $hres $rlen\n")
+            if (step + 1u64) % 100u64 == 0u64 {
+                let (h, len) = diff_dump_hash()?
+                out.push("DUMP ${step + 1u64} $h $len\n")
+            }
+            diff_advance()
+            step += 1u64
+        }
+        let (h, len) = diff_dump_hash()?
+        out.push("DUMP FINAL $h $len\n")
+        std.sys.write_text("/tmp/c1-blood-diff.txt", out)?
+    }
+}
+
+priv fn diff_hash_table(table: str, cols: str, h_in: u64, len_in: u64) -> (u64, u64) needs { sql.Db } fails { sql.Error } {
+    let q: str = "SELECT ${diff_expr(cols)} AS line FROM $table"
+    let rows = sql.query_as<DiffLineRow>(q, [])?
+    let lines: Vec<str> = []
+    for row in move rows { lines.push(row.line) }
+    diff_hash_lines(table, mut lines, h_in, len_in)
+}
+
+priv fn diff_fnv_str(h_in: u64, len_in: u64, text: str) -> (u64, u64) {
+    let h: u64 = h_in
+    let len: u64 = len_in
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        h = std.u64.wrapping_mul(h ^ text.byte(i).to_u64(), 1099511628211u64)
+        len += 1u64
+        i += 1u64
+    }
+    (h, len)
+}
+
+@derive(sql.Row)
+priv struct DraftVecDbRow {
+    priv draft_id: str,
+    priv kind: str,
+    priv seconds: f64,
+    priv vector: Vec<u8>,
+}
+@derive(sql.Row)
+priv struct RecipeVecDbRow {
+    priv recipe_id: str,
+    priv kind: str,
+    priv seconds: f64,
+    priv vector: Vec<u8>,
+}
+@derive(sql.Row)
+priv struct EmbeddingDbRow {
+    priv recipe_id: str,
+    priv document: str,
+    priv vector: Vec<u8>,
+    priv updated_at: str,
+}
+
+priv fn diff_hash_lines(table: str, mut lines: Vec<str>, h_in: u64, len_in: u64) -> (u64, u64) {
+    lines.sort()
+    let (h1, l1) = diff_fnv_str(h_in, len_in, "TABLE $table\n")
+    let h: u64 = h1
+    let len: u64 = l1
+    for line in lines {
+        let (h2, l2) = diff_fnv_str(h, len, line)
+        h = h2; len = l2
+        let (h3, l3) = diff_fnv_str(h, len, "\n")
+        h = h3; len = l3
+    }
+    (h, len)
+}
+
+priv fn diff_dump_hash() -> (u64, u64) needs { sql.Db } fails { sql.Error } {
+    let h: u64 = 14695981039346656037u64
+    let len: u64 = 0u64
+    let (h, len) = diff_hash_table("users", "id,username,password_hash,created_at", h, len)?
+    let (h, len) = diff_hash_table("account_groups", "id,created_at", h, len)?
+    let (h, len) = diff_hash_table("group_members", "user_id,group_id,joined_at", h, len)?
+    let (h, len) = diff_hash_table("recipes", "id,title,description,servings,prep_minutes,cook_minutes,created_at,updated_at,chart_json,user_id,thumbnail_jpeg,plate_name,folder,cuisine,serving_choices_json,shared", h, len)?
+    let (h, len) = diff_hash_table("recipe_blocks", "id,recipe_id,section,position,text,quantity,unit,optional", h, len)?
+    let (h, len) = diff_hash_table("recipe_step_ingredients", "id,step_id,position,text", h, len)?
+    let (h, len) = diff_hash_table("recipe_sources", "id,recipe_id,position,title,url", h, len)?
+    let (h, len) = diff_hash_table("recipe_versions", "id,recipe_id,version,label,snapshot,created_at", h, len)?
+    let (h, len) = diff_hash_table("recipe_version_counters", "recipe_id,last_version", h, len)?
+    let (h, len) = diff_hash_table("recipe_notes", "id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at", h, len)?
+    let (h, len) = diff_hash_table("recipe_chat_messages", "id,user_id,recipe_id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,offer,offered_by,saved_json,created_at", h, len)?
+    let (h, len) = diff_hash_table("ai_drafts", "id,user_id,recipe_json,sources_json,evidence_json,created_at,expires_at", h, len)?
+    let (h, len) = diff_hash_table("draft_thumbnails", "draft_id,idx,seconds,jpeg", h, len)?
+    let dv_rows = sql.query_as<DraftVecDbRow>("SELECT draft_id,kind,seconds,vector FROM draft_moment_vectors", [])?
+    let dv_lines: Vec<str> = []
+    for r in move dv_rows { dv_lines.push("${r.draft_id}|${r.kind}|${r.seconds}|${diff_hex(r.vector.view_of())}") }
+    let (h, len) = diff_hash_lines("draft_moment_vectors", mut dv_lines, h, len)
+    let (h, len) = diff_hash_table("draft_moment_stills", "draft_id,seconds,jpeg", h, len)?
+    let (h, len) = diff_hash_table("draft_step_moments", "draft_id,step_index,seconds,source", h, len)?
+    let (h, len) = diff_hash_table("recipe_thumbnail_candidates", "recipe_id,idx,seconds,jpeg", h, len)?
+    let rv_rows = sql.query_as<RecipeVecDbRow>("SELECT recipe_id,kind,seconds,vector FROM recipe_moment_vectors", [])?
+    let rv_lines: Vec<str> = []
+    for r in move rv_rows { rv_lines.push("${r.recipe_id}|${r.kind}|${r.seconds}|${diff_hex(r.vector.view_of())}") }
+    let (h, len) = diff_hash_lines("recipe_moment_vectors", mut rv_lines, h, len)
+    let (h, len) = diff_hash_table("recipe_moment_stills", "recipe_id,seconds,jpeg", h, len)?
+    let (h, len) = diff_hash_table("recipe_step_moments", "step_id,seconds,source", h, len)?
+    let emb_rows = sql.query_as<EmbeddingDbRow>("SELECT recipe_id,document,vector,updated_at FROM recipe_embeddings", [])?
+    let emb_lines: Vec<str> = []
+    for r in move emb_rows { emb_lines.push("${r.recipe_id}|${r.document}|${diff_hex(r.vector.view_of())}|${r.updated_at}") }
+    let (h, len) = diff_hash_lines("recipe_embeddings", mut emb_lines, h, len)
+    let sd_rows = sql.query_as<DiffLineRow>("SELECT quote(doc_id) || '|' || quote(user_id) || '|' || quote(kind) || '|' || quote(recipe_id) || '|' || quote(seq) || '|' || quote(deleted) || '|' || quote(deleted_at IS NOT NULL) AS line FROM sync_docs", [])?
+    let sd_lines: Vec<str> = []
+    for r in move sd_rows { sd_lines.push(r.line) }
+    let (h, len) = diff_hash_lines("sync_docs", mut sd_lines, h, len)
+    let (h, len) = diff_hash_table("sync_counter", "id,seq", h, len)?
+    let (h, len) = diff_fnv_str(h, len, "ENDTABLES\n")
+    (h, len)
+}
+
+priv fn diff_make_proposal(before: recipe.Snapshot) -> recipe.Proposal {
+    let ings: Vec<recipe.ProposedIngredient> = []
+    if before.ingredients.len() > 0u64 {
+        let i = before.ingredients[0u64].clone()
+        ings.push(recipe.ProposedIngredient { from: Option.Some(0u64), name: i.name, quantity: "9", unit: i.unit, optional: false })
+    }
+    let sts: Vec<recipe.ProposedStep> = []
+    if before.steps.len() > 0u64 {
+        sts.push(recipe.ProposedStep { from: Option.Some(0u64), text: "Changed.", ingredients: ["2 x"] })
+    }
+    let servings: Option<i64> = if before.servings is .Some(_) { Option.Some(6i64) } else { Option.None }
+    recipe.Proposal {
+        title: before.title.clone(),
+        description: before.description.clone(),
+        servings: servings,
+        prep_minutes: before.prep_minutes,
+        cook_minutes: before.cook_minutes,
+        ingredients: ings,
+        steps: sts,
+    }
+}
+
+
+
+priv fn diff_expr(cols: str) -> str {
+    let exprs: str = ""
+    let parts: Vec<str> = std.text.split(cols, ",")
+    for i in 0u64..parts.len() {
+        if i > 0u64 { exprs.push(" || '|' || ") }
+        let col: str = scale.trim_unicode(parts[i])
+        exprs.push("typeof($col) || '=' || CASE WHEN typeof($col)='blob' THEN hex($col) ELSE quote($col) END")
+    }
+    exprs
+}
+
+priv fn diff_import_data() -> RecipeData {
+    let snap = recipe.Snapshot {
+        schema_version: 1u8,
+        title: "Imp",
+        plate_name: Option.Some(""),
+        description: "",
+        servings: .Some(2i64),
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [recipe.SnapshotIngredient { name: "x", quantity: "1", unit: "g", optional: false }],
+        steps: [recipe.SnapshotStep { text: "Mix.", ingredients: ["1 g x"] }],
+    }
+    RecipeData {
+        title: "Imp",
+        plate_name: "",
+        description: "",
+        servings: .Some(2i64),
+        serving_choices: [1i64, 2i64],
+        prep_minutes: .None,
+        cook_minutes: .None,
+        folder: "breakfast",
+        cuisine: "thai",
+        ingredients: [recipe.SnapshotIngredient { name: "x", quantity: "1", unit: "g", optional: false }],
+        steps: [recipe.SnapshotStep { text: "Mix.", ingredients: ["1 g x"] }],
+        sources: [recipe.Source { title: "Web", url: "https://ex.test" }],
+        photo: .Some([0xFFu8, 0xD8u8, 0xFFu8, 0x42u8]),
+        versions: [VersionData {
+            version: 1i64,
+            label: "Orig",
+            created_at: "2026-01-01T00:00:00+00:00",
+            snapshot: snap,
+        }],
+        chat: [ChatData {
+            role: "user",
+            content: "Hi",
+            status: "done",
+            change_label: "",
+            change_state: "",
+            sources: [],
+            created_at: "2026-01-01T00:00:00+00:00",
+        }],
+        notes: [NoteData {
+            version: .Some(1i64),
+            body: "n",
+            photo: .None,
+            chat_message: .Some(0u64),
+            created_at: "2026-01-01T00:00:00+00:00",
+            updated_at: "2026-01-01T00:00:00+00:00",
+        }],
+    }
+}
+
+priv fn diff_sync_content(title: str) -> RecipeData {
+    RecipeData {
+        title: title.clone(),
+        plate_name: "Roti",
+        description: "d",
+        servings: .Some(4i64),
+        serving_choices: [2i64, 4i64],
+        prep_minutes: .Some(5i64),
+        cook_minutes: .Some(10i64),
+        folder: "breakfast",
+        cuisine: "french",
+        ingredients: [recipe.SnapshotIngredient { name: "flour", quantity: "1", unit: "cup", optional: false }],
+        steps: [recipe.SnapshotStep { text: "Mix.", ingredients: ["1 cup flour"] }],
+        sources: [],
+        photo: .Some([0xFFu8, 0xD8u8, 0xFFu8, 0x41u8]),
+        versions: [],
+        chat: [],
+        notes: [],
+    }
+}
+
+priv fn diff_apply_draft(u: str, did: str, choice: i64) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let draft: Draft = try {
+        find_draft(u, did)?
+    } catch {
+        e => if e == sql.Error.NotFound { return "Gone" } else { return diff_err(e) }
+    }
+    let generated: recipe.GeneratedRecipe = try {
+        std.json.decode<recipe.GeneratedRecipe>(draft.recipe_json)?
+    } catch {
+        std.json.Bad { .. } => return "Err(Decode)"
+    }
+    match recipe.normalize_generated(mut generated) {
+        .Ok(_) => {},
+        .Err(_) => return "Err(Gen)",
+    }
+    let chart_json: str = std.json.encode(recipe.ChartRecipe.from_generated(generated))
+    let sources: Vec<recipe.Source> = try {
+        std.json.decode<Vec<recipe.Source>>(draft.sources_json)?
+    } catch {
+        std.json.Bad { .. } => return "Err(Decode)"
+    }
+    let thumbnail: Option<Vec<u8>> = if choice >= 0i64 {
+        try { find_draft_thumbnail_jpeg(u, did, choice)? } catch { e => return diff_err(e) }
+    } else { Option.None }
+    let outcome: ApplyDraftOutcome = try {
+        apply_draft(u, did, generated, sources, chart_json, thumbnail)?
+    } catch {
+        e => return diff_err(e)
+    }
+    match outcome {
+        ApplyDraftOutcome.Applied(id) => id,
+        ApplyDraftOutcome.Gone => "Gone",
+    }
+}

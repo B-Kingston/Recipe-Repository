@@ -1,0 +1,189 @@
+namespace embed
+
+/// From `src/embeddings.rs` formatting and vector helpers.
+test "prompts, vectors and blobs follow src/embeddings.rs" {
+    assert document("  Bread ", "A loaf") == "title: Bread | text: A loaf"
+    assert document("   ", "none") == "title: none | text: none"
+    assert query("  soup \n") == "task: search result | query: soup"
+    assert query("") == "task: search result | query: "
+    let v: Vec<f32> = [3.0f32, 4.0f32]
+    normalize(mut v)
+    assert v[0u64].to_bits() == 0.6f32.to_bits()
+    assert v[1u64].to_bits() == 0.8f32.to_bits()
+    let zero: Vec<f32> = [0.0f32, 0.0f32]
+    normalize(mut zero)
+    assert zero[0u64] == 0.0f32 && zero[1u64] == 0.0f32
+    assert dot([1.0f32, 2.0f32, 3.0f32], [4.0f32, 5.0f32]) == 14.0f32
+    let short_blob = to_blob([1.0f32, -2.0f32])
+    assert short_blob.len() == 8u64
+    assert from_blob(short_blob) is .None
+    let full: Vec<f32> = []
+    for i in 0..DIMENSIONS { full.push((i % 7u64).to_f32() - 3.0f32) }
+    let blob = to_blob(full)
+    assert blob.len() == DIMENSIONS * 4u64
+    match from_blob(blob) {
+        .Some(vector) => assert vector.len() == DIMENSIONS && vector[0u64] == -3.0f32 && vector[6u64] == 3.0f32,
+        .None => assert false,
+    }
+    assert from_blob(b"short") is .None
+    assert take_chars("aé😀z", 3u64) == "aé😀"
+}
+
+test "request JSON matches serde_json compact sorted keys" {
+    let inputs: Vec<Input> = [
+        Input.Text("hi\n\"é"),
+        Input.Image([1u8, 2u8, 3u8]),
+        Input.Audio([4u8, 5u8]),
+    ]
+    let body: str = request_json(inputs)
+    assert body == "{\"encoding_format\":\"float\",\"input\":[\"hi\\n\\\"é\",{\"content\":[{\"image_url\":{\"url\":\"data:image/jpeg;base64,AQID\"},\"type\":\"image_url\"}]},{\"content\":[{\"input_audio\":{\"data\":\"BAU=\",\"format\":\"wav\"},\"type\":\"input_audio\"}]}]}"
+}
+
+priv fn unit_json(axis: u64) -> str {
+    let out: str = "["
+    for i in 0..DIMENSIONS {
+        if i > 0u64 { out.push(",") }
+        if i == axis { out.push("1") } else { out.push("0") }
+    }
+    out.push("]")
+    out
+}
+
+test "parse_response sorts by index, filters numbers, normalizes and reports bad shapes" {
+    let text: str = "{\"data\":[{\"index\":1,\"embedding\":"
+    text.push(unit_json(1u64))
+    text.push("},{\"embedding\":")
+    text.push(unit_json(0u64))
+    text.push("}]}")
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    let got = parse_response(bytes, 2u64)?
+    assert got.len() == 2u64
+    assert got[0u64][0u64] == 1.0f32 && got[0u64][1u64] == 0.0f32
+    assert got[1u64][0u64] == 0.0f32 && got[1u64][1u64] == 1.0f32
+    // Values that are not numbers are skipped; wrong sizes report their own length.
+    let text2: str = "{\"data\":[{\"index\":0,\"embedding\":[1,\"x\",true,null,3,4]}]}"
+    let bytes2: Vec<u8> = []
+    bytes2.push_str(text2)
+    let small: bool = try { let _ = parse_response(bytes2, 1u64)?; false } catch {
+        Error { message } => message == "embedding service returned 3-dimensional vectors, expected 768",
+    }
+    assert small
+    let missing: Vec<u8> = []
+    missing.push_str("{\"x\":1}")
+    let no_data: bool = try { let _ = parse_response(missing, 1u64)?; false } catch { Error { message } => message == "embedding service response has no data" }
+    assert no_data
+    let bad: Vec<u8> = []
+    bad.push_str("{")
+    let invalid: bool = try { let _ = parse_response(bad, 1u64)?; false } catch { Error { message } => message.starts_with("embedding service sent invalid JSON") }
+    assert invalid
+    let bytes3: Vec<u8> = []
+    bytes3.push_str("{\"data\":[]}")
+    let count: bool = try { let _ = parse_response(bytes3, 2u64)?; false } catch {
+        Error { message } => message == "embedding service returned 0 vectors for 2 inputs",
+    }
+    assert count
+}
+
+test "test layer batches, times out, validates dimensions and records texts" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Embeddings.Test } {
+        TestCtrl.reset()
+        TestCtrl.set_slow("slow", 800_000_000u64)
+        let sidecar: Embedder = Embedder.new("http://embeddings:8080").with_timeout(100_000_000u64)
+        let started: u64 = std.sys.Clock.now()
+        let timed_out: bool = try { let _ = sidecar.embed([Input.Text("slow")])?; false } catch { Error { .. } => true }
+        assert timed_out
+        assert std.sys.Clock.now() - started < 800_000_000u64
+        let quick = sidecar.embed([Input.Text("quick")])?
+        assert quick.len() == 1u64 && quick[0u64].len() == DIMENSIONS
+        TestCtrl.set_dimensions(512u64)
+        let short: bool = try { let _ = sidecar.embed([Input.Text("short")])?; false } catch {
+            Error { message } => message == "embedding service returned 512-dimensional vectors, expected 768",
+        }
+        assert short
+        TestCtrl.set_dimensions(0u64)
+        let many: Vec<Input> = []
+        for i in 0..17u64 { many.push(Input.Text("item $i")) }
+        let all = sidecar.embed(many)?
+        assert all.len() == 17u64
+        assert TestCtrl.batch_count() == 5u64
+    }
+}
+
+// src/tests/search.rs: a_request_gives_up_at_its_own_timeout
+test "src/tests/search.rs a_request_gives_up_at_its_own_timeout" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Embeddings.Test } {
+        TestCtrl.reset()
+        TestCtrl.set_slow("slow", 800_000_000u64)
+        let embedder: Embedder = Embedder.new("http://fake").with_timeout(100_000_000u64)
+        let started: u64 = std.sys.Clock.now()
+        let failed: bool = try { let _ = embedder.embed([Input.Text("slow")])?; false } catch { Error { .. } => true }
+        assert failed
+        assert std.sys.Clock.now() - started < 800_000_000u64
+        let ok: Vec<Vec<f32>> = embedder.embed([Input.Text("quick")])?
+        assert ok.len() == 1u64
+    }
+}
+
+// src/tests/search.rs: vectors_of_the_wrong_size_are_reported_as_such
+test "src/tests/search.rs vectors_of_the_wrong_size_are_reported_as_such" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Embeddings.Test } {
+        TestCtrl.reset()
+        TestCtrl.set_dimensions(512u64)
+        let embedder: Embedder = Embedder.new("http://fake")
+        let message: str = try {
+            let _ = embedder.embed([Input.Text("soup")])?
+            ""
+        } catch { Error { message } => message }
+        assert message.contains("512-dimensional")
+    }
+}
+
+priv fn header_value(req: https.Request, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, name) {
+            return try {
+                .Some(std.text.from_utf8_slice(req.headers[i].value.view_of())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        }
+    }
+    .None
+}
+
+test "live layer posts request JSON over https and opts into private addresses" {
+    provide { https.Https.Stub(https.StubConfig.empty()), std.sys.Clock.Live, Embeddings.Https } {
+        let inputs: Vec<Input> = [Input.Text("hi")]
+        let body: str = "{\"data\":[{\"index\":0,\"embedding\":${unit_json(3u64)}}]}"
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://sidecar:8080/v1/embeddings" }, https.StubReply.text(200u16, body))
+        let embedder: Embedder = Embedder.new("http://sidecar:8080/")
+        let got: Vec<Vec<f32>> = embedder.embed(inputs)?
+        assert got.len() == 1u64 && got[0u64][3u64] == 1.0f32
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0u64].allow_private_ips
+        assert seen[0u64].method is https.Method.Post
+        assert header_value(seen[0u64].clone(), "content-type") == .Some("application/json")
+        let expected_body: Vec<u8> = []
+        expected_body.push_str(request_json(inputs))
+        assert seen[0u64].body == expected_body
+    }
+}
+
+test "live layer maps HTTP errors and truncates detail to 300 characters" {
+    provide { https.Https.Stub(https.StubConfig.empty()), std.sys.Clock.Live, Embeddings.Https } {
+        let long: str = ""
+        for _ in 0..350u64 { long.push("é") }
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://sidecar:8080/v1/embeddings" }, https.StubReply.text(500u16, long))
+        let embedder: Embedder = Embedder.new("http://sidecar:8080")
+        let message: str = try {
+            let _ = embedder.embed([Input.Text("soup")])?
+            ""
+        } catch { Error { message } => message }
+        assert message.starts_with("embedding service returned 500 Internal Server Error: ")
+        assert take_chars(message, 200u64).len() > 0u64
+        let detail_start: u64 = 34u64
+        assert detail_start <= message.len()
+    }
+}

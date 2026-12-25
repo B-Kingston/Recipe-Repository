@@ -1,0 +1,17 @@
+/// Create-account page (templates/account_new.html).
+namespace views
+
+@derive(std.Json)
+pub struct AccountNewView {
+    pub account_menu: Option<AccountMenu>
+    pub error: str
+    pub username: str
+}
+
+pub fn AccountNewView.to_value(move view: AccountNewView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("error", v_str(view.error)),
+        ("username", v_str(view.username)),
+    ])
+}

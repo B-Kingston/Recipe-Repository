@@ -1,0 +1,163 @@
+namespace search
+
+/// A unit vector at `degrees` in the x/y plane.
+priv fn at(degrees: f32) -> Vec<f32> {
+    let radians: f32 = degrees * (std.f32.PI / 180.0f32)
+    [radians.cos(), radians.sin(), 0.0f32]
+}
+
+priv fn filed(shelf: Shelf, pin: str, vector: Option<Vec<f32>>, prototypes: Option<Prototypes>) -> str {
+    file_recipe(shelf, pin, vector, prototypes)
+}
+
+priv fn found(query: str) -> Option<(Shelf, str)> {
+    match match_query(query) {
+        .Some((shelf, folder)) => .Some((shelf, folder.slug.clone())),
+        .None => .None,
+    }
+}
+
+priv fn pinnable_slug(shelf: Shelf, slug: str) -> Option<str> {
+    match shelf.pinnable(slug) {
+        .Some(folder) => .Some(folder.slug.clone()),
+        .None => .None,
+    }
+}
+
+priv fn resolved(slug: str, view: Option<Shelf>) -> Option<(Shelf, str)> {
+    match resolve(slug, view) {
+        .Some((shelf, folder)) => .Some((shelf, folder.slug.clone())),
+        .None => .None,
+    }
+}
+
+priv fn card(id: str, title: str) -> library.LibraryCard {
+    library.LibraryCard {
+        id: id.clone(),
+        title: title.clone(),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        has_thumbnail: false,
+        created_at: "",
+        owner: "",
+        ingredients: [],
+        added: "",
+    }
+}
+
+// src/tests/folders.rs: a_dish_folder_is_the_one_whose_two_closest_examples_score_best
+test "src/tests/folders.rs a_dish_folder_is_the_one_whose_two_closest_examples_score_best" {
+    let origin: Vec<f32> = at(0.0f32)
+    let dishes: Vec<Vec<Vec<f32>>> = [
+        [at(0.0f32), at(80.0f32)],
+        [at(15.0f32), at(20.0f32)],
+    ]
+    assert dish_folder(origin.clone(), dishes) == .Some(1u64)
+    let dishes2: Vec<Vec<Vec<f32>>> = [
+        [at(5.0f32)],
+        [at(30.0f32), at(40.0f32)],
+    ]
+    assert dish_folder(origin.clone(), dishes2) == .Some(0u64)
+    assert dish_folder(origin, []) is .None
+}
+
+// src/tests/folders.rs: a_cuisine_needs_a_clear_win_over_the_minimum_score
+test "src/tests/folders.rs a_cuisine_needs_a_clear_win_over_the_minimum_score" {
+    let origin: Vec<f32> = at(0.0f32)
+    assert cuisine_of(origin.clone(), [at(40.0f32), at(20.0f32)]) == .Some(1u64)
+    assert cuisine_of(origin.clone(), [at(30.0f32), at(30.5f32)]) is .None
+    assert cuisine_of(origin.clone(), [at(60.0f32), at(89.0f32)]) is .None
+    assert cuisine_of(origin, []) is .None
+}
+
+// src/tests/folders.rs: a_pin_beats_the_embedding_and_no_vector_waits_unsorted
+test "src/tests/folders.rs a_pin_beats_the_embedding_and_no_vector_waits_unsorted" {
+    let dishes: Vec<Vec<Vec<f32>>> = []
+    for index in 0..DISH_FOLDERS.len() {
+        let degrees: f32 = if index == 2u64 { 0.0f32 } else { 70.0f32 }
+        dishes.push([at(degrees)])
+    }
+    let cuisines: Vec<Vec<f32>> = []
+    for index in 0..CUISINES.len() {
+        let degrees: f32 = if index == 6u64 { 0.0f32 } else { 70.0f32 }
+        cuisines.push(at(degrees))
+    }
+    let prototypes: Prototypes = Prototypes { dishes, cuisines }
+    let vector: Vec<f32> = at(0.0f32)
+    assert filed(.Dishes, "", .Some(vector.clone()), .Some(prototypes.clone())) == DISH_FOLDERS[2u64].slug
+    assert filed(.Cuisines, "", .Some(vector.clone()), .Some(prototypes.clone())) == "thai"
+    assert filed(.Dishes, "desserts", .Some(vector.clone()), .Some(prototypes.clone())) == "desserts"
+    assert filed(.Cuisines, "other", .Some(vector.clone()), .Some(prototypes.clone())) == "other"
+    assert filed(.Dishes, "thai", .Some(vector.clone()), .Some(prototypes.clone())) == DISH_FOLDERS[2u64].slug
+    assert filed(.Dishes, "", .None, .Some(prototypes.clone())) == "unsorted"
+    assert filed(.Cuisines, "", .Some(vector), .None) == "unsorted"
+    assert filed(.Cuisines, "greek", .None, .None) == "greek"
+}
+
+// src/tests/folders.rs: a_search_that_names_a_folder_opens_it
+test "src/tests/folders.rs a_search_that_names_a_folder_opens_it" {
+    assert found("thai") == .Some((.Cuisines, "thai"))
+    assert found("  Thai food ") == .Some((.Cuisines, "thai"))
+    assert found("middle eastern cuisine") == .Some((.Cuisines, "middle-eastern"))
+    assert found("dessert") == .Some((.Dishes, "desserts"))
+    assert found("Soups and stews") == .Some((.Dishes, "soups"))
+    assert found("soup") == .Some((.Dishes, "soups"))
+    assert found("pork") == .Some((.Dishes, "meat"))
+    assert found("noodles") == .Some((.Dishes, "pasta"))
+    assert found("chicken soup") is .None
+    assert found("other") is .None
+    assert found("food") is .None
+}
+
+// src/tests/folders.rs: a_recipe_can_be_pinned_to_any_folder_of_its_shelf_but_not_sorted_yet
+test "src/tests/folders.rs a_recipe_can_be_pinned_to_any_folder_of_its_shelf_but_not_sorted_yet" {
+    assert pinnable_slug(.Dishes, "desserts") == .Some("desserts")
+    assert pinnable_slug(.Cuisines, "other") == .Some("other")
+    assert pinnable_slug(.Dishes, "thai") is .None
+    assert pinnable_slug(.Dishes, "other") is .None
+    assert pinnable_slug(.Cuisines, "unsorted") is .None
+    assert pinnable_slug(.Cuisines, "unsorted") is .None
+    match Shelf.Cuisines.folder("unsorted") {
+        .Some(folder) => assert folder.slug == "unsorted",
+        .None => assert false,
+    }
+}
+
+// src/tests/folders.rs: folder_links_resolve_on_either_shelf
+test "src/tests/folders.rs folder_links_resolve_on_either_shelf" {
+    assert resolved("thai", .None) == .Some((.Cuisines, "thai"))
+    assert resolved("other", .Some(.Dishes)) == .Some((.Cuisines, "other"))
+    assert resolved("desserts", .Some(.Cuisines)) == .Some((.Dishes, "desserts"))
+    assert resolved("unsorted", .Some(.Cuisines)) == .Some((.Cuisines, "unsorted"))
+    assert resolved("unsorted", .None) == .Some((.Dishes, "unsorted"))
+    assert resolved("nowhere", .None) is .None
+}
+
+// src/tests/folders.rs: stacks_follow_the_shelf_order_with_unsorted_last
+test "src/tests/folders.rs stacks_follow_the_shelf_order_with_unsorted_last" {
+    let cards: Vec<library.LibraryCard> = [card("u", "Unfiled")]
+    let filed_map: Map<str, str> = Map.new<str, str>()
+    filed_map.insert("u", "unsorted")
+    let titles: [str; 6] = ["Pavlova", "brownies", "Apple pie", "Eton mess", "Custard", "2-minute mug cake"]
+    for i in 0..titles.len() {
+        let id: str = "d$i"
+        cards.push(card(id, titles[i]))
+        filed_map.insert(id, "desserts")
+    }
+    cards.push(card("b", "Shakshuka"))
+    filed_map.insert("b", "breakfast")
+
+    let stacks_list: Vec<Stack> = stacks(.Dishes, filed_map, cards)
+    let names: Vec<str> = []
+    for item in stacks_list.clone() { names.push(item.slug.clone()) }
+    assert names == ["breakfast", "desserts", "unsorted"]
+    let desserts: Stack = stacks_list[1u64].clone()
+    assert desserts.count == 6u64
+    assert desserts.titles.len() == STACK_TITLES
+    assert desserts.titles == ["2-minute mug cake", "Apple pie", "brownies", "Custard"]
+    assert desserts.more == 2u64
+    assert desserts.layers() == 2u64
+    assert stacks_list[0u64].layers() == 0u64
+}

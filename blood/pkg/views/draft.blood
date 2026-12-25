@@ -1,0 +1,196 @@
+/// AI draft review page (templates/draft.html): generated recipe, evidence,
+/// thumbnails and step moments. Steps get their 1-based number for the shared
+/// step_ingredients partial (`composite` include replaced by a computed field).
+namespace views
+
+@derive(std.Json)
+pub struct Ingredient {
+    pub name: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+}
+
+@derive(std.Json)
+pub struct IngredientUse {
+    pub ingredient: u64
+    pub amount: str
+}
+
+@derive(std.Json)
+pub struct TranscriptSegment {
+    pub start_seconds: f64
+    pub end_seconds: f64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct OcrSnippet {
+    pub timestamp_seconds: u64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct GeneratedStep {
+    pub text: str
+    pub chart_label: str
+    pub timer_seconds: i64
+    pub ingredient_uses: Vec<IngredientUse>
+    pub input_steps: Vec<u64>
+    pub ingredients: Vec<str>
+}
+
+@derive(std.Json)
+pub struct GeneratedRecipe {
+    pub title: str
+    pub plate_name: str
+    pub description: str
+    pub prep_minutes: i64
+    pub cook_minutes: i64
+    pub servings: i64
+    pub serving_choices: Vec<i64>
+    pub ingredients: Vec<Ingredient>
+    pub steps: Vec<GeneratedStep>
+}
+
+@derive(std.Json)
+pub struct MediaEvidence {
+    pub source_url: str
+    pub title: str
+    pub description: str
+    pub duration_seconds: Option<u64>
+    pub audio_transcript: str
+    pub audio_segments: Vec<TranscriptSegment>
+    pub ocr: Vec<OcrSnippet>
+    pub warnings: Vec<str>
+    pub cleaned_recipe_text: str
+}
+
+@derive(std.Json)
+pub struct DraftView {
+    pub account_menu: Option<AccountMenu>
+    pub id: str
+    pub recipe: GeneratedRecipe
+    pub sources: Vec<Source>
+    pub evidence: Option<MediaEvidence>
+    pub thumbs: Vec<DraftThumbView>
+    pub step_moments: Vec<Option<MomentView>>
+    pub error: str
+    pub prompt: str
+}
+
+pub fn Ingredient.to_value(move i: Ingredient) -> html_template.Value {
+    html_template.Value.map([
+        ("name", v_str(i.name)),
+        ("quantity", v_str(i.quantity)),
+        ("unit", v_str(i.unit)),
+        ("optional", v_bool(i.optional)),
+    ])
+}
+
+fn ingredient_use_value(move u: IngredientUse) -> html_template.Value {
+    html_template.Value.map([
+        ("ingredient", v_uint(u.ingredient)),
+        ("amount", v_str(u.amount)),
+    ])
+}
+fn transcript_segment_value(move s: TranscriptSegment) -> html_template.Value {
+    html_template.Value.map([
+        ("start_seconds", html_template.Value.float(s.start_seconds)),
+        ("end_seconds", html_template.Value.float(s.end_seconds)),
+        ("text", v_str(s.text)),
+    ])
+}
+fn ocr_snippet_value(move o: OcrSnippet) -> html_template.Value {
+    html_template.Value.map([
+        ("timestamp_seconds", v_uint(o.timestamp_seconds)),
+        ("text", v_str(o.text)),
+    ])
+}
+fn generated_step_value(move s: GeneratedStep, step_number: u64) -> html_template.Value {
+    let uses: Vec<html_template.Value> = Vec.with_capacity(s.ingredient_uses.len())
+    for u in move s.ingredient_uses { uses.push(ingredient_use_value(u)) }
+    let inputs: Vec<html_template.Value> = Vec.with_capacity(s.input_steps.len())
+    for n in move s.input_steps { inputs.push(v_uint(n)) }
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(s.ingredients.len())
+    for item in move s.ingredients { ingredients.push(v_str(item)) }
+    html_template.Value.map([
+        ("text", v_str(s.text)),
+        ("chart_label", v_str(s.chart_label)),
+        ("timer_seconds", v_int(s.timer_seconds)),
+        ("ingredient_uses", v_list(move uses)),
+        ("input_steps", v_list(move inputs)),
+        ("ingredients", v_list(move ingredients)),
+        ("step_number", v_uint(step_number)),
+    ])
+}
+pub fn GeneratedRecipe.to_value(move r: GeneratedRecipe) -> html_template.Value {
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(r.ingredients.len())
+    for i in move r.ingredients { ingredients.push(i.to_value()) }
+    let steps: Vec<html_template.Value> = Vec.with_capacity(r.steps.len())
+    let step_no: u64 = 0u64
+    for s in move r.steps {
+        step_no += 1u64
+        steps.push(generated_step_value(s, step_no))
+    }
+    let choices: Vec<html_template.Value> = Vec.with_capacity(r.serving_choices.len())
+    for n in move r.serving_choices { choices.push(v_int(n)) }
+    html_template.Value.map([
+        ("title", v_str(r.title)),
+        ("plate_name", v_str(r.plate_name)),
+        ("description", v_str(r.description)),
+        ("prep_minutes", v_int(r.prep_minutes)),
+        ("cook_minutes", v_int(r.cook_minutes)),
+        ("servings", v_int(r.servings)),
+        ("serving_choices", v_list(move choices)),
+        ("ingredients", v_list(move ingredients)),
+        ("steps", v_list(move steps)),
+    ])
+}
+pub fn MediaEvidence.to_value(move e: MediaEvidence) -> html_template.Value {
+    let href: html_template.Value = v_href_keep(e.source_url)
+    let segments: Vec<html_template.Value> = Vec.with_capacity(e.audio_segments.len())
+    for s in move e.audio_segments { segments.push(transcript_segment_value(s)) }
+    let ocr: Vec<html_template.Value> = Vec.with_capacity(e.ocr.len())
+    for o in move e.ocr { ocr.push(ocr_snippet_value(o)) }
+    let warnings: Vec<html_template.Value> = Vec.with_capacity(e.warnings.len())
+    for w in move e.warnings { warnings.push(v_str(w)) }
+    html_template.Value.map([
+        ("source_url", v_str(e.source_url)),
+        ("source_url_href", href),
+        ("title", v_str(e.title)),
+        ("description", v_str(e.description)),
+        ("duration_seconds", opt_u64(e.duration_seconds)),
+        ("audio_transcript", v_str(e.audio_transcript)),
+        ("audio_segments", v_list(move segments)),
+        ("ocr", v_list(move ocr)),
+        ("warnings", v_list(move warnings)),
+        ("cleaned_recipe_text", v_str(e.cleaned_recipe_text)),
+    ])
+}
+fn opt_media_evidence(move o: Option<MediaEvidence>) -> html_template.Value {
+    match move o {
+        .Some(e) => e.to_value(),
+        .None => html_template.Value.null(),
+    }
+}
+
+pub fn DraftView.to_value(move view: DraftView) -> html_template.Value {
+    let sources: Vec<html_template.Value> = Vec.with_capacity(view.sources.len())
+    for s in move view.sources { sources.push(s.to_value()) }
+    let thumbs: Vec<html_template.Value> = Vec.with_capacity(view.thumbs.len())
+    for t in move view.thumbs { thumbs.push(t.to_value()) }
+    let moments: Vec<html_template.Value> = Vec.with_capacity(view.step_moments.len())
+    for m in move view.step_moments { moments.push(opt_moment(m)) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("id", v_url_trusted(view.id)),
+        ("recipe", view.recipe.to_value()),
+        ("sources", v_list(move sources)),
+        ("evidence", opt_media_evidence(view.evidence)),
+        ("thumbs", v_list(move thumbs)),
+        ("step_moments", v_list(move moments)),
+        ("error", v_str(view.error)),
+        ("prompt", v_str(view.prompt)),
+    ])
+}

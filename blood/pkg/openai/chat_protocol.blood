@@ -1,0 +1,646 @@
+/// Pure Chat Completions request builder and response parser.
+namespace openai;
+
+priv const MAX_TOOL_CALLS: u64 = 256u64;
+priv const MAX_CONTENT_BLOCKS: u64 = 1024u64;
+
+/// Builds the Chat Completions request body at one structured-output level.
+pub fn build_chat_body(
+    compat: Compat,
+    options: Options,
+    request: llm.Request,
+    level: Structured,
+) -> std.json.Value fails { llm.Error } {
+    let model: str = request.model.trim()
+    if model.is_empty() {
+        fail llm.Error.config("Choose a model for this AI provider in Settings.")
+    }
+    if request.search.enabled {
+        fail llm.Error.unsupported("Hosted web search is only available through the Responses API at the native OpenAI address.")
+    }
+    if !request.tools.is_empty() && !compat.tools {
+        fail llm.Error.unsupported("This provider does not support tools.")
+    }
+    let entries: Vec<(str, std.json.Value)> = []
+    entries.push(("model", j_str(model)))
+
+    let messages: Vec<std.json.Value> = []
+    if !request.system.is_empty() {
+        let role: str = if compat.developer_role { "developer" } else { "system" }
+        messages.push(j_obj([("role", j_str(role)), ("content", j_str(request.system))]))
+    }
+    for idx in 0..request.messages.len() {
+        let msg: llm.Message = request.messages[idx].clone()
+        match msg.role {
+            .User => append_user_messages(mut messages, msg.content, compat, request)?
+            .Assistant => append_assistant_message(mut messages, msg.content, compat)?
+        }
+    }
+    if messages.is_empty() {
+        fail llm.Error.input("Request had no messages.")
+    }
+    entries.push(("messages", j_arr(move messages)))
+
+    if !request.tools.is_empty() {
+        let tools: Vec<std.json.Value> = []
+        for i in 0..request.tools.len() {
+            let t: llm.Tool = request.tools[i]
+            let fn_entries: Vec<(str, std.json.Value)> = [
+                ("name", j_str(t.name)),
+                ("description", j_str(t.description)),
+                ("parameters", t.schema.clone()),
+            ]
+            if compat.strict_tools {
+                fn_entries.push(("strict", j_bool(false)))
+            }
+            tools.push(j_obj([
+                ("type", j_str("function")),
+                ("function", j_obj(fn_entries)),
+            ]))
+        }
+        entries.push(("tools", j_arr(move tools)))
+        match request.tool_choice {
+            .Auto => (),
+            .Required => entries.push(("tool_choice", j_str("required"))),
+            .None => entries.push(("tool_choice", j_str("none"))),
+        }
+    }
+
+    match request.output {
+        .Text => (),
+        .Json { schema, name } => append_chat_format(mut entries, level, schema, name, compat),
+    }
+
+    let token_limit: u64 = if request.max_tokens > 0u64 {
+        request.max_tokens
+    } else {
+        match provider(options.spec) {
+            .Some(p) => p.default_max_tokens,
+            .None => 0u64,
+        }
+    }
+    if token_limit > 0u64 {
+        match compat.token_field {
+            .MaxTokens => entries.push(("max_tokens", j_u64(token_limit))),
+            .MaxCompletionTokens => entries.push(("max_completion_tokens", j_u64(token_limit))),
+        }
+    }
+
+    if !(request.effort is .Default) {
+        let effort: str = request.effort.as_str()
+        match compat.reasoning {
+            .OpenAi => entries.push(("reasoning_effort", j_str(effort))),
+            .DeepSeek => {
+                entries.push(("thinking", j_obj([("type", j_str("enabled"))])))
+                entries.push(("reasoning_effort", j_str(effort)))
+            },
+            .Together => append_together_reasoning(mut entries, model, request.effort),
+            .OpenRouter => entries.push(("reasoning", j_obj([("effort", j_str(effort))]))),
+            .None => (),
+        }
+    }
+
+    match options.store {
+        .Some(v) => entries.push(("store", j_bool(v))),
+        .None => if compat.store { entries.push(("store", j_bool(false))) },
+    }
+
+    j_obj(entries)
+}
+
+@derive(Copy, Eq)
+priv enum TogetherKind {
+    EffortOnly,
+    ToggleHigh,
+    ToggleOnly,
+    NonReasoning,
+}
+
+/// Together AI behaviour per model as Node pi-ai 1.3.0's catalogue: GPT-OSS
+/// takes reasoning_effort only, DeepSeek V4 Pro takes the toggle plus clamped
+/// high effort, other reasoning models take the toggle, and the Llama/Qwen
+/// non-reasoning models take neither.
+priv fn together_kind(model: str) -> TogetherKind {
+    if model == "openai/gpt-oss-120b" { return .EffortOnly }
+    if model == "deepseek-ai/DeepSeek-V4-Pro-0813" { return .ToggleHigh }
+    if model == "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+        || model == "Qwen/Qwen2.5-7B-Instruct-Turbo"
+        || model == "Qwen/Qwen3.7-Max" {
+        return .NonReasoning
+    }
+    .ToggleOnly
+}
+
+priv fn together_effort_value(effort: llm.Effort) -> str {
+    match effort {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh | .Max => "high",
+        .Default => "",
+    }
+}
+
+priv fn append_together_reasoning(mut entries: Vec<(str, std.json.Value)>, model: str, effort: llm.Effort) {
+    match together_kind(model) {
+        .EffortOnly => {
+            let mapped: str = together_effort_value(effort)
+            if !mapped.is_empty() { entries.push(("reasoning_effort", j_str(mapped))) }
+        },
+        .ToggleHigh => {
+            entries.push(("reasoning", j_obj([("enabled", j_bool(true))])))
+            entries.push(("reasoning_effort", j_str("high")))
+        },
+        .ToggleOnly => entries.push(("reasoning", j_obj([("enabled", j_bool(true))]))),
+        .NonReasoning => (),
+    }
+}
+
+priv fn append_chat_format(
+    mut entries: Vec<(str, std.json.Value)>,
+    level: Structured,
+    schema: std.json.Value,
+    name: str,
+    compat: Compat,
+) {
+    if level == .PromptOnly { return }
+    let format_name: str = if name.trim().is_empty() { "response" } else { name.trim() }
+    if level == .JsonObject {
+        entries.push(("response_format", j_obj([("type", j_str("json_object"))])))
+        return
+    }
+    let js_entries: Vec<(str, std.json.Value)> = [
+        ("name", j_str(format_name)),
+        ("schema", schema.clone()),
+    ]
+    let js_entries2: Vec<(str, std.json.Value)> = []
+    for e in move js_entries { js_entries2.push(e) }
+    if compat.strict_tools {
+        js_entries2.push(("strict", j_bool(true)))
+    }
+    entries.push(("response_format", j_obj([
+        ("type", j_str("json_schema")),
+        ("json_schema", j_obj(js_entries2)),
+    ])))
+}
+
+priv fn append_user_messages(
+    mut out: Vec<std.json.Value>,
+    content: Vec<llm.Content>,
+    compat: Compat,
+    request: llm.Request,
+) fails { llm.Error } {
+    let _ = request
+    let has_tool_result: bool = content_has_tool_result(content)
+    if has_tool_result {
+        // Emit tool results first, in order, exactly like Node pi-ai. Images from a
+        // tool result become a following user message.
+        let tool_images: Vec<std.json.Value> = []
+        for i in 0..content.len() {
+            match content[i] {
+                .ToolResult { tool_use_id, is_error, content: parts } => {
+                    let _ = is_error
+                    let text_result: str = tool_result_text(parts)
+                    let has_image: bool = content_parts_have_image(parts)
+                    let tool_text: str = if !text_result.trim().is_empty() {
+                        text_result
+                    } else if has_image {
+                        "(see attached image)"
+                    } else {
+                        "(no tool output)"
+                    }
+                    out.push(j_obj([
+                        ("role", j_str("tool")),
+                        ("tool_call_id", j_str(tool_use_id)),
+                        ("content", j_str(tool_text)),
+                    ]))
+                    if has_image {
+                        if !compat.images {
+                            fail llm.Error.unsupported("This provider does not accept image input.")
+                        }
+                        for j in 0..parts.len() {
+                            match parts[j] {
+                                .Image { media_type, data } => {
+                                    tool_images.push(j_obj([
+                                        ("type", j_str("image_url")),
+                                        ("image_url", j_obj([("url", j_str("data:$media_type;base64,$data"))])),
+                                    ]))
+                                },
+                                _ => (),
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        if !tool_images.is_empty() {
+            let arr: Vec<std.json.Value> = [j_obj([("type", j_str("text")), ("text", j_str("Attached image(s) from tool result:"))])]
+            for img in move tool_images { arr.push(img) }
+            out.push(j_obj([("role", j_str("user")), ("content", j_arr(arr))]))
+        }
+    }
+    // Remaining user text/image blocks become one user message.
+    let parts: Vec<llm.Content> = []
+    for i in 0..content.len() {
+        match content[i] {
+            .ToolResult { .. } => (),
+            .Text { .. } | .Image { .. } | .Refusal { .. } => parts.push(content[i].clone()),
+            _ => (),
+        }
+    }
+    if !parts.is_empty() {
+        let only_text: bool = parts.len() == 1u64 && (parts[0] is .Text { .. } || parts[0] is .Refusal { .. })
+        if only_text {
+            let text: str = match parts[0] {
+                .Text { text } => text.clone(),
+                .Refusal { text } => text.clone(),
+                _ => "",
+            }
+            out.push(j_obj([("role", j_str("user")), ("content", j_str(text))]))
+        } else {
+            let arr: Vec<std.json.Value> = []
+            for i in 0..parts.len() {
+                match parts[i] {
+                    .Text { text } => if !text.is_empty() {
+                        arr.push(j_obj([("type", j_str("text")), ("text", j_str(text))]))
+                    },
+                    .Refusal { text } => if !text.is_empty() {
+                        arr.push(j_obj([("type", j_str("text")), ("text", j_str(text))]))
+                    },
+                    .Image { media_type, data } => {
+                        if !compat.images {
+                            fail llm.Error.unsupported("This provider does not accept image input.")
+                        }
+                        arr.push(j_obj([
+                            ("type", j_str("image_url")),
+                            ("image_url", j_obj([("url", j_str("data:$media_type;base64,$data"))])),
+                        ]))
+                    },
+                    _ => (),
+                }
+            }
+            if !arr.is_empty() {
+                out.push(j_obj([("role", j_str("user")), ("content", j_arr(move arr))]))
+            }
+        }
+    }
+}
+
+priv fn content_has_tool_result(content: Vec<llm.Content>) -> bool {
+    for i in 0..content.len() {
+        if content[i] is .ToolResult { return true }
+    }
+    false
+}
+
+priv fn content_parts_have_image(parts: Vec<llm.Content>) -> bool {
+    for i in 0..parts.len() {
+        if parts[i] is .Image { return true }
+    }
+    false
+}
+
+priv fn tool_result_text(parts: Vec<llm.Content>) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    for i in 0..parts.len() {
+        match parts[i] {
+            .Text { text } => {
+                if count > 0u64 { out.push("\n") }
+                out.push(text)
+                count += 1u64
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn append_assistant_message(
+    mut out: Vec<std.json.Value>,
+    content: Vec<llm.Content>,
+    compat: Compat,
+) fails { llm.Error } {
+    let text: str = ""
+    let tool_calls: Vec<std.json.Value> = []
+    let refusal: str = ""
+    let thinking_texts: Vec<str> = []
+    let thinking_sigs: Vec<str> = []
+    let details: Option<std.json.Value> = Option.None
+    let opaque: Option<std.json.Value> = Option.None
+    for i in 0..content.len() {
+        match content[i] {
+            .Text { text: t } => {
+                if !t.trim().is_empty() { text.push(t) }
+            },
+            .Refusal { text: t } => refusal.push(t),
+            .Thinking { text: t, signature } => {
+                if !t.trim().is_empty() {
+                    thinking_texts.push(t.clone())
+                    thinking_sigs.push(signature.clone())
+                }
+            },
+            .ToolUse { id, name, input } => {
+                if tool_calls.len() >= MAX_TOOL_CALLS {
+                    fail llm.Error.bad_reply("The reply had too many tool calls.")
+                }
+                let args: str = std.json.encode(input.clone())
+                tool_calls.push(j_obj([
+                    ("id", j_str(id)),
+                    ("type", j_str("function")),
+                    ("function", j_obj([
+                        ("name", j_str(name)),
+                        ("arguments", j_str(args)),
+                    ])),
+                ]))
+            },
+            .Provider { kind, json } => {
+                if kind == "chat.reasoning_details" { details = Option.Some(json.clone()) }
+                else if kind == "chat.reasoning_opaque" { opaque = Option.Some(json.clone()) }
+            },
+            _ => (),
+        }
+    }
+    if text.is_empty() && tool_calls.is_empty() && refusal.is_empty() {
+        return
+    }
+    let entries: Vec<(str, std.json.Value)> = [("role", j_str("assistant"))]
+    if !text.is_empty() { entries.push(("content", j_str(text))) }
+    else if !tool_calls.is_empty() { entries.push(("content", j_null())) }
+    if !refusal.is_empty() { entries.push(("refusal", j_str(refusal))) }
+    if !tool_calls.is_empty() { entries.push(("tool_calls", j_arr(move tool_calls))) }
+    match details {
+        .Some(d) => entries.push(("reasoning_details", d)),
+        .None => {
+            if !thinking_texts.is_empty() {
+                let field: str = thinking_field(thinking_sigs, compat)
+                let joined: str = ""
+                for i in 0..thinking_texts.len() {
+                    if i > 0u64 { joined.push("\n") }
+                    joined.push(thinking_texts[i])
+                }
+                entries.push((field, j_str(joined)))
+            } else if compat.requires_reasoning_content {
+                entries.push(("reasoning_content", j_str("")))
+            }
+        },
+    }
+    match opaque {
+        .Some(o) => entries.push(("reasoning_opaque", o)),
+        .None => (),
+    }
+    out.push(j_obj(entries))
+}
+
+priv fn thinking_field(sigs: Vec<str>, compat: Compat) -> str {
+    for i in 0..sigs.len() {
+        let s: str = sigs[i]
+        if s == "reasoning_content" || s == "reasoning" || s == "reasoning_text" { return s.clone() }
+    }
+    if compat.reasoning is .DeepSeek { "reasoning_content" } else { "reasoning" }
+}
+
+/// Parses one non-streaming Chat Completions reply.
+pub fn parse_chat_reply(body: str, key: str, request_model: str) -> llm.Reply fails { llm.Error } {
+    let root: std.json.Value = match parse_json_text(body) {
+        .Some(v) => v,
+        .None => fail llm.Error.bad_reply("The provider reply was not valid JSON."),
+    }
+    match embedded_error(root, key) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    let choices: Vec<std.json.Value> = match get_items(root, "choices") {
+        .Some(xs) => xs,
+        .None => fail llm.Error.bad_reply("The chat reply had no choices."),
+    }
+    if choices.is_empty() {
+        fail llm.Error.bad_reply("The chat reply had no choices.")
+    }
+    let choice: std.json.Value = choices[0].clone()
+    if !choice.is_object() {
+        fail llm.Error.bad_reply("The chat reply choice was not an object.")
+    }
+    let message: std.json.Value = match field(choice, "message") {
+        .Some(m) => m,
+        .None => fail llm.Error.bad_reply("The chat reply had no message."),
+    }
+    if !message.is_object() {
+        fail llm.Error.bad_reply("The chat reply message was not an object.")
+    }
+    let content: Vec<llm.Content> = []
+    let reasoning_text: str = ""
+    let reasoning_field: str = ""
+    // Reasoning text and reasoning_details.
+    for candidate in ["reasoning_content", "reasoning", "reasoning_text"] {
+        match field_str(message, candidate) {
+            .Some(t) => if !t.is_empty() && reasoning_text.is_empty() {
+                reasoning_text = t
+                reasoning_field = candidate.clone()
+            },
+            .None => (),
+        }
+    }
+    if !reasoning_text.is_empty() {
+        content.push(llm.Content.Thinking { text: reasoning_text, signature: reasoning_field })
+    }
+    match field(message, "reasoning_details") {
+        .Some(d) => if !(d is .Null) {
+            content.push(llm.Content.Provider { kind: "chat.reasoning_details", json: d })
+        },
+        .None => (),
+    }
+    match field(message, "reasoning_opaque") {
+        .Some(o) => if o is .Str { content.push(llm.Content.Provider { kind: "chat.reasoning_opaque", json: o }) },
+        .None => (),
+    }
+    // Content: string, null, or array of parts (some providers send an array).
+    match field(message, "content") {
+        .Some(c) => match c {
+            .Null => (),
+            .Str { value } => if !value.is_empty() { content.push(llm.Content.Text { text: value }) },
+            .List { items: list } => {
+                if list.len() > MAX_CONTENT_BLOCKS {
+                    fail llm.Error.bad_reply("The chat reply had too many content parts.")
+                }
+                let joined: str = ""
+                for i in 0..list.len() {
+                    let part: std.json.Value = list.get(i).clone()
+                    if part.is_object() {
+                        let kind: str = field_str(part, "type") ?? ""
+                        if kind == "text" {
+                            match field_str(part, "text") {
+                                .Some(t) => joined.push(t),
+                                .None => (),
+                            }
+                        } else if kind == "refusal" {
+                            match field_str(part, "refusal") {
+                                .Some(t) => content.push(llm.Content.Refusal { text: t }),
+                                .None => (),
+                            }
+                        } else if kind == "thinking" {
+                            match field_str(part, "thinking") {
+                                .Some(t) => content.push(llm.Content.Thinking { text: t, signature: "reasoning" }),
+                                .None => (),
+                            }
+                        }
+                    } else if part is .Str { 
+                        // A string array is not a documented content part shape.
+                        fail llm.Error.bad_reply("The chat message content had the wrong type.")
+                    }
+                }
+                if !joined.is_empty() { content.push(llm.Content.Text { text: joined }) }
+            },
+            _ => fail llm.Error.bad_reply("The chat message content had the wrong type."),
+        },
+        .None => (),
+    }
+    match field_str(message, "refusal") {
+        .Some(r) => if !r.is_empty() {
+            let has_refusal: bool = false
+            for i in 0..content.len() { if content[i] is .Refusal { has_refusal = true } }
+            if !has_refusal { content.push(llm.Content.Refusal { text: r }) }
+        },
+        .None => (),
+    }
+    // Tool calls.
+    let tool_calls: Vec<std.json.Value> = match field(message, "tool_calls") {
+        .Some(tc) => match tc {
+            .Null => [],
+            .List { items: list } => {
+                if list.len() > MAX_TOOL_CALLS {
+                    fail llm.Error.bad_reply("The reply had too many tool calls.")
+                }
+                let out: Vec<std.json.Value> = []
+                for i in 0..list.len() { out.push(list.get(i).clone()) }
+                out
+            },
+            _ => fail llm.Error.bad_reply("The reply tool_calls had the wrong type."),
+        },
+        .None => [],
+    }
+    if tool_calls.len() + content.len() > MAX_CONTENT_BLOCKS {
+        fail llm.Error.bad_reply("The reply had too many content blocks.")
+    }
+    for i in 0..tool_calls.len() {
+        let call: std.json.Value = tool_calls[i].clone()
+        if !call.is_object() {
+            fail llm.Error.bad_reply("A tool call was not an object.")
+        }
+        match field_str(call, "type") {
+            .Some(t) => if t != "function" {
+                fail llm.Error.bad_reply("Unsupported tool call type: $t")
+            },
+            .None => (),
+        }
+        let id: str = match field_str(call, "id") {
+            .Some(s) => s,
+            .None => "",
+        }
+        let func: std.json.Value = match field(call, "function") {
+            .Some(f) => f,
+            .None => fail llm.Error.bad_reply("A tool call had no function."),
+        }
+        if !func.is_object() {
+            fail llm.Error.bad_reply("A tool call function was not an object.")
+        }
+        let name: str = match field_str(func, "name") {
+            .Some(n) => n,
+            .None => fail llm.Error.bad_reply("A tool call had no function name."),
+        }
+        if name.trim().is_empty() {
+            fail llm.Error.bad_reply("A tool call had an empty function name.")
+        }
+        let args_value: std.json.Value = match field(func, "arguments") {
+            .Some(a) => parse_tool_arguments(a)?,
+            .None => j_obj([]),
+        }
+        content.push(llm.Content.ToolUse { id, name, input: args_value })
+    }
+
+    let finish_reason: str = match field_str(choice, "finish_reason") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let native_reason: str = match field_str(choice, "native_finish_reason") {
+        .Some(s) => s,
+        .None => "",
+    }
+    let effective_reason: str = if finish_reason.is_empty() { native_reason.clone() } else { finish_reason.clone() }
+    let raw_stop: str = effective_reason.clone()
+    if !native_reason.is_empty() && !finish_reason.is_empty() && native_reason != finish_reason {
+        raw_stop = "$finish_reason.$native_reason"
+    }
+    let stop: llm.Stop = match effective_reason {
+        "" => llm.Stop.EndTurn,
+        "stop" | "end" => llm.Stop.EndTurn,
+        "length" | "max_tokens" => llm.Stop.MaxTokens,
+        "tool_calls" | "function_call" | "tool_use" => llm.Stop.ToolUse,
+        "content_filter" | "refusal" => llm.Stop.Refusal,
+        other => fail llm.Error.bad_reply("Provider finish_reason: $other"),
+    }
+    if stop is .EndTurn && content_has_tool_use(content) {
+        stop = llm.Stop.ToolUse
+    }
+    let usage: llm.Usage = parse_chat_usage(root)
+    let model: str = match field_str(root, "model") {
+        .Some(m) => if m.is_empty() { request_model } else { m },
+        .None => request_model,
+    }
+    let reply: llm.Reply = llm.Reply {
+        content,
+        stop,
+        usage,
+        model,
+        served_search: false,
+        citations: [],
+        raw_stop,
+    }
+    if reply.is_refusal() {
+        return llm.Reply { stop: llm.Stop.Refusal, ..reply }
+    }
+    reply
+}
+
+priv fn content_has_tool_use(content: Vec<llm.Content>) -> bool {
+    for i in 0..content.len() {
+        if content[i] is .ToolUse { return true }
+    }
+    false
+}
+
+
+pub fn parse_chat_usage(root: std.json.Value) -> llm.Usage {
+    let u: std.json.Value = match field(root, "usage") {
+        .Some(v) => v,
+        .None => return llm.Usage {},
+    }
+    if !u.is_object() { return llm.Usage {} }
+    let prompt: u64 = field_u64(u, "prompt_tokens") ?? 0u64
+    let output: u64 = field_u64(u, "completion_tokens") ?? 0u64
+    let cached: u64 = match details_u64(u, "prompt_tokens_details", "cached_tokens") {
+        .Some(v) => v,
+        .None => match field_u64(u, "prompt_cache_hit_tokens") {
+            .Some(v) => v,
+            .None => field_u64(u, "cached_tokens") ?? 0u64,
+        },
+    }
+    let cache_write: u64 = details_u64(u, "prompt_tokens_details", "cache_write_tokens") ?? 0u64
+    let reasoning: u64 = details_u64(u, "completion_tokens_details", "reasoning_tokens") ?? 0u64
+    let input: u64 = std.u64.saturating_sub(prompt, std.u64.saturating_add(cached, cache_write))
+    llm.Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cached,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+    }
+}
+
+priv fn details_u64(u: std.json.Value, details_key: str, key: str) -> Option<u64> {
+    match field(u, details_key) {
+        .Some(d) => field_u64(d, key),
+        .None => Option.None,
+    }
+}

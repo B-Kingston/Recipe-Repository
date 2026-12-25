@@ -1,0 +1,214 @@
+namespace recipe;
+
+priv fn chart_test_ingredient(text: str, quantity: str, unit: str) -> Block {
+    Block {
+        id: "",
+        section: "ingredient",
+        position: 0i64,
+        text: text.clone(),
+        quantity: quantity.clone(),
+        unit: unit.clone(),
+        optional: 0i64,
+    }
+}
+
+// src/tests/chart.rs: old_steps_infer_explicitly_measured_ingredients
+test "src/tests/chart.rs old_steps_infer_explicitly_measured_ingredients" {
+    assert infer_step_ingredients(
+        "Heat 2 tbsp olive oil until shimmering.",
+        [chart_test_ingredient("olive oil", "2", "tbsp"), chart_test_ingredient("salt", "1", "tsp")],
+    ) == ["2 tbsp olive oil"]
+}
+
+// src/tests/chart.rs: chart_step_query_is_clamped_to_valid_bounds
+test "src/tests/chart.rs chart_step_query_is_clamped_to_valid_bounds" {
+    assert selected_chart_step(.None, 5u64) is .None
+    assert selected_chart_step(.Some(0u64), 5u64) == .Some(0u64)
+    assert selected_chart_step(.Some(3u64), 5u64) == .Some(2u64)
+    assert selected_chart_step(.Some(999u64), 5u64) == .Some(4u64)
+    assert selected_chart_step(.Some(1u64), 0u64) is .None
+}
+
+// src/tests/chart.rs: chart_layout_merges_steps
+test "src/tests/chart.rs chart_layout_merges_steps" {
+    let recipe = Recipe {
+        id: "r",
+        title: "Toast",
+        plate_name: "",
+        has_photo: false,
+        shared: false,
+        description: "",
+        servings: .None,
+        serving_choices_json: "",
+        prep_minutes: .None,
+        cook_minutes: .None,
+        chart_json: std.json.encode(ChartRecipe {
+            version: 1u8,
+            steps: [
+                ChartStep {
+                    chart_label: "heat",
+                    timer_seconds: 0i64,
+                    ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1 slice" }],
+                    input_steps: [],
+                },
+                ChartStep {
+                    chart_label: "toast",
+                    timer_seconds: 180i64,
+                    ingredient_uses: [],
+                    input_steps: [0u64],
+                },
+            ],
+        }),
+        updated_at: "",
+    }
+    let ingredient = Block {
+        id: "i",
+        section: "ingredient",
+        position: 0i64,
+        text: "bread",
+        quantity: "1",
+        unit: "slice",
+        optional: 0i64,
+    }
+    let step0 = ViewStep {
+        block: ViewBlock {
+            id: "0",
+            position: 0i64,
+            text: "Heat pan",
+            quantity: "",
+            unit: "",
+            optional: false,
+            editing: false,
+            shown_quantity: "",
+        },
+        ingredients: [],
+        ingredients_text: "",
+        moment: .None,
+    }
+    let step1 = ViewStep {
+        block: ViewBlock {
+            id: "1",
+            position: 1i64,
+            text: "Toast bread",
+            quantity: "",
+            unit: "",
+            optional: false,
+            editing: false,
+            shown_quantity: "",
+        },
+        ingredients: [],
+        ingredients_text: "",
+        moment: .None,
+    }
+    let chart = build_chart(recipe, [ingredient], [step0, step1], .Some(2u64), scale.Scale.none())
+    assert chart.cells.len() == 2u64
+    assert chart.cells[1].active
+}
+
+priv fn chart_rich_recipe(version: u8) -> Recipe {
+    let r = Recipe.empty()
+    r.id = "r"
+    r.title = "Toast"
+    r.chart_json = std.json.encode(ChartRecipe {
+        version: version,
+        steps: [
+            ChartStep { chart_label: "melt", timer_seconds: 60i64, ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1 slice" }], input_steps: [] },
+            ChartStep { chart_label: "mix", timer_seconds: 30i64, ingredient_uses: [IngredientUse { ingredient: 1u64, amount: "2 tbsp" }], input_steps: [] },
+            ChartStep { chart_label: "serve", timer_seconds: 180i64, ingredient_uses: [], input_steps: [0u64, 1u64] },
+        ],
+    })
+    r
+}
+
+priv fn chart_rich_view_steps() -> Vec<ViewStep> {
+    let a = ViewStep.empty()
+    a.block.text = "Fallback first step words here and more"
+    let b = ViewStep.empty()
+    b.block.text = "Fallback second step words here and more"
+    b.ingredients = ["2 slice bread"]
+    let c = ViewStep.empty()
+    c.block.text = "Fallback final step words here and more"
+    c.moment = .Some(MomentView { label: "1:23", source: "audio", stills: ["/s/1.jpg", "/s/2.jpg"] })
+    [a, b, c]
+}
+
+test "rich chart layout, spans, hrefs, detail, active and dimmed match Rust" {
+    let bread = chart_test_ingredient("bread", "1", "slice")
+    let butter = chart_test_ingredient("butter", "2", "tbsp")
+    let sc = scale.Scale.for_recipe(.Some(2i64), .Some(4i64), [])
+    let view = build_chart(chart_rich_recipe(1u8), [bread.clone(), butter.clone()], chart_rich_view_steps(), .Some(3u64), sc)
+    assert view.step_count == 3u64
+    assert view.cells.len() == 3u64
+    assert view.cells[0].step == 1u64 && view.cells[0].label == "melt" && view.cells[0].row == 0u64 && view.cells[0].span == 1u64
+    assert view.cells[1].step == 2u64 && view.cells[1].label == "mix" && view.cells[1].row == 1u64 && view.cells[1].span == 1u64
+    assert view.cells[2].step == 3u64 && view.cells[2].label == "serve" && view.cells[2].row == 0u64 && view.cells[2].span == 2u64
+    assert view.cells[0].href == "/recipes/r?view=chart&step=1&serves=4"
+    assert view.cells[1].href == "/recipes/r?view=chart&step=2&serves=4"
+    assert view.cells[2].href == "/recipes/r?view=chart&step=3&serves=4"
+    assert view.cells[0].active == false && view.cells[1].active == false && view.cells[2].active == true
+    assert !view.cells[0].dimmed && !view.cells[1].dimmed && !view.cells[2].dimmed
+    assert view.leaves.len() == 2u64
+    assert view.leaves[0].label == "2 slice bread" && view.leaves[0].row == 0u64 && view.leaves[0].active && !view.leaves[0].dimmed
+    assert view.leaves[1].label == "4 tbsp butter" && view.leaves[1].row == 1u64 && view.leaves[1].active && !view.leaves[1].dimmed
+    assert view.unlinked.is_empty()
+    let d = view.detail ?? ChartDetail { step: 0u64, text: "", additions: [], timer_seconds: 0i64, previous_href: "", next_href: "", has_previous: false, has_next: false, moment: .None }
+    assert d.step == 3u64 && d.text == "Fallback final step words here and more"
+    assert d.timer_seconds == 180i64 && d.has_previous && !d.has_next
+    assert d.previous_href == "/recipes/r?view=chart&step=2&serves=4"
+    assert d.next_href == "/recipes/r?view=chart&step=4&serves=4"
+    match d.moment {
+        .Some(m) => assert m.label == "1:23" && m.source == "audio" && m.stills == ["/s/1.jpg", "/s/2.jpg"],
+        .None => assert false,
+    }
+
+    let first = build_chart(chart_rich_recipe(1u8), [bread.clone(), butter.clone()], chart_rich_view_steps(), .Some(1u64), sc)
+    assert first.detail.is_some()
+    let d1: ChartDetail = first.detail ?? ChartDetail { step: 0u64, text: "", additions: [], timer_seconds: 0i64, previous_href: "", next_href: "", has_previous: false, has_next: false, moment: .None }
+    assert d1.step == 1u64 && !d1.has_previous && d1.has_next
+    assert d1.previous_href == "/recipes/r?view=chart&step=0&serves=4"
+    assert d1.next_href == "/recipes/r?view=chart&step=2&serves=4"
+    assert first.leaves[0].active && !first.leaves[0].dimmed
+    assert !first.leaves[1].active && first.leaves[1].dimmed
+    assert first.cells[0].active && !first.cells[0].dimmed
+    assert !first.cells[1].active && first.cells[1].dimmed
+    assert !first.cells[2].active && first.cells[2].dimmed
+
+    let none = build_chart(chart_rich_recipe(1u8), [bread.clone(), butter.clone()], chart_rich_view_steps(), .None, sc)
+    assert none.detail is .None
+    assert !none.leaves[0].active && !none.leaves[0].dimmed
+    assert !none.cells[0].active && !none.cells[0].dimmed
+}
+
+test "chart version other than 1 falls back and empty units are not inferred" {
+    let bread = chart_test_ingredient("bread", "1", "slice")
+    let butter = chart_test_ingredient("butter", "2", "tbsp")
+    let sc = scale.Scale.for_recipe(.Some(2i64), .Some(4i64), [])
+    let view = build_chart(chart_rich_recipe(2u8), [bread, butter], chart_rich_view_steps(), .Some(1u64), sc)
+    assert view.step_count == 3u64
+    assert view.cells[0].label == "Fallback first step words here"
+    assert view.cells[0].href == "/recipes/r?view=chart&step=1&serves=4"
+    assert view.cells[1].label == "Fallback second step words here"
+    assert view.cells[2].label == "Fallback final step words here"
+    assert view.cells[0].row == 0u64 && view.cells[0].span == 1u64
+    assert view.cells[1].row == 0u64 && view.cells[1].span == 2u64
+    assert view.leaves.len() == 2u64
+    assert view.leaves[0].label == "Preparation" && view.leaves[0].row == 0u64
+    assert view.leaves[1].label == "2 slice bread" && view.leaves[1].row == 1u64
+    assert view.unlinked == ["4 tbsp butter"]
+
+    // C3: an empty unit means the ingredient is not inferred from the step.
+    assert infer_step_ingredients("Add 2 bread now.", [chart_test_ingredient("bread", "2", "")]).is_empty()
+    assert infer_step_ingredients("Add 2 g bread now.", [chart_test_ingredient("bread", "2", "g")]) == ["2 g bread"]
+    assert infer_step_ingredients("Add 2 bread now.", [chart_test_ingredient("bread", "2", "g")]).is_empty()
+    assert infer_step_ingredients("Add bread now.", [chart_test_ingredient("bread", "", "g")]).is_empty()
+    let g = GeneratedRecipe.empty()
+    g.title = "T"
+    g.steps = [
+        GeneratedStep { text: "a", chart_label: "one", timer_seconds: 0i64, ingredient_uses: [], input_steps: [], ingredients: [] },
+        GeneratedStep { text: "b", chart_label: "two", timer_seconds: 5i64, ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1" }], input_steps: [0u64], ingredients: [] },
+    ]
+    let ch = ChartRecipe.from_generated(g)
+    assert ch.version == 1u8 && ch.steps.len() == 2u64
+    assert ch.steps[0].chart_label == "one" && ch.steps[1].timer_seconds == 5i64
+    assert ch.steps[1].input_steps == [0u64] && ch.steps[1].ingredient_uses.len() == 1u64
+}

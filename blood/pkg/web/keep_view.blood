@@ -1,0 +1,333 @@
+/// The Rust `keep_recipe_view` middleware, run from [[Gate.finish]] for every protected route.
+namespace web
+
+/// Keeps the cook on the view they posted from. The recipe page's forms answer with a
+/// redirect to the bare `/recipes/{id}`; when that was the page the form was posted from
+/// this puts the chart view, step and servings back on the Location. Works on every
+/// protected route, as Rust's middleware does.
+pub fn keep_recipe_view_response(call: Call, move res: http.Response) -> http.Response {
+    let page: Option<(str, str)> = match call.ctx.method() {
+        .Post => {
+            // Rust picks the first present header, then `.to_str().ok()`; a present but
+            // non-ASCII HX-Current-URL does NOT fall back to Referer.
+            let raw: Option<str> = if call.ctx.has_header("hx-current-url") {
+                call.ctx.header("hx-current-url")
+            } else {
+                call.ctx.header("referer")
+            }
+            match raw {
+                .Some(value) => {
+                    let before_hash: str = match find_opt(value, "#") {
+                        .Some(at) => value[0u64..at].clone(),
+                        .None => value,
+                    }
+                    page_uri_parts(before_hash)
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+    let .Some((page_path, query)) = page else { return res }
+    let status: u16 = res.status
+    if !(status >= 300u16 && status < 400u16) { return res }
+    let location: Option<str> = res.header("Location")
+    let .Some(loc) = location else { return res }
+    if loc != page_path { return res }
+    let .Some(rest) = strip_prefix(loc, "/recipes/") else { return res }
+    if rest.len() == 0u64 { return res }
+    for i in 0u64..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { return res }
+    }
+    let suffix: str = recipe_view_query(query)
+    if suffix.len() == 0u64 { return res }
+    let target: str = "${loc}${suffix}"
+    if !target.contains("?") { return res }
+    res.with_header("Location", target)
+}
+
+priv fn find_opt(value: str, needle: str) -> Option<u64> {
+    try { .Some(value.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn strip_prefix(value: str, prefix: str) -> Option<str> {
+    if value.starts_with(prefix) { .Some(value[prefix.len()..value.len()].clone()) } else { .None }
+}
+
+/// `str::parse::<usize>()`: leading `+` allowed, digits only, in u64 range.
+fn parse_usize(text: str) -> Option<u64> {
+    let n: u64 = text.len()
+    if n == 0u64 { return .None }
+    let at: u64 = if text.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if at >= n { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = at
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// `str::parse::<i64>()`: optional sign, digits only, in range.
+fn parse_i64(text: str) -> Option<i64> {
+    let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1u64 } else { 0u64 }
+    if text.len() == start { return .None }
+    let negative: bool = text.starts_with("-")
+    let acc: i64 = 0i64
+    for i in start..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d: i64 = (c - '0').to_i64()
+        let next = try {
+            let tens = acc.checked_mul(10i64)?
+            if negative { tens.checked_sub(d)? } else { tens.checked_add(d)? }
+        }
+        let .Ok(value) = next else { return .None }
+        acc = value
+    }
+    .Some(acc)
+}
+
+/// The checked view parts of a recipe page's query, in Rust's fixed order:
+/// `?view=chart&step=N&serves=N` or any part of it, else empty.
+pub fn recipe_view_query(query: str) -> str {
+    let parts: Vec<str> = []
+    let is_chart: bool = match query_value(query, "view") {
+        .Some(v) => v == "chart",
+        .None => false,
+    }
+    if is_chart {
+        parts.push("view=chart")
+        match query_value(query, "step") {
+            .Some(raw) => match parse_usize(raw) {
+                .Some(step) => parts.push("step=$step"),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    match query_value(query, "serves") {
+        .Some(raw) => match parse_i64(raw) {
+            .Some(serves) => {
+                if serves >= 1i64 && serves <= 48i64 {
+                    parts.push("serves=$serves")
+                }
+            }
+            .None => (),
+        },
+        .None => (),
+    }
+    if parts.len() == 0u64 { return "" }
+    let out: str = "?"
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn query_value(query: str, name: str) -> Option<str> {
+    let prefix: str = "$name="
+    for pair in query.split("&") {
+        if pair.starts_with(prefix) { return .Some(pair[prefix.len()..pair.len()].clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `http::Uri` acceptance (http 1.4.2 parse_full / Authority::parse / PathAndQuery)
+
+priv fn scheme_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '+' || b == '-' || b == '.' || b == ':' || b == '~'
+}
+
+/// `URI_CHARS` in `http::uri::mod`: valid authority bytes (plus `%` handled separately).
+priv fn authority_char(b: u8) -> bool {
+    b == '!' || b == '#' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')'
+        || b == '*' || b == '+' || b == ',' || b == '-' || b == '.' || b == '/'
+        || (b >= '0' && b <= '9') || b == ':' || b == ';' || b == '=' || b == '?'
+        || b == '@' || (b >= 'A' && b <= 'Z') || b == '[' || b == ']' || b == '_'
+        || (b >= 'a' && b <= 'z') || b == '~'
+}
+
+/// `PathAndQuery` path bytes per `scan_path_and_query`.
+priv fn path_char(b: u8) -> bool {
+    b == 0x21u8 || (b >= 0x24u8 && b <= 0x3Bu8) || b == 0x3Du8
+        || (b >= 0x40u8 && b <= 0x5Fu8) || (b >= 0x61u8 && b <= 0x7Au8)
+        || b == 0x7Cu8 || b == 0x7Eu8 || b == '"' || b == '{' || b == '}'
+        || b >= 0x80u8
+}
+
+/// `PathAndQuery` query bytes per `scan_path_and_query`.
+priv fn query_char(b: u8) -> bool {
+    b == 0x21u8 || (b >= 0x24u8 && b <= 0x3Bu8) || b == 0x3Du8
+        || (b >= 0x3Fu8 && b <= 0x7Eu8) || b >= 0x80u8
+}
+
+priv fn ascii_prefix_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        let a: u8 = s.byte(i)
+        let b: u8 = prefix.byte(i)
+        if a >= 'A' && a <= 'Z' { a = a + 32u8 }
+        if b >= 'A' && b <= 'Z' { b = b + 32u8 }
+        if a != b { return false }
+    }
+    true
+}
+
+/// `Scheme2::parse`: returns the byte length of the scheme before `://`, or None.
+priv fn scheme_length(s: str) -> Option<u64> {
+    if s.len() >= 7u64 && ascii_prefix_ci(s, "http://") { return .Some(4u64) }
+    if s.len() >= 8u64 && ascii_prefix_ci(s, "https://") { return .Some(5u64) }
+    if s.len() > 3u64 {
+        for i in 0u64..s.len() {
+            let b: u8 = s.byte(i)
+            if b == ':' {
+                if s.len() < i + 3u64 { break }
+                if s.byte(i + 1u64) == '/' && s.byte(i + 2u64) == '/' {
+                    if i > 64u64 { return .None }
+                    return .Some(i)
+                }
+                break
+            }
+            if !scheme_char(b) { break }
+        }
+    }
+    .None
+}
+
+/// `Authority::parse`: validates and returns the byte offset ending the authority.
+priv fn authority_end(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let colon_cnt: u32 = 0u32
+    let start_bracket: bool = false
+    let end_bracket: bool = false
+    let has_percent: bool = false
+    let at_sign_pos: u64 = s.len()
+    let end: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+        if !authority_char(b) {
+            if b == '%' { has_percent = true } else { return .None }
+        } else if b == ':' {
+            if colon_cnt >= 8u32 { return .None }
+            colon_cnt += 1u32
+        } else if b == '[' {
+            if has_percent || start_bracket { return .None }
+            start_bracket = true
+        } else if b == ']' {
+            if !start_bracket || end_bracket { return .None }
+            end_bracket = true
+            colon_cnt = 0u32
+            has_percent = false
+        } else if b == '@' {
+            at_sign_pos = i
+            colon_cnt = 0u32
+            has_percent = false
+        }
+        i += 1u64
+    }
+    if start_bracket != end_bracket { return .None }
+    if colon_cnt > 1u32 { return .None }
+    if end > 0u64 && at_sign_pos == end - 1u64 { return .None }
+    if has_percent { return .None }
+    .Some(end)
+}
+
+/// `PathAndQuery::from_shared`: validates a path and optional query, returning `(path, query)`.
+/// A fragment is accepted and truncated, as `http::Uri` does.
+priv fn parse_path_query(s: str) -> Option<(str, str)> {
+    if s.len() == 0u64 { return .None }
+    let first: u8 = s.byte(0u64)
+    if first != '/' && first != '?' && first != '#' { return .None }
+    let query_at: Option<u64> = .None
+    let fragment_at: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '?' {
+            query_at = .Some(i)
+            i += 1u64
+            break
+        }
+        if b == '#' {
+            fragment_at = .Some(i)
+            break
+        }
+        if !path_char(b) { return .None }
+        i += 1u64
+    }
+    if query_at is .Some(_) {
+        while i < s.len() {
+            let b: u8 = s.byte(i)
+            if b == '#' {
+                fragment_at = .Some(i)
+                break
+            }
+            if !query_char(b) { return .None }
+            i += 1u64
+        }
+    }
+    let end: u64 = match fragment_at {
+        .Some(at) => at,
+        .None => s.len(),
+    }
+    match query_at {
+        .Some(q) => {
+            let path_end: u64 = if q < end { q } else { end }
+            let path: str = s[0u64..path_end].clone()
+            let path_out: str = if path.is_empty() { "/" } else { path }
+            let qstart: u64 = q + 1u64
+            let query: str = if qstart <= end { s[qstart..end].clone() } else { "" }
+            .Some((path_out, query))
+        }
+        .None => {
+            let path: str = s[0u64..end].clone()
+            let path_out: str = if path.is_empty() { "/" } else { path }
+            .Some((path_out, ""))
+        },
+    }
+}
+
+/// The `http::Uri` parser as `value.parse::<Uri>()` accepts it, reduced to
+/// `(path(), query())` with an absent query as empty. None when parsing fails.
+pub fn page_uri_parts(raw: str) -> Option<(str, str)> {
+    if raw.len() == 0u64 || raw.len() > 65_534u64 { return .None }
+    if raw.len() == 1u64 {
+        let b: u8 = raw.byte(0u64)
+        if b == '/' { return .Some(("/", "")) }
+        if b == '*' { return .Some(("*", "")) }
+        let end: u64 = authority_end(raw)?
+        if end != raw.len() { return .None }
+        return .Some(("/", ""))
+    }
+    if raw.byte(0u64) == '/' {
+        return parse_path_query(raw)
+    }
+    let scheme: Option<u64> = scheme_length(raw)
+    match scheme {
+        .None => {
+            let end: u64 = authority_end(raw)?
+            if end != raw.len() { return .None }
+            .Some(("/", ""))
+        },
+        .Some(len) => {
+            let after: str = raw[len + 3u64..raw.len()].clone()
+            let end: u64 = authority_end(after)?
+            if end == 0u64 { return .None }
+            let rest: str = after[end..after.len()].clone()
+            if rest.len() == 0u64 { return .Some(("/", "")) }
+            parse_path_query(rest)
+        },
+    }
+}

@@ -1,0 +1,198 @@
+/// Ported `src/tests/display.rs` tests plus the site routes (`/healthz`, `/static`, `/display.css`).
+namespace site
+
+priv const KINDLE: str = "Mozilla/5.0 (X11; U; Linux armv7l like Android; en-us) AppleWebKit/531.2+ (KHTML, like Gecko) Version/5.0 Safari/533.2+ Kindle/3.0+"
+priv const DESKTOP: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
+    out
+}
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        if ctx.cookie("recipe_session") == .Some("tok") {
+            web.Admit.Pass(web.Session {
+                user_id: "u1",
+                menu: .Some(web.AccountMenu { username: "alice", initial: "A", others: [], several_signed_in: false }),
+                cookies: [],
+            })
+        } else {
+            web.Admit.Answer(server.full_page_redirect(ctx, "/login"))
+        }
+    }
+}
+
+priv fn post_form(path: str, cookie: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("Cookie", cookie).header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+
+priv fn req_ctx(raw: str) -> server.Ctx {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 20_000_000u64) {
+        http.Parsed.Whole { req: wire } => server.Ctx.new(http.RequestMeta {}, http.Request.from_wire(wire, move rx), .None, false),
+        _ => server.Ctx.new(http.RequestMeta {}, http.Request.from_wire(http.WireRequest {
+            head: http.RequestHead { method: http.Method.Get, target: std.bytes.Span { off: 0u32, len: 0u32 }, path_len: 0u32, minor: 1u8,
+                headers: std.bytes.Span { off: 0u32, len: 0u32 }, header_count: 0u32, content_length: 0u64, chunked: false, keep_alive: false },
+            body: std.bytes.Span { off: 0u32, len: 0u32 },
+        }, std.bytes.Bytes.new()), .None, false),
+    }
+}
+
+/// From `src/tests/display.rs`: automatic_mode_uses_eink_only_on_a_kindle.
+test "automatic mode uses e-ink only on a Kindle" {
+    assert parse_mode("auto") == .Some(.Auto)
+    assert chosen_mode_of([]) is .Auto
+    assert is_kindle_of(.Some(KINDLE.clone()))
+    assert uses_eink_for(.Auto, .Some(KINDLE.clone()))
+    assert !is_kindle_of(.Some(DESKTOP.clone()))
+    assert !uses_eink_for(.Auto, .Some(DESKTOP.clone()))
+    assert is_kindle_of(.Some("kInDlE"))
+}
+
+/// From `src/tests/display.rs`: a_saved_mode_overrides_the_browser_check.
+test "a saved mode overrides the browser check" {
+    assert uses_eink_for(chosen_mode_of(["eink"]), .Some(DESKTOP.clone()))
+    assert !uses_eink_for(chosen_mode_of(["colour"]), .Some(KINDLE.clone()))
+    assert chosen_mode_of(["sepia"]) is .Auto
+    assert chosen_mode_of(["sepia", "colour", "eink"]) is .Colour
+    assert parse_mode("Auto") is .None && parse_mode("") is .None
+    let ctx: server.Ctx = req_ctx("GET / HTTP/1.1\r\nHost: x\r\nCookie: recipe_session=abc; recipe_display=eink\r\nUser-Agent: $DESKTOP\r\n\r\n")
+    assert chosen_mode(ctx) is .Eink && uses_eink(ctx)
+}
+
+/// From `src/tests/display.rs`: display_css_imports_the_eink_sheet_only_in_eink_mode.
+test "display_css imports the e-ink sheet only in e-ink mode" {
+    let eink_ctx: server.Ctx = req_ctx("GET /display.css HTTP/1.1\r\nHost: x\r\nCookie: recipe_display=eink\r\nUser-Agent: $DESKTOP\r\n\r\n")
+    let eink: http.Response = display_css(eink_ctx)
+    assert eink.header("Cache-Control") == .Some("no-store")
+    assert eink.content_type.starts_with("text/css")
+    match eink.body { .Text(s) => assert s.contains("/static/eink.css"), _ => assert false }
+    let plain_ctx: server.Ctx = req_ctx("GET /display.css HTTP/1.1\r\nHost: x\r\nUser-Agent: $DESKTOP\r\n\r\n")
+    let plain: http.Response = display_css(plain_ctx)
+    match plain.body { .Text(s) => assert s == "", _ => assert false }
+    assert display_css_body(true) == "@import url(\"/static/eink.css\");\n"
+    assert display_css_body(false) == ""
+}
+
+/// From `src/tests/display.rs`: display_css_is_served_without_signing_in.
+test "display_css is served without signing in, and healthz and static work" {
+    provide {
+        std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        web.Feature.End, Site("../static"), TestGate, HealthDetail.None,
+        web.Web.Exchange(false),
+    } {
+        let res: http.TestRes = http.call_exchange(http.TestReq.get("/display.css").header("User-Agent", KINDLE))
+        assert res.status == 200u16
+        assert header_of(res, "Content-Type").starts_with("text/css")
+        assert header_of(res, "Cache-Control") == "no-store"
+        assert text_of(res).contains("/static/eink.css")
+
+        let health: http.TestRes = http.call_exchange(http.TestReq.get("/healthz"))
+        assert health.status == 200u16 && text_of(health) == "ok"
+        let head_health: http.TestRes = http.call_exchange(http.TestReq.head("/healthz"))
+        assert head_health.status == 200u16
+        let backup: http.TestRes = http.call_exchange(http.TestReq.get("/healthz/backup"))
+        assert backup.status == 200u16 && text_of(backup) == "backup: \"ok\"\nbackup_at: never\n"
+
+        let css: http.TestRes = http.call_exchange(http.TestReq.get("/static/app.css"))
+        assert css.status == 200u16 && header_of(css, "Content-Type") == "text/css"
+        assert header_of(css, "Last-Modified").len() > 0u64
+        assert header_of(css, "ETag").len() == 0u64
+        assert header_of(css, "X-Content-Type-Options").len() == 0u64
+        assert http.call_exchange(http.TestReq.get("/static/nope.css")).status == 404u16
+        assert http.call_exchange(http.TestReq.get("/static/%2e%2e/src/main.rs")).status == 404u16
+    }
+}
+
+/// From `src/tests/display.rs`: saving_a_mode_sets_or_clears_the_cookie.
+test "saving a mode sets or clears the cookie" {
+    provide {
+        std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        web.Feature.End, Site("../static"), TestGate, HealthDetail.None,
+        web.Web.Exchange(false),
+    } {
+        let saved: http.TestRes = http.call_exchange(post_form("/settings/display", "recipe_session=tok", "mode=eink"))
+        assert saved.status == 303u16
+        assert header_of(saved, "Location") == "/settings/display"
+        let cookies: Vec<str> = headers_of(saved, "Set-Cookie")
+        assert cookies.len() == 2u64
+        assert cookies[0].starts_with("recipe_display=eink;") && cookies[0].contains("Max-Age=31536000")
+        assert cookies[1].starts_with("recipe_flash=display_saved;")
+
+        let auto: http.TestRes = http.call_exchange(post_form("/settings/display", "recipe_session=tok", "mode=auto"))
+        let cleared: Vec<str> = headers_of(auto, "Set-Cookie")
+        assert cleared[0].starts_with("recipe_display=;") && cleared[0].contains("Max-Age=0")
+
+        let unknown: http.TestRes = http.call_exchange(post_form("/settings/display", "recipe_session=tok", "mode=sepia"))
+        assert unknown.status == 400u16
+        assert text_of(unknown).contains("Choose Automatic, Colour or E-ink.")
+
+        let missing: http.TestRes = http.call_exchange(post_form("/settings/display", "recipe_session=tok", "other=x"))
+        assert missing.status == 422u16
+
+        let signed_out: http.TestRes = http.call_exchange(post_form("/settings/display", "", "mode=eink"))
+        assert signed_out.status == 303u16 && header_of(signed_out, "Location") == "/login"
+    }
+}
+
+/// From `src/tests/display.rs`: display_page_checks_the_saved_mode.
+test "display page checks the saved mode" {
+    provide {
+        std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        web.Feature.End, Site("../static"), TestGate, HealthDetail.None,
+        web.Web.Exchange(false),
+    } {
+        let page: http.TestRes = http.call_exchange(
+            http.TestReq.get("/settings/display")
+                .header("Cookie", "recipe_session=tok; recipe_display=colour; recipe_flash=display_saved")
+                .header("User-Agent", KINDLE),
+        )
+        assert page.status == 200u16
+        let html: str = text_of(page)
+        assert html.contains("value=\"colour\" checked")
+        assert !html.contains("value=\"auto\" checked")
+        assert html.contains("This browser is a Kindle")
+        assert html.contains("Display saved.")
+        assert html.contains("data-account-menu") && html.contains("alice")
+        // The flash cookie is cleared on this successful HTML response.
+        let cookies: Vec<str> = headers_of(page, "Set-Cookie")
+        assert cookies.len() == 1u64 && cookies[0] == "recipe_flash=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+    }
+}
+
+priv layer FailingHealth: HealthDetail {
+    fn health() -> HealthStatus { HealthStatus { backup: "warning", backup_at: "2026-12-24" } }
+}
+
+test "healthz answers ok and /healthz/backup shows the backup state only" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        web.Feature.End, Site("../static"), TestGate, FailingHealth,
+        web.Web.Exchange(false),
+    } {
+        let health: http.TestRes = http.call_exchange(http.TestReq.get("/healthz"))
+        assert health.status == 200u16 && text_of(health) == "ok"
+        let backup: http.TestRes = http.call_exchange(http.TestReq.get("/healthz/backup"))
+        assert backup.status == 200u16
+        let body: str = text_of(backup)
+        assert body == "backup: \"warning\"\nbackup_at: 2026-12-24\n"
+        assert body.contains("disk full") == false
+    }
+}

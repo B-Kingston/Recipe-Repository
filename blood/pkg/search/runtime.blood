@@ -1,0 +1,513 @@
+/// Live wiring for library search: the per-process folder prototype cache, the `home.Search`
+/// and `home.Sorter` implementations, and the server-job work that refreshes vectors and warms
+/// the prototypes in the background.
+namespace search
+
+/// Job payload of a per-user background index refresh.
+@derive(std.Json)
+pub struct RefreshPayload {
+    pub base_url: str
+    pub timeout_ns: u64
+    pub user_id: str
+}
+
+/// Job payload of a folder prototype warm.
+@derive(std.Json)
+pub struct EmbedderPayload {
+    pub base_url: str
+    pub timeout_ns: u64
+}
+
+priv fn build_prototypes(embedder: embed.Embedder) -> Prototypes needs { embed.Embeddings } fails { Error } {
+    let texts: (Vec<str>, Vec<str>) = prototype_texts()
+    let dish_texts: Vec<str> = texts.0
+    let cuisine_texts: Vec<str> = texts.1
+    let inputs: Vec<embed.Input> = Vec.with_capacity<embed.Input>(dish_texts.len() + cuisine_texts.len())
+    for text in dish_texts { inputs.push(embed.Input.Text(text.clone())) }
+    for text in cuisine_texts { inputs.push(embed.Input.Text(text.clone())) }
+    let vectors: Vec<Vec<f32>> = try {
+        embedder.embed(inputs)?
+    } catch {
+        embed.Error { message } => fail Error { message },
+    }
+    let at: u64 = 0u64
+    let dishes: Vec<Vec<Vec<f32>>> = Vec.with_capacity<Vec<Vec<f32>>>(DISH_FOLDERS.len())
+    for folder in DISH_FOLDERS {
+        let count: u64 = folder.examples().len()
+        let examples: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(count)
+        for _ in 0..count {
+            if at >= vectors.len() {
+                fail Error { message: "embedding service returned too few folder vectors" }
+            }
+            examples.push(vectors[at].clone())
+            at += 1u64
+        }
+        dishes.push(move examples)
+    }
+    if vectors.len() - at != CUISINES.len() {
+        fail Error { message: "embedding service returned too few cuisine vectors" }
+    }
+    let cuisines: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(CUISINES.len())
+    for i in at..vectors.len() { cuisines.push(vectors[i].clone()) }
+    Prototypes { dishes, cuisines }
+}
+
+/// Whether the embedding sidecar is believed reachable. Until a backfill or a search embedding
+/// succeeds, pages answer BM25 / stored folder data instead of waiting on a possibly hanging
+/// sidecar; a failed or timed-out call marks it unhealthy for a cooldown.
+pub shareable service SidecarHealth default SidecarHealth.Open {
+    fn ok() -> bool;
+    fn note_ok();
+    fn note_fail();
+}
+
+/// Default for tests and callers without live embedding: healthy, no side effects.
+pub layer SidecarHealth.Open: SidecarHealth {
+    fn ok() -> bool { true }
+    fn note_ok() {}
+    fn note_fail() {}
+}
+
+priv struct HealthState {
+    priv healthy: bool,
+    priv failed_ns: u64,
+}
+
+priv const HEALTH_COOLDOWN_NS: u64 = 30_000_000_000u64
+
+/// Live health memory: false until a successful embedding call, and false again after a failure
+/// until a retry after the cooldown or any successful call.
+pub layer SidecarHealth.Memory: SidecarHealth needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<HealthState>> =
+        std.sync.Shared.new_mutex<HealthState>(HealthState { healthy: false, failed_ns: 0u64 })
+
+    fn ok() -> bool {
+        std.sync.Shared.with_mutex<HealthState, bool>(state, |mut st: HealthState| -> bool {
+            if st.healthy { return true }
+            if st.failed_ns == 0u64 { return false }
+            std.sys.Clock.now() >= std.u64.saturating_add(st.failed_ns, HEALTH_COOLDOWN_NS)
+        })
+    }
+
+    fn note_ok() {
+        std.sync.Shared.with_mutex<HealthState, ()>(state, |mut st: HealthState| {
+            st.healthy = true
+            st.failed_ns = 0u64
+        })
+    }
+
+    fn note_fail() {
+        let now: u64 = std.sys.Clock.now()
+        std.sync.Shared.with_mutex<HealthState, ()>(state, |mut st: HealthState| {
+            st.healthy = false
+            st.failed_ns = now
+        })
+    }
+}
+
+/// Per-process cached folder prototypes, like Rust's `PROTOTYPES: OnceCell`.
+pub shareable service PrototypeCache {
+    /// The ready prototypes, never waiting or starting work.
+    fn get() -> Option<Prototypes>;
+    /// Cached prototypes; otherwise starts one background warm job and answers `None`.
+    fn ready(embedder: embed.Embedder) -> Option<Prototypes>;
+    /// Embeds the prototypes now if needed; a failure is logged and left for later.
+    fn warm(embedder: embed.Embedder);
+    /// Embeds the prototypes now if needed and returns them, or fails.
+    fn wait(embedder: embed.Embedder) -> Prototypes fails { Error };
+    /// The body of a `folder_warm` job; always clears the warming flag.
+    fn warm_job(job_id: str, embedder: embed.Embedder);
+}
+
+priv fn cache_get(cache: std.sync.Shared<std.sync.Mutex<Option<Prototypes>>>) -> Option<Prototypes> {
+    std.sync.Shared.with_mutex<Option<Prototypes>, Option<Prototypes>>(cache, |mut slot: Option<Prototypes>| -> Option<Prototypes> {
+        slot.clone()
+    })
+}
+
+priv fn cache_put(cache: std.sync.Shared<std.sync.Mutex<Option<Prototypes>>>, built: Prototypes) -> bool {
+    let fresh: bool = false
+    std.sync.Shared.with_mutex<Option<Prototypes>, ()>(cache, |mut slot: Option<Prototypes>| {
+        if slot is .None {
+            slot = .Some(built.clone())
+            fresh = true
+        }
+    })
+    fresh
+}
+
+priv fn load_prototypes(cache: std.sync.Shared<std.sync.Mutex<Option<Prototypes>>>, embedder: embed.Embedder) -> Prototypes needs { embed.Embeddings, SidecarHealth, std.Log } fails { Error } {
+    match cache_get(cache) {
+        .Some(p) => return p,
+        .None => (),
+    }
+    let built_result: Result<Prototypes, Error> = try {
+        Result.Ok { value: build_prototypes(embedder)? }
+    } catch {
+        e => {
+            SidecarHealth.note_fail()
+            Result.Err { error: e }
+        },
+    }
+    let built: Prototypes = built_result?
+    SidecarHealth.note_ok()
+    if cache_put(cache, built.clone()) {
+        std.Log.info("Library folders are ready", [])
+    }
+    built
+}
+
+pub layer PrototypeCache.Live: PrototypeCache needs { embed.Embeddings, SidecarHealth, web.Jobs, std.Log, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<Option<Prototypes>>> = std.sync.Shared.new_mutex<Option<Prototypes>>(.None)
+    let warming: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn get() -> Option<Prototypes> { cache_get(cache) }
+
+    fn ready(embedder: embed.Embedder) -> Option<Prototypes> {
+        match cache_get(cache) {
+            .Some(p) => return .Some(p),
+            .None => (),
+        }
+        let was_warming: bool = std.sync.Atomic.swap<bool>(warming, true, std.sync.Ordering.AcqRel)
+        if was_warming { return .None }
+        let payload: str = std.json.encode<EmbedderPayload>(EmbedderPayload {
+            base_url: embedder.base_url.clone(),
+            timeout_ns: embedder.timeout_ns,
+        })
+        let n: u64 = std.sync.Atomic.fetch_add<u64>(seq, 1u64, std.sync.Ordering.Relaxed)
+        let id: str = "folder-warm-${std.sys.Clock.now()}-$n"
+        let started: web.Start = web.Jobs.start(web.NewJob {
+            id,
+            owner: "",
+            kind: "folder_warm",
+            lane: .Background,
+            payload,
+            key: "folder_warm",
+        })
+        match started {
+            .Started => (),
+            _ => std.sync.Atomic.store<bool>(warming, false, std.sync.Ordering.Release),
+        }
+        .None
+    }
+
+    fn warm(embedder: embed.Embedder) {
+        let outcome: Result<Prototypes, Error> = try {
+            .Ok(load_prototypes(cache, embedder)?)
+        } catch {
+            e => .Err(e),
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(error) => std.Log.warn("Library folder prototypes failed", [std.log.Field.Str("error", error.message.clone())]),
+        }
+    }
+
+    fn wait(embedder: embed.Embedder) -> Prototypes fails { Error } {
+        load_prototypes(cache, embedder)?
+    }
+
+    fn warm_job(job_id: str, embedder: embed.Embedder) {
+        defer std.sync.Atomic.store<bool>(warming, false, std.sync.Ordering.Release)
+        if web.Jobs.cancelled(job_id) { return }
+        let outcome: Result<Prototypes, Error> = try {
+            .Ok(load_prototypes(cache, embedder)?)
+        } catch {
+            e => .Err(e),
+        }
+        match outcome {
+            .Ok(_) => (),
+            .Err(error) => {
+                if !web.Jobs.cancelled(job_id) {
+                    std.Log.warn("Library folder prototypes failed", [std.log.Field.Str("error", error.message.clone())])
+                }
+            },
+        }
+    }
+}
+
+/// Readiness marker for the live search wiring. The default reports not ready so a build that
+/// forgets the live layer cannot silently pretend searches and folders work; `main` refuses to
+/// start while any required hook is not ready.
+pub shareable service SearchRuntime default SearchRuntime.Missing {
+    fn ready() -> bool;
+}
+
+pub layer SearchRuntime.Missing: SearchRuntime {
+    fn ready() -> bool { false }
+}
+
+/// Names of required search hooks whose provided layer is not ready.
+pub fn missing_hooks() -> Vec<str> needs { SearchRuntime } {
+    let out: Vec<str> = []
+    if !SearchRuntime.ready() { out.push("SearchRuntime") }
+    out
+}
+
+pub fn configured_embedder() -> Option<embed.Embedder> needs { base.Settings } {
+    match base.Settings.config().embedding_url {
+        .Some(raw) => embed.from_url(.Some(raw)),
+        .None => .None,
+    }
+}
+
+priv fn convert_prototypes(p: Prototypes) -> home.Prototypes {
+    let dishes: Vec<Vec<Vec<f32>>> = Vec.with_capacity<Vec<Vec<f32>>>(p.dishes.len())
+    for folder in p.dishes {
+        let examples: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(folder.len())
+        for vector in folder { examples.push(vector.clone()) }
+        dishes.push(move examples)
+    }
+    let cuisines: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(p.cuisines.len())
+    for vector in p.cuisines { cuisines.push(vector.clone()) }
+    home.Prototypes { dishes, cuisines }
+}
+
+/// Live search timeout for a page: a hanging sidecar falls back to BM25 instead of holding the
+/// worker for the interactive 10 s.
+pub const SEARCH_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+priv fn bm25_result(user_id: str, query: str) -> home.SearchResult needs { IndexStore, std.Log } {
+    let outcome: Result<Outcome, Error> = try {
+        Result.Ok { value: keyword_search(user_id, query)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match outcome {
+        .Ok(value) => home.SearchResult { ids: value.ids, notice: value.notice },
+        .Err(error) => {
+            std.Log.warn("Library search failed", [std.log.Field.Str("error", error.message.clone())])
+            home.SearchResult { ids: [], notice: "" }
+        },
+    }
+}
+
+priv fn find_in_slot(embedder: embed.Embedder, user_id: str, query: str) -> home.SearchResult needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground, SidecarHealth, std.Log } {
+    let bounded: embed.Embedder = embed.Embedder.with_timeout(embedder.clone(), SEARCH_TIMEOUT_NS)
+    let checked: Result<Outcome, Error> = try {
+        Result.Ok { value: search_attempt_with(.Some(bounded), .Some(embedder.clone()), user_id.clone(), query.clone())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match checked {
+        .Ok(value) => {
+            SidecarHealth.note_ok()
+            home.SearchResult { ids: value.ids, notice: value.notice }
+        },
+        .Err(error) => {
+            SidecarHealth.note_fail()
+            std.Log.warn("Library search failed; falling back to word matches", [std.log.Field.Str("error", error.message.clone())])
+            bm25_result(user_id, query)
+        },
+    }
+}
+
+priv fn sort_in_slot(embedder: embed.Embedder, user_id: str) -> home.SortResult needs { IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, std.Log } {
+    let result: Result<u64, Error> = try {
+        let remaining: u64 = refresh_user(embedder.clone(), user_id)?
+        let _: Prototypes = PrototypeCache.wait(embedder.interactive())?
+        Result.Ok { value: remaining }
+    } catch {
+        e => {
+            SidecarHealth.note_fail()
+            std.Log.warn("Library sorting failed", [std.log.Field.Str("error", e.message.clone())])
+            Result.Err { error: e }
+        },
+    }
+    match result {
+        .Ok(remaining) => {
+            SidecarHealth.note_ok()
+            if remaining == 0u64 { home.SortResult.Sorted } else { home.SortResult.Waiting }
+        },
+        .Err(_) => home.SortResult.Failed,
+    }
+}
+
+priv fn find_live(user_id: str, query: str) -> home.SearchResult needs {
+    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, web.Jobs, std.Log,
+} {
+    let embedder: embed.Embedder = match configured_embedder() {
+        .Some(e) => e,
+        .None => return bm25_result(user_id, query),
+    }
+    if !SidecarHealth.ok() || !web.Jobs.enter_slow(.Search) {
+        return bm25_result(user_id, query)
+    }
+    defer web.Jobs.leave_slow(.Search)
+    find_in_slot(embedder, user_id, query)
+}
+
+priv fn vectors_live(user_id: str) -> Map<str, Vec<f32>> needs {
+    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, std.Log,
+} {
+    let out: Map<str, Vec<f32>> = Map.new<str, Vec<f32>>()
+    let embedder: embed.Embedder = match configured_embedder() {
+        .Some(e) => e,
+        .None => return out,
+    }
+    if SidecarHealth.ok() {
+        let _ = PrototypeCache.ready(embedder.clone())
+        if IndexSlots.claim(user_id.clone()) {
+            SearchBackground.spawn_refresh(embedder, user_id.clone())
+        }
+    }
+    let entries: Result<Vec<Indexed>, Error> = try {
+        Result.Ok { value: IndexStore.indexed_recipes(user_id)? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match entries {
+        .Ok(rows) => {
+            for entry in rows { out.insert(entry.id.clone(), entry.vector.clone()) }
+        },
+        .Err(error) => std.Log.warn("Library folders could not read the search index", [std.log.Field.Str("error", error.message.clone())]),
+    }
+    out
+}
+
+priv fn sort_live(user_id: str) -> home.SortResult needs {
+    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, web.Jobs, std.Log,
+} {
+    let embedder: embed.Embedder = match configured_embedder() {
+        .Some(e) => e,
+        .None => return home.SortResult.Failed,
+    }
+    if !SidecarHealth.ok() {
+        // If another pass already holds this account's indexing slot it is still working
+        // (or waiting on a held sidecar), which Rust reports as Waiting rather than Failed.
+        if !IndexSlots.claim(user_id.clone()) { return home.SortResult.Waiting }
+        IndexSlots.release(user_id.clone())
+        return home.SortResult.Failed
+    }
+    if !web.Jobs.enter_slow(.Search) { return home.SortResult.Waiting }
+    defer web.Jobs.leave_slow(.Search)
+    sort_in_slot(embedder, user_id)
+}
+
+/// The live `home.Search` and `home.Sorter` layers over this package and the sidecar.
+pub layer Library.Live: home.Search, home.Sorter, SearchRuntime needs {
+    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings,
+    SidecarHealth, web.Jobs, std.Log,
+} {
+    fn ready() -> bool { true }
+
+    fn find(user_id: str, query: str) -> home.SearchResult { find_live(user_id, query) }
+
+    fn vectors(user_id: str) -> Map<str, Vec<f32>> { vectors_live(user_id) }
+
+    fn prototypes() -> Option<home.Prototypes> {
+        match PrototypeCache.get() {
+            .Some(p) => .Some(convert_prototypes(p)),
+            .None => .None,
+        }
+    }
+
+    fn available() -> bool {
+        match configured_embedder() {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+
+    fn sort(user_id: str) -> home.SortResult { sort_live(user_id) }
+}
+
+/// Starts the startup sidecar wait and full reindex as a server job when a sidecar is configured.
+pub fn start_backfill() needs { base.Settings, web.Jobs, std.sys.Clock } {
+    match base.Settings.config().embedding_url {
+        .None => (),
+        .Some(raw) => {
+            match embed.from_url(.Some(raw)) {
+                .None => (),
+                .Some(_) => {
+                    let id: str = "search-backfill-${std.sys.Clock.now()}"
+                    let _ = web.Jobs.start(web.NewJob {
+                        id,
+                        owner: "",
+                        kind: "search_backfill",
+                        lane: .Background,
+                        payload: "",
+                        key: "search_backfill",
+                    })
+                },
+            }
+        },
+    }
+}
+
+priv fn run_backfill_job(job_id: str, embedder: embed.Embedder) -> bool needs { web.Jobs, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, std.Log } {
+    if web.Jobs.cancelled(job_id.clone()) { return true }
+    PrototypeCache.warm(embedder.clone())
+    if web.Jobs.cancelled(job_id.clone()) { return true }
+    IndexSlots.set_backfilling(true)
+    defer IndexSlots.set_backfilling(false)
+    let outcome: Result<u64, Error> = try {
+        .Ok(reindex_cancelled(job_id.clone(), embedder)?)
+    } catch {
+        e => .Err(e),
+    }
+    if web.Jobs.cancelled(job_id.clone()) { return true }
+    match outcome {
+        .Ok(refreshed) => std.Log.info("Library search index is up to date", [std.log.Field.Uint("refreshed", refreshed)]),
+        .Err(error) => std.Log.warn("Library search backfill failed; searches will index recipes on demand", [std.log.Field.Str("error", error.message.clone())]),
+    }
+    false
+}
+
+priv fn job_refresh(job: web.Job) -> web.JobState needs { web.Jobs, IndexStore, IndexSlots, SearchBackground, embed.Embeddings, std.Log } {
+    let payload: RefreshPayload = try {
+        std.json.decode<RefreshPayload>(job.payload.clone())?
+    } catch {
+        std.json.Bad { .. } => return web.JobState.Failed("search refresh job has an unreadable payload"),
+    }
+    let user_id: str = payload.user_id.clone()
+    defer IndexSlots.release(user_id.clone())
+    if web.Jobs.cancelled(job.id.clone()) { return web.JobState.Cancelled }
+    let embedder: embed.Embedder = embed.Embedder.new(payload.base_url.clone()).with_timeout(payload.timeout_ns)
+    let outcome: Result<RefreshOutcome, Error> = try {
+        .Ok(refresh_index_cancelled(job.id.clone(), embedder, .Some(user_id.clone()), std.u64.MAX)?)
+    } catch {
+        e => .Err(e),
+    }
+    if web.Jobs.cancelled(job.id.clone()) { return web.JobState.Cancelled }
+    match outcome {
+        .Ok(value) => {
+            std.Log.info("Library search index refreshed", [std.log.Field.Uint("refreshed", value.refreshed)])
+            web.JobState.Done("")
+        },
+        .Err(error) => {
+            std.Log.warn("Background library index refresh failed", [std.log.Field.Str("error", error.message.clone())])
+            web.JobState.Failed(error.message)
+        },
+    }
+}
+
+priv fn job_folder_warm(job: web.Job) -> web.JobState needs { web.Jobs, PrototypeCache, embed.Embeddings, std.Log } {
+    let payload: EmbedderPayload = try {
+        std.json.decode<EmbedderPayload>(job.payload.clone())?
+    } catch {
+        std.json.Bad { .. } => return web.JobState.Failed("folder warm job has an unreadable payload"),
+    }
+    let embedder: embed.Embedder = embed.Embedder.new(payload.base_url.clone()).with_timeout(payload.timeout_ns)
+    PrototypeCache.warm_job(job.id.clone(), embedder)
+    if web.Jobs.cancelled(job.id.clone()) { web.JobState.Cancelled } else { web.JobState.Done("") }
+}
+
+priv fn job_backfill(job: web.Job) -> web.JobState needs { web.Jobs, base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, std.Log, std.sys.Clock } {
+    let embedder: embed.Embedder = match configured_embedder() {
+        .Some(e) => e,
+        .None => return web.JobState.Done(""),
+    }
+    if run_backfill_job(job.id.clone(), embedder) { web.JobState.Cancelled } else { web.JobState.Done("") }
+}
+
+/// Job chain link for search refreshes, folder warm and the startup backfill.
+pub layer SearchWork: web.JobWork needs { web.JobWork, web.Jobs, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, base.Settings, std.Log, std.sys.Clock } {
+    fn run(job: web.Job) -> web.JobState {
+        if job.kind == "search_refresh" { return job_refresh(job) }
+        if job.kind == "folder_warm" { return job_folder_warm(job) }
+        if job.kind == "search_backfill" { return job_backfill(job) }
+        web.JobWork.run(job)
+    }
+}

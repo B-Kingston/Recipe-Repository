@@ -1,0 +1,32 @@
+namespace prompts;
+
+test "a video link anywhere in a prompt becomes an import" {
+    assert route_prompt("make it vegan https://www.instagram.com/reel/AbC123/, please")
+        == PromptRoute.Video { url: "https://www.instagram.com/reel/AbC123/", notes: "make it vegan please" }
+    assert route_prompt("https://www.facebook.com/reel/42")
+        == PromptRoute.Video { url: "https://www.facebook.com/reel/42", notes: "" }
+    assert route_prompt("Like this, but vegetarian (https://www.instagram.com/reel/AbC123/)\n\nSauce from https://example.com/miso-pasta")
+        == PromptRoute.Video {
+            url: "https://www.instagram.com/reel/AbC123/",
+            notes: "Like this, but vegetarian\nSauce from https://example.com/miso-pasta",
+        }
+    assert route_prompt("https://www.instagram.com/reel/AbC123/ and again https://www.instagram.com/reel/AbC123/")
+        == PromptRoute.Video { url: "https://www.instagram.com/reel/AbC123/", notes: "and again" }
+}
+
+test "prompts without one video are researched or refused" {
+    assert route_prompt("spicy miso mushroom pasta") == PromptRoute.Research
+    assert route_prompt("https://example.com/miso-pasta and https://example.org/ragu") == PromptRoute.Research
+    assert route_prompt("https://www.instagram.com/somecook/") == PromptRoute.Research
+    assert route_prompt("http://www.instagram.com/reel/AbC123/") == PromptRoute.Research
+    assert route_prompt("https://www.instagram.com/reel/AbC123/ https://www.facebook.com/reel/42")
+        == PromptRoute.TooManyVideos(2)
+}
+
+test "prompt link strips surrounding punctuation only around http links" {
+    assert prompt_link("(https://www.instagram.com/reel/AbC123/),") == Option.Some { value: "https://www.instagram.com/reel/AbC123/" }
+    assert prompt_link("https://example.com/x") == Option.Some { value: "https://example.com/x" }
+    assert prompt_link("http://example.com") == Option.Some { value: "http://example.com" }
+    assert prompt_link("ftp://example.com") == Option.None
+    assert prompt_link("https://") == Option.Some { value: "https://" }
+}

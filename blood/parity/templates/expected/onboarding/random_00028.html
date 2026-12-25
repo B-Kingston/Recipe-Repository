@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Connect your AI · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<section class="onboarding" aria-labelledby="onboarding-title">
+  <header class="onboarding-hero">
+    <div class="onboarding-hero-copy">
+      <p class="eyebrow">Step 3 of 3 · Start cooking</p>
+      <h1 id="onboarding-title">Claude is ready to cook</h1>
+      <p class="deck">Everything is set up. Recipe Repository will use it to research recipes, clean up video imports, and answer questions in the recipe chat.</p>
+    </div>
+    <ol class="onboarding-steps" aria-label="Setup progress">
+      <li class="onboarding-step is-done">
+        <span class="onboarding-step-marker" aria-hidden="true">&#10003;</span>
+        <span class="onboarding-step-copy"><strong>Choose provider</strong><em>ChatGPT, Claude or a key</em></span>
+      </li>
+      <li class="onboarding-step is-done">
+        <span class="onboarding-step-marker" aria-hidden="true">&#10003;</span>
+        <span class="onboarding-step-copy"><strong>Connect</strong><em>Sign in or paste a key</em></span>
+      </li>
+      <li class="onboarding-step is-current" aria-current="step">
+        <span class="onboarding-step-marker" aria-hidden="true">3</span>
+        <span class="onboarding-step-copy"><strong>Start cooking</strong><em>Open your library</em></span>
+      </li>
+    </ol>
+  </header>
+
+  
+  
+
+  
+  <div class="onboarding-success">
+    <div class="onboarding-success-seal" aria-hidden="true">&#10003;</div>
+    <div class="onboarding-success-copy">
+      <p class="eyebrow">Connected</p>
+      <h2>Claude is connected</h2>
+      <p class="onboarding-success-summary"><span class="muted">Generating with</span> <strong>other</strong></p>
+      <p class="deck">Add a recipe whenever you are ready, or browse your library. You can change provider, model, or reasoning effort in Settings at any time.</p>
+      <ul class="onboarding-points onboarding-points--row">
+        <li>Research recipes with AI</li>
+        <li>Clean up video imports</li>
+        <li>Ask questions in recipe chat</li>
+      </ul>
+      <div class="onboarding-actions">
+        <form method="post" action="/onboarding/complete" data-busy-label="Opening your library…">
+          <button class="primary" type="submit">Start cooking</button>
+        </form>
+        <a class="button" href="/onboarding">Connect another provider</a>
+        <a class="button quiet" href="/settings#settings-ai">Review in Settings</a>
+      </div>
+    </div>
+  </div>
+  
+
+  
+</section>
+
+<div class="auth-popup" data-auth-popup data-auth-finish="/onboarding" role="dialog" aria-modal="true" aria-label="Sign in" hidden>
+  <div class="auth-popup-card">
+    <button class="auth-popup-close" type="button" data-auth-close aria-label="Close">&times;</button>
+    <div id="auth-popup-body"></div>
+  </div>
+</div>
+
+    </div>
+  </main>
+</body>
+</html>

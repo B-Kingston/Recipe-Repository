@@ -1,0 +1,391 @@
+namespace search
+
+priv fn block(section: str, position: i64, text: str, quantity: str, unit: str, optional: bool) -> recipe.Block {
+    recipe.Block {
+        id: "${section}${position}",
+        section: section.clone(),
+        position,
+        text: text.clone(),
+        quantity: quantity.clone(),
+        unit: unit.clone(),
+        optional: if optional { 1i64 } else { 0i64 },
+    }
+}
+
+priv fn similar(similarity: f32) -> Vec<f32> {
+    let second: f32 = (1.0f32 - similarity * similarity).sqrt()
+    [similarity, second, 0.0f32]
+}
+
+priv fn entry(id: str, title: str, similarity: f32) -> Indexed {
+    Indexed { id: id.clone(), title: title.clone(), vector: similar(similarity) }
+}
+
+priv fn query_vector() -> Vec<f32> {
+    [1.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn unit_axis(axis: u64) -> Vec<f32> {
+    let vector: Vec<f32> = []
+    for _ in 0..embed.DIMENSIONS { vector.push(0.0f32) }
+    vector[axis] = 1.0f32
+    vector
+}
+
+priv fn repeat_chars(text: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+priv fn ids_sorted(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.clone()) }
+    out.sort_by(|a: str, b: str| -> std.Ordering { compare_str(a, b) })
+    out
+}
+
+priv fn stale_ids(items: Vec<StaleDocument>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.id.clone()) }
+    ids_sorted(out)
+}
+
+priv fn store_unit(stale: StaleDocument) -> () needs { IndexStore } fails { Error } {
+    let vector: Vec<f32> = unit_axis(0u64)
+    IndexStore.store_embedding(stale.id.clone(), stale.document.clone(), vector, stale.updated_at.clone())?
+}
+
+priv fn seed_search_db() needs { TestIndexCtrl } {
+    let now: str = "2026-01-01T00:00:00+00:00"
+    TestIndexCtrl.add_recipe("r", "u1", "Test", "A quick supper", now.clone())
+    TestIndexCtrl.add_recipe("other", "u2", "Other", "", now.clone())
+}
+
+// src/tests/search.rs: rank_keeps_only_scores_within_the_cutoff_of_the_best
+test "src/tests/search.rs rank_keeps_only_scores_within_the_cutoff_of_the_best" {
+    let entries: Vec<Indexed> = [entry("far", "Far", 0.80f32), entry("best", "Best", 0.95f32), entry("near", "Near", 0.88f32)]
+    assert rank("anything", query_vector(), entries) == ["best", "near"]
+}
+
+// src/tests/search.rs: rank_drops_everything_below_the_relevance_floor
+test "src/tests/search.rs rank_drops_everything_below_the_relevance_floor" {
+    let entries: Vec<Indexed> = [entry("steak", "Steak", 0.59f32), entry("rice", "Rice", 0.55f32)]
+    assert rank("pasta", query_vector(), entries).len() == 0u64
+    let entries2: Vec<Indexed> = [entry("rice", "Rice", 0.66f32), entry("cake", "Cake", 0.58f32)]
+    assert rank("rice dish", query_vector(), entries2) == ["rice"]
+}
+
+// src/tests/search.rs: rank_returns_at_most_the_result_cap
+test "src/tests/search.rs rank_returns_at_most_the_result_cap" {
+    let entries: Vec<Indexed> = []
+    for index in 0..MAX_RESULTS + 10u64 {
+        entries.push(entry("r$index", "Same", 0.9f32))
+    }
+    assert rank("anything", query_vector(), entries).len() == MAX_RESULTS
+}
+
+// src/tests/search.rs: rank_of_nothing_is_empty
+test "src/tests/search.rs rank_of_nothing_is_empty" {
+    let entries: Vec<Indexed> = []
+    assert rank("anything", query_vector(), entries).len() == 0u64
+}
+
+// src/tests/search.rs: a_title_match_outranks_a_closer_vector_case_insensitively
+test "src/tests/search.rs a_title_match_outranks_a_closer_vector_case_insensitively" {
+    let entries: Vec<Indexed> = [entry("plain", "Plain soup", 0.95f32), entry("lemon", "Lemon cake", 0.89f32)]
+    assert rank("LEMON", query_vector(), entries.clone()) == ["lemon", "plain"]
+    assert rank("pasta", query_vector(), entries) == ["plain", "lemon"]
+}
+
+// src/tests/search.rs: queries_are_trimmed_and_capped_at_200_characters
+test "src/tests/search.rs queries_are_trimmed_and_capped_at_200_characters" {
+    assert normalize_query("  soup \n") == "soup"
+    assert normalize_query("   ") == ""
+    assert char_count(normalize_query(repeat_chars("é", 300u64))) == 200u64
+}
+
+// src/tests/search.rs: the_document_has_description_ingredients_and_numbered_steps_in_position_order
+test "src/tests/search.rs the_document_has_description_ingredients_and_numbered_steps_in_position_order" {
+    let blocks: Vec<recipe.Block> = [
+        block("step", 1i64, "Bake\nuntil golden.", "", "", false),
+        block("ingredient", 1i64, "salt", "1", "tsp", true),
+        block("step", 0i64, "Mix the flour.", "", "", false),
+        block("ingredient", 0i64, "flour", "2", "cup", false),
+        block("step", 2i64, "   ", "", "", false),
+        block("ingredient", 2i64, "  ", "", "", false),
+    ]
+    let document: str = recipe_document("Bread", "A simple loaf.", blocks)
+    assert document == "title: Bread | text: A simple loaf.\nIngredients: 2 cup flour; 1 tsp salt (optional)\nMethod: 1. Mix the flour. 2. Bake until golden."
+}
+
+// src/tests/search.rs: a_recipe_without_content_embeds_its_title_alone
+test "src/tests/search.rs a_recipe_without_content_embeds_its_title_alone" {
+    let blocks: Vec<recipe.Block> = []
+    assert recipe_document("Toast", "", blocks) == "title: Toast | text: none"
+}
+
+// src/tests/search.rs: the_document_is_capped_in_bytes_on_a_character_boundary
+test "src/tests/search.rs the_document_is_capped_in_bytes_on_a_character_boundary" {
+    let blocks: Vec<recipe.Block> = []
+    let long: str = repeat_chars("é", 7000u64)
+    let document: str = recipe_document(repeat_chars("T", 300u64), long, blocks.clone())
+    let expected: str = "title: ${repeat_chars("T", 200u64)} | text: ${repeat_chars("é", 3000u64)}"
+    assert document == expected
+    let odd: str = "a${repeat_chars("é", 5000u64)}"
+    let document2: str = recipe_document("Odd", odd, blocks)
+    let expected2: str = "title: Odd | text: a${repeat_chars("é", 2999u64)}"
+    assert document2 == expected2
+}
+
+// src/tests/search.rs: recipes_are_stale_until_embedded_and_again_after_an_edit
+test "src/tests/search.rs recipes_are_stale_until_embedded_and_again_after_an_edit" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        TestIndexCtrl.add_block("s0", "r", "step", 0i64, "Boil water", "", "", 0i64)
+        TestIndexCtrl.set_recipe_updated_at("r", "t1")
+        let stale: Vec<StaleDocument> = stale_documents(.Some("u1"), false)?
+        assert stale.len() == 1u64
+        assert stale[0u64].id == "r"
+        assert stale[0u64].document.contains("Boil water")
+        store_unit(stale[0u64].clone())?
+        assert stale_documents(.Some("u1"), false)?.len() == 0u64
+        TestIndexCtrl.set_block_text("s0", "Boil milk")
+        TestIndexCtrl.set_recipe_updated_at("r", "t2")
+        let stale2: Vec<StaleDocument> = stale_documents(.Some("u1"), false)?
+        assert stale2.len() == 1u64
+        assert stale2[0u64].document.contains("Boil milk")
+        store_unit(stale2[0u64].clone())?
+        TestIndexCtrl.set_recipe_text("r", "Renamed", "A quick supper", "t3")
+        let stale3: Vec<StaleDocument> = stale_documents(.Some("u1"), false)?
+        assert stale3.len() == 1u64
+        assert stale3[0u64].document.starts_with("title: Renamed")
+    }
+}
+
+// src/tests/search.rs: an_edit_that_leaves_the_document_alone_is_marked_current_without_embedding
+test "src/tests/search.rs an_edit_that_leaves_the_document_alone_is_marked_current_without_embedding" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        let stale: Vec<StaleDocument> = stale_documents(.Some("u1"), false)?
+        store_unit(stale[0u64].clone())?
+        TestIndexCtrl.set_recipe_updated_at("r", "t1")
+        assert stale_documents(.Some("u1"), false)?.len() == 0u64
+        let built_from: Option<str> = TestIndexCtrl.embedding_updated_at("r")
+        let updated_at: Option<str> = TestIndexCtrl.recipe_updated_at("r")
+        assert built_from == updated_at
+    }
+}
+
+// src/tests/search.rs: only_the_full_check_rebuilds_documents_of_unedited_recipes
+test "src/tests/search.rs only_the_full_check_rebuilds_documents_of_unedited_recipes" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        for stale in stale_documents(.None, false)? {
+            store_unit(stale.clone())?
+        }
+        TestIndexCtrl.set_embedding_document("r", "an older format")
+        assert stale_documents(.None, false)?.len() == 0u64
+        let stale: Vec<StaleDocument> = stale_documents(.None, true)?
+        assert stale.len() == 1u64 && stale[0u64].id == "r"
+        TestIndexCtrl.set_embedding_raw_len("other", 1u64)
+        let stale2: Vec<StaleDocument> = stale_documents(.None, false)?
+        assert stale2.len() == 1u64 && stale2[0u64].id == "other"
+    }
+}
+
+// src/tests/search.rs: staleness_is_scoped_to_the_requested_user
+test "src/tests/search.rs staleness_is_scoped_to_the_requested_user" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        assert stale_ids(stale_documents(.Some("u2"), false)?) == ["other"]
+        assert stale_ids(stale_documents(.None, true)?) == ["other", "r"]
+    }
+}
+
+// src/tests/search.rs: storing_a_vector_for_a_deleted_or_since_edited_recipe_is_skipped
+test "src/tests/search.rs storing_a_vector_for_a_deleted_or_since_edited_recipe_is_skipped" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        let vector: Vec<f32> = unit_axis(0u64)
+        IndexStore.store_embedding("gone", "document", vector.clone(), "2026-01-01T00:00:00+00:00")?
+        let stale: Vec<StaleDocument> = stale_documents(.Some("u1"), false)?
+        TestIndexCtrl.set_recipe_text("r", "Edited", "A quick supper", "t1")
+        IndexStore.store_embedding(stale[0u64].id.clone(), stale[0u64].document.clone(), vector, stale[0u64].updated_at.clone())?
+        assert TestIndexCtrl.embedding_count() == 0u64
+    }
+}
+
+// src/tests/search.rs: without_an_embedding_service_search_falls_back_to_word_matches
+test "src/tests/search.rs without_an_embedding_service_search_falls_back_to_word_matches" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        TestIndexCtrl.add_block("b1", "r", "step", 0i64, "Simmer the sauce for an hour.", "", "", 0i64)
+        TestIndexCtrl.set_recipe_updated_at("r", "t1")
+        let outcome: Outcome = search(.None, "u1", normalize_query("  supper "))?
+        assert outcome.notice == ""
+        assert outcome.ids == ["r"]
+        let outcome2: Outcome = search(.None, "u1", normalize_query("simmering sauces"))?
+        assert outcome2.ids == ["r"]
+        let outcome3: Outcome = search(.None, "u1", normalize_query("chocolate"))?
+        assert outcome3.ids.len() == 0u64
+    }
+}
+
+// src/tests/search.rs: choosing_word_search_searches_by_word
+test "src/tests/search.rs choosing_word_search_searches_by_word" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        TestIndexCtrl.set_keyword_selected("u1", true)
+        let embedder: embed.Embedder = embed.Embedder.new("http://fake")
+        let outcome: Outcome = search(.Some(embedder), "u1", "quick")?
+        assert outcome.notice == ""
+        assert outcome.ids == ["r"]
+        assert embed.TestCtrl.texts().len() == 0u64
+    }
+}
+
+// src/tests/search.rs: tokens_lowercase_drop_stopwords_and_fold_plurals
+test "src/tests/search.rs tokens_lowercase_drop_stopwords_and_fold_plurals" {
+    assert tokens("Tomatoes, Berries and the Glass of Dishes; hummus/couscous 2 eggs")
+        == ["tomato", "berri", "glass", "dish", "hummus", "couscous", "2", "egg"]
+}
+
+priv fn doc_of(id: str, title: str, description: str, blocks: Vec<recipe.Block>) -> (str, Vec<str>) {
+    (id.clone(), keyword_terms(title, description, blocks))
+}
+
+// src/tests/search.rs: singular_and_plural_meet_on_one_word
+test "src/tests/search.rs singular_and_plural_meet_on_one_word" {
+    let pairs: [(str, str); 10] = [
+        ("cookie", "cookies"), ("quiche", "quiches"), ("brownie", "brownies"),
+        ("smoothie", "smoothies"), ("berry", "berries"), ("tomato", "tomatoes"),
+        ("dish", "dishes"), ("glass", "glasses"), ("box", "boxes"), ("pie", "pies"),
+    ]
+    for pair in pairs { assert tokens(pair.0) == tokens(pair.1) }
+    let no_blocks: Vec<recipe.Block> = []
+    let docs: Vec<(str, Vec<str>)> = [
+        doc_of("cookies", "Chocolate chip cookies", "", no_blocks.clone()),
+        doc_of("brownies", "Fudgy brownies", "", no_blocks),
+    ]
+    assert keyword_rank("cookie", docs.clone()) == ["cookies"]
+    assert keyword_rank("brownie", docs) == ["brownies"]
+}
+
+// src/tests/search.rs: the_title_bonus_needs_whole_words
+test "src/tests/search.rs the_title_bonus_needs_whole_words" {
+    let entries: Vec<Indexed> = [entry("pierogi", "Pierogi", 0.90f32), entry("pie", "Apple pie", 0.85f32)]
+    assert rank("pie", query_vector(), entries) == ["pie", "pierogi"]
+    let entries2: Vec<Indexed> = [entry("eggplant", "Eggplant curry", 0.90f32), entry("eggs", "Scrambled eggs", 0.85f32)]
+    assert rank("egg", query_vector(), entries2) == ["eggs", "eggplant"]
+}
+
+// src/tests/search.rs: keyword_rank_finds_words_anywhere_and_ranks_title_matches_first
+test "src/tests/search.rs keyword_rank_finds_words_anywhere_and_ranks_title_matches_first" {
+    let steps: Vec<recipe.Block> = [block("step", 0i64, "Finish with a pinch of sumac.", "", "", false)]
+    let ingredients: Vec<recipe.Block> = [block("ingredient", 0i64, "sumac", "1", "tsp", false)]
+    let no_blocks: Vec<recipe.Block> = []
+    let docs: Vec<(str, Vec<str>)> = [
+        doc_of("salad", "Fattoush", "A bread salad.", steps),
+        doc_of("rub", "Sumac rub", "", no_blocks.clone()),
+        doc_of("dip", "Dip", "", ingredients),
+        doc_of("cake", "Cake", "A sponge.", no_blocks.clone()),
+    ]
+    assert keyword_rank("Sumac", docs.clone()) == ["rub", "dip", "salad"]
+    assert keyword_rank("the and of", docs.clone()).len() == 0u64
+    assert keyword_rank("saffron", docs.clone()).len() == 0u64
+    let empty: Vec<(str, Vec<str>)> = []
+    assert keyword_rank("sumac", empty).len() == 0u64
+}
+
+// src/tests/search.rs: keyword_rank_prefers_recipes_matching_more_and_rarer_words
+test "src/tests/search.rs keyword_rank_prefers_recipes_matching_more_and_rarer_words" {
+    let no_blocks: Vec<recipe.Block> = []
+    let docs: Vec<(str, Vec<str>)> = [
+        doc_of("both", "Chicken and rice", "", no_blocks.clone()),
+        doc_of("chicken", "Roast chicken", "", no_blocks.clone()),
+        doc_of("rice", "Rice pudding", "", no_blocks.clone()),
+        doc_of("soup", "Soup", "Chicken stock.", no_blocks),
+    ]
+    let ranked: Vec<str> = keyword_rank("chicken rice", docs)
+    assert ranked.len() > 0u64 && ranked[0u64] == "both"
+    let has_rice: bool = false
+    for id in ranked { if id == "rice" { has_rice = true } }
+    assert has_rice
+}
+
+// src/tests/search.rs: keyword_rank_returns_at_most_the_result_cap
+test "src/tests/search.rs keyword_rank_returns_at_most_the_result_cap" {
+    let docs: Vec<(str, Vec<str>)> = []
+    for index in 0..40u64 {
+        docs.push(("r$index".clone(), tokens("Lentil soup")))
+    }
+    assert keyword_rank("lentils", docs).len() == MAX_RESULTS
+}
+
+// src/tests/search.rs: web_addresses_are_left_out_of_what_is_indexed
+test "src/tests/search.rs web_addresses_are_left_out_of_what_is_indexed" {
+    assert squash("Times retained. ([pbs.org](https://www.pbs.org/food/stories/spanish-rice-recipe?utm_source=openai))\nNext line") == "Times retained. pbs.org Next line"
+    assert squash("see https://example.com/thai-curry now") == "see now"
+    assert squash("  plain   words ") == "plain words"
+    let no_blocks: Vec<recipe.Block> = []
+    let document: str = recipe_document("Tomato rice", "Leftover rice ([pbs.org](https://www.pbs.org/spanish-rice))", no_blocks.clone())
+    assert !document.contains("spanish")
+    let terms: Vec<str> = keyword_terms("Tomato rice", "From https://example.com/spanish-rice", no_blocks)
+    let found: bool = false
+    for term in terms { if term == "spanish" { found = true } }
+    assert !found
+}
+
+// src/tests/search.rs: while_another_pass_indexes_a_library_a_search_only_counts_what_is_left
+test "src/tests/search.rs while_another_pass_indexes_a_library_a_search_only_counts_what_is_left" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        TestIndexCtrl.add_recipe("held-1", "held-user", "Stew", "", "t0")
+        TestIndexCtrl.add_recipe("held-2", "held-user", "Stew", "", "t0")
+        embed.TestCtrl.set_model(1u64)
+        let embedder: embed.Embedder = embed.Embedder.new("http://fake")
+        assert IndexSlots.claim("held-user")
+        assert refresh_user(embedder.clone(), "held-user")? == 2u64
+        assert embed.TestCtrl.texts().len() == 0u64
+        IndexSlots.release("held-user")
+        assert refresh_user(embedder.clone(), "held-user")? == 0u64
+        assert embed.TestCtrl.texts().len() == 2u64
+        assert refresh_user(embedder, "held-user")? == 0u64
+        assert embed.TestCtrl.texts().len() == 2u64
+    }
+}
+
+// src/tests/search.rs: a_new_embedding_model_rebuilds_every_vector
+test "src/tests/search.rs a_new_embedding_model_rebuilds_every_vector" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        seed_search_db()
+        embed.TestCtrl.set_model(1u64)
+        let old_model: embed.Embedder = embed.Embedder.new("http://old")
+        assert reindex(old_model.clone())? == 2u64
+        assert reindex(old_model)? == 0u64
+        embed.TestCtrl.set_model(2u64)
+        let new_model: embed.Embedder = embed.Embedder.new("http://new")
+        assert reindex(new_model)? == 2u64
+        let stored: Vec<f32> = match IndexStore.recipe_vector("r")? { .Some(v) => v, .None => [] }
+        let no_blocks: Vec<recipe.Block> = []
+        let document: str = recipe_document("Test", "A quick supper", no_blocks)
+        let expected: Vec<f32> = embed.TestCtrl.vector_for(document)
+        assert embed.dot(stored, expected) > 0.999f32
+    }
+}
+
+// src/tests/search.rs: while_the_index_is_mostly_unbuilt_a_search_uses_word_matches
+test "src/tests/search.rs while_the_index_is_mostly_unbuilt_a_search_uses_word_matches" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
+        TestIndexCtrl.add_recipe("wait-1", "wait-user", "Lamb stew", "", "t0")
+        TestIndexCtrl.add_recipe("wait-2", "wait-user", "Pea soup", "", "t0")
+        embed.TestCtrl.set_model(1u64)
+        let embedder: embed.Embedder = embed.Embedder.new("http://fake")
+        assert IndexSlots.claim("wait-user")
+        let outcome: Outcome = search(.Some(embedder), "wait-user", "stew")?
+        IndexSlots.release("wait-user")
+        assert outcome.ids == ["wait-1"]
+        assert outcome.notice.contains("2 recipes")
+        assert embed.TestCtrl.texts().len() == 0u64
+    }
+}

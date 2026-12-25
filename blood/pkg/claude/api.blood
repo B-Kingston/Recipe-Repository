@@ -1,0 +1,343 @@
+/// The live Anthropic Messages layer over `pkg/https`, plus list models and check.
+namespace claude;
+
+/// The Messages API layer for one API key (and optional custom base URL).
+pub layer Api(options: ApiOptions): llm.Model needs { https.Https, std.sys.Clock, std.tasks.Tasks } {
+    fn send(req: llm.Request) -> llm.Reply fails { llm.Error } {
+        send_turn(options, req)?
+    }
+
+    fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } {
+        list_models_with(options, cancel)?
+    }
+
+    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {
+        let _ = list_models_with(options, cancel)?
+    }
+}
+
+priv fn config_error(message: str) -> llm.Error {
+    llm.Error.config(message)
+}
+
+priv fn validate_options(opts: ApiOptions) -> Result<(), llm.Error> {
+    if opts.api_key.is_empty() {
+        return .Err(config_error("Missing API key for this AI provider."))
+    }
+    if !llm.header_safe_key(opts.api_key) {
+        return .Err(config_error("The Claude API key has spaces or characters a key never has."))
+    }
+    .Ok(())
+}
+
+priv fn retry_policy(opts: ApiOptions) -> llm.RetryPolicy {
+    llm.RetryPolicy {
+        max_attempts: opts.max_attempts,
+        base_delay_ms: opts.retry_base_ms,
+        max_delay_ms: opts.retry_max_ms,
+    }
+}
+
+priv fn sleep_ms(ms: u64, cancel: Option<std.tasks.CancelToken>) needs { std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    if ms == 0u64 { return }
+    let ns: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+    match cancel {
+        .Some(tok) => if std.tasks.CancelToken.wait_timeout(tok, ns) {
+            fail llm.Error.cancelled()
+        },
+        .None => {
+            let ns_signed: i64 = if ns > 9_223_372_036_854_775_807u64 { 9_223_372_036_854_775_807i64 } else { ns.to_i64() }
+            std.sys.Clock.sleep(std.time.Duration { ns: ns_signed })
+        },
+    }
+}
+
+priv fn check_cancel(cancel: Option<std.tasks.CancelToken>) -> () needs { std.tasks.Tasks } fails { llm.Error } {
+    match cancel {
+        .Some(tok) => if std.tasks.CancelToken.is_cancelled(tok) { fail llm.Error.cancelled() },
+        .None => (),
+    }
+}
+
+priv fn json_parse_bytes(bytes: [u8]) -> Option<std.json.Value> {
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    let options: std.json.ParseOptions = std.json.ParseOptions {
+        max_depth: 127u64,
+        surrogates: .Reject,
+    }
+    try {
+        let doc: std.json.Doc = std.json.Doc.parse_bytes_with(text, options)?
+        .Some(doc.root().to_value())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn http_error_from_response(opts: ApiOptions, r: https.Response) -> llm.Error {
+    let raw: str = std.text.from_utf8_lossy(r.body.view_of())
+    let detail: str = llm.utf16_take(llm.redact(raw, opts.api_key), 300u64)
+    let retry_after: Option<u64> = match r.header("retry-after") {
+        .Some(v) => llm.parse_retry_after(v),
+        .None => Option.None,
+    }
+    llm.http_error(r.status, detail, retry_after)
+}
+
+priv fn error_from_https(e: https.Error, deadline: llm.Deadline) -> llm.Error needs { std.sys.Clock } {
+    match e {
+        .InvalidUrl => llm.Error.config("The Claude base URL is not valid."),
+        .InvalidHeader => llm.Error.config("The Claude API key is not a valid header value."),
+        .UnsupportedScheme | .InsecureHttp => llm.Error.config("The Claude base URL must be https://."),
+        .Timeout { .. } => llm.Error.timeout("API request timed out."),
+        .Cancelled => llm.Error.cancelled(),
+        .BodyTooLarge { .. } => llm.Error.new(llm.ErrorKind.BadReply, "API returned too much data.", false),
+        .PrivateAddress => llm.Error.private_address("The address points to the home network and is not allowed for this service."),
+        .HttpStatus { status } => llm.http_error(status, "", Option.None),
+        other => {
+            let retryable: bool = true
+            let expired: bool = deadline.remaining_ms(std.sys.Clock.now()) is .None
+            if other is .Dns && expired {
+                llm.Error.timeout("API request exceeded its deadline.")
+            } else {
+                llm.Error.network("API request failed (${std.text.show(other)}).", retryable)
+            }
+        },
+    }
+}
+
+/// One HTTP exchange with retries on retryable statuses (429, 5xx incl. 529)
+/// and transport failures, honoring retry-after and one deadline.
+priv fn exchange(
+    opts: ApiOptions,
+    req: https.Request,
+    deadline: llm.Deadline,
+    cancel: Option<std.tasks.CancelToken>,
+
+) -> https.Response needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let policy: llm.RetryPolicy = retry_policy(opts)
+    let tries: u64 = 0u64
+    loop {
+        check_cancel(cancel)?
+        let remaining: u64 = match deadline.remaining_ms(std.sys.Clock.now()) {
+            .Some(ms) => ms,
+            .None => fail llm.Error.timeout("API request exceeded its deadline."),
+        }
+        let attempt_req: https.Request = req.clone()
+        let connect: u64 = if remaining < attempt_req.connect_timeout_ms {
+            remaining
+        } else { attempt_req.connect_timeout_ms }
+        attempt_req.connect_timeout_ms = connect
+        attempt_req.total_timeout_ms = remaining
+        let sent: Result<https.Response, https.Error> = try {
+            .Ok(https.Https.send(attempt_req, cancel)?)
+        } catch {
+            e => .Err(e),
+        }
+        match sent {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    break resp
+                }
+                let err: llm.Error = http_error_from_response(opts, resp)
+                let after: u64 = tries + 1u64
+                let rem2: u64 = match deadline.remaining_ms(std.sys.Clock.now()) {
+                    .Some(ms) => ms,
+                    .None => fail err,
+                }
+                match llm.plan_retry(policy, after, resp.status, err.retry_after_ms, rem2) {
+                    .Some(wait) => {
+                        tries = after
+                        check_cancel(cancel)?
+                        sleep_ms(wait, cancel)?
+                        check_cancel(cancel)?
+                    },
+                    .None => fail err,
+                }
+            },
+            .Err(he) => {
+                let err: llm.Error = error_from_https(he, deadline)
+                let after: u64 = tries + 1u64
+                if !err.retryable || after >= policy.max_attempts {
+                    fail err
+                }
+                let wait: u64 = policy.delay_ms(after, Option.None)
+                let rem2: u64 = match deadline.remaining_ms(std.sys.Clock.now()) {
+                    .Some(ms) => ms,
+                    .None => fail llm.Error.timeout("API request exceeded its deadline."),
+                }
+                if wait > rem2 { fail err }
+                tries = after
+                check_cancel(cancel)?
+                sleep_ms(wait, cancel)?
+                check_cancel(cancel)?
+            },
+        }
+    }
+}
+
+priv fn post_messages(
+    opts: ApiOptions,
+    req: llm.Request,
+    raw_continuation: Vec<std.json.Value>,
+    deadline: llm.Deadline,
+) -> ApiReply needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let body: std.json.Value = request_body(req, raw_continuation)
+    let encoded: str = std.json.encode(body)
+    let bytes: Vec<u8> = std.bytes.of_str(encoded)
+    let http_req: https.Request = https.Request {
+        method: https.Method.Post,
+        url: api_url(opts.base_url, "messages"),
+        headers: [
+            https.Header.text("Content-Type", "application/json"),
+            https.Header.text("x-api-key", opts.api_key),
+            https.Header.text("anthropic-version", ANTHROPIC_VERSION),
+            https.Header.text("User-Agent", https.DEFAULT_USER_AGENT),
+        ],
+        body: bytes,
+        connect_timeout_ms: 10_000u64,
+        total_timeout_ms: req.deadline_ms,
+        max_response_bytes: opts.max_response_bytes,
+        allow_private_ips: opts.allow_private,
+    }
+    let resp: https.Response = exchange(opts, http_req, deadline, req.cancel)?
+    match json_parse_bytes(resp.body.view_of()) {
+        .Some(data) => parse_reply(data, req.model),
+        .None => fail llm.Error.bad_reply("API returned a response that is not JSON."),
+    }
+}
+
+/// Runs one turn to completion: pause_turn continuations send the paused
+/// assistant content back unchanged, up to MAX_CONTINUATIONS, within one
+/// deadline. Content from every call is joined in order.
+priv fn send_turn(opts: ApiOptions, req: llm.Request) -> llm.Reply needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    validate_options(opts)?
+    let deadline: llm.Deadline = llm.deadline_at(std.sys.Clock.now(), req.deadline_ms)
+    let raw_continuation: Vec<std.json.Value> = []
+    let content: Vec<llm.Content> = []
+    let citations: Vec<llm.Citation> = []
+    let usage: llm.Usage = llm.Usage {}
+    let served: bool = false
+    let calls: u64 = 0u64
+    let model: str = req.model.clone()
+    let raw_stop: str = ""
+    let final_stop: llm.Stop = llm.Stop.EndTurn
+    loop {
+        check_cancel(req.cancel)?
+        let parsed: ApiReply = post_messages(opts, req, raw_continuation, deadline)?
+        for i in 0..parsed.reply.content.len() {
+            content.push(parsed.reply.content[i].clone())
+        }
+        for i in 0..parsed.reply.citations.len() {
+            let c: llm.Citation = parsed.reply.citations[i].clone()
+            let at: Option<u64> = find_citation(citations, c.url)
+            match at {
+                .Some(idx) => citations[idx].title = c.title,
+                .None => citations.push(c),
+            }
+        }
+        usage.input_tokens = std.u64.saturating_add(usage.input_tokens, parsed.reply.usage.input_tokens)
+        usage.output_tokens = std.u64.saturating_add(usage.output_tokens, parsed.reply.usage.output_tokens)
+        usage.cache_read_tokens = std.u64.saturating_add(usage.cache_read_tokens, parsed.reply.usage.cache_read_tokens)
+        usage.cache_write_tokens = std.u64.saturating_add(usage.cache_write_tokens, parsed.reply.usage.cache_write_tokens)
+        usage.reasoning_tokens = std.u64.saturating_add(usage.reasoning_tokens, parsed.reply.usage.reasoning_tokens)
+        if parsed.reply.served_search { served = true }
+        model = parsed.reply.model
+        if parsed.reply.stop is .Pause {
+            check_cancel(req.cancel)?
+            if !req.follow_pause {
+                raw_stop = parsed.reply.raw_stop
+                final_stop = .Pause
+                break
+            }
+            if calls >= MAX_CONTINUATIONS {
+                fail llm.Error.new(llm.ErrorKind.Server, "Anthropic web search did not finish its turn.", true)
+            }
+            for i in 0..parsed.raw_blocks.len() {
+                raw_continuation.push(parsed.raw_blocks[i].clone())
+            }
+            calls += 1u64
+            continue
+        }
+        raw_stop = parsed.reply.raw_stop
+        final_stop = parsed.reply.stop
+        break
+    }
+    llm.Reply {
+        content,
+        stop: final_stop,
+        usage,
+        model,
+        served_search: served,
+        citations,
+        raw_stop,
+    }
+}
+
+priv fn find_citation(citations: Vec<llm.Citation>, url: str) -> Option<u64> {
+    for i in 0..citations.len() {
+        if citations[i].url == url { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn list_models_page(
+    opts: ApiOptions,
+    url: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> std.json.Value needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    let deadline: llm.Deadline = llm.deadline_at(std.sys.Clock.now(), MODEL_LIST_TIMEOUT_MS)
+    let http_req: https.Request = https.Request {
+        method: https.Method.Get,
+        url: url.clone(),
+        headers: [
+            https.Header.text("x-api-key", opts.api_key),
+            https.Header.text("anthropic-version", ANTHROPIC_VERSION),
+            https.Header.text("User-Agent", https.DEFAULT_USER_AGENT),
+        ],
+        body: [],
+        connect_timeout_ms: 10_000u64,
+        total_timeout_ms: MODEL_LIST_TIMEOUT_MS,
+        max_response_bytes: opts.max_response_bytes,
+        allow_private_ips: opts.allow_private,
+    }
+    let resp: https.Response = exchange(opts, http_req, deadline, cancel)?
+    match json_parse_bytes(resp.body.view_of()) {
+        .Some(data) => data,
+        .None => fail llm.Error.bad_reply("API returned a response that is not JSON."),
+    }
+}
+
+/// `GET /v1/models?limit=1000[&after_id=]` following pagination up to 20 pages.
+priv fn list_models_with(opts: ApiOptions, cancel: Option<std.tasks.CancelToken>) -> Vec<str> needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
+    validate_options(opts)?
+    let models: Vec<str> = []
+    let after: Option<str> = Option.None
+    for _page in 0..MODEL_LIST_MAX_PAGES {
+        let base_url: str = api_url(opts.base_url, "models")
+        let url: str = ""
+        url.push(base_url)
+        url.push("?limit=1000")
+        match after.clone() {
+            .Some(id) => {
+                url.push("&after_id=")
+                std.url.encode_component(mut url, id)
+            },
+            .None => (),
+        }
+        let data: std.json.Value = list_models_page(opts, url, cancel)?
+        let (ids, next) = parse_models_page(data)
+        for i in 0..ids.len() {
+            let id: str = ids[i].clone()
+            if !models.contains(id.clone()) { models.push(id) }
+        }
+        match next {
+            .Some(id) => after = Option.Some(id),
+            .None => break,
+        }
+    }
+    models
+}

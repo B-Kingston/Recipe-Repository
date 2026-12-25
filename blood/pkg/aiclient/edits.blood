@@ -1,0 +1,666 @@
+/// The recipe chat's edit tools: working-copy edits that never touch the saved
+/// recipe. Port of pi/recipe-edits.ts, keeping each item's `from` origin.
+namespace aiclient;
+
+priv const STEP_PREVIEW_CHARS: u64 = 90u64;
+
+priv fn pos_schema(description: str) -> std.json.Value {
+    integer_schema(1u64, description)
+}
+
+priv fn ingredient_lines_schema() -> std.json.Value {
+    string_array_schema("The ingredient lines this step lists, each as quantity, unit, and name, e.g. \"200 g butter\".")
+}
+
+/// Schema definitions for the edit tools, in pi/recipe-edits.ts order.
+priv fn edit_tools() -> Vec<llm.Tool> {
+    let position: str = "The ingredient's number in the current list."
+    let step_position: str = "The step's number in the current method."
+    [
+        llm.Tool {
+            name: "show_recipe",
+            description: "Show the recipe as your edits so far have left it: details, numbered ingredients, and numbered steps. Read-only; use it to check numbers or your edits. Never call a change tool just to look.",
+            schema: object_schema([], []),
+        },
+        llm.Tool {
+            name: "change_details",
+            description: "Only when the cook asked for a change: change the recipe's title, description, servings, or prep and cook times. Leave out what stays the same.",
+            schema: object_schema([
+                ("title", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
+                ("description", jobj([("type", jstr("string"))])),
+                ("servings", integer_schema(1u64, "")),
+                ("prepMinutes", integer_schema(0u64, "")),
+                ("cookMinutes", integer_schema(0u64, "")),
+            ], []),
+        },
+        llm.Tool {
+            name: "add_ingredient",
+            description: "Only when the cook asked for a change: add an ingredient to the ingredient list.",
+            schema: object_schema([
+                ("name", jobj([("type", jstr("string")), ("minLength", juint(1u64)), ("description", jstr("The ingredient, e.g. \"unsalted butter, softened\"."))])),
+                ("quantity", string_schema("e.g. \"200\" or \"1/2\"; empty for \"to taste\".")),
+                ("unit", string_schema("e.g. \"g\", \"tbsp\"; empty when the quantity is a count.")),
+                ("optional", bool_schema()),
+                ("position", pos_schema("Where it goes in the list, counting from 1; the end when left out.")),
+            ], ["name"]),
+        },
+        llm.Tool {
+            name: "change_ingredient",
+            description: "Only when the cook asked for a change: change one ingredient's name, quantity, unit, or whether it is optional. Leave out what stays the same. Update the steps that list it too.",
+            schema: object_schema([
+                ("ingredient", pos_schema(position)),
+                ("name", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
+                ("quantity", jobj([("type", jstr("string"))])),
+                ("unit", jobj([("type", jstr("string"))])),
+                ("optional", bool_schema()),
+            ], ["ingredient"]),
+        },
+        llm.Tool {
+            name: "remove_ingredient",
+            description: "Only when the cook asked for a change: remove one ingredient from the list. Update the steps that list it too.",
+            schema: object_schema([("ingredient", pos_schema(position))], ["ingredient"]),
+        },
+        llm.Tool {
+            name: "move_ingredient",
+            description: "Only when the cook asked for a change: move one ingredient to another place in the list.",
+            schema: object_schema([
+                ("ingredient", pos_schema(position)),
+                ("to", pos_schema("Its new number.")),
+            ], ["ingredient", "to"]),
+        },
+        llm.Tool {
+            name: "add_step",
+            description: "Only when the cook asked for a change: add a step to the method.",
+            schema: object_schema([
+                ("text", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
+                ("ingredients", ingredient_lines_schema()),
+                ("position", pos_schema("Its step number; the end when left out.")),
+            ], ["text"]),
+        },
+        llm.Tool {
+            name: "change_step",
+            description: "Only when the cook asked for a change: rewrite one step, or replace the ingredient lines it lists. Leave out what stays the same.",
+            schema: object_schema([
+                ("step", pos_schema(step_position)),
+                ("text", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
+                ("ingredients", ingredient_lines_schema()),
+            ], ["step"]),
+        },
+        llm.Tool {
+            name: "remove_step",
+            description: "Only when the cook asked for a change: remove one step from the method.",
+            schema: object_schema([("step", pos_schema(step_position))], ["step"]),
+        },
+        llm.Tool {
+            name: "move_step",
+            description: "Only when the cook asked for a change: move one step to another place in the method.",
+            schema: object_schema([
+                ("step", pos_schema(step_position)),
+                ("to", pos_schema("Its new number.")),
+            ], ["step", "to"]),
+        },
+    ]
+}
+
+priv fn edit_tool_names() -> Vec<str> {
+    ["show_recipe", "change_details", "add_ingredient", "change_ingredient", "remove_ingredient", "move_ingredient", "add_step", "change_step", "remove_step", "move_step"]
+}
+
+priv fn is_edit_tool(name: str) -> bool {
+    for n in edit_tool_names() {
+        if n == name { return true }
+    }
+    false
+}
+
+priv fn json_text(v: Option<std.json.Value>) -> str {
+    match v {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+/// A whole number the model sent, as a number or a numeric string ("2").
+priv fn whole(v: Option<std.json.Value>) -> Option<i64> {
+    match v {
+        .None => Option.None,
+        .Some(.Str { value }) => {
+            let t: str = mediatext.uni_trim(value)
+            if t.is_empty() { return Option.None }
+            for i in 0..t.len() {
+                let b: u8 = t.byte(i)
+                if b < '0' || b > '9' { return Option.None }
+            }
+            let parsed: Option<i64> = try {
+                Option.Some(std.num.parse_i64(t)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+            parsed
+        },
+        .Some(x) => json_integer(Option.Some(x.clone())),
+    }
+}
+priv fn count_of(v: Option<std.json.Value>) -> Option<i64> {
+    match whole(v) {
+        .Some(n) => if n >= 0i64 { Option.Some(n) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn lines(value: Option<std.json.Value>) -> Option<Vec<str>> {
+    match value {
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let t: str = mediatext.uni_trim(json_text(Option.Some(items.get(i).clone())))
+                if !t.is_empty() { out.push(t) }
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+/// The working copy of the host's recipe snapshot, or None without a title.
+priv fn recipe_draft(value: std.json.Value) -> Option<recipe.Proposal> {
+    match value {
+        .Object { .. } => (),
+        _ => return Option.None,
+    }
+    let title: str = mediatext.uni_trim(json_text(field(value, "title")))
+    if title.is_empty() { return Option.None }
+    let ingredients: Vec<recipe.ProposedIngredient> = []
+    match field(value, "ingredients") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let entry: std.json.Value = match items.get(i) {
+                    .Object { .. } => items.get(i).clone(),
+                    _ => jobj([]),
+                }
+                ingredients.push(recipe.ProposedIngredient {
+                    from: Option.Some(i),
+                    name: json_text(field(entry, "name")),
+                    quantity: json_text(field(entry, "quantity")),
+                    unit: json_text(field(entry, "unit")),
+                    optional: as_bool(field_or_null(entry, "optional")) ?? false,
+                })
+            }
+        },
+        _ => (),
+    }
+    let steps: Vec<recipe.ProposedStep> = []
+    match field(value, "steps") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let entry: std.json.Value = match items.get(i) {
+                    .Object { .. } => items.get(i).clone(),
+                    _ => jobj([]),
+                }
+                let uses: Vec<str> = match lines(field(entry, "ingredients")) {
+                    .Some(v) => v,
+                    .None => [],
+                }
+                steps.push(recipe.ProposedStep {
+                    from: Option.Some(i),
+                    text: json_text(field(entry, "text")),
+                    ingredients: uses,
+                })
+            }
+        },
+        _ => (),
+    }
+    Option.Some(recipe.Proposal {
+        title,
+        description: json_text(field(value, "description")),
+        servings: count_of(field(value, "servings")),
+        prep_minutes: count_of(field(value, "prepMinutes")),
+        cook_minutes: count_of(field(value, "cookMinutes")),
+        ingredients,
+        steps,
+    })
+}
+
+/// A deep copy so a proposal can be compared with the recipe it started from.
+priv fn copy_draft(d: recipe.Proposal) -> recipe.Proposal {
+    let ings: Vec<recipe.ProposedIngredient> = []
+    for i in 0..d.ingredients.len() {
+        ings.push(recipe.ProposedIngredient {
+            from: d.ingredients[i].from,
+            name: d.ingredients[i].name.clone(),
+            quantity: d.ingredients[i].quantity.clone(),
+            unit: d.ingredients[i].unit.clone(),
+            optional: d.ingredients[i].optional,
+        })
+    }
+    let steps: Vec<recipe.ProposedStep> = []
+    for i in 0..d.steps.len() {
+        let uses: Vec<str> = []
+        for j in 0..d.steps[i].ingredients.len() {
+            uses.push(d.steps[i].ingredients[j].clone())
+        }
+        steps.push(recipe.ProposedStep {
+            from: d.steps[i].from,
+            text: d.steps[i].text.clone(),
+            ingredients: uses,
+        })
+    }
+    recipe.Proposal {
+        title: d.title.clone(),
+        description: d.description.clone(),
+        servings: d.servings,
+        prep_minutes: d.prep_minutes,
+        cook_minutes: d.cook_minutes,
+        ingredients: ings,
+        steps,
+    }
+}
+
+/// The recipe's visible content without origins (what the cook would see).
+priv fn visible_json(d: recipe.Proposal) -> str {
+    let ings: Vec<std.json.Value> = []
+    for i in 0..d.ingredients.len() {
+        let g: recipe.ProposedIngredient = d.ingredients[i]
+        ings.push(jobj([
+            ("name", jstr(g.name)),
+            ("quantity", jstr(g.quantity)),
+            ("unit", jstr(g.unit)),
+            ("optional", jbool(g.optional)),
+        ]))
+    }
+    let steps: Vec<std.json.Value> = []
+    for i in 0..d.steps.len() {
+        let s: recipe.ProposedStep = d.steps[i]
+        let linesj: Vec<std.json.Value> = []
+        for j in 0..s.ingredients.len() { linesj.push(jstr(s.ingredients[j])) }
+        steps.push(jobj([
+            ("text", jstr(s.text)),
+            ("ingredients", jarr(linesj)),
+        ]))
+    }
+    let value: std.json.Value = jobj([
+        ("title", jstr(d.title)),
+        ("description", jstr(d.description)),
+        ("servings", opt_i64(d.servings)),
+        ("prepMinutes", opt_i64(d.prep_minutes)),
+        ("cookMinutes", opt_i64(d.cook_minutes)),
+        ("ingredients", jarr(ings)),
+        ("steps", jarr(steps)),
+    ])
+    aiwire.canonical_json(value)
+}
+
+priv fn opt_i64(v: Option<i64>) -> std.json.Value {
+    match v { .Some(n) => jint(n), .None => .Null }
+}
+
+/// Whether the edits changed anything the cook would see.
+priv fn draft_changed(original: recipe.Proposal, draft: recipe.Proposal) -> bool {
+    visible_json(original) != visible_json(draft)
+}
+
+priv fn ingredient_line(g: recipe.ProposedIngredient) -> str {
+    let parts: Vec<str> = []
+    let q: str = mediatext.uni_trim(g.quantity)
+    let u: str = mediatext.uni_trim(g.unit)
+    let n: str = mediatext.uni_trim(g.name)
+    if !q.is_empty() { parts.push(q) }
+    if !u.is_empty() { parts.push(u) }
+    if !n.is_empty() { parts.push(n) }
+    let line: str = std.text.join(parts, " ")
+    if g.optional {
+        let out: str = line
+        out.push(" (optional)")
+        return out
+    }
+    line
+}
+
+priv fn step_preview(step: recipe.ProposedStep) -> str {
+    let body: str = if llm.utf16_len(step.text) > STEP_PREVIEW_CHARS {
+        let cut: str = llm.utf16_take(step.text, STEP_PREVIEW_CHARS)
+        let trimmed: str = mediatext.uni_trim_end(cut)
+        let out: str = trimmed
+        out.push("…")
+        out
+    } else { step.text.clone() }
+    if step.ingredients.len() > 0u64 {
+        let out: str = body
+        out.push(" [uses: ")
+        out.push(std.text.join(step.ingredients, "; "))
+        out.push("]")
+        return out
+    }
+    body
+}
+
+priv fn details_line(d: recipe.Proposal) -> str {
+    let out: str = "Title: "
+    out.push(d.title)
+    out.push("\nDescription: ")
+    let desc: str = mediatext.uni_trim(d.description)
+    if desc.is_empty() { out.push("none") } else { out.push(desc) }
+    out.push("\nServings: ")
+    match d.servings {
+        .Some(n) => out.push_i64(n),
+        .None => out.push("not set"),
+    }
+    out.push(" · Prep: ")
+    match d.prep_minutes {
+        .Some(n) => { out.push_i64(n); out.push(" min") },
+        .None => out.push("not set"),
+    }
+    out.push(" · Cook: ")
+    match d.cook_minutes {
+        .Some(n) => { out.push_i64(n); out.push(" min") },
+        .None => out.push("not set"),
+    }
+    out
+}
+
+priv fn ingredient_list(d: recipe.Proposal) -> str {
+    if d.ingredients.len() == 0u64 { return "Ingredients now: none." }
+    let out: str = "Ingredients now:"
+    for i in 0..d.ingredients.len() {
+        out.push("\n")
+        out.push_u64(i + 1u64)
+        out.push(". ")
+        out.push(ingredient_line(d.ingredients[i]))
+    }
+    out
+}
+
+priv fn step_list(d: recipe.Proposal) -> str {
+    if d.steps.len() == 0u64 { return "Method now: no steps." }
+    let out: str = "Method now:"
+    for i in 0..d.steps.len() {
+        out.push("\n")
+        out.push_u64(i + 1u64)
+        out.push(". ")
+        out.push(step_preview(d.steps[i]))
+    }
+    out
+}
+
+/// 0-based index from a 1-based number the model gave, or None.
+priv fn index_of(v: Option<std.json.Value>, length: u64) -> Option<u64> {
+    match whole(v) {
+        .Some(n) => {
+            if n >= 1i64 && n.to_u64() <= length {
+                Option.Some((n - 1i64).to_u64())
+            } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+/// 0-based insert position from an optional 1-based number: the end when
+/// absent, clamped into the list otherwise.
+priv fn insert_at(v: Option<std.json.Value>, length: u64) -> u64 {
+    match whole(v) {
+        .None => length,
+        .Some(n) => {
+            if n <= 1i64 {
+                // Math.min(Math.max(number - 1, 0), length)
+                0u64
+            } else {
+                let p: u64 = (n - 1i64).to_u64()
+                if p > length { length } else { p }
+            }
+        },
+    }
+}
+
+priv fn optional_text(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(.Str { value }) => Option.Some(mediatext.uni_trim(value)),
+        _ => Option.None,
+    }
+}
+
+priv fn remove_ingredient_at(mut d: recipe.Proposal, at: u64) -> recipe.ProposedIngredient {
+    let got: Option<recipe.ProposedIngredient> = try {
+        Option.Some(d.ingredients.remove(at)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    match got {
+        .Some(x) => x,
+        .None => recipe.ProposedIngredient { from: Option.None, name: "", quantity: "", unit: "", optional: false },
+    }
+}
+
+priv fn remove_step_at(mut d: recipe.Proposal, at: u64) -> recipe.ProposedStep {
+    let got: Option<recipe.ProposedStep> = try {
+        Option.Some(d.steps.remove(at)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    match got {
+        .Some(x) => x,
+        .None => recipe.ProposedStep { from: Option.None, text: "", ingredients: [] },
+    }
+}
+
+priv fn move_ingredient(mut d: recipe.Proposal, from: u64, to: u64) {
+    let item: recipe.ProposedIngredient = remove_ingredient_at(mut d, from)
+    let _ = d.ingredients.insert(to, item) ?? ()
+}
+
+priv fn move_step(mut d: recipe.Proposal, from: u64, to: u64) {
+    let item: recipe.ProposedStep = remove_step_at(mut d, from)
+    let _ = d.steps.insert(to, item) ?? ()
+}
+
+/// Runs one edit tool against the working copy. Bad numbers and empty text
+/// are error results naming what to fix; the copy is left as it was.
+priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Value) -> ToolOutput {
+    if name == "show_recipe" {
+        return ToolOutput.ok("${details_line(draft)}\n\n${ingredient_list(draft)}\n\n${step_list(draft)}")
+    }
+    if name == "change_details" {
+        let title: Option<str> = optional_text(field(args, "title"))
+        match title {
+            .Some(t) => if t.is_empty() { return ToolOutput.err("The title cannot be empty.") },
+            .None => (),
+        }
+        let changes: Vec<str> = []
+        match title {
+            .Some(t) => {
+                draft.title = t
+                changes.push("title")
+            },
+            .None => (),
+        }
+        match optional_text(field(args, "description")) {
+            .Some(d) => {
+                draft.description = d
+                changes.push("description")
+            },
+            .None => (),
+        }
+        let sv: Option<i64> = count_of(field(args, "servings"))
+        match sv {
+            .Some(v) => if v != 0i64 {
+                draft.servings = Option.Some(v)
+                changes.push("servings")
+            },
+            .None => (),
+        }
+        match count_of(field(args, "prepMinutes")) {
+            .Some(v) => {
+                draft.prep_minutes = Option.Some(v)
+                changes.push("prepMinutes")
+            },
+            .None => (),
+        }
+        match count_of(field(args, "cookMinutes")) {
+            .Some(v) => {
+                draft.cook_minutes = Option.Some(v)
+                changes.push("cookMinutes")
+            },
+            .None => (),
+        }
+        if changes.len() == 0u64 {
+            return ToolOutput.err("Nothing changed: give the details to change. To look at the recipe, call show_recipe.\n${details_line(draft)}")
+        }
+        return ToolOutput.ok("Changed ${std.text.join(changes, ", ")}.")
+    }
+    if name == "add_ingredient" {
+        let iname: str = mediatext.uni_trim(json_text(field(args, "name")))
+        if iname.is_empty() { return ToolOutput.err("The ingredient needs a name.") }
+        let at: u64 = insert_at(field(args, "position"), draft.ingredients.len())
+        let item: recipe.ProposedIngredient = recipe.ProposedIngredient {
+            from: Option.None,
+            name: iname,
+            quantity: mediatext.uni_trim(json_text(field(args, "quantity"))),
+            unit: mediatext.uni_trim(json_text(field(args, "unit"))),
+            optional: as_bool(field_or_null(args, "optional")) ?? false,
+        }
+        let _ = draft.ingredients.insert(at, item) ?? ()
+        return ToolOutput.ok("Added as ingredient ${at + 1u64}. ${ingredient_list(draft)}")
+    }
+    if name == "change_ingredient" {
+        let at: Option<u64> = index_of(field(args, "ingredient"), draft.ingredients.len())
+        let idx: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "ingredient"))
+                return ToolOutput.err("There is no ingredient $bad. ${ingredient_list(draft)}")
+            },
+        }
+        let iname: Option<str> = optional_text(field(args, "name"))
+        match iname.clone() {
+            .Some(t) => if t.is_empty() { return ToolOutput.err("The ingredient name cannot be empty.") },
+            .None => (),
+        }
+        let quantity: Option<str> = optional_text(field(args, "quantity"))
+        let unit: Option<str> = optional_text(field(args, "unit"))
+        let optional: Option<bool> = as_bool(field_or_null(args, "optional"))
+        if iname is .None && quantity is .None && unit is .None && optional is .None {
+            return ToolOutput.err("Nothing to change: give the name, quantity, unit, or whether it is optional.")
+        }
+        match iname {
+            .Some(t) => draft.ingredients[idx].name = t,
+            .None => (),
+        }
+        match quantity {
+            .Some(t) => draft.ingredients[idx].quantity = t,
+            .None => (),
+        }
+        match unit {
+            .Some(t) => draft.ingredients[idx].unit = t,
+            .None => (),
+        }
+        match optional {
+            .Some(b) => draft.ingredients[idx].optional = b,
+            .None => (),
+        }
+        return ToolOutput.ok("Ingredient ${idx + 1u64} is now: ${ingredient_line(draft.ingredients[idx])}.")
+    }
+    if name == "remove_ingredient" {
+        let at: Option<u64> = index_of(field(args, "ingredient"), draft.ingredients.len())
+        let idx: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "ingredient"))
+                return ToolOutput.err("There is no ingredient $bad. ${ingredient_list(draft)}")
+            },
+        }
+        let removed: recipe.ProposedIngredient = remove_ingredient_at(mut draft, idx)
+        return ToolOutput.ok("Removed ${ingredient_line(removed)}. ${ingredient_list(draft)}")
+    }
+    if name == "move_ingredient" {
+        let at: Option<u64> = index_of(field(args, "ingredient"), draft.ingredients.len())
+        let from: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "ingredient"))
+                return ToolOutput.err("There is no ingredient $bad. ${ingredient_list(draft)}")
+            },
+        }
+        let to_at: Option<u64> = index_of(field(args, "to"), draft.ingredients.len())
+        let to: u64 = match to_at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "to"))
+                return ToolOutput.err("There is no place $bad: the list has ${draft.ingredients.len()}.")
+            },
+        }
+        move_ingredient(mut draft, from, to)
+        return ToolOutput.ok("Moved. ${ingredient_list(draft)}")
+    }
+    if name == "add_step" {
+        let body: str = mediatext.uni_trim(json_text(field(args, "text")))
+        if body.is_empty() { return ToolOutput.err("The step needs text.") }
+        let at: u64 = insert_at(field(args, "position"), draft.steps.len())
+        let uses: Vec<str> = match lines(field(args, "ingredients")) {
+            .Some(v) => v,
+            .None => [],
+        }
+        let item: recipe.ProposedStep = recipe.ProposedStep { from: Option.None, text: body, ingredients: uses }
+        let _ = draft.steps.insert(at, item) ?? ()
+        return ToolOutput.ok("Added as step ${at + 1u64}. ${step_list(draft)}")
+    }
+    if name == "change_step" {
+        let at: Option<u64> = index_of(field(args, "step"), draft.steps.len())
+        let idx: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "step"))
+                return ToolOutput.err("There is no step $bad. ${step_list(draft)}")
+            },
+        }
+        let body: Option<str> = optional_text(field(args, "text"))
+        match body.clone() {
+            .Some(t) => if t.is_empty() { return ToolOutput.err("The step text cannot be empty.") },
+            .None => (),
+        }
+        let uses: Option<Vec<str>> = lines(field(args, "ingredients"))
+        if body is .None && uses is .None {
+            return ToolOutput.err("Nothing to change: give the text or the ingredient lines.")
+        }
+        match body {
+            .Some(t) => draft.steps[idx].text = t,
+            .None => (),
+        }
+        match uses {
+            .Some(v) => draft.steps[idx].ingredients = v,
+            .None => (),
+        }
+        return ToolOutput.ok("Step ${idx + 1u64} is now: ${step_preview(draft.steps[idx])}")
+    }
+    if name == "remove_step" {
+        let at: Option<u64> = index_of(field(args, "step"), draft.steps.len())
+        let idx: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "step"))
+                return ToolOutput.err("There is no step $bad. ${step_list(draft)}")
+            },
+        }
+        let _removed: recipe.ProposedStep = remove_step_at(mut draft, idx)
+        return ToolOutput.ok("Removed step ${idx + 1u64}. ${step_list(draft)}")
+    }
+    if name == "move_step" {
+        let at: Option<u64> = index_of(field(args, "step"), draft.steps.len())
+        let from: u64 = match at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "step"))
+                return ToolOutput.err("There is no step $bad. ${step_list(draft)}")
+            },
+        }
+        let to_at: Option<u64> = index_of(field(args, "to"), draft.steps.len())
+        let to: u64 = match to_at {
+            .Some(i) => i,
+            .None => {
+                let bad: str = js_string(field(args, "to"))
+                return ToolOutput.err("There is no step $bad: the method has ${draft.steps.len()}.")
+            },
+        }
+        move_step(mut draft, from, to)
+        return ToolOutput.ok("Moved. ${step_list(draft)}")
+    }
+    ToolOutput.err("Unknown tool $name.")
+}

@@ -1,0 +1,661 @@
+namespace aiworker;
+
+priv const GOOD_RECIPE: str = r#"{"title":"Toast","plateName":"Toast","description":"","prepMinutes":1,"cookMinutes":3,"servings":1,"servingChoices":[1,2,4],"ingredients":[{"name":"bread","quantity":"1","unit":"slice","optional":false}],"steps":[{"text":"Heat pan.","chartLabel":"heat pan","timerSeconds":0,"ingredientUses":[],"inputSteps":[],"ingredients":[]},{"text":"Toast until golden.","chartLabel":"toast bread","timerSeconds":180,"ingredientUses":[{"ingredient":0,"amount":"1 slice"}],"inputSteps":[0],"ingredients":["1 slice bread"]}]}"#;
+priv const GOOD_REPLY: str = "{\"recipe\":${GOOD_RECIPE},\"sources\":[]}";
+
+priv shareable service Captured { fn text() -> str; }
+priv layer CaptureLog: std.Log, Captured {
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sync.Mutex.with<str, ()>(lines, |mut text: str| {
+            text.push("${level.as_str()} $msg")
+            for f in fields {
+                match f {
+                    .Str(k, v) => { text.push(" $k=$v") },
+                    .Int(k, v) => { text.push(" $k=$v") },
+                    .Uint(k, v) => { text.push(" $k=$v") },
+                    .Float(k, v) => { text.push(" $k=$v") },
+                    .Bool(k, v) => { text.push(" $k=$v") },
+                }
+            }
+            text.push("\n")
+        })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { Option.None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn text() -> str { std.sync.Mutex.with<str, str>(lines, |mut text: str| -> str { text.clone() }) }
+}
+
+priv fn fast_timeouts() -> Timeouts {
+    Timeouts { pi_ns: 5_000_000_000u64, model_ns: 5_000_000_000u64, cleaner_ns: 5_000_000_000u64, backoff_ns: 1_000_000u64 }
+}
+
+priv fn seed_user(id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)",
+        [sql.text(id), sql.text(id), sql.text("x"), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+    ()
+}
+
+priv fn add_endpoint(user_id: str, spec: str, base_url: str, api_key: str, model: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let id: str = settings.insert_endpoint(user_id, "Test endpoint", spec, base_url, api_key, model)?
+    settings.set_app_setting(user_id, "ai_provider", id.clone())?
+    id
+}
+
+priv fn claude_reply(text: str) -> https.StubReply {
+    let encoded: str = std.json.encode<str>(text.clone())
+    let body: str = "{\"content\":[{\"type\":\"text\",\"text\":$encoded}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn openai_chat_reply(text: str) -> https.StubReply {
+    let encoded: str = std.json.encode<str>(text.clone())
+    let body: str = "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":$encoded}}]}"
+    https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn json_reply(status: u16, body: str) -> https.StubReply {
+    https.StubReply { status, headers: [], body: std.bytes.of_str(body) }
+}
+
+priv fn create_evidence() -> mediatext.MediaEvidence {
+    mediatext.MediaEvidence {
+        source_url: "https://example.com/v",
+        title: "Video",
+        description: "A soup",
+        duration_seconds: Option.None,
+        audio_transcript: "Boil carrots.",
+        audio_segments: [],
+        ocr: [],
+        warnings: [],
+        cleaned_recipe_text: "",
+    }
+}
+
+priv fn test_responses_reply(text: str) -> https.StubReply {
+    let encoded: str = std.json.encode<str>(text.clone())
+    let body: str = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":$encoded,\"annotations\":[]}]}]}"
+    json_reply(200u16, body)
+}
+
+priv fn test_anthropic_messages_url(base: str) -> str {
+    let b: str = base.clone()
+    while b.ends_with("/") { b = b[0u64..b.len() - 1u64].clone() }
+    if b == "" { return "https://api.anthropic.com/v1/messages" }
+    if b.ends_with("/v1") { "$b/messages" } else { "$b/v1/messages" }
+}
+
+/// Every provider preset offered by Settings creates an endpoint that counts as
+/// ready and generates through a stub: native OpenAI Responses, native Anthropic,
+/// all OpenAI-style built-ins, a custom private OpenAI-compatible server with a
+/// key and without one, and a custom Anthropic-compatible server.
+test "every PROVIDER_PRESETS entry is configured and generates through a stub" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let total: u64 = settings.PROVIDER_PRESETS.len() + 2u64
+        for i in 0u64..total {
+            let p: settings.ProviderPreset = if i < settings.PROVIDER_PRESETS.len() {
+                settings.PROVIDER_PRESETS[i].clone()
+            } else if i == settings.PROVIDER_PRESETS.len() {
+                settings.ProviderPreset {
+                    key: "custom-openai",
+                    label: "Other server (OpenAI-compatible)",
+                    spec: settings.OPENAI_COMPATIBLE_SPEC,
+                    base_url: "",
+                    default_model: "",
+                    custom: true,
+                }
+            } else {
+                settings.ProviderPreset {
+                    key: "custom-anthropic",
+                    label: "Other server (Anthropic-compatible)",
+                    spec: settings.ANTHROPIC_SPEC,
+                    base_url: "",
+                    default_model: settings.DEFAULT_ANTHROPIC_MODEL.clone(),
+                    custom: true,
+                }
+            }
+            let custom_base: str = if p.key == "custom-openai" {
+                if i == settings.PROVIDER_PRESETS.len() { "http://127.0.0.1:11435/v1" } else { "http://127.0.0.1:11434/v1" }
+            } else if p.key == "custom-anthropic" {
+                if i >= settings.PROVIDER_PRESETS.len() { "http://127.0.0.1:11437" } else { "http://127.0.0.1:11436" }
+            } else { "" }
+            let form_base: str = if p.custom { custom_base.clone() } else { "" }
+            let form_key: str = if p.key == "custom-openai" && i == settings.PROVIDER_PRESETS.len() { "" } else { "test-key-123456" }
+            let form_model: str = if p.key == "custom-openai" { "stub-model" } else if p.key == "custom-anthropic" { settings.DEFAULT_ANTHROPIC_MODEL.clone() } else { "" }
+            let id: str = setup.create_endpoint("u1", p.key.clone(), form_base, form_key, form_model)?
+            assert setup.api_ready("u1")
+            let stored: settings.Endpoint = settings.find_endpoint("u1", id.clone())? ?? (fail web.Error.Internal("missing endpoint"))
+            let base: str = if p.spec == settings.ANTHROPIC_SPEC {
+                test_anthropic_messages_url(stored.base_url.clone())
+            } else {
+                let resolved: str = openai.resolve_base_url(p.spec.clone(), stored.base_url.clone())
+                if aiclient.openai_uses_responses(aiwire.EndpointInfo {
+                    id: stored.id.clone(), name: stored.name.clone(), spec: stored.spec.clone(),
+                    base_url: stored.base_url.clone(), api_key: stored.api_key.clone(), model: stored.model.clone(),
+                }) { "${resolved}/responses" } else { "${resolved}/chat/completions" }
+            }
+            let reply: https.StubReply = if p.spec == settings.ANTHROPIC_SPEC {
+                claude_reply(GOOD_REPLY)
+            } else if p.spec == settings.OPENAI_SPEC && base.ends_with("/responses") {
+                test_responses_reply(GOOD_REPLY)
+            } else {
+                openai_chat_reply(GOOD_REPLY)
+            }
+            https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: base.clone() }, reply)
+            let before: u64 = https.StubCtrl.count()
+            let got: GenerateReply = Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })?
+            assert got.recipe.title == "Toast" && got.sources.len() == 0u64
+            assert https.StubCtrl.count() == before + 1u64
+            let seen: Vec<https.Request> = https.StubCtrl.requests()
+            let last: https.Request = seen[seen.len() - 1u64].clone()
+            assert last.url == base
+            assert last.allow_private_ips == p.custom
+        }
+    }
+}
+
+test "generate calls a custom private Anthropic endpoint without logging the key and clears login health" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, CaptureLog, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "anthropic", "http://127.0.0.1:11434", "sk-ant-secret-key-1234", "claude-sonnet-5-5")?
+        settings.mark_login_refused(settings.Login.Endpoint { id: ep_id.clone() }, true)?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://127.0.0.1:11434/v1/messages" }, claude_reply(GOOD_REPLY))
+        let reply: GenerateReply = Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })?
+        assert reply.recipe.title == "Toast" && reply.sources.len() == 0u64
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64 && seen[0].allow_private_ips
+        assert std.text.from_utf8_slice(seen[0].body.view_of())? .contains("Return only one JSON object")
+        let logs: str = Captured.text()
+        assert logs.contains("LLM request") && logs.contains("LLM response")
+        assert !logs.contains("sk-ant-secret-key-1234") && !logs.contains("secret-key")
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
+        assert !ep.auth_failed
+    }
+}
+
+test "generate works through an OpenAI-compatible local endpoint with no key" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _ep: str = add_endpoint("u1", "openai-compatible", "http://127.0.0.1:1234/v1", "", "llama")?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://127.0.0.1:1234/v1/chat/completions" }, openai_chat_reply(GOOD_REPLY))
+        let reply: GenerateReply = Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })?
+        assert reply.recipe.title == "Toast"
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64 && seen[0].allow_private_ips
+    }
+}
+
+test "a refused endpoint login is stamped, never retried, and reads as the endpoint message" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, CaptureLog, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-secret-key-1234", "claude-sonnet-5-5")?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            json_reply(401u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key sk-ant-secret-key-1234\"}}"))
+        let refused: Result<GenerateReply, web.Error> = try { .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })? } } catch { e => .Err { error: e } }
+        match refused {
+            .Err(error) => match error {
+                web.Error.AiLoginRefused(message) => assert message == "Test endpoint rejected its API key. Remove it in Settings and add it again with a working key, then try again.",
+                _ => assert false,
+            },
+            .Ok { value: _ } => assert false,
+        }
+        assert https.StubCtrl.count() == 1u64
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
+        assert ep.auth_failed
+        assert !Captured.text().contains("sk-ant-secret-key-1234")
+    }
+}
+
+test "config errors map to not configured for the AI and the cleaner" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "openai-compatible", "", "sk-test-key-1234", "m")?
+        let ai: Result<GenerateReply, web.Error> = try { .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "p", evidence: false, job: "" })? } } catch { e => .Err { error: e } }
+        match ai { .Err(web.Error.AiNotConfigured) => (), _ => assert false }
+        settings.set_app_setting("u1", settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), ep_id.clone())?
+        let cleaner: Result<str, web.Error> = try { .Ok { value: Worker.clean(CleanInput { user_id: "u1", evidence: create_evidence(), job: "" })? } } catch { e => .Err { error: e } }
+        match cleaner { .Err(web.Error.MediaCleanerNotConfigured) => (), _ => assert false }
+    }
+}
+
+test "generation retries once after refused output, appending guidance, then fails cleanly" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, CaptureLog, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-secret-key-1234", "claude-sonnet-5-5")?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" }, claude_reply("not json"))
+        let failed: Result<GenerateReply, web.Error> = try { .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })? } } catch { e => .Err { error: e } }
+        match failed { .Err(web.Error.Ai) => (), _ => assert false }
+        assert https.StubCtrl.count() == 2u64
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        let b0: str = std.text.from_utf8_slice(seen[0].body.view_of())?
+        let b1: str = std.text.from_utf8_slice(seen[1].body.view_of())?
+        assert b0.contains("Toast") && b1.contains("Toast")
+        assert b1.contains("Important: return a complete recipe as valid JSON matching the requested schema.") && !b0.contains("Important: return a complete recipe")
+        assert Captured.text().contains("AI worker failed; retrying")
+        assert !Captured.text().contains("sk-ant-secret-key-1234")
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
+        assert !ep.auth_failed
+    }
+}
+
+test "chat returns the answer and keeps its offer" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, CaptureLog, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-secret-key-1234", "claude-sonnet-5-5")?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            claude_reply("{\"reply\":\"You could swap it.\",\"label\":\"Ignored\",\"offer\":\"Use butter instead\"}"))
+        let snapshot: recipe.Snapshot = recipe.Snapshot {
+            schema_version: 1u8, title: "Toast", plate_name: Option.Some("Toast"), description: "",
+            servings: Option.Some(1i64), prep_minutes: Option.Some(1i64), cook_minutes: Option.Some(3i64),
+            ingredients: [recipe.SnapshotIngredient { name: "bread", quantity: "1", unit: "slice", optional: false }],
+            steps: [recipe.SnapshotStep { text: "Toast.", ingredients: ["1 slice bread"] }],
+        }
+        let reply: aiwire.ChatReply = Worker.chat(ChatInput {
+            user_id: "u1",
+            prompt: "Can I use butter?",
+            library: aiwire.parse_json("{}") ?? .Null,
+            snapshot,
+            job: "",
+        })?
+        assert reply.reply == "You could swap it." && reply.label == "" && reply.offer == "Use butter instead"
+        assert reply.proposal is .None
+        let logs: str = Captured.text()
+        assert logs.contains("LLM chat request")
+        assert !logs.contains("sk-ant-secret-key-1234")
+    }
+}
+
+test "table: a refused generated recipe logs its warn line without recipe text" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, CaptureLog, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-secret-key-1234", "claude-sonnet-5-5")?
+        let bad_recipe: str = GOOD_RECIPE.replace("\"title\":\"Toast\"", "\"title\":\"TopSecretRecipeTitle\"")
+            .replace("\"text\":\"Heat pan.\"", "\"text\":\"TopSecretStepText\"")
+            .replace("\"chartLabel\":\"heat pan\"", "\"chartLabel\":\"\"")
+        let reply: str = "{\"recipe\":${bad_recipe},\"sources\":[]}"
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" }, claude_reply(reply))
+        let failed: Result<GenerateReply, web.Error> = try { .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "Dinner", evidence: false, job: "" })? } } catch { e => .Err { error: e } }
+        match failed { .Err(web.Error.Ai) => (), _ => assert false }
+        let logs: str = Captured.text()
+        assert logs.contains("AI recipe step failed content checks|0")
+        assert !logs.contains("TopSecretRecipeTitle") && !logs.contains("TopSecretStepText")
+        assert !logs.contains("sk-ant-secret-key-1234")
+    }
+}
+
+test "cleaner returns known evidence through the configured provider" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-secret-key-1234", "claude-sonnet-5-5")?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/messages" },
+            claude_reply("{\"title\":\"Soup\",\"ingredients\":[\"2 carrots\",\"1 onion\"],\"steps\":[\"Boil.\"]}"))
+        let cleaned: str = Worker.clean(CleanInput { user_id: "u1", evidence: create_evidence(), job: "" })?
+        assert cleaned == "Dish: Soup\nIngredients:\n- 2 carrots\n- 1 onion\nMethod:\n1. Boil."
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64
+        assert std.text.from_utf8_slice(seen[0].body.view_of())?.contains("Boil carrots.")
+    }
+}
+
+test "EndpointModels lists provider models and reports Refused and Failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}), https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live } {
+        let ep: settings.Endpoint = settings.Endpoint { id: "e1", name: "Claude", spec: "anthropic", base_url: "https://api.anthropic.com", api_key: "sk-ant-key-1234", model: "claude-sonnet-5-5", auth_failed: false }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            json_reply(200u16, "{\"data\":[{\"id\":\"claude-opus-5-5\"},{\"id\":\"claude-sonnet-5-5\"}],\"has_more\":false}"))
+        let models: Result<Vec<str>, setup.ModelProbeError> = setup.EndpointModels.list_models(ep)
+        match models { .Ok { value: got } => assert got == ["claude-opus-5-5", "claude-sonnet-5-5"], .Err(_) => assert false }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}), https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live } {
+        let ep: settings.Endpoint = settings.Endpoint { id: "e1", name: "Claude", spec: "anthropic", base_url: "https://api.anthropic.com", api_key: "sk-ant-key-1234", model: "claude-sonnet-5-5", auth_failed: false }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            json_reply(401u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}"))
+        let refused: Result<Vec<str>, setup.ModelProbeError> = setup.EndpointModels.list_models(ep)
+        match refused { .Err(setup.ModelProbeError.Refused) => (), _ => assert false }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}), https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live } {
+        let bad: settings.Endpoint = settings.Endpoint { id: "e2", name: "Bad", spec: "openai-compatible", base_url: "", api_key: "sk-key-1234", model: "m", auth_failed: false }
+        let failed: Result<Vec<str>, setup.ModelProbeError> = setup.EndpointModels.list_models(bad)
+        match failed { .Err(setup.ModelProbeError.Failed) => (), _ => assert false }
+    }
+}
+
+test "EndpointModels.forget_models clears the worker catalogue cache" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()), EndpointModels.Live,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id.clone())? ?? (fail web.Error.Internal("missing"))
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            json_reply(200u16, "{\"data\":[{\"id\":\"m1\"}],\"has_more\":false}"))
+        let source: ModelSource = ModelSource.Endpoint(ep)
+        assert Worker.discover_models(source, "") == ["m1"]
+        assert Worker.cached_models(ep_id.clone()) == ["m1"]
+        setup.EndpointModels.forget_models(ep_id.clone())
+        assert Worker.cached_models(ep_id).len() == 0u64
+    }
+}
+
+test "model discovery cache keeps a list, refreshes it and forgets it; check_endpoint reports results" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id.clone())? ?? (fail web.Error.Internal("missing"))
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            json_reply(200u16, "{\"data\":[{\"id\":\"m1\"}],\"has_more\":false}"))
+        let source: ModelSource = ModelSource.Endpoint(ep.clone())
+        let discovered: Vec<str> = Worker.discover_models(source.clone(), "")
+        assert discovered == ["m1"] && Worker.cached_models(ep_id.clone()) == ["m1"]
+        assert https.StubCtrl.count() == 1u64
+        let discovered_again: Vec<str> = Worker.discover_models(source.clone(), "")
+        assert discovered_again == ["m1"] && https.StubCtrl.count() == 1u64
+        let fresh: Vec<str> = Worker.rediscover_models(source.clone(), "")
+        assert fresh == ["m1"] && https.StubCtrl.count() == 2u64
+        Worker.forget_models(ep_id.clone())
+        assert Worker.cached_models(ep_id.clone()).len() == 0u64
+        let check: aiwire.LoginCheck = Worker.check_endpoint(ep.clone(), "")?
+        match check { .Works => (), _ => assert false }
+        let sub: ModelSource = ModelSource.Subscription { user_id: "u1", pi_provider: "anthropic" }
+        assert Worker.list_models(sub, "")?.len() == 0u64
+    }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id.clone())? ?? (fail web.Error.Internal("missing"))
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
+            json_reply(401u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}"))
+        let refused: aiwire.LoginCheck = Worker.check_endpoint(ep, "")?
+        match refused { .Refused { code, .. } => assert code == "auth", _ => assert false }
+        let stored: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
+        assert stored.auth_failed
+    }
+}
+
+priv shareable service SlowCtrl { fn calls() -> u64; }
+priv layer SlowHttps: https.Https, SlowCtrl needs { std.tasks.Tasks } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn send(_req: https.Request, cancel: Option<std.tasks.CancelToken>) -> https.Response fails { https.Error } {
+        let _ = count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        match cancel {
+            .Some(tok) => if std.tasks.CancelToken.wait_timeout(tok, 500_000_000u64) { fail https.Error.Cancelled },
+            .None => (),
+        }
+        fail https.Error.Connect
+    }
+    fn calls() -> u64 { count.load(std.sync.Ordering.Acquire) }
+}
+
+test "worker failure mapping uses the Node worker codes and retryability" {
+    assert failure_code(llm.Error.new(llm.ErrorKind.Auth, "x", false)) == "auth"
+    assert failure_code(llm.Error.new(llm.ErrorKind.Config, "x", false)) == "configuration"
+    assert failure_code(llm.Error.new(llm.ErrorKind.Input, "x", false)) == "input"
+    assert failure_code(llm.Error.new(llm.ErrorKind.Output, "x", true)) == "output"
+    assert failure_code(llm.Error.new(llm.ErrorKind.Output, "x", false)) == "worker"
+    assert failure_code(llm.Error.new(llm.ErrorKind.Server, "x", true)) == "worker"
+    assert failure_retryable(llm.Error.new(llm.ErrorKind.Output, "x", true))
+    assert !failure_retryable(llm.Error.new(llm.ErrorKind.Output, "x", false))
+    assert failure_retryable(llm.Error.new(llm.ErrorKind.Server, "x", true))
+    assert !failure_retryable(llm.Error.new(llm.ErrorKind.Auth, "x", true))
+    assert !failure_retryable(llm.Error.new(llm.ErrorKind.Cancelled, "x", true))
+}
+
+priv fn test_sleep(ns: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+}
+
+test "job cancellation stops an in-flight worker call promptly" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
+        base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, SlowHttps,
+        Worker.Live(fast_timeouts()),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
+        assert web.Jobs.start(web.NewJob { id: "j1", owner: "u1", kind: "draft", lane: web.Lane.Answers, payload: "", key: "" }) is .Started
+        let started: u64 = std.sys.Clock.now()
+        let outcome: Result<GenerateReply, web.Error> = scope {
+            let task = fork {
+                let got: Result<GenerateReply, web.Error> = try {
+                    .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "j1" })? }
+                } catch {
+                    e => .Err { error: e },
+                }
+                got
+            }
+            test_sleep(50_000_000u64)
+            assert web.Jobs.cancel("u1", "j1")
+            let joined: Result<GenerateReply, web.Error> = std.tasks.Task.join_ok(move task)
+            joined
+        }
+        let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), started)
+        match outcome {
+            .Err(error) => match error { web.Error.Ai => (), _ => assert false },
+            .Ok { value: _ } => assert false,
+        }
+        assert SlowCtrl.calls() == 1u64
+        assert elapsed_ns < 2_000_000_000u64
+    }
+}
+
+priv layer PrivateAddressHttps: https.Https {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn send(_req: https.Request, _cancel: Option<std.tasks.CancelToken>) -> https.Response fails { https.Error } {
+        let _ = calls.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        fail https.Error.PrivateAddress
+    }
+}
+
+test "provider name resolving to a home address is not reported as not configured" {
+    for spec in ["openai", "anthropic"] {
+        provide {
+            std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config { search_grounding: false }),
+            sqlite.Memory, PrivateAddressHttps, Worker.Live(fast_timeouts()), std.Log.Null,
+            web.JobHooks.None, web.Jobs.Memory,
+        } {
+            let _ = sqlite.migrate_embedded()?
+            seed_user("u1")?
+            let base_url: str = if spec == "anthropic" { "https://api.anthropic.com" } else { "https://api.openai.com/v1" }
+            let _ep: str = add_endpoint("u1", spec, base_url, "sk-key-1234", if spec == "anthropic" { "claude-sonnet-5-5" } else { "gpt-stub" })?
+            let outcome: Result<GenerateReply, web.Error> = try { .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })? } } catch { e => .Err { error: e } }
+            match outcome {
+                .Err(web.Error.AiAddressNotAllowed) => (),
+                .Err(e) => { assert false; let _ = e },
+                .Ok(_) => assert false,
+            }
+            assert web.Error.user_message(web.Error.AiAddressNotAllowed) == "The address points to the home network and is not allowed for this service."
+            assert !web.Error.user_message(web.Error.AiAddressNotAllowed).contains("not configured")
+        }
+    }
+}
+
+test "a private API address entered directly stays allowed" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config { search_grounding: false }),
+        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()), Worker.Live(fast_timeouts()),
+        web.JobHooks.None, web.Jobs.Memory, std.Log.Null,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let _ep: str = add_endpoint("u1", "openai-compatible", "http://127.0.0.1:1234/v1", "", "llama")?
+        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "http://127.0.0.1:1234/v1/chat/completions" }, openai_chat_reply(GOOD_REPLY))
+        let reply: GenerateReply = Worker.generate(GenerateInput { user_id: "u1", prompt: "Toast", evidence: false, job: "" })?
+        assert reply.recipe.title == "Toast"
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64 && seen[0].allow_private_ips
+    }
+}
+
+test "OpenRouter wrong key is refused by the authenticated key endpoint" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}),
+        https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live,
+    } {
+        let openrouter: settings.Endpoint = settings.Endpoint {
+            id: "e1", name: "OpenRouter", spec: "openrouter", base_url: "", api_key: "sk-or-wrong",
+            model: "tencent/hy4.1-flash", auth_failed: false,
+        }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://openrouter.ai/api/v1/key" },
+            json_reply(401u16, "{\"error\":{\"code\":401,\"message\":\"Invalid API key\"}}"))
+        assert setup.EndpointModels.check_key(openrouter) is .Refused
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64 && seen[0].url == "https://openrouter.ai/api/v1/key"
+        assert seen[0].method is https.Method.Get
+        let auth: str = ""
+        for h in seen[0].headers { if h.name == "Authorization" { auth = std.text.from_utf8_slice(h.value.view_of()) ?? "" } }
+        assert auth == "Bearer sk-or-wrong"
+    }
+}
+
+test "OpenRouter valid key is proved by the authenticated key endpoint" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}),
+        https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live,
+    } {
+        let openrouter: settings.Endpoint = settings.Endpoint {
+            id: "e1", name: "OpenRouter", spec: "openrouter", base_url: "", api_key: "sk-or-good",
+            model: "tencent/hy4.1-flash", auth_failed: false,
+        }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://openrouter.ai/api/v1/key" },
+            json_reply(200u16, "{\"data\":{\"usage\":0}}"))
+        assert setup.EndpointModels.check_key(openrouter) is .Works
+        assert https.StubCtrl.requests().len() == 1u64
+    }
+}
+
+test "a custom server at the OpenRouter host uses the key endpoint" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}),
+        https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live,
+    } {
+        let custom_or: settings.Endpoint = settings.Endpoint {
+            id: "e2", name: "Other", spec: "openai-compatible", base_url: "https://openrouter.ai/api/v1",
+            api_key: "sk-or-wrong", model: "m", auth_failed: false,
+        }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://openrouter.ai/api/v1/key" },
+            json_reply(401u16, "{}"))
+        assert setup.EndpointModels.check_key(custom_or) is .Refused
+        let seen: Vec<https.Request> = https.StubCtrl.requests()
+        assert seen.len() == 1u64 && seen[0].url == "https://openrouter.ai/api/v1/key"
+    }
+}
+
+test "public custom model list is unverified" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}),
+        https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live,
+    } {
+        let custom: settings.Endpoint = settings.Endpoint {
+            id: "e3", name: "Local", spec: "openai-compatible", base_url: "https://models.example/v1",
+            api_key: "sk-custom", model: "m", auth_failed: false,
+        }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://models.example/v1/models" },
+            json_reply(200u16, "{\"data\":[{\"id\":\"m\"}]}"))
+        assert setup.EndpointModels.check_key(custom) is .Unverified
+    }
+}
+
+test "a Google model list 400 for a bad key is refused; a keyed Groq list proves the key" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}),
+        https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live,
+    } {
+        let google: settings.Endpoint = settings.Endpoint {
+            id: "e4", name: "Gemini", spec: "google", base_url: "", api_key: "bad",
+            model: "gemini-3.8-flash", auth_failed: false,
+        }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://generativelanguage.googleapis.com/v1beta/openai/models" },
+            json_reply(400u16, "{\"error\":{\"code\":400,\"message\":\"Please pass a valid API key\",\"status\":\"INVALID_ARGUMENT\"}}"))
+        assert setup.EndpointModels.check_key(google) is .Refused
+    }
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, base.Settings.Fixed(base.Config {}),
+        https.Https.Stub(https.StubConfig.empty()), Worker.Unavailable, EndpointModels.Live,
+    } {
+        let groq: settings.Endpoint = settings.Endpoint {
+            id: "e5", name: "Groq", spec: "groq", base_url: "", api_key: "gsk-good",
+            model: "openai/gpt-oss-120b", auth_failed: false,
+        }
+        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.groq.com/openai/v1/models" },
+            json_reply(200u16, "{\"data\":[{\"id\":\"m\"}]}"))
+        assert setup.EndpointModels.check_key(groq) is .Works
+    }
+}

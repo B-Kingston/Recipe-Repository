@@ -1,0 +1,481 @@
+/// sqlx-compatible `_sqlx_migrations` runner with an embedded baseline schema.
+namespace sqlite
+
+/// One forward-only schema migration from `migrations/NNNN_description.sql`.
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: i64,
+    pub description: str,
+    pub up: str,
+}
+
+/// Lowercase SHA-384 bytes of a migration script (the same 48-byte checksum sqlx stores).
+pub fn Migration.checksum(m: Migration) -> [u8; 48] {
+    let bytes: [u8] = m.up
+    std.crypto.sha384(bytes)
+}
+
+/// Failure from [[migrate]].
+@derive(Eq, Show)
+pub enum MigrateError {
+    /// A row in `_sqlx_migrations` has `success = false`.
+    Dirty { version: i64 }
+    /// The database is older than the latest embedded migration (for example the Rust app has not applied 0100 yet).
+    NeedsRustApp { version: i64 }
+    /// A database has application tables but no `_sqlx_migrations` table.
+    NotSqlx
+    /// An applied migration in the database is not present in the supplied list.
+    VersionMissing { version: i64 }
+    /// A migration's SHA-384 checksum no longer matches the applied row or embedded file.
+    VersionMismatch { version: i64 }
+    /// A supplied migration list omitted or changed an embedded baseline migration.
+    BaselineMismatch { version: i64 }
+    /// The database failed PRAGMA integrity_check.
+    Integrity { detail: str }
+    /// Applying a migration created new foreign key orphans and was rolled back.
+    NewOrphans { table: str, count: i64 }
+    Usage
+    Sql { error: sql.Error }
+}
+
+/// Human-readable explanation for logs and error pages. It never includes bound SQL values.
+pub fn MigrateError.message(e: MigrateError) -> str {
+    match e {
+        MigrateError.Dirty { version } => "migration $version was left incomplete; restore or repair the database before migrating"
+        MigrateError.NeedsRustApp { version } => {
+            let all: Vec<Migration> = migrations()
+            let target: i64 = if all.len() == 0u64 { 0i64 } else { all[all.len() - 1u64].version }
+            let target_description: str = if all.len() == 0u64 { "" } else { all[all.len() - 1u64].description.clone() }
+            let target_label: str = if target == 100i64 { "0100" } else { "$target" }
+            "database is at migration $version; first Rust with $target_label, then Blood: start a Rust build with migration $target ($target_description) first, then start Blood"
+        }
+        MigrateError.NotSqlx => "database has tables but no _sqlx_migrations table; the Rust app must upgrade it first"
+        MigrateError.VersionMissing { version } => "applied migration $version is missing from this build's migrations"
+        MigrateError.VersionMismatch { version } => "migration $version checksum changed after it was applied"
+        MigrateError.BaselineMismatch { version } => "migration list must include embedded baseline migration $version unchanged"
+        MigrateError.Integrity { detail } => "database integrity check failed: $detail"
+        MigrateError.NewOrphans { table, count } => "migration created $count foreign key orphan(s) in $table; rolled back"
+        MigrateError.Usage => "invalid migration list"
+        MigrateError.Sql { error } => "sql error: $error",
+    }
+}
+
+priv const MIGRATIONS_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS _sqlx_migrations (\n    version BIGINT PRIMARY KEY,\n    description TEXT NOT NULL,\n    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    success BOOLEAN NOT NULL,\n    checksum BLOB NOT NULL,\n    execution_time BIGINT NOT NULL\n);"
+
+priv const INSERT_MIGRATION_SQL: str = "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (?1, ?2, TRUE, ?3, ?4)"
+
+priv const LIST_MIGRATIONS_SQL: str = "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version"
+
+@derive(sql.Row)
+priv struct MigRow {
+    priv version: i64,
+    priv success: i64,
+    priv checksum: Vec<u8>,
+}
+
+priv fn db_run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { sql.Db } fails { MigrateError } {
+    match (try sql.Db.run(tx, kind, s, params, 0u64)) {
+        .Ok(out) => move out,
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+}
+
+priv fn db_rows<T: sql.Row>(s: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { MigrateError } {
+    match (try sql.query_as<T>(s, params)) {
+        .Ok(rows) => move rows,
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+}
+
+priv fn db_scalar<T: sql.FromVal>(s: str, params: [sql.Val]) -> T needs { sql.Db } fails { MigrateError } {
+    match (try sql.scalar<T>(s, params)) {
+        .Ok(v) => v,
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+}
+
+priv fn db_exec(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { MigrateError } {
+    match (try sql.exec(s, params)) {
+        .Ok(v) => v,
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+}
+
+priv fn checksum_eq(stored: [u8], want: [u8; 48]) -> bool {
+    if stored.len != 48u64 { return false }
+    for i in 0u64..48u64 {
+        if stored[i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn migration_index(list: [Migration], version: i64) -> Option<u64> {
+    for i in 0u64..list.len() {
+        if list[i].version == version { return .Some(i) }
+    }
+    .None
+}
+
+priv fn version_in(versions: [i64], version: i64) -> bool {
+    for i in 0u64..versions.len() {
+        if versions[i] == version { return true }
+    }
+    false
+}
+
+priv fn validate_order(list: [Migration]) fails { MigrateError } {
+    for i in 0u64..list.len() {
+        if list[i].version <= 0i64 { fail MigrateError.Usage }
+        if i > 0u64 && list[i].version <= list[i - 1u64].version { fail MigrateError.Usage }
+    }
+}
+
+/// Validate supplied base migrations against the embedded baseline and return the canonical
+/// embedded migrations (needed to seed/check the baseline).
+priv fn validate_baseline(provided: [Migration]) -> Vec<Migration> needs {} fails { MigrateError } {
+    validate_order(provided)?
+    let canonical: Vec<Migration> = migrations()
+    validate_order(canonical.view_of())?
+    if canonical.len() == 0u64 { fail MigrateError.Usage }
+    let base_max: i64 = canonical[canonical.len() - 1u64].version
+    for i in 0u64..canonical.len() {
+        let cm: Migration = canonical[i]
+        let .Some(pi) = migration_index(provided, cm.version) else {
+            fail MigrateError.BaselineMismatch { version: cm.version }
+        }
+        let want: [u8; 48] = cm.checksum()
+        let got: [u8; 48] = provided[pi].checksum()
+        if !checksum_eq(got[0..48], want) {
+            fail MigrateError.VersionMismatch { version: cm.version }
+        }
+    }
+    // Supplied entries at or below the baseline version must be canonical entries.
+    for i in 0u64..provided.len() {
+        let v: i64 = provided[i].version
+        if v <= base_max && migration_index(canonical.view_of(), v) is .None {
+            fail MigrateError.BaselineMismatch { version: v }
+        }
+    }
+    move canonical
+}
+
+/// Apply the embedded baseline schema and record migrations 1..baseline as sqlx 0.8 does.
+priv fn apply_baseline(provided: [Migration], canonical: [Migration]) -> u64 needs { sql.Db } fails { MigrateError } {
+    let base: str = baseline_schema_sql()
+    let res: Result<(), sql.Error> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = sql.Db.run(.In(tx.id()), .Exec, MIGRATIONS_TABLE_SQL, [], 0u64)?
+            let _ = sql.Db.run(.In(tx.id()), .Exec, base, [], 0u64)?
+            for i in 0u64..canonical.len() {
+                let m: Migration = canonical[i]
+                let sum: [u8; 48] = m.checksum()
+                let _ = sql.Db.run(
+                    .In(tx.id()),
+                    .Exec,
+                    INSERT_MIGRATION_SQL,
+                    [sql.int(m.version), sql.text(m.description), sql.bytes(sum), sql.int(0i64)],
+                    0u64,
+                )?
+            }
+        })?
+    }
+    match move res {
+        .Ok(_) => (),
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+    // Later migrations in the supplied list (beyond the baseline) run normally in order.
+    let base_max: i64 = canonical[canonical.len() - 1u64].version
+    let base_count: u64 = canonical.len()
+    let count: u64 = base_count
+    for i in 0u64..provided.len() {
+        if provided[i].version > base_max {
+            apply_one(provided[i])?
+            count = count.wrapping_add(1u64)
+        }
+    }
+    count
+}
+
+priv fn query_rows(s: str) -> sql.Rows needs { sql.Db } fails { MigrateError } {
+    let got: Result<sql.BatchOut, sql.Error> = try {
+        Result.Ok { value: sql.Db.run(.Auto, .Query, s, [], 0u64)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match move got {
+        .Ok(sql.BatchOut.Rows { rows }) => move rows,
+        .Ok(_) => fail MigrateError.Sql { error: sql.Error.Decode },
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+}
+
+priv fn val_text(move v: sql.Val) -> str {
+    match move v {
+        sql.Val.Text(s) => s,
+        sql.Val.Int(n) => "${n}",
+        sql.Val.Bool(b) => if b { "1" } else { "0" },
+        sql.Val.Real(f) => "${f}",
+        sql.Val.Null => "NULL",
+        sql.Val.Bytes(_) => "<blob>",
+        _ => "<value>",
+    }
+}
+
+priv fn row_cells(move rec: sql.Record) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(rec.vals.len())
+    let vals: Vec<sql.Val> = move rec.vals
+    for v in move vals { out.push(val_text(move v)) }
+    out
+}
+
+priv fn join_cells(cells: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0u64..cells.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(cells[i].clone())
+    }
+    out
+}
+
+priv fn foreign_key_counts() -> Vec<(str, i64)> needs { sql.Db } fails { MigrateError } {
+    let rows = query_rows("PRAGMA foreign_key_check")?
+    let table_idx: u64 = match rows.column_index("table") {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let out: Vec<(str, i64)> = []
+    for rec in move rows.items {
+        let cells: Vec<str> = row_cells(move rec)
+        if table_idx >= cells.len() { continue }
+        let name: str = cells[table_idx].clone()
+        let found: bool = for i in 0u64..out.len() {
+            if out[i].0 == name {
+                out[i].1 = out[i].1 + 1i64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { out.push((name, 1i64)) }
+    }
+    out
+}
+
+priv fn foreign_key_rows() -> Vec<str> needs { sql.Db } fails { MigrateError } {
+    let rows = query_rows("PRAGMA foreign_key_check")?
+    let out: Vec<str> = []
+    for rec in move rows.items {
+        let cells: Vec<str> = row_cells(move rec)
+        out.push(join_cells(cells, "|"))
+    }
+    out
+}
+
+priv fn integrity_problem() -> Option<str> needs { sql.Db } fails { MigrateError } {
+    let rows = query_rows("PRAGMA integrity_check")?
+    let msgs: Vec<str> = []
+    for rec in move rows.items {
+        let cells: Vec<str> = row_cells(move rec)
+        msgs.push(join_cells(cells, "|"))
+    }
+    if msgs.len() == 1u64 && msgs[0u64] == "ok" { return .None }
+    .Some(join_cells(msgs, "; "))
+}
+
+priv fn orphan_warning(counts: Vec<(str, i64)>) -> Option<str> {
+    if counts.len() == 0u64 { return .None }
+    let parts: Vec<str> = []
+    for pair in counts { parts.push("${pair.0}=${pair.1}") }
+    let detail: str = join_cells(parts, ", ")
+    .Some("foreign key orphans already present (not blocking): $detail")
+}
+
+priv fn apply_one(m: Migration) needs { sql.Db } fails { MigrateError } {
+    let sum: [u8; 48] = m.checksum()
+    let before_fk: Vec<str> = foreign_key_rows()?
+    let start: u64 = std.perf.now_ns()
+    let tx_id: u64 = match (try sql.Db.begin(sql.TxMode.Immediate)) {
+        .Ok(v) => v,
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+    let committed: bool = false
+    defer {
+        if !committed {
+            let rolled: Result<(), sql.Error> = try {
+                let _ = sql.Db.rollback(tx_id)?
+            }
+            let _ = rolled
+        }
+    }
+    let failure: Option<MigrateError> = .None
+    provide { sql.InTx(tx_id) } {
+        match (try db_run(.In(tx_id), .Exec, m.up, [])) {
+            .Ok(_) => (),
+            .Err(e) => failure = .Some(e),
+        }
+        if failure is .None {
+            match (try db_run(
+                .In(tx_id),
+                .Exec,
+                INSERT_MIGRATION_SQL,
+                [sql.int(m.version), sql.text(m.description), sql.bytes(sum), sql.int(-1i64)],
+            )) {
+                .Ok(_) => (),
+                .Err(e) => failure = .Some(e),
+            }
+        }
+        if failure is .None {
+            match (try integrity_problem()) {
+                .Ok(.None) => (),
+                .Ok(.Some(detail)) => failure = .Some(MigrateError.Integrity { detail }),
+                .Err(e) => failure = .Some(e),
+            }
+        }
+        if failure is .None {
+            match (try foreign_key_rows()) {
+                .Ok(after) => {
+                    let new_count: i64 = 0i64
+                    let new_table: str = ""
+                    for i in 0u64..after.len() {
+                        let ca: u64 = 0u64
+                        for j in 0u64..after.len() { if after[j] == after[i] { ca = ca + 1u64 } }
+                        let cb: u64 = 0u64
+                        for j in 0u64..before_fk.len() { if before_fk[j] == after[i] { cb = cb + 1u64 } }
+                        if ca > cb {
+                            new_count = new_count + (ca - cb).to_i64()
+                            if new_table.len() == 0u64 {
+                                for part in after[i].split("|") {
+                                    new_table = part.clone()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if new_count > 0i64 {
+                        failure = .Some(MigrateError.NewOrphans { table: new_table, count: new_count })
+                    }
+                }
+                .Err(e) => failure = .Some(e),
+            }
+        }
+    }
+    match failure {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    match (try sql.Db.commit(tx_id)) {
+        .Ok(_) => committed = true,
+        .Err(e) => fail MigrateError.Sql { error: e },
+    }
+    let end: u64 = std.perf.now_ns()
+    let elapsed: u64 = if end > start { end - start } else { 0u64 }
+    let elapsed_i64: i64 = if elapsed > std.i64.MAX.to_u64() { std.i64.MAX } else { elapsed.to_i64() }
+    let _ = db_exec(
+        "UPDATE _sqlx_migrations SET execution_time = ?1 WHERE version = ?2",
+        [sql.int(elapsed_i64), sql.int(m.version)],
+    )?
+    ()
+}
+
+/// Apply all pending migrations in `all`, which must include the embedded baseline migrations
+/// (use [[migrations]] for them) plus any later ones. Returns the number newly applied.
+///
+/// A new database receives the embedded baseline schema and one `_sqlx_migrations` row per
+/// embedded migration (SHA-384 checksums, descriptions, success=true) without replaying the old
+/// scripts that `bsqlite` cannot execute. Any existing database below the latest embedded
+/// migration is refused with [[MigrateError.NeedsRustApp]] so the Rust app must upgrade it first;
+/// nothing is rewritten. Later migrations, even with a lower version than one already applied,
+/// are applied in list order.
+pub fn migrate_report(all: [Migration]) -> (u64, Vec<str>) needs { sql.Db } fails { MigrateError } {
+    let canonical: Vec<Migration> = validate_baseline(all)?
+    let base_max: i64 = canonical[canonical.len() - 1u64].version
+    let has_table: i64 = db_scalar<i64>(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        [sql.text("_sqlx_migrations")],
+    )?
+    let user_tables: i64 = db_scalar<i64>(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations'",
+        [],
+    )?
+    let existing_rows: Vec<MigRow> = if has_table != 0i64 {
+        db_rows<MigRow>(LIST_MIGRATIONS_SQL, [])?
+    } else {
+        Vec.new<MigRow>()
+    }
+    if existing_rows.len() == 0u64 && user_tables == 0i64 {
+        let n: u64 = apply_baseline(all, canonical.view_of())?
+        return (n, Vec.new<str>())
+    }
+    if has_table == 0i64 || existing_rows.len() == 0u64 {
+        fail MigrateError.NotSqlx
+    }
+    // sqlx refuses to run when an interrupted migration left success=false.
+    for i in 0u64..existing_rows.len() {
+        let row: MigRow = existing_rows[i]
+        if row.success == 0i64 {
+            fail MigrateError.Dirty { version: row.version }
+        }
+    }
+    // Every applied migration must exist in the supplied list and keep its checksum.
+    for i in 0u64..existing_rows.len() {
+        let row: MigRow = existing_rows[i]
+        let .Some(mi) = migration_index(all, row.version) else {
+            fail MigrateError.VersionMissing { version: row.version }
+        }
+        let want: [u8; 48] = all[mi].checksum()
+        if !checksum_eq(row.checksum.view_of(), want) {
+            fail MigrateError.VersionMismatch { version: row.version }
+        }
+    }
+    let max_applied: i64 = existing_rows[existing_rows.len() - 1u64].version
+    if max_applied < base_max {
+        fail MigrateError.NeedsRustApp { version: max_applied }
+    }
+    // A migration numbered below an already-applied one can appear later (for example Rust
+    // migration 0035 after this driver applied 0100). Apply every pending entry in list order,
+    // matching sqlx; the baseline history is no longer required to be contiguous at startup.
+    let applied_versions: Vec<i64> = Vec.with_capacity<i64>(existing_rows.len())
+    for i in 0u64..existing_rows.len() {
+        applied_versions.push(existing_rows[i].version)
+    }
+    let pending: Vec<Migration> = []
+    for i in 0u64..all.len() {
+        let m: Migration = all[i].clone()
+        if !version_in(applied_versions.view_of(), m.version) {
+            pending.push(move m)
+        }
+    }
+    match integrity_problem()? {
+        .Some(detail) => fail MigrateError.Integrity { detail },
+        .None => (),
+    }
+    if pending.len() == 0u64 { return (0u64, Vec.new<str>()) }
+    let warnings: Vec<str> = []
+    match orphan_warning(foreign_key_counts()?) {
+        .Some(text) => warnings.push(text),
+        .None => (),
+    }
+    let count: u64 = 0u64
+    for i in 0u64..pending.len() {
+        apply_one(pending[i].clone())?
+        count = count.wrapping_add(1u64)
+    }
+    (count, move warnings)
+}
+
+/// Apply all pending migrations and discard migration warnings (see [[migrate_report]]).
+pub fn migrate(all: [Migration]) -> u64 needs { sql.Db } fails { MigrateError } {
+    let (count, _warnings) = migrate_report(all)?
+    count
+}
+
+/// Apply the embedded migrations to the current `sql.Db` (see [[migrate]]).
+pub fn migrate_embedded() -> u64 needs { sql.Db } fails { MigrateError } {
+    migrate_embedded_report()?.0
+}
+
+/// Apply the embedded migrations and return their non-blocking warnings.
+pub fn migrate_embedded_report() -> (u64, Vec<str>) needs { sql.Db } fails { MigrateError } {
+    let all: Vec<Migration> = migrations()
+    migrate_report(all.view_of())?
+}

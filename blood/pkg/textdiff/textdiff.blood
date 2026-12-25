@@ -1,0 +1,732 @@
+/// Pure chat helpers from `src/chat.rs`: word and ingredient-line diffs, the
+/// recipe proposal view, validation, labels and summaries. No I/O.
+namespace textdiff
+
+/// A run of words that stayed, were inserted, or were deleted.
+@derive(Copy, Eq, Show)
+pub enum SegmentKind {
+    Same,
+    Ins,
+    Del,
+}
+
+pub fn SegmentKind.as_str(k: SegmentKind) -> str {
+    match k {
+        .Same => "same",
+        .Ins => "ins",
+        .Del => "del",
+    }
+}
+
+/// A run of unchanged, inserted, or deleted words or lines.
+@derive(Eq, Show)
+pub struct Segment {
+    pub kind: SegmentKind
+    pub text: str
+}
+
+/// One added, removed, changed, or moved ingredient or step.
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    Added,
+    Removed,
+    Changed,
+    Moved,
+}
+
+pub fn ItemKind.as_str(k: ItemKind) -> str {
+    match k {
+        .Added => "added",
+        .Removed => "removed",
+        .Changed => "changed",
+        .Moved => "moved",
+    }
+}
+
+/// The kind of a changed recipe detail.
+@derive(Copy, Eq, Show)
+pub enum DetailName {
+    Title,
+    Description,
+    Servings,
+    Prep,
+    Cook,
+}
+
+pub fn DetailName.as_str(name: DetailName) -> str {
+    match name {
+        .Title => "Title",
+        .Description => "Description",
+        .Servings => "Servings",
+        .Prep => "Prep",
+        .Cook => "Cook",
+    }
+}
+
+/// One changed detail, e.g. Servings 4 → 6.
+@derive(Eq, Show)
+pub struct DetailChange {
+    pub name: DetailName
+    pub before: str
+    pub after: str
+}
+
+/// One added, removed, changed, or moved ingredient or step.
+@derive(Eq, Show)
+pub struct ItemChange {
+    /// The kind of change.
+    pub kind: ItemKind
+    /// "Step 3" for steps (the old number when removed); empty for ingredients.
+    pub place: str
+    /// The text with the changed words marked: inserted words for an added
+    /// item, deleted ones for a removed item, both for a changed one.
+    pub words: Vec<Segment>
+    /// A step's ingredient lines, marked the same way; empty when they did
+    /// not change.
+    pub uses: Vec<Segment>
+    /// "was step 5" when the item also moved.
+    pub moved_from: str
+}
+
+/// A proposed change as the drawer lists it: only what differs, grouped
+/// into details, ingredients, and method.
+@derive(Eq, Show)
+pub struct ProposalView {
+    pub details: Vec<DetailChange>
+    pub ingredients: Vec<ItemChange>
+    pub steps: Vec<ItemChange>
+    /// e.g. "2 ingredients · 1 step"; what the change touches, in a line.
+    pub summary: str
+    /// The recipe changed after the chat read it, so Accept would refuse.
+    pub stale: bool
+}
+
+/// Past this many words a side, a change is shown as old text then new text
+/// rather than word by word.
+priv const MAX_DIFF_WORDS: u64 = 400
+/// The most ingredients or steps a proposal may have, and the longest text
+/// it may give one; past these it is refused rather than stored.
+priv const MAX_PROPOSAL_ITEMS: u64 = 200
+priv const MAX_PROPOSAL_TEXT_CHARS: u64 = 4000
+/// A divider label from the model is shown only when it is this short.
+priv const MAX_LABEL_WORDS: u64 = 3
+priv const MAX_LABEL_CHARS: u64 = 24
+/// The words of `before` and `after` marked as kept, deleted, or inserted
+/// (a longest-common-subsequence diff), with neighbouring words of the same
+/// kind joined into one run.
+pub fn word_diff(before: str, after: str) -> Vec<Segment> {
+    let old: Vec<str> = scale.split_whitespace(before)
+    let new: Vec<str> = scale.split_whitespace(after)
+    let tokens = diff_tokens(old, new)
+    let runs: Vec<Segment> = []
+    for token in tokens {
+        let word: view str = if token.kind is .Ins {
+            new[token.index]
+        } else {
+            old[token.index]
+        }
+        if runs.len() > 0 {
+            let last = runs.len() - 1
+            if runs[last].kind == token.kind {
+                runs[last].text.push(" ")
+                runs[last].text.push(word)
+                continue
+            }
+        }
+        runs.push(segment(token.kind, scale.own_view(word)))
+    }
+    runs
+}
+
+/// One token of the LCS diff, pointing into `old` (Same/Del) or `new` (Ins).
+@derive(Copy, Eq)
+priv struct DiffToken {
+    priv kind: SegmentKind
+    priv index: u64,
+}
+
+/// Each item of `old` and `new` marked kept, deleted, or inserted, by a
+/// longest-common-subsequence diff, deletions before the insertions that
+/// replace them. Past MAX_DIFF_WORDS a side, everything old is deleted and
+/// everything new inserted.
+priv fn diff_tokens(old: [str], new: [str]) -> Vec<DiffToken> {
+    let tokens: Vec<DiffToken> = []
+    if old.len() > MAX_DIFF_WORDS || new.len() > MAX_DIFF_WORDS {
+        for i in 0..old.len() {
+            tokens.push(DiffToken { kind: .Del, index: i })
+        }
+        for j in 0..new.len() {
+            tokens.push(DiffToken { kind: .Ins, index: j })
+        }
+        return tokens
+    }
+    // length[i][j]: the longest common run of old[i..] and new[j..]. The
+    // MAX_DIFF_WORDS guard bounds this matrix to 401 * 401 u16 entries.
+    let rows: u64 = old.len() + 1
+    let cols: u64 = new.len() + 1
+    let lengths: Vec<u16> = Vec.filled(rows * cols, 0u16)
+    let i: u64 = old.len()
+    while i > 0 {
+        i -= 1
+        let j: u64 = new.len()
+        while j > 0 {
+            j -= 1
+            let at = i * cols + j
+            if old[i] == new[j] {
+                lengths[at] = lengths[(i + 1) * cols + (j + 1)] + 1u16
+            } else {
+                let down = lengths[(i + 1) * cols + j]
+                let right = lengths[i * cols + (j + 1)]
+                lengths[at] = if down >= right { down } else { right }
+            }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            tokens.push(DiffToken { kind: .Same, index: i })
+            i += 1
+            j += 1
+        } else if i < old.len()
+            && (j == new.len() || lengths[(i + 1) * cols + j] >= lengths[i * cols + (j + 1)])
+        {
+            tokens.push(DiffToken { kind: .Del, index: i })
+            i += 1
+        } else {
+            tokens.push(DiffToken { kind: .Ins, index: j })
+            j += 1
+        }
+    }
+    tokens
+}
+
+/// A step's ingredient lines, each marked kept, deleted, or inserted (a
+/// repeated line counts once per copy); empty when the lines are the same.
+priv fn uses_diff(before: [str], after: [str]) -> Vec<Segment> {
+    if same_lines(before, after) {
+        return []
+    }
+    let tokens = diff_tokens(before, after)
+    let out: Vec<Segment> = []
+    for token in tokens {
+        let line: view str = if token.kind is .Ins {
+            after[token.index]
+        } else {
+            before[token.index]
+        }
+        out.push(segment(token.kind, scale.own_view(line)))
+    }
+    out
+}
+
+priv fn same_lines(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn segment(kind: SegmentKind, text: str) -> Segment {
+    Segment { kind, text: text.clone() }
+}
+
+priv fn ingredient_line(name: str, quantity: str, unit: str, optional: bool) -> str {
+    let line: str = ""
+    let parts: [str; 3] = [quantity.clone(), unit.clone(), name.clone()]
+    for part in parts {
+        let trimmed: str = scale.trim_unicode(part)
+        if !trimmed.is_empty() {
+            if !line.is_empty() {
+                line.push(" ")
+            }
+            line.push(trimmed)
+        }
+    }
+    if optional {
+        line.push(" (optional)")
+    }
+    line
+}
+
+/// The positions into `froms` of the kept items that keep their order: the
+/// longest increasing run of origins. Every other kept item moved.
+priv fn in_order(froms: [Option<u64>]) -> Vec<bool> {
+    let kept_at: Vec<u64> = []
+    let kept_from: Vec<u64> = []
+    for at in 0..froms.len() {
+        if froms[at] is .Some(origin) {
+            kept_at.push(at)
+            kept_from.push(origin)
+        }
+    }
+    let n = kept_at.len()
+    let marked: Vec<bool> = Vec.filled(froms.len(), false)
+    if n == 0 {
+        return marked
+    }
+    // best[k]: the longest increasing run ending at kept[k], and its previous.
+    let best_len: Vec<u64> = Vec.filled(n, 1u64)
+    let best_prev: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for k in 0..n {
+        for p in 0..k {
+            if kept_from[p] < kept_from[k] && best_len[p] + 1 > best_len[k] {
+                best_len[k] = best_len[p] + 1
+                best_prev[k] = p
+            }
+        }
+    }
+    // On a tie the run ending latest wins, so the item that jumped furthest
+    // forward is the one shown as moved (Rust max_by_key returns the last max).
+    let cur: Option<u64> = .None
+    for k in 0..n {
+        let take: bool = match cur {
+            .None => true,
+            .Some(best) => best_len[k] >= best_len[best],
+        }
+        if take {
+            cur = .Some(k)
+        }
+    }
+    while cur is .Some(k) {
+        marked[kept_at[k]] = true
+        if best_prev[k] == std.u64.MAX {
+            cur = .None
+        } else {
+            cur = .Some(best_prev[k])
+        }
+    }
+    marked
+}
+
+/// One section's changes in reading order: each proposed item that is new,
+/// changed, or moved, with each removed item where it used to be.
+priv fn section_changes<T: std.Eq>(
+    before: [T],
+    after_froms: [Option<u64>],
+    after_items: [T],
+    numbered: Option<str>,
+    text: |T| -> str,
+    uses: |T, T| -> Vec<Segment>,
+) -> Vec<ItemChange> {
+    let kept: Vec<bool> = Vec.filled(before.len(), false)
+    // Normalize absent or out-of-range origins so a malformed stored proposal
+    // cannot trap; valid proposals always have origins inside `before`.
+    let froms: Vec<Option<u64>> = Vec.filled(after_froms.len(), .None)
+    for at in 0..after_froms.len() {
+        let clean: Option<u64> = match after_froms[at] {
+            .Some(origin) if origin < before.len() => {
+                kept[origin] = true
+                .Some(origin)
+            }
+            _ => .None,
+        }
+        froms[at] = clean
+    }
+    let ordered: Vec<bool> = in_order(froms)
+    let changes: Vec<ItemChange> = []
+    let removed_cursor: u64 = 0
+    for at in 0..froms.len() {
+        let from = froms[at]
+        if from is .Some(origin) && ordered[at] {
+            while removed_cursor < before.len() {
+                if kept[removed_cursor] {
+                    removed_cursor += 1
+                    continue
+                }
+                if removed_cursor < origin {
+                    changes.push(removed_change(
+                        removed_place_text(numbered, removed_cursor + 1),
+                        text(before[removed_cursor]),
+                    ))
+                    removed_cursor += 1
+                } else {
+                    break
+                }
+            }
+        }
+        match from {
+            .None => {
+                changes.push(ItemChange {
+                    kind: .Added,
+                    place: place_text(numbered, at + 1),
+                    words: [segment(.Ins, text(after_items[at]))],
+                    uses: [],
+                    moved_from: "",
+                })
+            }
+            .Some(origin) => {
+                let moved = !ordered[at]
+                let equal = before[origin] == after_items[at]
+                if equal && !moved {
+                    continue
+                }
+                let edited = !equal
+                let moved_from: str = if moved {
+                    match numbered {
+                        .None => "moved",
+                        .Some(word) => "was ${scale.lower_unicode(word)} ${origin + 1}",
+                    }
+                } else {
+                    ""
+                }
+                changes.push(ItemChange {
+                    kind: if edited { .Changed } else { .Moved },
+                    place: place_text(numbered, at + 1),
+                    words: if edited {
+                        word_diff(text(before[origin]), text(after_items[at]))
+                    } else {
+                        [segment(.Same, text(after_items[at]))]
+                    },
+                    uses: uses(before[origin], after_items[at]),
+                    moved_from,
+                })
+            }
+        }
+    }
+    while removed_cursor < before.len() {
+        if !kept[removed_cursor] {
+            changes.push(removed_change(
+                removed_place_text(numbered, removed_cursor + 1),
+                text(before[removed_cursor]),
+            ))
+        }
+        removed_cursor += 1
+    }
+    changes
+}
+
+priv fn place_text(numbered: Option<str>, number: u64) -> str {
+    match numbered {
+        .None => "",
+        .Some(word) => "${word} ${number}",
+    }
+}
+
+priv fn removed_place_text(numbered: Option<str>, number: u64) -> str {
+    match numbered {
+        .None => "",
+        .Some(word) => "Was ${scale.lower_unicode(word)} ${number}",
+    }
+}
+
+priv fn removed_change(place: str, text: str) -> ItemChange {
+    ItemChange {
+        kind: .Removed,
+        place: place.clone(),
+        words: [segment(.Del, text)],
+        uses: [],
+        moved_from: "",
+    }
+}
+
+priv fn minutes(value: Option<i64>) -> str {
+    match value {
+        .None => "none",
+        .Some(n) => "${n} min",
+    }
+}
+
+/// Whether a proposal's origins are all valid for the recipe the chat saw.
+/// A malformed stored proposal gets no invented diff; the page tells the cook
+/// "This change can no longer be shown."
+pub fn proposal_view(proposal: recipe.ChatProposal, stale: bool) -> Option<ProposalView> {
+    let before = proposal.before
+    let after = proposal.after
+    for item in after.ingredients {
+        if item.from is .Some(origin) && origin >= before.ingredients.len() {
+            return .None
+        }
+    }
+    for step in after.steps {
+        if step.from is .Some(origin) && origin >= before.steps.len() {
+            return .None
+        }
+    }
+    let details: Vec<DetailChange> = []
+    let after_title: str = scale.trim_unicode(after.title)
+    if before.title != after_title {
+        details.push(DetailChange {
+            name: .Title,
+            before: before.title.clone(),
+            after: after_title,
+        })
+    }
+    let before_desc: str = scale.trim_unicode(before.description)
+    let after_desc: str = scale.trim_unicode(after.description)
+    if before_desc != after_desc {
+        details.push(DetailChange {
+            name: .Description,
+            before: if before_desc.is_empty() { "none" } else { before_desc },
+            after: if after_desc.is_empty() { "none" } else { after_desc },
+        })
+    }
+    if before.servings != after.servings {
+        details.push(DetailChange {
+            name: .Servings,
+            before: option_number(before.servings),
+            after: option_number(after.servings),
+        })
+    }
+    if before.prep_minutes != after.prep_minutes {
+        details.push(DetailChange {
+            name: .Prep,
+            before: minutes(before.prep_minutes),
+            after: minutes(after.prep_minutes),
+        })
+    }
+    if before.cook_minutes != after.cook_minutes {
+        details.push(DetailChange {
+            name: .Cook,
+            before: minutes(before.cook_minutes),
+            after: minutes(after.cook_minutes),
+        })
+    }
+    let snapshot: recipe.Snapshot = recipe.Proposal.snapshot(after)
+    let after_ing_froms: Vec<Option<u64>> = []
+    for item in after.ingredients {
+        after_ing_froms.push(item.from)
+    }
+    let ingredients = section_changes(
+        before.ingredients,
+        after_ing_froms,
+        snapshot.ingredients,
+        .None,
+        { item: recipe.SnapshotIngredient => ingredient_line(item.name, item.quantity, item.unit, item.optional) },
+        { _old: recipe.SnapshotIngredient, _new: recipe.SnapshotIngredient => [] },
+    )
+    let after_step_froms: Vec<Option<u64>> = []
+    for step in after.steps {
+        after_step_froms.push(step.from)
+    }
+    let steps = section_changes(
+        before.steps,
+        after_step_froms,
+        snapshot.steps,
+        .Some("Step"),
+        { step: recipe.SnapshotStep => step.text.clone() },
+        { old: recipe.SnapshotStep, new: recipe.SnapshotStep => uses_diff(old.ingredients, new.ingredients) },
+    )
+    let parts: Vec<str> = []
+    if !details.is_empty() {
+        parts.push(plural(details.len(), "detail", "details"))
+    }
+    if !ingredients.is_empty() {
+        parts.push(plural(ingredients.len(), "ingredient", "ingredients"))
+    }
+    if !steps.is_empty() {
+        parts.push(plural(steps.len(), "step", "steps"))
+    }
+    let summary: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            summary.push(" · ")
+        }
+        summary.push(parts[i])
+    }
+    .Some(ProposalView {
+        summary,
+        details,
+        ingredients,
+        steps,
+        stale,
+    })
+}
+
+priv fn option_number(value: Option<i64>) -> str {
+    match value {
+        .None => "none",
+        .Some(v) => "${v}",
+    }
+}
+
+priv fn plural(count: u64, one: str, many: str) -> str {
+    if count == 1 {
+        "${count} ${one}"
+    } else {
+        "${count} ${many}"
+    }
+}
+
+/// `text` cut to at most `max` characters. A cut text ends in "…", so neither
+/// the cook reading a kept note nor the model reading the history takes it
+/// for the whole.
+pub fn clip(text: str, max: u64) -> str {
+    if std.text.char_count(text) <= max {
+        return text.clone()
+    }
+    let keep: u64 = if max == 0 { 0 } else { max - 1 }
+    let out: str = ""
+    let taken: u64 = 0
+    for c: u32 in text.chars() {
+        if taken >= keep { break }
+        std.text.push_scalar(mut out, c)
+        taken += 1
+    }
+    out.push("…")
+    out
+}
+
+/// `text` with its first scalar upper-cased (Rust `char::to_uppercase`,
+/// including expansions such as ß -> SS).
+pub fn sentence_case(text: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for c: u32 in text.chars() {
+        if first {
+            let up: str = scale.upper_unicode_char(c)
+            out.push(up)
+            first = false
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// The model's name for a change, tidied: one to three words, sentence case,
+/// no trailing full stop. Anything longer is dropped, and the divider falls
+/// back to `change_summary`.
+pub fn model_label(raw: str) -> str {
+    let trimmed: str = scale.trim_unicode(raw)
+    let end0 = trimmed.len()
+    let end: u64 = 0
+    while end < end0 {
+        let at = end0 - end - 1
+        let b: u8 = trimmed.byte(at)
+        if b == '.' || b == '!' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    let body: str = scale.own_view(trimmed[0..end0 - end])
+    let words: Vec<str> = scale.split_whitespace(body)
+    let label: str = std.text.join(words, " ")
+    let too_long: bool = words.len() > MAX_LABEL_WORDS
+        || std.text.char_count(label) > MAX_LABEL_CHARS
+    if too_long || words.is_empty() {
+        return ""
+    }
+    sentence_case(label)
+}
+
+/// A short name for what differs between two versions of a recipe, for when
+/// the model gave no usable label: "Ingredients changed", "Servings and
+/// method changed", or "Recipe changed" when more than two parts moved.
+pub fn change_summary(before: recipe.Snapshot, after: recipe.Snapshot) -> str {
+    let parts: Vec<str> = []
+    if before.title != after.title {
+        parts.push("title")
+    } else if before.description != after.description {
+        parts.push("description")
+    }
+    if before.servings != after.servings {
+        parts.push("servings")
+    }
+    if before.prep_minutes != after.prep_minutes || before.cook_minutes != after.cook_minutes {
+        parts.push("timing")
+    }
+    if before.ingredients != after.ingredients {
+        parts.push("ingredients")
+    }
+    if before.steps != after.steps {
+        parts.push("method")
+    }
+    let n = parts.len()
+    if n == 0 {
+        return "Recipe saved"
+    }
+    if n == 1 {
+        return sentence_case("${parts[0]} changed")
+    }
+    if n == 2 {
+        return sentence_case("${parts[0]} and ${parts[1]} changed")
+    }
+    sentence_case("recipe changed")
+}
+
+/// The divider's label: the model's own name for the change when it gave a
+/// usable one, else a summary of what differs.
+pub fn divider_label(
+    model_label_text: str,
+    before: recipe.Snapshot,
+    after: recipe.Snapshot,
+) -> str {
+    let label: str = model_label(model_label_text)
+    if label.is_empty() {
+        change_summary(before, after)
+    } else {
+        label
+    }
+}
+
+priv fn fits(text: str) -> bool {
+    std.text.char_count(text) <= MAX_PROPOSAL_TEXT_CHARS
+}
+
+priv fn option_in_range(value: Option<i64>) -> bool {
+    match value {
+        .None => true,
+        .Some(v) => v >= 0 && v <= 100_000,
+    }
+}
+
+/// Whether a proposal can be stored: a title, named ingredients, worded
+/// steps, sane numbers and sizes, every `from` naming a distinct item of the
+/// recipe the chat saw, and some change the cook would see.
+pub fn valid_proposal(before: recipe.Snapshot, proposal: recipe.Proposal) -> bool {
+    if scale.trim_unicode(proposal.title).is_empty()
+        || !fits(proposal.title)
+        || !fits(proposal.description)
+        || !option_in_range(proposal.servings)
+        || !option_in_range(proposal.prep_minutes)
+        || !option_in_range(proposal.cook_minutes)
+        || proposal.ingredients.len() > MAX_PROPOSAL_ITEMS
+        || proposal.steps.len() > MAX_PROPOSAL_ITEMS
+    {
+        return false
+    }
+    for item in proposal.ingredients {
+        if scale.trim_unicode(item.name).is_empty()
+            || !fits(item.name)
+            || !fits(item.quantity)
+            || !fits(item.unit)
+        {
+            return false
+        }
+    }
+    for step in proposal.steps {
+        if scale.trim_unicode(step.text).is_empty()
+            || !fits(step.text)
+            || step.ingredients.len() > MAX_PROPOSAL_ITEMS
+        {
+            return false
+        }
+        for line in step.ingredients {
+            if !fits(line) { return false }
+        }
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    for item in proposal.ingredients {
+        if item.from is .Some(origin) {
+            if origin >= before.ingredients.len() || !seen.insert(origin) {
+                return false
+            }
+        }
+    }
+    let seen_steps: Set<u64> = Set.new<u64>()
+    for step in proposal.steps {
+        if step.from is .Some(origin) {
+            if origin >= before.steps.len() || !seen_steps.insert(origin) {
+                return false
+            }
+        }
+    }
+    recipe.Proposal.changes(proposal, before)
+}

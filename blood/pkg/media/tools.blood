@@ -1,0 +1,354 @@
+/// Tool processes: yt-dlp, ffprobe and ffmpeg calls with exact arguments, output caps,
+/// deadlines, process-group cleanup and Rust's error wording. Also disk-budget checks.
+namespace media;
+
+/// A finished tool run (status is the wait status even when timed out; callers check flag).
+pub struct ToolRun {
+    pub status: std.sys.Exit
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    pub timed_out: bool
+    pub cancelled: bool = false
+}
+
+pub fn remaining_timeout(deadline_ns: u64, maximum_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return Option.None }
+    let rem: u64 = deadline_ns - now
+    Option.Some { value: if rem < maximum_ns { rem } else { maximum_ns } }
+}
+
+fn signal_name(number: u8) -> str {
+    match number {
+        1u8 => "SIGHUP",
+        2u8 => "SIGINT",
+        3u8 => "SIGQUIT",
+        4u8 => "SIGILL",
+        5u8 => "SIGTRAP",
+        6u8 => "SIGABRT",
+        7u8 => "SIGBUS",
+        8u8 => "SIGFPE",
+        9u8 => "SIGKILL",
+        10u8 => "SIGUSR1",
+        11u8 => "SIGSEGV",
+        12u8 => "SIGUSR2",
+        13u8 => "SIGPIPE",
+        14u8 => "SIGALRM",
+        15u8 => "SIGTERM",
+        16u8 => "SIGSTKFLT",
+        17u8 => "SIGCHLD",
+        18u8 => "SIGCONT",
+        19u8 => "SIGSTOP",
+        20u8 => "SIGTSTP",
+        21u8 => "SIGTTIN",
+        22u8 => "SIGTTOU",
+        23u8 => "SIGURG",
+        24u8 => "SIGXCPU",
+        25u8 => "SIGXFSZ",
+        26u8 => "SIGVTALRM",
+        27u8 => "SIGPROF",
+        28u8 => "SIGWINCH",
+        29u8 => "SIGIO",
+        30u8 => "SIGPWR",
+        31u8 => "SIGSYS",
+        _ => "",
+    }
+}
+
+pub fn exit_status_text(status: std.sys.Exit) -> str {
+    match status {
+        std.sys.Exit.Code { code } => "exit status: $code",
+        std.sys.Exit.Signal { number } => {
+            let name: str = signal_name(number)
+            if name.len() == 0u64 { "signal: $number" } else { "signal: $number ($name)" }
+        },
+        std.sys.Exit.Unknown => "unknown status",
+    }
+}
+
+pub fn status_success(status: std.sys.Exit) -> bool {
+    status is std.sys.Exit.Code { code: 0u8 }
+}
+
+/// Runs one child in its own process group, keeping the first `max_output_bytes` of each
+/// stream without killing it on overflow, and killing the whole group at exit or deadline.
+pub fn run_process_raw(
+    program: str,
+    args: [str],
+    timeout_ns: u64,
+    max_output_bytes: u64,
+) -> std.Result<ToolRun, std.sys.IoError> needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => return std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+    }
+    let pid: i32 = std.sys.IoChild.pid(child).to_i32()
+    let started: u64 = std.sys.Clock.now()
+    let deadline: u64 = std.u64.saturating_add(started, timeout_ns)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_open: bool = true
+    let err_open: bool = true
+    let timed_out: bool = false
+    let cancelled: bool = false
+    let fatal: Option<std.sys.IoKind> = Option.None
+    loop {
+        if proc.Observer.work_stopped() {
+            cancelled = true
+            break
+        }
+        let moved: bool = false
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        if out_open {
+            let r: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0u64)?)
+            } catch {
+                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+            }
+            match r {
+                std.Result.Ok { value } => if value == 0u64 {
+                    out_open = false
+                } else {
+                    moved = true
+                    append_capped(mut out, chunk.view_of(), max_output_bytes)
+                    chunk.clear()
+                },
+                std.Result.Err { error } => if !(error.kind is std.sys.IoKind.TimedOut) {
+                    out_open = false
+                },
+            }
+        }
+        if err_open {
+            let r: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0u64)?)
+            } catch {
+                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+            }
+            match r {
+                std.Result.Ok { value } => if value == 0u64 {
+                    err_open = false
+                } else {
+                    moved = true
+                    append_capped(mut err, chunk.view_of(), max_output_bytes)
+                    chunk.clear()
+                },
+                std.Result.Err { error } => if !(error.kind is std.sys.IoKind.TimedOut) {
+                    err_open = false
+                },
+            }
+        }
+        let exited: bool = false
+        let peek: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.peek_child_exit(pid)?)
+        } catch {
+            e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+        }
+        match peek {
+            std.Result.Ok { value: Option.Some { value: _ } } => exited = true,
+            std.Result.Ok { value: Option.None } => (),
+            std.Result.Err { error } => { fatal = Option.Some { value: error.kind }; break },
+        }
+        if exited { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        if !moved {
+            let rem: u64 = deadline - now
+            let wait_ns: u64 = if rem < 2_000_000u64 { rem } else { 2_000_000u64 }
+            if wait_ns > 0u64 { std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() }) }
+        }
+    }
+    // Kill the whole group while the leader is unreaped so helpers cannot hold the pipes.
+    proc.kill_group_while_unreaped(pid)
+    let drain_end: u64 = std.u64.saturating_add(std.sys.Clock.now(), 200_000_000u64)
+    let out_eof: bool = !out_open
+    let err_eof: bool = !err_open
+    loop {
+        let moved: bool = false
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !out_eof {
+            let r: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 1_000_000u64)?)
+            } catch {
+                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+            }
+            match r {
+                std.Result.Ok { value } => if value == 0u64 {
+                    out_eof = true
+                } else {
+                    moved = true
+                    append_capped(mut out, chunk.view_of(), max_output_bytes)
+                    chunk.clear()
+                },
+                std.Result.Err { error } => if !(error.kind is std.sys.IoKind.TimedOut) { out_eof = true },
+            }
+        }
+        if !err_eof {
+            let r: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, 1_000_000u64)?)
+            } catch {
+                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+            }
+            match r {
+                std.Result.Ok { value } => if value == 0u64 {
+                    err_eof = true
+                } else {
+                    moved = true
+                    append_capped(mut err, chunk.view_of(), max_output_bytes)
+                    chunk.clear()
+                },
+                std.Result.Err { error } => if !(error.kind is std.sys.IoKind.TimedOut) { err_eof = true },
+            }
+        }
+        if out_eof && err_eof { break }
+        if std.sys.Clock.now() >= drain_end { break }
+        if !moved { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 }) }
+    }
+    let waited: std.Result<std.sys.Exit, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.IoChild.wait(move child)?)
+    } catch {
+        e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
+    }
+    match fatal {
+        Option.Some { value: kind } => return std.Result.Err { error: std.sys.io(kind, program.clone()) },
+        Option.None => (),
+    }
+    let status: std.sys.Exit = match waited {
+        std.Result.Ok { value: st } => st,
+        std.Result.Err { error } => return std.Result.Err { error },
+    }
+    std.Result.Ok { value: ToolRun {
+        status,
+        stdout: std.bytes.Bytes.into_vec(move out),
+        stderr: std.bytes.Bytes.into_vec(move err),
+        timed_out,
+        cancelled,
+    } }
+}
+
+priv fn append_capped(mut out: std.bytes.Bytes, bytes: [u8], cap: u64) {
+    if out.len() >= cap { return }
+    let room: u64 = cap - out.len()
+    let n: u64 = if bytes.len() < room { bytes.len() } else { room }
+    if n > 0u64 { out.push_bytes(bytes[0..n]) }
+}
+
+/// Runs a tool and returns its stdout, or Rust's exact failure text (`could not run`,
+/// `timed out after N seconds`, or `exited with status: ...`).
+pub fn run_tool(
+    program: str,
+    args: [str],
+    timeout_ns: u64,
+    max_output_bytes: u64,
+) -> std.Result<CommandOutput, str> needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    if proc.Observer.work_stopped() {
+        return std.Result.Err { error: "$program was stopped" }
+    }
+    let run: ToolRun = match run_process_raw(program, args, timeout_ns, max_output_bytes) {
+        std.Result.Ok { value: r } => r,
+        std.Result.Err { error: e } => {
+            let detail: str = io_error_text(e.kind, e.path.clone())
+            return std.Result.Err { error: "could not run $program: $detail" }
+        },
+    }
+    if run.cancelled {
+        return std.Result.Err { error: "$program was stopped" }
+    }
+    if run.timed_out {
+        let secs: u64 = timeout_ns / 1_000_000_000u64
+        return std.Result.Err { error: "$program timed out after $secs seconds" }
+    }
+    if !status_success(run.status) {
+        let detail: str = std.text.from_utf8_lossy(run.stderr.view_of())
+        let detail: str = mediatext.uni_trim(detail)
+        let status: str = exit_status_text(run.status)
+        if detail.len() == 0u64 {
+            return std.Result.Err { error: "$program exited with $status" }
+        }
+        return std.Result.Err { error: "$program exited with $status: ${mediatext.bounded_text(detail, 500u64)}" }
+    }
+    std.Result.Ok { value: CommandOutput { stdout: run.stdout } }
+}
+
+/// Runs ffmpeg with the shared flags (`-nostdin -y -hide_banner -loglevel error`).
+pub fn run_ffmpeg(
+    args: [str],
+    timeout_ns: u64,
+    max_output_bytes: u64,
+) -> std.Result<CommandOutput, str> needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    let full: Vec<str> = Vec.with_capacity(args.len() + 6u64)
+    full.push("-nostdin")
+    full.push("-y")
+    full.push("-hide_banner")
+    full.push("-loglevel")
+    full.push("error")
+    for i in 0..args.len() { full.push(args[i].clone()) }
+    run_tool("ffmpeg", full.view_of(), timeout_ns, max_output_bytes)
+}
+
+/// Recursively sums regular files under `path` (ignoring symlinks and other types).
+pub fn directory_size(path: str) -> std.Result<u64, str> needs { std.sys.Fs } {
+    let entries: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Fs.list(path)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    let list: Vec<std.sys.DirEntry> = match entries {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind, e.path.clone()) },
+    }
+    let total: u64 = 0u64
+    for i in 0..list.len() {
+        let entry = list[i]
+        let child: str = std.path.join(path, entry.name.clone())
+        if entry.kind is std.sys.FileKind.Dir {
+            match directory_size(child) {
+                std.Result.Ok { value: n } => total = std.u64.saturating_add(total, n),
+                std.Result.Err { error } => return std.Result.Err { error },
+            }
+        } else if entry.kind is std.sys.FileKind.File {
+            let st: std.Result<std.sys.Stat, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.Fs.stat(child)?)
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            match st {
+                std.Result.Ok { value: info } => total = std.u64.saturating_add(total, info.len),
+                std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind, e.path.clone()) },
+            }
+        }
+    }
+    std.Result.Ok { value: total }
+}
+
+/// Checks an output directory's byte budget, appending Rust's warning when over/unreadable.
+pub fn within_budget(dir: str, limit: u64, what: str, mut warnings: Vec<str>) -> bool needs { std.sys.Fs } {
+    match directory_size(dir) {
+        std.Result.Ok { value: bytes } => {
+            if bytes <= limit { return true }
+            let mib: str = std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0f64, 1u64)
+            let lim_mib: u64 = limit / 1_048_576u64
+            warnings.push("Local analysis skipped $what, which is $mib MiB, over the $lim_mib MiB safety budget.")
+            false
+        },
+        std.Result.Err { error } => {
+            warnings.push("The size of $what could not be checked: $error")
+            false
+        },
+    }
+}

@@ -1,0 +1,742 @@
+/// Tests for the SQLite layer, migrations, and SQL parity.
+namespace sqlite
+
+test "memory opens with FULL synchronous, foreign keys, busy timeout and baseline migrations" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        assert sql.Db.dialect() == sql.Dialect.Sqlite
+        assert sql.scalar<i64>("PRAGMA foreign_keys", [])? == 1i64
+        assert sql.scalar<i64>("PRAGMA synchronous", [])? == 2i64
+        assert sql.scalar<i64>("PRAGMA busy_timeout", [])? == 5000i64
+        let applied: u64 = migrate_embedded()?
+        assert applied == migrations().len()
+        assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations", [])? == migrations().len().to_i64()
+        assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations WHERE success = 0", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_counter", [])? == 1i64
+        assert sql.scalar<i64>("SELECT seq FROM sync_counter", [])? == 0i64
+        assert sql.scalar<i64>("SELECT count(*) FROM users", [])? == 0i64
+    }
+}
+
+test "C oracle process invocation works in tests" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let cmd = std.sys.command("sqlite3")
+        std.sys.arg(mut cmd, ":memory:")
+        std.sys.arg(mut cmd, "SELECT 1;")
+        let out = std.sys.Process.run(cmd)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout == "1\n"
+    }
+}
+
+test "file Open runs WAL with FULL synchronous, foreign keys and busy timeout on all connections" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-driver-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "app.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            assert sql.scalar<str>("PRAGMA journal_mode", [])? == "wal"
+            assert sql.scalar<i64>("PRAGMA foreign_keys", [])? == 1i64
+            assert sql.scalar<i64>("PRAGMA synchronous", [])? == 2i64
+            assert sql.scalar<i64>("PRAGMA busy_timeout", [])? == 5000i64
+            let applied = migrate_embedded()?
+            assert applied == migrations().len()
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations", [])? == migrations().len().to_i64()
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_counter", [])? == 1i64
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct NameRow {
+    priv name: str,
+}
+
+priv fn sh_status(cmd_text: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, cmd_text)
+    std.sys.Process.run_status(c)?
+}
+
+priv fn migration_count() -> u64 {
+    migrations().len()
+}
+
+priv fn latest_migration_version() -> i64 {
+    let all: Vec<Migration> = migrations()
+    all[all.len() - 1u64].version
+}
+
+priv fn latest_migration_description() -> str {
+    let all: Vec<Migration> = migrations()
+    all[all.len() - 1u64].description.clone()
+}
+
+priv fn count_migrations_between(low_max: i64, high_min: i64) -> u64 {
+    let all: Vec<Migration> = migrations()
+    let n = 0u64
+    for i in 0u64..all.len() {
+        if all[i].version > low_max && all[i].version < high_min { n += 1u64 }
+    }
+    n
+}
+
+priv fn for_each_migration_script_outside(low_max: i64, high_min: i64) -> str {
+    let all: Vec<Migration> = migrations()
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..all.len() {
+        if all[i].version <= low_max || all[i].version >= high_min {
+            b.push_str(all[i].up)
+            b.push_byte('\n')
+            b.push_str(";\n")
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn for_each_migration_script(max_version: i64) -> str {
+    let all: Vec<Migration> = migrations()
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..all.len() {
+        if all[i].version <= max_version {
+            b.push_str(all[i].up)
+            b.push_byte('\n')
+            b.push_str(";\n")
+        }
+    }
+    b.to_str() ?? ""
+}
+
+test "fresh baseline schema and seed data equal C migrations through the latest embedded one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-baseline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c_db = std.r#test.TempDir.join(dir, "c.db")?
+        let b_db = std.r#test.TempDir.join(dir, "b.db")?
+        let mig_path = std.r#test.TempDir.join(dir, "all.sql")?
+        std.sys.Fs.write_atomic(mig_path, for_each_migration_script(latest_migration_version()))?
+        let cs = sh_status("sqlite3 -bail '$c_db' < '$mig_path'")?
+        assert cs.status is std.sys.Exit.Code { code: 0 }
+        provide { Open(b_db, .{}), sqlite.SqlDb } {
+            let applied = migrate_embedded()?
+            assert applied == migrations().len()
+            let tables = sql.query_as<NameRow>(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations' ORDER BY name",
+                [],
+            )?
+            let schema_q = "SELECT type||'|'||name||'|'||tbl_name||'|'||hex(sql) FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name <> '_sqlx_migrations' ORDER BY type,name;"
+            let schema_file = std.r#test.TempDir.join(dir, "schema.sql")?
+            std.sys.Fs.write_atomic(schema_file, schema_q)?
+            let cschema = sh_status("sqlite3 -bail '$c_db' < '$schema_file'")?
+            let bschema = sh_status("sqlite3 -bail '$b_db' < '$schema_file'")?
+            assert cschema.status is std.sys.Exit.Code { code: 0 }
+            assert bschema.status is std.sys.Exit.Code { code: 0 }
+            assert cschema.stdout == bschema.stdout
+            assert cschema.stdout.len() > 0u64
+            let nonempty = 0u64
+            for i in 0u64..tables.len() {
+                let t = tables[i].name
+                let co = sh_status("sqlite3 -bail -json '$c_db' 'SELECT * FROM $t ORDER BY 1'")?
+                let bo = sh_status("sqlite3 -bail -json '$b_db' 'SELECT * FROM $t ORDER BY 1'")?
+                assert co.status is std.sys.Exit.Code { code: 0 }
+                assert bo.status is std.sys.Exit.Code { code: 0 }
+                assert co.stdout == bo.stdout
+                if co.stdout.len() > 0u64 { nonempty += 1u64 }
+            }
+            assert nonempty >= 1u64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_counter", [])? == 1i64
+            assert sql.scalar<i64>("SELECT seq FROM sync_counter", [])? == 0i64
+        }
+    }
+}
+
+test "a 0032 database is refused unchanged; later migrations run on a fresh latest baseline" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c32 = std.r#test.TempDir.join(dir, "c32.db")?
+        let sql32 = std.r#test.TempDir.join(dir, "m32.sql")?
+        std.sys.Fs.write_atomic(sql32, for_each_migration_script(32i64))?
+        let c32run = sh_status("sqlite3 -bail '$c32' < '$sql32'")?
+        assert c32run.status is std.sys.Exit.Code { code: 0 }
+        let seed_path = std.r#test.TempDir.join(dir, "seed32.sql")?
+        std.sys.Fs.write_atomic(seed_path, seed_migrations_script(32u64))?
+        let seed_run = sh_status("sqlite3 -bail '$c32' < '$seed_path'")?
+        assert seed_run.status is std.sys.Exit.Code { code: 0 }
+        let before_hash = sh_status("sha384sum '$c32'")?
+        assert before_hash.status is std.sys.Exit.Code { code: 0 }
+        provide { Open(c32, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.NeedsRustApp { version: 32i64 }
+            assert MigrateError.message(e).contains("migration 32")
+            assert MigrateError.message(e).contains("first Rust with 0100, then Blood")
+            let target = latest_migration_version()
+            assert MigrateError.message(e).contains("migration $target")
+            assert MigrateError.message(e).contains(latest_migration_description())
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations", [])? == 32i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_schema WHERE type='trigger'", [])? == 21i64
+        }
+        let after_hash = sh_status("sha384sum '$c32'")?
+        assert after_hash.status is std.sys.Exit.Code { code: 0 }
+        assert after_hash.stdout == before_hash.stdout
+        assert !std.sys.Fs.exists("${c32}-wal")?
+        assert !std.sys.Fs.exists("${c32}-shm")?
+        // A later migration applies on a fresh latest baseline in its own transaction.
+        let fresh = std.r#test.TempDir.join(dir, "fresh.db")?
+        provide { Open(fresh, .{}), sqlite.SqlDb } {
+            let applied = migrate_embedded()?
+            assert applied == migration_count()
+            let extra: i64 = latest_migration_version() + 1i64
+            let all: Vec<Migration> = migrations()
+            all.push(Migration { version: extra, description: "later", up: "CREATE TABLE later_table(x INTEGER);" })
+            let n = try migrate(all.view_of())
+            assert n is .Ok(1u64)
+            let nr = try sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations WHERE version = ?1", [sql.int(extra)])
+            assert nr is .Ok(1i64)
+            let nr2 = try sql.scalar<i64>("SELECT count(*) FROM later_table", [])
+            assert nr2 is .Ok(0i64)
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            let got: i64 = match e {
+                MigrateError.VersionMissing { version } => version,
+                _ => -1i64,
+            }
+            assert got == extra
+        }
+    }
+}
+
+test "migration runner refuses older databases, changed checksums, dirty rows and missing rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "app.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+            // Fresh second run is a no-op.
+            assert migrate_embedded()? == 0u64
+            let _ = sql.exec("UPDATE _sqlx_migrations SET success = 0 WHERE version = 7", [])?
+        }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.Dirty { version: 7i64 }
+            let _ = sql.exec("UPDATE _sqlx_migrations SET success = 1 WHERE version = 7", [])?
+            let _ = sql.exec("UPDATE _sqlx_migrations SET checksum = x'0000' WHERE version = 3", [])?
+        }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.VersionMismatch { version: 3i64 }
+            let canonical: Vec<Migration> = migrations()
+            let sum: [u8; 48] = canonical[2u64].checksum()
+            let q: str = std.enc.hex_str(sum)
+            let _ = sql.exec("UPDATE _sqlx_migrations SET checksum = x'$q' WHERE version = 3", [])?
+            let _ = sql.exec("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(9000,'extra',1,x'0000',0)", [])?
+        }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.VersionMissing { version: 9000i64 }
+        }
+    }
+}
+
+test "pool opens the default four WAL readers" {
+    assert OpenOptions {}.readers == 4u64
+    assert OpenOptions {}.busy_ms == 5000u64
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-readers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "r.db")?
+        let pool = pool_open_with_cache(path, 4u64, 5000u64, 64u64, false, .None)?
+        defer pool_close(move pool)
+        assert pool_reader_count(pool) == 4u64
+    }
+}
+
+
+
+test "migration checks accept i64 extreme version values without trapping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-extreme-version")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "v.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+            let _ = sql.exec(
+                "UPDATE _sqlx_migrations SET version = ?1 WHERE version = 33",
+                [sql.int(std.i64.MIN)],
+            )?
+        }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.VersionMissing { version: std.i64.MIN }
+            let _ = sql.exec(
+                "UPDATE _sqlx_migrations SET version = ?1 WHERE version = ?2",
+                [sql.int(std.i64.MAX), sql.int(std.i64.MIN)],
+            )?
+        }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.VersionMissing { version: std.i64.MAX }
+        }
+    }
+}
+
+priv fn wait_for_file(path: str, limit_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let start = std.perf.now_ns()
+    let limit_ns: u64 = limit_ms.to_u64() * 1_000_000u64
+    loop {
+        match (try std.sys.Fs.exists(path)) {
+            .Ok(true) => return true,
+            .Ok(false) => (),
+            .Err(_) => (),
+        }
+        let now = std.perf.now_ns()
+        if now >= start && now - start >= limit_ns { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn start_lock_holder(
+    script_path: str,
+    db_path: str,
+    ready_path: str,
+    done_path: str,
+    sleep_s: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    // sqlite3 itself reports readiness, after its INSERT holds the write lock.
+    b.push_str("#!/bin/sh\nsqlite3 -bail '")
+    b.push_str(db_path)
+    b.push_str("' >/dev/null 2>&1 <<'SQL'\nBEGIN IMMEDIATE;\nINSERT INTO locklog(v) VALUES (42);\n.system touch '")
+    b.push_str(ready_path)
+    b.push_str("'\n.system sleep ")
+    b.push_str(sleep_s)
+    b.push_str("\nCOMMIT;\nSQL\ntouch '")
+    b.push_str(done_path)
+    b.push_str("'\n")
+    std.sys.Fs.write_atomic(script_path, b.to_str() ?? "")?
+    let out = sh_status("sh '$script_path' >/dev/null 2>&1 &")?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "busy retry waits for a cross-connection writer and times out with Busy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "busy.db")?
+        let s1 = std.r#test.TempDir.join(dir, "holder1.sh")?
+        let r1 = std.r#test.TempDir.join(dir, "ready1")?
+        let d1 = std.r#test.TempDir.join(dir, "done1")?
+        let s2 = std.r#test.TempDir.join(dir, "holder2.sh")?
+        let r2 = std.r#test.TempDir.join(dir, "ready2")?
+        let d2 = std.r#test.TempDir.join(dir, "done2")?
+        let s3 = std.r#test.TempDir.join(dir, "holder3.sh")?
+        let r3 = std.r#test.TempDir.join(dir, "ready3")?
+        let d3 = std.r#test.TempDir.join(dir, "done3")?
+        provide { Open(path, .{ readers: 0u64, busy_ms: 3_000u64 }), sqlite.SqlDb } {
+            let _ = sql.exec_script("CREATE TABLE locklog(v INTEGER NOT NULL);")?
+            // A single statement waits for the C connection to commit.
+            start_lock_holder(s1, path, r1, d1, "0.35")?
+            assert wait_for_file(r1, 2_000i64)
+            let t0 = std.perf.now_ns()
+            let ins: Result<i64, sql.Error> = try { sql.exec("INSERT INTO locklog(v) VALUES (7)", [])? }
+            let dt = std.perf.now_ns() - t0
+            assert ins is .Ok(1i64)
+            assert dt >= 100_000_000u64 && dt < 3_000_000_000u64
+            assert wait_for_file(d1, 2_000i64)
+            // BEGIN IMMEDIATE retries too.
+            start_lock_holder(s2, path, r2, d2, "0.35")?
+            assert wait_for_file(r2, 2_000i64)
+            let tx0 = std.perf.now_ns()
+            let txres: Result<(), sql.Error> = try {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    let _ = tx.exec(sql.frag("INSERT INTO locklog(v) VALUES (8)"))?;
+                    ()
+                })?
+            }
+            let txdt = std.perf.now_ns() - tx0
+            assert txres is .Ok(())
+            assert txdt >= 100_000_000u64 && txdt < 3_000_000_000u64
+            assert wait_for_file(d2, 2_000i64)
+        }
+        provide { Open(path, .{ readers: 0u64, busy_ms: 100u64 }), sqlite.SqlDb } {
+            start_lock_holder(s3, path, r3, d3, "0.5")?
+            assert wait_for_file(r3, 2_000i64)
+            let t0 = std.perf.now_ns()
+            let res: Result<i64, sql.Error> = try { sql.exec("INSERT INTO locklog(v) VALUES (9)", [])? }
+            let dt = std.perf.now_ns() - t0
+            match move res {
+                .Err(e) => assert e is .Busy,
+                .Ok(_) => assert false,
+            }
+            assert dt >= 50_000_000u64 && dt < 1_000_000_000u64
+            assert wait_for_file(d3, 2_000i64)
+        }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            assert sql.scalar<i64>("SELECT count(*) FROM locklog WHERE v = 42", [])? == 3i64
+            assert sql.scalar<i64>("SELECT count(*) FROM locklog WHERE v = 7", [])? == 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM locklog WHERE v = 8", [])? == 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM locklog WHERE v = 9", [])? == 0i64
+        }
+    }
+}
+
+test "auto readers see the committed snapshot while the writer has a transaction open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-readers-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "live.db")?
+        provide { Open(path, .{ readers: 4u64, busy_ms: 200u64 }), sqlite.SqlDb } {
+            let _ = sql.exec_script("CREATE TABLE t(v INTEGER NOT NULL); INSERT INTO t VALUES(1);")?
+            let id = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(id), .Exec, "UPDATE t SET v = 2", [], 0u64)?
+            assert sql.scalar<i64>("SELECT v FROM t", [])? == 1i64
+            sql.Db.commit(id)?
+            assert sql.scalar<i64>("SELECT v FROM t", [])? == 2i64
+        }
+    }
+}
+
+priv fn seed_migrations_script(count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("CREATE TABLE IF NOT EXISTS _sqlx_migrations (\n    version BIGINT PRIMARY KEY,\n    description TEXT NOT NULL,\n    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    success BOOLEAN NOT NULL,\n    checksum BLOB NOT NULL,\n    execution_time BIGINT NOT NULL\n);\n")
+    let canonical: Vec<Migration> = migrations()
+    for i in 0u64..count {
+        let m: Migration = canonical[i].clone()
+        let sum: [u8; 48] = m.checksum()
+        let q: str = std.enc.hex_str(sum)
+        b.push_str("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(${m.version},'${m.description}',1,X'$q',0);\n")
+    }
+    b.to_str() ?? ""
+}
+
+test "a database below the baseline is refused with a clear message and not rewritten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-old")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "old31.db")?
+        let sql31 = std.r#test.TempDir.join(dir, "m31.sql")?
+        let seed = std.r#test.TempDir.join(dir, "seed31.sql")?
+        std.sys.Fs.write_atomic(sql31, for_each_migration_script(31i64))?
+        std.sys.Fs.write_atomic(seed, seed_migrations_script(31u64))?
+        let c = sh_status("sqlite3 -bail '$path' < '$sql31' && sqlite3 -bail '$path' < '$seed'")?
+        assert c.status is std.sys.Exit.Code { code: 0 }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.NeedsRustApp { version: 31i64 }
+            assert MigrateError.message(e).contains("migration 31")
+            assert MigrateError.message(e).contains("first Rust with 0100, then Blood")
+            let target = latest_migration_version()
+            assert MigrateError.message(e).contains("migration $target")
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations", [])? == 31i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_counter", [])? == 1i64
+            // The older schema is still the 0031 schema, not rewritten.
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_schema WHERE type='trigger'", [])? == 21i64
+        }
+    }
+}
+
+test "a database with tables but no _sqlx_migrations is refused as not a sqlx database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-not-sqlx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "plain.db")?
+        let c = sh_status("sqlite3 -bail '$path' 'CREATE TABLE recipes(id TEXT NOT NULL);'")?
+        assert c.status is std.sys.Exit.Code { code: 0 }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.NotSqlx
+            assert MigrateError.message(e).contains("no _sqlx_migrations table")
+            assert MigrateError.message(e).contains("Rust app must upgrade it first")
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='recipes'", [])? == 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations'", [])? == 0i64
+        }
+    }
+}
+
+test "a 0034 database from the live Rust app is refused unchanged until migration 100 is applied" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-live34")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "live34.db")?
+        let sql34 = std.r#test.TempDir.join(dir, "m34.sql")?
+        let seed = std.r#test.TempDir.join(dir, "seed34.sql")?
+        std.sys.Fs.write_atomic(sql34, for_each_migration_script(34i64))?
+        std.sys.Fs.write_atomic(seed, seed_migrations_script(34u64))?
+        let c = sh_status("sqlite3 -bail '$path' < '$sql34' && sqlite3 -bail '$path' < '$seed'")?
+        assert c.status is std.sys.Exit.Code { code: 0 }
+        let before_hash = sh_status("sha384sum '$path'")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let e = match (try migrate_embedded()) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.NeedsRustApp { version: 34i64 }
+            assert MigrateError.message(e).contains("migration 34")
+            assert MigrateError.message(e).contains("first Rust with 0100, then Blood")
+            assert MigrateError.message(e).contains("migration 100")
+            assert MigrateError.message(e).contains("portable sync triggers")
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations", [])? == 34i64
+        }
+        let after_hash = sh_status("sha384sum '$path'")?
+        assert after_hash.stdout == before_hash.stdout
+        assert !std.sys.Fs.exists("${path}-wal")?
+        assert !std.sys.Fs.exists("${path}-shm")?
+    }
+}
+
+test "lower pending migrations apply after 0100, matching sqlx" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-lower-after-100")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "lower.db")?
+        let outside_sql = std.r#test.TempDir.join(dir, "outside.sql")?
+        let seed = std.r#test.TempDir.join(dir, "outside_seed.sql")?
+        let script = for_each_migration_script_outside(32i64, 100i64)
+        assert script.contains("job_doc_id") == true
+        std.sys.Fs.write_atomic(outside_sql, script)?
+        let b = std.bytes.Bytes.new()
+        b.push_str("CREATE TABLE IF NOT EXISTS _sqlx_migrations (\n    version BIGINT PRIMARY KEY,\n    description TEXT NOT NULL,\n    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n    success BOOLEAN NOT NULL,\n    checksum BLOB NOT NULL,\n    execution_time BIGINT NOT NULL\n);\n")
+        let all: Vec<Migration> = migrations()
+        for i in 0u64..all.len() {
+            let m: Migration = all[i].clone()
+            if m.version <= 32i64 || m.version >= 100i64 {
+                let sum: [u8; 48] = m.checksum()
+                let q: str = std.enc.hex_str(sum)
+                b.push_str("INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(${m.version},'${m.description}',1,X'$q',0);\n")
+            }
+        }
+        std.sys.Fs.write_atomic(seed, b.to_str() ?? "")?
+        let c = sh_status("sqlite3 -bail '$path' < '$outside_sql' && sqlite3 -bail '$path' < '$seed'")?
+        assert c.status is std.sys.Exit.Code { code: 0 }
+        let before = sh_status("sqlite3 '$path' 'SELECT count(*) FROM _sqlx_migrations;'")?
+        assert before.stdout.len() > 0u64
+        let expected = count_migrations_between(32i64, 100i64)
+        assert expected >= 2u64
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let applied = migrate_embedded()?
+            assert applied == expected
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations", [])? == migration_count().to_i64()
+            assert sql.scalar<i64>("SELECT count(offer) FROM recipe_chat_messages", [])? == 0i64
+            assert sql.scalar<i64>("SELECT count(offered_by) FROM recipe_chat_messages", [])? == 0i64
+            assert sql.scalar<i64>("SELECT count(saved_json) FROM recipe_chat_messages", [])? == 0i64
+            assert migrate_embedded()? == 0u64
+        }
+    }
+}
+
+test "existing foreign key orphans warn and do not block migration; migration-created orphans roll back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-orphans")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "orphans.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+        }
+        let insert = sh_status("sqlite3 -bail '$path' \"PRAGMA foreign_keys=OFF; INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('orphan','missing','step',0,'x');\"")?
+        assert insert.status is std.sys.Exit.Code { code: 0 }
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let all: Vec<Migration> = migrations()
+            let extra: i64 = 101i64
+            all.push(Migration { version: extra, description: "later", up: "CREATE TABLE later_ok(x INTEGER);" })
+            let (n, warnings) = migrate_report(all.view_of())?
+            assert n == 1u64
+            assert warnings.len() == 1u64
+            assert warnings[0u64].contains("recipe_blocks=1")
+            assert sql.scalar<i64>("SELECT count(*) FROM recipe_blocks WHERE id='orphan'", [])? == 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations WHERE version=?1", [sql.int(extra)])? == 1i64
+            let bad: i64 = 102i64
+            all.push(Migration {
+                version: bad,
+                description: "bad orphan",
+                up: "CREATE TABLE should_rollback(x INTEGER); PRAGMA defer_foreign_keys=ON; INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('new-orphan','missing2','step',0,'x');",
+            })
+            let e = match (try migrate_report(all.view_of())) {
+                .Ok(_) => MigrateError.Usage,
+                .Err(err) => err,
+            }
+            assert e is MigrateError.NewOrphans { table: "recipe_blocks", count: 1i64 }
+            assert sql.scalar<i64>("SELECT count(*) FROM _sqlx_migrations WHERE version=?1", [sql.int(bad)])? == 0i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='should_rollback'", [])? == 0i64
+            assert sql.scalar<i64>("SELECT count(*) FROM recipe_blocks WHERE id='new-orphan'", [])? == 0i64
+        }
+    }
+}
+
+test "full database check reports clean files and foreign key violations read-only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Live, proc.Runner.Live, proc.Observer.Silent, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "check.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u0','u','h','t')", [])?
+        }
+        let hash_before = sh_status("sha384sum '$path'")?
+        let clean_report = check_database(path)?
+        assert clean_report == ""
+        let hash_after = sh_status("sha384sum '$path'")?
+        assert hash_after.stdout == hash_before.stdout
+        let bad = std.r#test.TempDir.join(dir, "bad.db")?
+        let c = sh_status("sqlite3 '$bad' 'CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(pid INTEGER REFERENCES p(id)); INSERT INTO c VALUES(99);'")?
+        assert c.status is std.sys.Exit.Code { code: 0 }
+        let report = check_database(bad)?
+        assert report.contains("foreign_key_check:") == true
+        assert report.contains("c") == true
+        assert probe_database(bad)? == ""
+    }
+}
+
+test "full database check catches free-page reuse and wrong freelist count like C SQLite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Live, proc.Runner.Live, proc.Observer.Silent, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-damaged-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture: str = if std.sys.Fs.exists("pkg/sqlite/fixtures/damage_db.py")? {
+            "pkg/sqlite/fixtures/damage_db.py"
+        } else if std.sys.Fs.exists("fixtures/damage_db.py")? {
+            "fixtures/damage_db.py"
+        } else if std.sys.Fs.exists("../pkg/sqlite/fixtures/damage_db.py")? {
+            "../pkg/sqlite/fixtures/damage_db.py"
+        } else {
+            "../../pkg/sqlite/fixtures/damage_db.py"
+        }
+        for kind in ["free_dup", "free_count"] {
+            let path = std.r#test.TempDir.join(dir, "${kind}.db")?
+            let make = sh_status("python3 '$fixture' '$path' $kind")?
+            assert make.status is std.sys.Exit.Code { code: 0 }
+            let report = check_database(path)?
+            assert report.len() > 0u64
+            assert report.contains("c_sqlite:") == true
+            assert report.contains("ok") == false
+        }
+    }
+}
+
+test "damaged database open fails at once and never retries as transient" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Live, proc.Runner.Live, proc.Observer.Silent, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-admission-damage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fixture: str = if std.sys.Fs.exists("pkg/sqlite/fixtures/damage_db.py")? {
+            "pkg/sqlite/fixtures/damage_db.py"
+        } else if std.sys.Fs.exists("fixtures/damage_db.py")? {
+            "fixtures/damage_db.py"
+        } else if std.sys.Fs.exists("../pkg/sqlite/fixtures/damage_db.py")? {
+            "../pkg/sqlite/fixtures/damage_db.py"
+        } else {
+            "../../pkg/sqlite/fixtures/damage_db.py"
+        }
+        let path = std.r#test.TempDir.join(dir, "corrupt.db")?
+        let make = sh_status("python3 '$fixture' '$path' walk")?
+        assert make.status is std.sys.Exit.Code { code: 0 }
+        let t0 = std.perf.now_ns()
+        let got = match (try pool_open_with_cache(path, 0u64, 3_000u64, 64u64, false, .None)) {
+            .Ok(pool) => {
+                pool_close(move pool)
+                sql.Error.Usage
+            }
+            .Err(e) => e,
+        }
+        let dt = std.perf.now_ns() - t0
+        assert got is .Internal
+        assert dt < 1_000_000_000u64
+        let report = check_database(path)?
+        assert report.len() > 0u64
+        assert report.contains("ok") == false
+        let probe = probe_database(path)?
+        assert probe.len() > 0u64
+        assert probe.contains("ok") == false
+    }
+}
+
+test "full database check rejects empty, fresh, missing-table and missing-migration databases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Live, proc.Runner.Live, proc.Observer.Silent, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-check-fresh")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let empty = std.r#test.TempDir.join(dir, "empty.db")?
+        std.sys.Fs.write_atomic(empty, "")?
+        let empty_report = check_database(empty)?
+        assert empty_report.contains("fresh install before setup") == true
+        let fresh = std.r#test.TempDir.join(dir, "fresh.db")?
+        provide { Open(fresh, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+        }
+        let fresh_report = check_database(fresh)?
+        assert fresh_report.contains("fresh install before setup") == true
+        assert fresh_report.contains("no accounts") == true
+        let missing_rows = std.r#test.TempDir.join(dir, "missing_rows.db")?
+        provide { Open(missing_rows, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u','u','h','t')", [])?
+            let _ = sql.exec("DELETE FROM _sqlx_migrations", [])?
+        }
+        let missing_report = check_database(missing_rows)?
+        assert missing_report.contains("no migration rows") == true
+        let partial = std.r#test.TempDir.join(dir, "partial.db")?
+        let c = sh_status("sqlite3 '$partial' 'CREATE TABLE users(id TEXT); INSERT INTO users VALUES(\"u\");'")?
+        assert c.status is std.sys.Exit.Code { code: 0 }
+        let partial_report = check_database(partial)?
+        assert partial_report.contains("missing app tables") == true
+    }
+}
+
+test "0100 adds the photo index and exact deletion ledger" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-deletions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "del.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+            assert sql.scalar<i64>("SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='sync_photo_index_doc'", [])? == 1i64
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u0','u','h','t')", [])?
+            let _ = sql.exec("INSERT INTO recipes(id,user_id,title,description,created_at,updated_at) VALUES('r1','u0','t','d','t','t')", [])?
+            let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v1','r1',1,'','{}','t')", [])?
+            let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES('n1','u0','r1','b','t','t')", [])?
+            let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,change_label,change_state,created_at,proposal_json,proposal_base,sources_json) VALUES('m1','u0','r1','user','c','done','','','t','','','[]')", [])?
+            let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=X'FFD8FF',folder='dinner',cuisine='thai' WHERE id='r1'", [])?
+            let _ = sql.exec("UPDATE recipe_notes SET photo_jpeg=X'FFD8FF' WHERE id='n1'", [])?
+            let _ = sql.exec("UPDATE recipe_versions SET snapshot='{\"v\":2}' WHERE id='v1'", [])?
+            let _ = sql.exec("UPDATE recipe_chat_messages SET content='new' WHERE id='m1'", [])?
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('s1','r1','step',0,'stir')", [])?
+            let _ = sql.exec("DELETE FROM recipe_blocks WHERE id='s1'", [])?
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_changes WHERE kind='step_ingredients' AND id='r1'", [])? >= 2i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_changes WHERE kind='recipe_photo' AND id='r1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_changes WHERE kind='recipe_filing' AND id='r1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_changes WHERE kind='note_photo' AND id='n1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_changes WHERE kind='version_text' AND id='v1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_changes WHERE kind='chat_text' AND id='m1'", [])? >= 1i64
+            let _ = sql.exec("DELETE FROM recipes WHERE id='r1'", [])?
+            let _ = sql.exec("DELETE FROM users WHERE id='u0'", [])?
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_deletions WHERE kind='recipe' AND id='r1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_deletions WHERE kind='version' AND id='v1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_deletions WHERE kind='note' AND id='n1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_deletions WHERE kind='chat' AND id='m1'", [])? >= 1i64
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_deletions WHERE kind='account' AND id='u0'", [])? >= 1i64
+        }
+    }
+}

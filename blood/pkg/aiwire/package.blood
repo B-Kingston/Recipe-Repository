@@ -1,0 +1,17 @@
+/// `aiwire`: the pure JSON protocol to the Node recipe worker: request builders byte-equal to
+/// serde_json, reply and error decoding, retry decisions, backend resolution, model catalogue and
+/// selection helpers, and recipe schema. No capabilities and no I/O.
+Package {
+    name: "aiwire"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "prompts", source: .Path { path: "../prompts" }, caps: [] }
+        Dep { name: "recipe", source: .Path { path: "../recipe" }, caps: [] }
+        Dep { name: "mediatext", source: .Path { path: "../mediatext" }, caps: [] }
+    ]
+    batches: [
+        Batch { name: "aiwire", include: ["pkg/aiwire/*.blood"], exclude: ["pkg/aiwire/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/aiwire/*_tests.blood"] }
+    ]
+}

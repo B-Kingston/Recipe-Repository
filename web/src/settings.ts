@@ -225,7 +225,18 @@ namespace Recipes {
       if (!provider || !model) return;
       const source = provider.value || model.getAttribute("data-ai-provider") || "";
       const ticket = newest += 1;
-      if (request) request.abort();
+      if (request) {
+        request.abort();
+        request = null;
+      }
+      if (!source) {
+        const blank = option("", false);
+        blank.textContent = "Add an API key first.";
+        model.innerHTML = "";
+        model.appendChild(blank);
+        if (modelName) modelName.textContent = "Provider's model";
+        return;
+      }
       request = modelList(source, (data) => {
         if (ticket !== newest) return;
         request = null;

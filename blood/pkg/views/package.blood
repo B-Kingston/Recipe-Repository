@@ -1,0 +1,12 @@
+/// Typed view models for server-rendered pages. Each struct mirrors the Askama
+/// template struct in ../src; values are converted to `html_template.Value`
+/// once per render and rendered through sealed, strict templates.
+Package {
+    name: "views"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "html_template", source: .Git { url: "https://github.com/grierj/blood-html-template.git", rev: "13947b71301f0e32fea7aa2f626661ea218e3be8" }, caps: [] }
+    ]
+}

@@ -1,0 +1,824 @@
+/// Background work for the media feature: import extraction plus cleaner/draft/extras on
+/// the Imports lane, debugger URL runs, dish-photo re-picks and step-moment capture plus
+/// the recipe-side moment storage/matching derived from `src/moments.rs` and `src/recipes.rs`.
+namespace mediapages;
+
+/// Job lifecycle hook: when a media job row is evicted or forgotten, drop its run record
+/// and retained frames (Rust's `forget_media_runs` / run drop).
+pub layer MediaJobHooks: web.JobHooks needs { RunStore, std.sys.Fs, proc.Observer } {
+    fn cancelled(id: str) {
+        proc.Observer.work_cancel(id)
+        match RunStore.remove(id) {
+            Option.Some { value: meta } => cleanup_run_dirs([meta]),
+            Option.None => (),
+        }
+    }
+
+    fn forgotten(id: str, kind: str) {
+        proc.Observer.work_finish(id.clone())
+        if kind == "import" || kind == "debug" || kind == "thumbnails" || kind == "moments" {
+            match RunStore.remove(id) {
+                Option.Some { value: meta } => cleanup_run_dirs([meta]),
+                Option.None => (),
+            }
+        }
+    }
+}
+
+
+/// A database failure as the page error the handlers report; NotFound stays NotFound.
+pub fn sql_web(what: str, e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        other => base.db_error(what, other),
+    }
+}
+
+priv fn obj(kind: str, url_index: u64) -> std.json.ObjectBuilder {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("url", std.json.Value.from_u64(url_index))
+    ob.push("kind", std.json.Value.Str { value: kind.clone() })
+    ob
+}
+
+pub fn status_event(state: str, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("status", url_index)
+    ob.push("state", std.json.Value.Str { value: state.clone() })
+    ob.finish()
+}
+
+pub fn phase_event(phase: str, state: str, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("phase", url_index)
+    ob.push("phase", std.json.Value.Str { value: phase.clone() })
+    ob.push("state", std.json.Value.Str { value: state.clone() })
+    ob.finish()
+}
+
+pub fn cleaned_event(text: str, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("cleaned", url_index)
+    ob.push("text", std.json.Value.Str { value: text.clone() })
+    ob.finish()
+}
+
+pub fn result_event(draft_id: str, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("result", url_index)
+    ob.push("ok", std.json.Value.Bool { value: true })
+    let url: str = "/ai/drafts/${draft_id.clone()}"
+    ob.push("draftUrl", std.json.Value.Str { value: url })
+    ob.finish()
+}
+
+pub fn thumbnails_event(count: u64, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("thumbnails", url_index)
+    ob.push("count", std.json.Value.from_u64(count))
+    ob.finish()
+}
+
+pub fn error_event(message: str, settings: bool, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("error", url_index)
+    ob.push("message", std.json.Value.Str { value: message.clone() })
+    ob.push("settings", std.json.Value.Bool { value: settings })
+    ob.finish()
+}
+
+pub fn error_event_plain(message: str, url_index: u64) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("error", url_index)
+    ob.push("message", std.json.Value.Str { value: message.clone() })
+    ob.finish()
+}
+
+fn debug_result_event(
+    title: str,
+    description_chars: u64,
+    audio_chars: u64,
+    ocr_count: u64,
+    url_index: u64,
+) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = obj("result", url_index)
+    ob.push("ok", std.json.Value.Bool { value: true })
+    ob.push("title", std.json.Value.Str { value: title.clone() })
+    ob.push("descriptionChars", std.json.Value.from_u64(description_chars))
+    ob.push("audioChars", std.json.Value.from_u64(audio_chars))
+    ob.push("ocrCount", std.json.Value.from_u64(ocr_count))
+    ob.finish()
+}
+
+pub fn error_needs_settings(e: web.Error) -> bool {
+    match e {
+        web.Error.AiNotConfigured | web.Error.AiAddressNotAllowed | web.Error.MediaCleanerNotConfigured | web.Error.AiLoginRefused(_) => true,
+        _ => false,
+    }
+}
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _ch: u32 in text.chars() { n = n.wrapping_add(1u64) }
+    n
+}
+
+/// Deletes each evicted run's scratch tree (best effort, like dropping a run).
+pub fn cleanup_run_dirs(metas: Vec<RunMeta>) needs { std.sys.Fs } {
+    for i in 0..metas.len() {
+        let dir: str = metas[i].dir.clone()
+        try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+/// Removes expired runs and oldest finished runs to get back under the kept limit.
+pub fn prune_runs() needs { RunStore, std.sys.Clock, std.sys.Fs } {
+    let evicted: Vec<RunMeta> = RunStore.prune(std.sys.Clock.now())
+    cleanup_run_dirs(evicted)
+}
+
+/// Writes a run-level event into its history and URL state.
+pub fn record_run_event(id: str, event: std.json.Value) needs { RunStore } {
+    let _ = RunStore.record_event(id, event)
+}
+
+/// Records a new run and reports the evicted runs for directory cleanup. Returns
+/// the Store outcome verbatim so callers can render the same errors as Rust.
+pub fn insert_run(id: str, meta: RunMeta) -> AddOutcome needs { RunStore, std.sys.Clock } {
+    RunStore.add(id, meta, std.sys.Clock.now())
+}
+
+/// Job payloads are trusted JSON written by this module's handlers.
+pub fn thumbnail_payload(recipe_id: str, title: str, video_url: str) -> str {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("recipeId", std.json.Value.Str { value: recipe_id.clone() })
+    ob.push("title", std.json.Value.Str { value: title.clone() })
+    ob.push("videoUrl", std.json.Value.Str { value: video_url.clone() })
+    media.canonical_json(ob.finish())
+}
+
+pub fn moments_payload(recipe_id: str, video_url: str) -> str {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("recipeId", std.json.Value.Str { value: recipe_id.clone() })
+    ob.push("videoUrl", std.json.Value.Str { value: video_url.clone() })
+    media.canonical_json(ob.finish())
+}
+
+priv fn decode_payload(text: str) -> Option<std.json.Value> {
+    let parsed: std.Result<std.json.Value, std.json.Bad> = try {
+        std.Result.Ok(std.json.Value.parse(text)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match parsed {
+        std.Result.Ok { value: v } => Option.Some { value: v },
+        std.Result.Err { error: _ } => Option.None,
+    }
+}
+
+priv fn clean_and_draft(
+    job_id: str,
+    owner: str,
+    notes: str,
+    mut evidence: mediatext.MediaEvidence,
+) -> std.Result<str, web.Error> needs {
+    RunStore, media.Cleaner, DraftCreator, std.Log, proc.Observer,
+} {
+    if media.job_cancelled(job_id.clone()) {
+        return std.Result.Err { error: web.Error.Internal("The video import was cancelled.") }
+    }
+    record_run_event(job_id.clone(), status_event("cleaning evidence", 0u64))
+    record_run_event(job_id.clone(), phase_event("cleaner", "running", 0u64))
+    let cleaned: str = try {
+        media.Cleaner.clean(owner.clone(), evidence.clone())?
+    } catch {
+        e => return std.Result.Err { error: e }
+    }
+    if media.job_cancelled(job_id.clone()) {
+        return std.Result.Err { error: web.Error.Internal("The video import was cancelled.") }
+    }
+    evidence.cleaned_recipe_text = cleaned
+    record_run_event(job_id.clone(), cleaned_event(evidence.cleaned_recipe_text.clone(), 0u64))
+    record_run_event(job_id.clone(), phase_event("draft", "running", 0u64))
+    record_run_event(job_id.clone(), status_event("preparing draft", 0u64))
+    let source: recipe.Source = source_from_evidence(evidence.clone())
+    let evidence_json: str = std.json.encode<mediatext.MediaEvidence>(evidence.clone())
+    let prompt: str = prompts.recipe_prompt(evidence, notes)
+    let id: str = try {
+        DraftCreator.create_draft(
+            owner,
+            prompt,
+            Option.Some { value: evidence_json },
+            Option.Some { value: source },
+        )?
+    } catch {
+        e => return std.Result.Err { error: e }
+    }
+    std.Result.Ok { value: id }
+}
+
+priv fn store_draft_extras(
+    job_id: str,
+    owner: str,
+    draft_id: str,
+    extras: media.VideoExtrasOutput,
+    deadline_ns: u64,
+) needs { RunStore, sql.Db, std.Log, std.sys.Clock, media.Ranker, proc.Observer } {
+    let thumbs: Vec<library.ThumbCandidate> = extras.thumbnails
+    if !thumbs.is_empty() {
+        let count: u64 = thumbs.len()
+        let stored_thumbs: std.Result<(), sql.Error> = try { std.Result.Ok(library.store_draft_thumbnails(draft_id.clone(), thumbs)?) } catch { e => std.Result.Err { error: e } }
+        match stored_thumbs {
+            std.Result.Ok { value: _ } => record_run_event(job_id.clone(), thumbnails_event(count, 0u64)),
+            std.Result.Err { error } => {
+                std.Log.warn("Dish photos were not stored", [
+                    std.log.Field.Str("draft_id", draft_id.clone()),
+                    std.log.Field.Str("error", std.text.show(error)),
+                ])
+            },
+        }
+    }
+    let pool: library.MomentPool = extras.moments
+    if !pool.vectors.is_empty() {
+        let stored_moments: std.Result<(), sql.Error> = try { std.Result.Ok(library.store_draft_moment_pool(draft_id.clone(), pool)?) } catch { e => std.Result.Err { error: e } }
+        match stored_moments {
+            std.Result.Ok { value: _ } => {
+                match match_new_draft_until(owner, draft_id.clone(), deadline_ns) {
+                    std.Result.Ok { value: _ } => (),
+                    std.Result.Err { error } => {
+                        std.Log.warn("Step moments were not matched", [
+                            std.log.Field.Str("draft_id", draft_id.clone()),
+                            std.log.Field.Str("error", web.Error.detail(error)),
+                        ])
+                    },
+                }
+            },
+            std.Result.Err { error } => {
+                std.Log.warn("Video moments were not stored", [
+                    std.log.Field.Str("draft_id", draft_id.clone()),
+                    std.log.Field.Str("error", std.text.show(error)),
+                ])
+            },
+        }
+    }
+}
+
+priv fn perform_import(
+    job_id: str,
+    meta: RunMeta,
+) -> std.Result<str, web.Error> needs {
+    RunStore, web.Jobs, media.Cleaner, media.Ranker, media.DebugEvents, DraftCreator, media.MediaEnv,
+    https.Https, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net,
+    std.sys.Random, std.tasks.Tasks, proc.Observer, media.Workers, sql.Db, std.Log,
+} {
+    let owner: str = meta.owner.clone()
+    let source_url: str = meta.urls[0].clone()
+    let notes: str = meta.notes.clone()
+    let channels: mediatext.MediaChannels = meta.channels
+    let debug: media.MediaDebug = media.MediaDebug.new(job_id.clone(), 0u64, meta.frames_dir(0u64))
+    record_run_event(job_id.clone(), status_event("extracting", 0u64))
+    let moments_on: bool = if media.Ranker.configured() {
+        try {
+            settings.step_moments_enabled(owner.clone())?
+        } catch {
+            error => return std.Result.Err { error: sql_web("Could not read the video moment setting", error) },
+        }
+    } else { false }
+    media.emit_phase(debug.duplicate(), "worker", "waiting")
+    if !media.acquire_media_slot(job_id.clone()) {
+        return std.Result.Err { error: web.Error.Internal("The local media extractor is unavailable.") }
+    }
+    defer media.release_media_slot(job_id.clone())
+    proc.Observer.work_begin(job_id.clone())
+    defer proc.Observer.work_finish(job_id.clone())
+    if media.job_cancelled(job_id.clone()) {
+        return std.Result.Err { error: web.Error.Internal("The video import was cancelled.") }
+    }
+    let page: media.PageMetadata = if channels.description {
+        media.emit_phase(debug.duplicate(), "description", "running")
+        media.fetch_page_metadata(source_url.clone())
+    } else {
+        media.PageMetadata {}
+    }
+    if media.job_cancelled(job_id.clone()) {
+        return std.Result.Err { error: web.Error.Internal("The video import was cancelled.") }
+    }
+    let wd: proc.TempDir = match media.create_media_workdir() {
+        std.Result.Ok { value: d } => d,
+        std.Result.Err { error } => return std.Result.Err { error },
+    }
+    let workdir: str = proc.TempDir.path(wd)
+    defer {
+        media.close_workdir(move wd)
+    }
+    let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), media.MAX_MEDIA_JOB_NS)
+    let extras: media.VideoExtras = media.VideoExtras { thumbnails: true, moments: moments_on }
+    let extracted: media.ExtractedWork = match media.extract_in_workdir(
+        job_id.clone(),
+        source_url,
+        page,
+        channels,
+        workdir.clone(),
+        debug.duplicate(),
+        extras,
+        deadline,
+    ) {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => return std.Result.Err { error },
+    }
+    if media.job_cancelled(job_id.clone()) {
+        return std.Result.Err { error: web.Error.Internal("The video import was cancelled.") }
+    }
+    let evidence: mediatext.MediaEvidence = extracted.evidence
+    let plan: Option<media.ExtrasJob> = extracted.extras
+    match plan {
+        Option.None => clean_and_draft(job_id, owner, notes, mut evidence),
+        Option.Some { value: plan_value } => {
+            let outcome: std.Result<str, web.Error> = std.Result.Ok { value: "" }
+            let extras_output: media.VideoExtrasOutput = media.VideoExtrasOutput {}
+            let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+            let cancel_peer: std.tasks.CancelSource = std.tasks.CancelSource.share(cancel)
+            scope {
+                let job_for_task: str = job_id.clone()
+                let wd_for_task: str = workdir.clone()
+                let task = fork {
+                    media.capture_extras(job_for_task, plan_value, wd_for_task, cancel)
+                }
+                let got: std.Result<str, web.Error> = clean_and_draft(job_id.clone(), owner.clone(), notes.clone(), mut evidence)
+                if got is std.Result.Err {
+                    std.tasks.CancelSource.cancel(cancel_peer)
+                    proc.Observer.work_stop_extras()
+                }
+                // Rust only emits "adding dish photos and video moments" when the
+                // extras outlast the worker's draft call; its event lane must end
+                // on "preparing draft" here. Do not race that optional status:
+                // store the joined extras below without recording an extra event.
+                outcome = got
+                let joined: media.VideoExtrasOutput = task.join_ok()
+                extras_output = joined
+                std.tasks.CancelSource.close(move cancel)
+                std.tasks.CancelSource.close(move cancel_peer)
+            }
+            match outcome {
+                std.Result.Ok { value: id } => {
+                    store_draft_extras(job_id, owner, id.clone(), extras_output, deadline)
+                    std.Result.Ok { value: id }
+                },
+                std.Result.Err { error } => std.Result.Err { error },
+            }
+        },
+    }
+}
+
+pub fn run_import_job(job: web.Job) -> web.JobState needs {
+    web.Jobs, RunStore, media.Cleaner, media.Ranker, media.DebugEvents, DraftCreator, media.MediaEnv, https.Https,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random,
+    std.tasks.Tasks, proc.Observer, media.Workers, sql.Db, std.Log,
+} {
+    let snap: RunSnapshot = match RunStore.get_owned(job.owner.clone(), "import", job.id.clone()) {
+        Option.Some { value: s } => s,
+        Option.None => return web.JobState.Failed("That page was not found."),
+    }
+    let meta: RunMeta = snap.meta
+    let source_url: str = meta.urls[0].clone()
+    let outcome: std.Result<str, web.Error> = perform_import(job.id.clone(), meta)
+    let result: web.JobState = match outcome {
+        std.Result.Ok { value: id } => {
+            RunStore.set_draft(job.id.clone(), id.clone())
+            record_run_event(job.id.clone(), result_event(id.clone(), 0u64))
+            RunStore.set_status(job.id.clone(), 0u64, "ready")
+            web.JobState.Done(id)
+        },
+        std.Result.Err { error } => {
+            if media.job_cancelled(job.id.clone()) {
+                web.JobState.Failed("The video import was cancelled.")
+            } else {
+                std.Log.warn("Video import failed", [
+                    std.log.Field.Str("source_url", source_url),
+                    std.log.Field.Str("error", web.Error.detail(error)),
+                ])
+                let message: str = web.Error.user_message(error)
+                record_run_event(job.id.clone(), error_event(message.clone(), error_needs_settings(error), 0u64))
+                web.JobState.Failed(message)
+            }
+        },
+    }
+    RunStore.set_pending(job.id.clone(), 0u64)
+    let done_ob: std.json.ObjectBuilder = std.json.object()
+    done_ob.push("kind", std.json.Value.Str { value: "run-done" })
+    record_run_event(job.id.clone(), done_ob.finish())
+    result
+}
+
+priv fn run_debug_job(job: web.Job) -> web.JobState needs {
+    web.Jobs, RunStore, media.Cleaner, media.DebugEvents, media.Ranker, https.Https, std.sys.Process,
+    std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random,
+    std.tasks.Tasks, proc.Observer, media.Workers, media.MediaEnv, sql.Db, std.Log,
+} {
+    let snap: RunSnapshot = match RunStore.get_owned(job.owner.clone(), "debug", job.id.clone()) {
+        Option.Some { value: s } => s,
+        Option.None => return web.JobState.Failed("That page was not found."),
+    }
+    let meta: RunMeta = snap.meta
+    let total: u64 = meta.urls.len()
+    for index in 0..total {
+        if media.job_cancelled(job.id.clone()) { break }
+        RunStore.set_status(job.id.clone(), index, "extracting")
+        record_run_event(job.id.clone(), status_event("extracting", index))
+        let debug: media.MediaDebug = media.MediaDebug.new(job.id.clone(), index, meta.frames_dir(index))
+        let extracted: std.Result<media.MediaExtraction, web.Error> = media.extract_social_evidence_debug(
+            job.id.clone(),
+            meta.urls[index].clone(),
+            mediatext.MediaChannels.default(),
+            debug,
+            media.VideoExtras.none(),
+        )
+        match extracted {
+            std.Result.Ok { value: extraction } => {
+                let evidence: mediatext.MediaEvidence = extraction.evidence
+                RunStore.set_status(job.id.clone(), index, "cleaning")
+                record_run_event(job.id.clone(), status_event("cleaning", index))
+                proc.Observer.work_begin(job.id.clone())
+                let cleaned: std.Result<str, web.Error> = try {
+                    std.Result.Ok(media.Cleaner.clean(meta.owner.clone(), evidence.clone())?)
+                } catch {
+                    e => std.Result.Err { error: e }
+                }
+                proc.Observer.work_finish(job.id.clone())
+                match cleaned {
+                    std.Result.Ok { value: cleaned_text } => {
+                        let evidence: mediatext.MediaEvidence = evidence
+                        evidence.cleaned_recipe_text = cleaned_text
+                        record_run_event(job.id.clone(), cleaned_event(evidence.cleaned_recipe_text.clone(), index))
+                        record_run_event(
+                            job.id.clone(),
+                            debug_result_event(
+                                evidence.title.clone(),
+                                char_count(evidence.description.clone()),
+                                char_count(evidence.audio_transcript.clone()),
+                                evidence.ocr.len(),
+                                index,
+                            ),
+                        )
+                        RunStore.set_url_evidence(
+                            job.id.clone(),
+                            index,
+                            evidence.title.clone(),
+                            evidence.description.clone(),
+                            evidence.duration_seconds,
+                            evidence.audio_transcript.clone(),
+                            evidence.warnings,
+                            "done",
+                        )
+                    },
+                    std.Result.Err { error } => {
+                        std.Log.warn("Media debugger cleaner failed", [
+                            std.log.Field.Str("url", meta.urls[index].clone()),
+                            std.log.Field.Str("error", web.Error.detail(error)),
+                        ])
+                        let message: str = "The video cleaner failed: ${web.Error.user_message(error)}"
+                        record_run_event(job.id.clone(), error_event_plain(message, index))
+                        RunStore.set_status(job.id.clone(), index, "failed")
+                    },
+                }
+            },
+            std.Result.Err { error } => {
+                std.Log.warn("Media debugger extraction failed", [
+                    std.log.Field.Str("url", meta.urls[index].clone()),
+                    std.log.Field.Str("error", web.Error.detail(error)),
+                ])
+                record_run_event(job.id.clone(), error_event_plain(web.Error.user_message(error), index))
+                RunStore.set_status(job.id.clone(), index, "failed")
+            },
+        }
+        RunStore.set_pending(job.id.clone(), total - index - 1u64)
+    }
+    let done_ob: std.json.ObjectBuilder = std.json.object()
+    done_ob.push("kind", std.json.Value.Str { value: "run-done" })
+    record_run_event(job.id.clone(), done_ob.finish())
+    web.JobState.Done("")
+}
+
+priv fn embed_step_texts(steps: Vec<str>, deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, web.Error> needs { media.Ranker, proc.Observer, std.sys.Clock } {
+    let inputs: Vec<media.EmbedInput> = Vec.with_capacity(steps.len())
+    for i in 0..steps.len() {
+        inputs.push(media.EmbedInput.Text(media.embedding_query(steps[i].clone())))
+    }
+    match media.embed_cancellable(move inputs, deadline_ns) {
+        std.Result.Ok { value: v } => std.Result.Ok { value: v },
+        std.Result.Err { error } => std.Result.Err { error: web.Error.Internal("Could not embed recipe steps: $error") },
+    }
+}
+
+/// Matches a freshly created draft's steps to its video moment pool (Rust `match_new_draft`).
+pub fn match_new_draft(user_id: str, draft_id: str) -> std.Result<(), web.Error> needs {
+    sql.Db, media.Ranker, std.sys.Clock, proc.Observer,
+} {
+    let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), media.MAX_MEDIA_JOB_NS)
+    match_new_draft_until(user_id, draft_id, deadline)
+}
+
+priv fn match_new_draft_until(user_id: str, draft_id: str, deadline_ns: u64) -> std.Result<(), web.Error> needs {
+    sql.Db, media.Ranker, std.sys.Clock, proc.Observer,
+} {
+    if !media.Ranker.configured() { return std.Result.Ok { value: () } }
+    let enabled: bool = try {
+        settings.step_moments_enabled(user_id.clone())?
+    } catch {
+        error => return std.Result.Err { error: sql_web("Could not read the video moment setting", error) },
+    }
+    if !enabled { return std.Result.Ok { value: () } }
+    let draft: library.Draft = try {
+        library.find_draft(user_id, draft_id.clone())?
+    } catch {
+        error => return std.Result.Err { error: sql_web("Could not read the draft", error) },
+    }
+    let parsed: std.Result<recipe.GeneratedRecipe, std.json.Bad> = try {
+        std.Result.Ok(std.json.decode<recipe.GeneratedRecipe>(draft.recipe_json)?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    let generated: recipe.GeneratedRecipe = match parsed {
+        std.Result.Ok { value: r } => r,
+        std.Result.Err { error: _ } => return std.Result.Err { error: web.Error.Ai },
+    }
+    match recipe.normalize_generated(mut generated) {
+        std.Result.Ok { value: _ } => (),
+        std.Result.Err { error: _ } => return std.Result.Err { error: web.Error.Ai },
+    }
+    let vectors: Vec<library.MomentVector> = try {
+        library.draft_moment_vectors(draft_id.clone())?
+    } catch {
+        error => return std.Result.Err { error: sql_web("Could not read draft moments", error) },
+    }
+    if vectors.is_empty() { return std.Result.Ok { value: () } }
+    let steps: Vec<str> = Vec.with_capacity(generated.steps.len())
+    for i in 0..generated.steps.len() { steps.push(generated.steps[i].text.clone()) }
+    let embedded: Vec<Vec<f32>> = match embed_step_texts(steps, deadline_ns) {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => return std.Result.Err { error },
+    }
+    let moments: Vec<library.StepMoment> = media.match_steps(embedded, vectors)
+    let written: std.Result<(), sql.Error> = try {
+        std.Result.Ok(library.replace_draft_step_moments(draft_id, moments.view_of())?)
+    } catch {
+        e => std.Result.Err { error: e },
+    }
+    match written {
+        std.Result.Ok { value: _ } => std.Result.Ok { value: () },
+        std.Result.Err { error } => std.Result.Err { error: sql_web("Could not store draft moments", error) },
+    }
+}
+
+/// Re-matches a saved recipe's steps to its stored pool (Rust `refresh_recipe`).
+pub fn refresh_recipe_moments(user_id: str, recipe_id: str) -> std.Result<(), web.Error> needs {
+    sql.Db, media.Ranker, RunStore, proc.Observer, std.sys.Clock,
+} {
+    if !media.Ranker.configured() { return std.Result.Ok { value: () } }
+    let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), media.MAX_MEDIA_JOB_NS)
+    RunStore.moment_acquire(recipe_id.clone())
+    defer RunStore.moment_release(recipe_id.clone())
+    let enabled: bool = try {
+        settings.step_moments_enabled(user_id)?
+    } catch {
+        error => return std.Result.Err { error: sql_web("Could not read the video moment setting", error) },
+    }
+    if !enabled { return std.Result.Ok { value: () } }
+    let vectors: Vec<library.MomentVector> = try {
+        library.recipe_moment_vectors(recipe_id.clone())?
+    } catch {
+        error => return std.Result.Err { error: sql_web("Could not read recipe moments", error) },
+    }
+    if vectors.is_empty() { return std.Result.Ok { value: () } }
+    let rows: Vec<library.StepText> = try {
+        library.recipe_step_texts(recipe_id.clone())?
+    } catch {
+        error => return std.Result.Err { error: sql_web("Could not read recipe steps", error) },
+    }
+    let texts: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { texts.push(rows[i].text.clone()) }
+    let embedded: Vec<Vec<f32>> = match embed_step_texts(texts, deadline_ns) {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => return std.Result.Err { error },
+    }
+    let matched: Vec<library.StepMoment> = media.match_steps(embedded, vectors)
+    let entries: Vec<library.StepMomentEntry> = Vec.with_capacity(matched.len())
+    for i in 0..matched.len() {
+        let idx: u64 = matched[i].step_index
+        if idx < rows.len() {
+            entries.push(library.StepMomentEntry { step_id: rows[idx].id.clone(), moment: matched[i] })
+        }
+    }
+    let write_res: std.Result<(), sql.Error> = try {
+        std.Result.Ok(library.replace_recipe_step_moments(recipe_id, entries)?)
+    } catch {
+        error => std.Result.Err { error: error },
+    }
+    match write_res {
+        std.Result.Ok { value: _ } => std.Result.Ok { value: () },
+        std.Result.Err { error } => std.Result.Err { error: sql_web("Could not store recipe moments", error) },
+    }
+}
+
+priv fn run_thumbnails_job(job: web.Job) -> web.JobState needs {
+    std.Log, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    std.tasks.Tasks, proc.Observer, web.Jobs, sql.Db, media.Ranker, media.Workers, media.DebugEvents, media.MediaEnv,
+} {
+    let parsed: Option<std.json.Value> = decode_payload(job.payload.clone())
+    let p: std.json.Value = match parsed { Option.Some { value: v } => v, Option.None => return web.JobState.Done("") }
+    let recipe_id: str = media.jstr(p.clone(), "recipeId") ?? ""
+    let title: str = media.jstr(p.clone(), "title") ?? ""
+    let video_url: str = media.jstr(p, "videoUrl") ?? ""
+    let candidates: std.Result<Vec<library.ThumbCandidate>, web.Error> = media.extract_fresh_thumbnail_candidates(
+        job.id.clone(), video_url, title,
+    )
+    match candidates {
+        std.Result.Ok { value: list } => {
+            let stored: std.Result<(), sql.Error> = try { std.Result.Ok(library.store_recipe_thumbnails(recipe_id.clone(), list)?) } catch { e => std.Result.Err { error: e } }
+            match stored {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => {
+                std.Log.warn("Dish photo frames were not re-picked", [
+                    std.log.Field.Str("recipe_id", recipe_id.clone()),
+                    std.log.Field.Str("error", std.text.show(error)),
+                ])
+            },
+            }
+        },
+        std.Result.Err { error } => {
+            std.Log.warn("Dish photo frames were not re-picked", [
+                std.log.Field.Str("recipe_id", recipe_id.clone()),
+                std.log.Field.Str("error", web.Error.detail(error)),
+            ])
+        },
+    }
+    web.JobState.Done("")
+}
+
+priv fn run_moments_job(job: web.Job) -> web.JobState needs {
+    std.Log, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random,
+    std.tasks.Tasks, proc.Observer, web.Jobs, sql.Db, media.Ranker,
+    media.Workers, media.DebugEvents, media.MediaEnv, RunStore,
+} {
+    let parsed: Option<std.json.Value> = decode_payload(job.payload.clone())
+    let p: std.json.Value = match parsed { Option.Some { value: v } => v, Option.None => return web.JobState.Done("") }
+    let recipe_id: str = media.jstr(p.clone(), "recipeId") ?? ""
+    let video_url: str = media.jstr(p, "videoUrl") ?? ""
+    let pool: std.Result<library.MomentPool, web.Error> = media.extract_fresh_moment_pool(
+        job.id.clone(), video_url,
+    )
+    match pool {
+        std.Result.Ok { value: pool } => {
+            if pool.vectors.is_empty() {
+                std.Log.warn("The video gave no step-moment vectors", [std.log.Field.Str("recipe_id", recipe_id.clone())])
+                return web.JobState.Done("")
+            }
+            let stored_pool: std.Result<(), sql.Error> = try { std.Result.Ok(library.store_recipe_moment_pool(recipe_id.clone(), pool)?) } catch { e => std.Result.Err { error: e } }
+            match stored_pool {
+                std.Result.Ok { value: _ } => {
+                    proc.Observer.work_begin(job.id.clone())
+                    let refreshed: std.Result<(), web.Error> = refresh_recipe_moments(job.owner.clone(), recipe_id.clone())
+                    proc.Observer.work_finish(job.id.clone())
+                    match refreshed {
+                        std.Result.Ok { value: _ } => {
+                            let vtext: str = ""
+                            std.text.push_u64(mut vtext, pool.vectors.len())
+                            std.Log.info("Step moments captured", [
+                                std.log.Field.Str("recipe_id", recipe_id.clone()),
+                                std.log.Field.Str("vectors", vtext.clone()),
+                            ])
+                        },
+                        std.Result.Err { error } => {
+                            std.Log.warn("Step moments were not captured", [
+                                std.log.Field.Str("recipe_id", recipe_id.clone()),
+                                std.log.Field.Str("error", web.Error.detail(error)),
+                            ])
+                        },
+                    }
+                },
+                std.Result.Err { error } => {
+                    std.Log.warn("Step moments were not captured", [
+                        std.log.Field.Str("recipe_id", recipe_id.clone()),
+                        std.log.Field.Str("error", std.text.show(error)),
+                    ])
+                },
+            }
+        },
+        std.Result.Err { error } => {
+            std.Log.warn("Step moments were not captured", [
+                std.log.Field.Str("recipe_id", recipe_id.clone()),
+                std.log.Field.Str("error", web.Error.detail(error)),
+            ])
+        },
+    }
+    web.JobState.Done("")
+}
+
+/// Starts a background step-moment refresh job so a step edit returns at once.
+pub fn spawn_recipe_refresh(user_id: str, recipe_id: str) needs {
+    web.Jobs, media.Ranker, std.sys.Random, std.Log,
+} {
+    if !media.Ranker.configured() { return }
+    let job_id: str = match (try { base.new_id()? }) {
+        std.Result.Ok { value: id } => id,
+        std.Result.Err { error } => {
+            std.Log.warn("Step moments were not refreshed", [
+                std.log.Field.Str("recipe_id", recipe_id.clone()),
+                std.log.Field.Str("error", web.Error.detail(error)),
+            ])
+            return
+        },
+    }
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("userId", std.json.Value.Str { value: user_id.clone() })
+    ob.push("recipeId", std.json.Value.Str { value: recipe_id.clone() })
+    match web.Jobs.start(web.NewJob {
+        id: job_id, owner: user_id.clone(), kind: "moment-refresh", lane: web.Lane.Upkeep,
+        payload: media.canonical_json(ob.finish()), key: "",
+    }) {
+        .Started => (),
+        _ => (),
+    }
+}
+
+priv fn run_moment_refresh_job(job: web.Job) -> web.JobState needs {
+    sql.Db, media.Ranker, RunStore, std.Log, proc.Observer, std.sys.Clock,
+} {
+    let parsed: Option<std.json.Value> = decode_payload(job.payload.clone())
+    let p: std.json.Value = match parsed { Option.Some { value: v } => v, Option.None => return web.JobState.Done("") }
+    let user_id: str = media.jstr(p.clone(), "userId") ?? job.owner.clone()
+    let recipe_id: str = media.jstr(p, "recipeId") ?? ""
+    proc.Observer.work_begin(job.id.clone())
+    let refreshed: std.Result<(), web.Error> = refresh_recipe_moments(user_id, recipe_id.clone())
+    proc.Observer.work_finish(job.id.clone())
+    match refreshed {
+        std.Result.Ok { value: _ } => (),
+        std.Result.Err { error } => {
+            std.Log.warn("Step moments were not refreshed", [
+                std.log.Field.Str("recipe_id", recipe_id),
+                std.log.Field.Str("error", web.Error.detail(error)),
+            ])
+        },
+    }
+    web.JobState.Done("")
+}
+
+/// Routes extraction/debug progress events into the owning run's history.
+pub layer MediaDebugEvents: media.DebugEvents needs { RunStore } {
+    fn emit(topic: str, event: std.json.Value) {
+        let _ = RunStore.record_event(topic, event)
+    }
+}
+
+/// The job chain link for video imports, debugger runs, dish-photo re-picks and
+/// step-moment capture. Other kinds continue to the next link.
+pub layer MediaWork: web.JobWork needs {
+    web.JobWork, web.Jobs, RunStore, media.Cleaner, media.Ranker, media.DebugEvents, DraftCreator, media.MediaEnv,
+    https.Https, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net,
+    std.sys.Random, std.tasks.Tasks, proc.Observer, media.Workers,
+    sqlite.Db, std.Log,
+} {
+    fn run(job: web.Job) -> web.JobState {
+        provide { sqlite.SqlDb } {
+        match job.kind {
+            "import" => run_import_job(job),
+            "debug" => run_debug_job(job),
+            "thumbnails" => run_thumbnails_job(job),
+            "moments" => run_moments_job(job),
+            "moment-refresh" => run_moment_refresh_job(job),
+            _ => web.JobWork.run(job),
+        }
+
+        }}
+}
+
+/// Live recipe-page hooks: `recipes.RecipeHooks.Library` for notes/chat/filing, and the
+/// media packages' step moments, pending flags and background refresh.
+pub layer MediaRecipeHooks: recipes.RecipeHooks needs {
+    recipes.RecipeHooks, web.Jobs, media.Ranker, std.sys.Random, std.Log,
+} {
+    fn ready() -> bool { true }
+    fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } {
+        recipes.RecipeHooks.notes(user_id, recipe_id)?
+    }
+    fn filing(user_id: str, recipe_id: str) -> Option<views.Filing> fails { web.Error } {
+        recipes.RecipeHooks.filing(user_id, recipe_id)?
+    }
+    fn in_group(user_id: str) -> bool fails { web.Error } {
+        recipes.RecipeHooks.in_group(user_id)?
+    }
+    fn embedder_configured() -> bool fails { web.Error } {
+        recipes.RecipeHooks.embedder_configured()?
+    }
+    fn moment_pool_present(recipe_id: str) -> bool fails { web.Error } {
+        recipes.RecipeHooks.moment_pool_present(recipe_id)?
+    }
+    fn step_moments(recipe_id: str) -> Vec<recipes.StepMomentEntry> fails { web.Error } {
+        recipes.RecipeHooks.step_moments(recipe_id)?
+    }
+    fn still_seconds(recipe_id: str) -> Vec<u64> fails { web.Error } {
+        recipes.RecipeHooks.still_seconds(recipe_id)?
+    }
+    fn moments_pending(recipe_id: str) -> bool fails { web.Error } {
+        web.Jobs.busy("moments/${recipe_id}")
+    }
+    fn thumbnail_pending(recipe_id: str) -> bool fails { web.Error } {
+        web.Jobs.busy("thumbnails/${recipe_id}")
+    }
+    fn refresh_moments(user_id: str, recipe_id: str) -> () fails { web.Error } {
+        spawn_recipe_refresh(user_id, recipe_id)
+    }
+}

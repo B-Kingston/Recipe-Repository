@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Sign in · Recipe Repository</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+</head>
+<body class="setup-page">
+  <main class="app-shell">
+    <div class="paper setup-card">
+      <div class="form-intro">
+        <p class="eyebrow">Recipe Repository</p>
+        <h1>{{if $.adding}}Add an account{{else}}Sign in{{end}}</h1>
+        <p class="deck">{{if $.adding}}Sign in to another account. This browser stays signed in to the ones it has, and the account menu switches between them.{{else}}Enter your username and password.{{end}}</p>
+      </div>
+      <div class="compact-panel">
+        {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+        <form method="post" action="/login">
+          <input type="hidden" name="next" value="{{$.next}}">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{$.username}}" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required{{if (not $.username)}} autofocus{{end}}>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required{{if (not (not $.username))}} autofocus{{end}}>
+          {{if (not (not $.error))}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+          <p class="actions">{{if $.adding}}<a class="button" href="/">Cancel</a> {{end}}<button class="button primary" type="submit">Sign in</button></p>
+        </form>
+        {{if $.forgot}}<p class="muted"><a href="/forgot">Forgot password?</a></p>{{end}}
+      </div>
+    </div>
+  </main>
+</body>
+</html>

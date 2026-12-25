@@ -1,0 +1,638 @@
+/// The Add recipe card, draft review pages and draft routes (feature 31, from `src/ai.rs`).
+namespace drafts;
+
+priv const DRAFTS: u32 = 31
+priv const R_GENERATE_GET: u32 = 1
+priv const R_GENERATE_POST: u32 = 2
+priv const R_DRAFT_PAGE: u32 = 3
+priv const R_DRAFT_ALTER: u32 = 4
+priv const R_DRAFT_APPLY: u32 = 5
+priv const R_DRAFT_CANCEL: u32 = 6
+priv const R_DRAFT_THUMB: u32 = 7
+priv const R_DRAFT_STILL: u32 = 8
+
+/// Starts a video import and returns its run id; provided by the media package.
+pub shareable service VideoImport default VideoImport.Unavailable {
+    fn start(user_id: str, raw_url: str, notes: str, channels: mediatext.MediaChannels) -> str fails { web.Error };
+}
+
+pub layer VideoImport.Unavailable: VideoImport {
+    fn start(_user_id: str, _raw_url: str, _notes: str, _channels: mediatext.MediaChannels) -> str fails { web.Error } {
+        fail web.Error.Internal("video imports are not available")
+    }
+}
+
+priv fn decode_job_result(text: str) -> Result<str, web.Error> {
+    let value: std.json.Value = match aiwire.parse_json(text) {
+        .Some(v) => v,
+        .None => return Result.Err { error: web.Error.Internal("a draft job result was not JSON") },
+    }
+    let ok: bool = aiwire.json_bool(aiwire.json_field_or_null(value.clone(), "ok")) ?? false
+    if ok {
+        let id: str = aiwire.json_string(aiwire.json_field_or_null(value, "id")) ?? ""
+        return Result.Ok { value: id }
+    }
+    let kind: str = aiwire.json_string(aiwire.json_field_or_null(value.clone(), "kind")) ?? "ai"
+    let message: str = aiwire.json_string(aiwire.json_field_or_null(value, "message")) ?? ""
+    Result.Err { error: decode_error(kind, message) }
+}
+
+pub fn await_draft_job(job_id: str) -> Result<str, web.Error> needs { web.Jobs } {
+    loop {
+        let state: web.JobState = match web.Jobs.wait(job_id, 30_000_000_000u64) {
+            .Some(s) => s,
+            .None => return Result.Err { error: web.Error.Ai },
+        }
+        match state {
+            .Done(text) => return decode_job_result(text),
+            .Failed(_) => return Result.Err { error: web.Error.Ai },
+            .Cancelled => return Result.Err { error: web.Error.Ai },
+            .Queued | .Running => continue,
+        }
+    }
+}
+
+/// Starts a draft-generation job under a fresh draft id and returns that id. `alter_from` is the
+/// source draft for an alteration so the job can copy its photos/moments once the new draft exists.
+pub fn start_draft_job(
+    user_id: str,
+    prompt: str,
+    evidence_json: str,
+    attribution: Option<recipe.Source>,
+    alter_from: str,
+) -> Result<str, web.Error> needs { web.Jobs, std.sys.Random } {
+    let made_id: Result<str, web.Error> = try {
+        Result.Ok { value: base.new_id()? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let job_id: str = match made_id {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let payload: str = job_payload(user_id.clone(), prompt, evidence_json, attribution, job_id.clone(), alter_from)
+    let started: web.Start = web.Jobs.start(web.NewJob {
+        id: job_id.clone(),
+        owner: user_id.clone(),
+        kind: "draft",
+        lane: web.Lane.Answers,
+        payload,
+        key: "",
+    })
+    match started {
+        .Started => (),
+        .Stopping => return Result.Err { error: web.Error.Ai },
+        _ => return Result.Err { error: web.Error.Internal("could not start the draft job") },
+    }
+    Result.Ok { value: job_id }
+}
+
+/// Starts a draft-generation job and waits for its result, as Rust's handler awaited the
+/// generation directly; the long work runs on the job runner threads and owes `worker` the job id.
+pub fn run_draft_job_blocking(
+    user_id: str,
+    prompt: str,
+    evidence_json: str,
+    attribution: Option<recipe.Source>,
+) -> Result<str, web.Error> needs { web.Jobs, std.sys.Random } {
+    match start_draft_job(user_id, prompt, evidence_json, attribution, "") {
+        Result.Ok { value: id } => await_draft_job(id),
+        Result.Err { error } => Result.Err { error },
+    }
+}
+
+/// The Add recipe card with `error` shown (empty for none) and the form as typed.
+priv fn add_recipe_page(
+    call: web.Call,
+    user_id: str,
+    error: str,
+    prompt: str,
+    channels: mediatext.MediaChannels,
+) -> server.Reply needs { pages.Pages, sql.Db, std.Log, base.Settings } fails { web.Error } {
+    let view: views.AddRecipeView = views.AddRecipeView {
+        account_menu: Option.None,
+        error: error.clone(),
+        guidance: generate_guidance(base.Settings.config().search_grounding),
+        search_grounding: base.Settings.config().search_grounding,
+        prompt: prompt.clone(),
+        use_description: channels.description,
+        use_audio: channels.audio,
+        use_ocr: channels.ocr,
+        cleaner_configured: cleaner_configured(user_id),
+    }
+    pages.Pages.add_recipe(call, move view, 200u16)?
+}
+
+priv fn add_page_error(
+    call: web.Call,
+    user_id: str,
+    error: web.Error,
+    prompt: str,
+    channels: mediatext.MediaChannels,
+) -> server.Reply needs { pages.Pages, sql.Db, std.Log, base.Settings } fails { web.Error } {
+    let shown: str = shown_error(error)
+    add_recipe_page(call, user_id, shown, prompt, channels)?
+}
+
+priv fn channels_of(form: web.Form) -> mediatext.MediaChannels {
+    if form.get("video_options") is Option.None {
+        return mediatext.MediaChannels.default()
+    }
+    mediatext.MediaChannels {
+        description: form.get("use_description") is Option.Some { .. },
+        audio: form.get("use_audio") is Option.Some { .. },
+        ocr: form.get("use_ocr") is Option.Some { .. },
+    }
+}
+
+priv fn ensure_media_cleaner_configured(user_id: str) -> Result<(), web.Error> needs { sql.Db } {
+    let ai_user: str = try { settings.ai_account(user_id)? } catch { e => return Result.Err { error: base.db_error("resolving the AI account", e) } }
+    let provider: str = try {
+        match settings.media_cleaner_setting(ai_user)? {
+            .Some(p) => p,
+            .None => settings.ai_provider(ai_user)?,
+        }
+    } catch { e => return Result.Err { error: base.db_error("reading the cleaner provider", e) } }
+    let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => return Result.Err { error: base.db_error("checking the cleaner provider", e) } }
+    if ok {
+        Result.Ok { value: () }
+    } else {
+        Result.Err { error: web.Error.MediaCleanerNotConfigured }
+    }
+}
+
+priv fn ensure_ai_configured(user_id: str) -> Result<(), web.Error> needs { sql.Db } {
+    let ai_user: str = try { settings.ai_account(user_id)? } catch { e => return Result.Err { error: base.db_error("resolving the AI account", e) } }
+    let provider: str = try { settings.ai_provider(ai_user)? } catch { e => return Result.Err { error: base.db_error("reading the AI provider", e) } }
+    let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => return Result.Err { error: base.db_error("checking the AI provider", e) } }
+    if ok {
+        Result.Ok { value: () }
+    } else {
+        Result.Err { error: web.Error.AiNotConfigured }
+    }
+}
+
+priv fn start_import(
+    user_id: str,
+    raw_url: str,
+    notes: str,
+    channels: mediatext.MediaChannels,
+) -> Result<str, web.Error> needs { sql.Db, VideoImport } {
+    let chars: u64 = 0u64
+    for _c: u32 in notes.chars() { chars += 1u64 }
+    if chars > MAX_IMPORT_NOTES_CHARS {
+        return Result.Err { error: web.Error.BadRequest("Keep the text around the video link under 4000 characters.") }
+    }
+    if !channels.any() {
+        return Result.Err { error: web.Error.BadRequest("Tick at least one source under Video options: caption, speech, or on-screen text.") }
+    }
+    let source_url: str = try {
+        mediatext.canonical_social_url(raw_url)?
+    } catch {
+        e => return Result.Err { error: web.Error.BadRequest(mediatext.UrlError.message(e)) },
+    }
+    match ensure_media_cleaner_configured(user_id) {
+        .Ok(_) => (),
+        .Err(error) => return Result.Err { error },
+    }
+    match ensure_ai_configured(user_id) {
+        .Ok(_) => (),
+        .Err(error) => return Result.Err { error },
+    }
+    let imported: Result<str, web.Error> = try {
+        Result.Ok { value: VideoImport.start(user_id, source_url, notes, channels)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    imported
+}
+
+/// `GET /ai/generate` opens the Add recipe card.
+pub fn generate_page() -> server.Reply {
+    server.Reply.redirect("/recipes/new")
+}
+
+/// `POST /ai/generate`: one prompt that may hold an idea, links and a video link.
+pub fn generate_recipe(call: web.Call) -> server.Reply needs {
+    web.Jobs, pages.Pages, VideoImport, MomentMatcher, sql.Db, std.Log, std.sys.Random, base.Settings,
+} fails { web.Error } {
+    let form: web.Form = call.form()?
+    let raw_prompt: str = form.need("prompt")?
+    let channels: mediatext.MediaChannels = channels_of(form)
+    let prompt: str = base.required(raw_prompt, "Recipe idea or URL")?
+    match check_prompt_length(prompt.clone()) {
+        .Ok(_) => (),
+        .Err(error) => return add_page_error(call, call.session.user_id.clone(), error, prompt, channels)?,
+    }
+    let user_id: str = call.session.user_id.clone()
+    match prompts.route_prompt(prompt.clone()) {
+        .Video { url, notes } => {
+            match start_import(user_id.clone(), url, notes, channels) {
+                .Ok(run_id) => server.Reply.redirect("/ai/import/$run_id"),
+                .Err(error) => add_page_error(call, user_id, error, prompt, channels)?,
+            }
+        }
+        .TooManyVideos(count) => {
+            let error: web.Error = web.Error.BadRequest("This card links $count videos. A recipe is read from one video: remove the others.")
+            add_page_error(call, user_id, error, prompt, channels)?
+        }
+        .Research => {
+            match start_draft_job(user_id.clone(), prompt.clone(), "", Option.None, "") {
+                .Ok(id) => {
+                    if web.Jobs.enter_slow(web.SlowWork.Generation) {
+                        generate_sync(call, user_id, id, prompt, channels)?
+                    } else {
+                        server.Reply.redirect("/ai/drafts/$id")
+                    }
+                },
+                .Err(error) => add_page_error(call, user_id, error, prompt, channels)?,
+            }
+        }
+    }
+}
+
+/// Finishes one of the limited synchronous generation waits (permit already taken by caller).
+priv fn generate_sync(
+    call: web.Call,
+    user_id: str,
+    id: str,
+    prompt: str,
+    channels: mediatext.MediaChannels,
+) -> server.Reply needs { web.Jobs, pages.Pages, sql.Db, std.Log, base.Settings } fails { web.Error } {
+    defer web.Jobs.leave_slow(web.SlowWork.Generation)
+    match await_draft_job(id) {
+        .Ok(made) => server.Reply.redirect("/ai/drafts/$made"),
+        .Err(error) => add_page_error(call, user_id, error, prompt, channels)?,
+    }
+}
+
+priv fn expired_response(call: web.Call) -> server.Reply needs { pages.Pages } fails { web.Error } {
+    pages.Pages.draft_expired(call, views.DraftExpiredView { account_menu: Option.None }, 404u16)?
+}
+
+pub fn draft_moment_views(
+    user_id: str,
+    id: str,
+    sources: Vec<recipe.Source>,
+    step_count: u64,
+) -> Vec<Option<views.MomentView>> needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let out: Vec<Option<views.MomentView>> = []
+    for _ in 0u64..step_count { out.push(Option.None) }
+    if social_source_url(sources) is Option.None { return out }
+    let enabled: bool = try { settings.step_moments_enabled(user_id)? } catch { e => fail base.db_error("reading the step-moments setting", e) }
+    if !enabled { return out }
+    let moments: Vec<library.StepMoment> = try { library.draft_step_moments(id.clone())? } catch { e => fail base.db_error("reading draft moments", e) }
+    if moments.is_empty() { return out }
+    let stills: Vec<u64> = try { library.draft_still_seconds(id.clone())? } catch { e => fail base.db_error("reading draft stills", e) }
+    let still_base: str = "/ai/drafts/$id/stills"
+    for moment in moments {
+        if moment.step_index < step_count {
+            out[moment.step_index] = Option.Some { value: moment_view(moment, stills, still_base) }
+        }
+    }
+    out
+}
+
+priv fn log_refused_recipe(error: recipe.GeneratedError) needs { std.Log } {
+    std.Log.warn(recipe.GeneratedError.warn_text(error), [])
+}
+
+priv fn render_draft_page(
+    call: web.Call,
+    user_id: str,
+    id: str,
+    error: str,
+    prompt: str,
+) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log } fails { web.Error } {
+    let draft: library.Draft = try {
+        library.find_draft(user_id.clone(), id.clone())?
+    } catch {
+        sql.Error.NotFound => fail web.Error.NotFound,
+        e => fail base.db_error("reading a draft", e),
+    }
+    let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json.clone())?
+    match recipe.normalize_generated(mut generated) {
+        .Ok(_) => (),
+        .Err(error) => {
+            log_refused_recipe(error)
+            fail web.Error.Ai
+        },
+    }
+    let evidence: Option<mediatext.MediaEvidence> = parse_evidence(draft.evidence_json.clone())?
+    let thumb_rows: Vec<library.ThumbRow> = try { library.find_draft_thumbnails(user_id.clone(), id.clone())? } catch { e => fail base.db_error("reading draft thumbnails", e) }
+    let thumbs: Vec<views.DraftThumbView> = []
+    for row in thumb_rows {
+        let index: u64 = if row.idx < 0i64 { 0u64 } else { row.idx.to_u64() }
+        let seconds: u64 = if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }
+        thumbs.push(views.DraftThumbView { index, seconds })
+    }
+    let sources: Vec<recipe.Source> = decode_sources(draft.sources_json.clone())?
+    let step_moments: Vec<Option<views.MomentView>> = draft_moment_views(user_id, id.clone(), sources.clone(), generated.steps.len())?
+    let view_sources: Vec<views.Source> = []
+    for source in sources { view_sources.push(convert_source(source)) }
+    let view_evidence: Option<views.MediaEvidence> = match evidence {
+        .Some(e) => Option.Some { value: convert_evidence(e) },
+        .None => Option.None,
+    }
+    let view: views.DraftView = views.DraftView {
+        account_menu: Option.None,
+        id: id.clone(),
+        recipe: convert_generated(generated),
+        sources: view_sources,
+        evidence: view_evidence,
+        thumbs,
+        step_moments,
+        error: error.clone(),
+        prompt: prompt.clone(),
+    }
+    pages.Pages.draft(call, move view, 200u16)?
+}
+
+priv fn draft_page_or_expired(
+    call: web.Call,
+    user_id: str,
+    id: str,
+    error: str,
+    prompt: str,
+) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log } fails { web.Error } {
+    let result: Result<server.Reply, web.Error> = try {
+        Result.Ok { value: render_draft_page(call, user_id, id, error, prompt)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        .Ok(reply) => reply,
+        .Err(error) => match error {
+            .NotFound => expired_response(call)?,
+            other => fail other,
+        },
+    }
+}
+
+/// The polling page shown while a generated draft is still queued or being written.
+priv fn draft_waiting_page(call: web.Call, id: str) -> server.Reply needs { pages.Pages } {
+    let html: str = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>Researching recipe · Recipe Repository</title>\n  <meta name=\"htmx-config\" content='{\"historyCacheSize\":0,\"refreshOnHistoryMiss\":false,\"scrollBehavior\":\"auto\",\"allowEval\":false,\"allowScriptTags\":false,\"includeIndicatorStyles\":false}'>\n  <link rel=\"stylesheet\" href=\"/static/app.css\">\n  <link rel=\"stylesheet\" href=\"/display.css\">\n  <script src=\"/static/htmx.js\" defer></script>\n  <script src=\"/static/app.js\" defer></script>\n</head>\n<body hx-boost=\"true\" hx-indicator=\"body\">\n  <header class=\"utility-bar\"><div class=\"utility-inner\"><a class=\"brand\" href=\"/\" aria-label=\"Recipe Repository home\"><span class=\"brand-text\">Recipe Repository</span></a></div></header>\n  <main class=\"app-shell\"><div class=\"paper\">\n    <section class=\"form-intro\" data-draft-pending=\"$id\">\n      <p class=\"eyebrow\">Recipe research</p>\n      <h1>Researching your recipe…</h1>\n      <p class=\"deck\">The assistant is working on it. This page will update when the draft is ready.</p>\n      <p class=\"actions\"><a class=\"button\" href=\"/ai/drafts/$id\" hx-boost=\"false\">Check again</a><a class=\"button\" href=\"/\">Back to library</a></p>\n      <span hidden hx-get=\"/ai/drafts/$id\" hx-trigger=\"every 2s\" hx-target=\"body\" hx-swap=\"innerHTML show:none\" hx-indicator=\"this\" data-swap-when-gone=\"[data-draft-pending]\"></span>\n    </section>\n  </div></main>\n</body>\n</html>"
+    pages.Pages.html(200u16, move html)
+}
+
+/// Renders the outcome of an ended draft job: the draft, the alteration's source draft with the
+/// error, or the Add recipe card with the error as Rust's synchronous handler would.
+priv fn draft_job_ended(
+    call: web.Call,
+    user_id: str,
+    job: web.Job,
+) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log, web.Jobs, base.Settings } fails { web.Error } {
+    match job.state {
+        .Queued | .Running => draft_waiting_page(call, job.id.clone()),
+        .Cancelled => expired_response(call)?,
+        .Done(text) => match decode_job_result(text) {
+            .Ok(made) => draft_page_or_expired(call, user_id, made, "", "")?,
+            .Err(error) => {
+                let prompt: str = job_field(job.payload.clone(), "prompt")
+                let alter_from: str = job_field(job.payload, "alter_from")
+                if alter_from != "" {
+                    draft_page_or_expired(call, user_id, alter_from, shown_error(error), prompt)?
+                } else {
+                    add_page_error(call, user_id, error, prompt, mediatext.MediaChannels.default())?
+                }
+            },
+        },
+        .Failed(message) => {
+            let prompt: str = job_field(job.payload.clone(), "prompt")
+            let alter_from: str = job_field(job.payload, "alter_from")
+            let error: web.Error = web.Error.Internal(message.clone())
+            if alter_from != "" {
+                draft_page_or_expired(call, user_id, alter_from, shown_error(error), prompt)?
+            } else {
+                add_page_error(call, user_id, error, prompt, mediatext.MediaChannels.default())?
+            }
+        },
+    }
+}
+
+/// `GET /ai/drafts/{id}`: the draft preview, the polling page while the job runs, or the
+/// expired page.
+pub fn draft_page(call: web.Call) -> server.Reply needs {
+    pages.Pages, sql.Db, std.sys.Clock, std.Log, web.Jobs, base.Settings,
+} fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let found: Result<library.Draft, sql.Error> = try {
+        Result.Ok { value: library.find_draft(user_id.clone(), id.clone())? }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match found {
+        .Ok(_) => draft_page_or_expired(call, user_id, id, "", "")?,
+        .Err(sql.Error.NotFound) => {
+            match web.Jobs.get(user_id.clone(), "draft", id.clone()) {
+                .Some(job) => draft_job_ended(call, user_id, job)?,
+                .None => expired_response(call)?,
+            }
+        },
+        .Err(error) => fail base.db_error("reading a draft", error),
+    }
+}
+
+/// `POST /ai/drafts/{id}/alter`: alters the draft and opens the result as a new draft.
+pub fn alter_draft(call: web.Call) -> server.Reply needs {
+    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs, MomentMatcher, std.Log,
+} fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let draft: library.Draft = try {
+        library.find_draft(user_id.clone(), id.clone())?
+    } catch {
+        sql.Error.NotFound => return expired_response(call)?,
+        e => fail base.db_error("reading a draft", e),
+    }
+    let form: web.Form = call.form()?
+    let raw_prompt: str = form.need("prompt")?
+    let prompt: str = base.required(raw_prompt, "Comments")?
+    match check_prompt_length(prompt.clone()) {
+        .Ok(_) => (),
+        .Err(error) => return draft_page_or_expired(call, user_id, id, shown_error(error), prompt)?,
+    }
+    let full: str = prompts.alteration_prompt(prompt.clone(), draft.recipe_json.clone())
+    let evidence: Option<mediatext.MediaEvidence> = parse_evidence(draft.evidence_json.clone())?
+    let attribution: Option<recipe.Source> = match evidence {
+        .Some(e) => Option.Some { value: recipe.Source { title: mediatext.MediaEvidence.source_title(e.clone()), url: e.source_url.clone() } },
+        .None => Option.None,
+    }
+    let evidence_arg: str = if evidence is Option.Some { .. } { draft.evidence_json.clone() } else { "" }
+    match start_draft_job(user_id.clone(), full, evidence_arg, attribution, id.clone()) {
+        .Ok(new_id) => {
+            if web.Jobs.enter_slow(web.SlowWork.Generation) {
+                alter_sync(call, user_id, id, new_id, prompt)?
+            } else {
+                server.Reply.redirect("/ai/drafts/$new_id")
+            }
+        },
+        .Err(error) => draft_page_or_expired(call, user_id, id, shown_error(error), prompt)?,
+    }
+}
+
+/// Finishes one of the limited synchronous alteration waits (permit already taken by caller).
+priv fn alter_sync(
+    call: web.Call,
+    user_id: str,
+    source_id: str,
+    new_id: str,
+    prompt: str,
+) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log, web.Jobs } fails { web.Error } {
+    defer web.Jobs.leave_slow(web.SlowWork.Generation)
+    match await_draft_job(new_id) {
+        .Ok(made) => server.Reply.redirect("/ai/drafts/$made"),
+        .Err(error) => draft_page_or_expired(call, user_id, source_id, shown_error(error), prompt)?,
+    }
+}
+
+/// `POST /ai/drafts/{id}/apply`: saves the draft as a new recipe, consuming the draft.
+pub fn apply_draft(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, std.Log } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let draft: library.Draft = try {
+        library.find_draft(user_id.clone(), id.clone())?
+    } catch {
+        sql.Error.NotFound => return expired_response(call)?,
+        e => fail base.db_error("reading a draft", e),
+    }
+    let form: web.Form = call.form()?
+    let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json.clone())?
+    match recipe.normalize_generated(mut generated) {
+        .Ok(_) => (),
+        .Err(error) => {
+            log_refused_recipe(error)
+            fail web.Error.Ai
+        },
+    }
+    let sources: Vec<recipe.Source> = decode_sources(draft.sources_json.clone())?
+    let chart: recipe.ChartRecipe = recipe.ChartRecipe.from_generated(generated.clone())
+    let chart_json: str = std.json.encode(chart)
+    let thumbnail: Option<Vec<u8>> = match form.get("thumbnail") {
+        .Some(raw) => {
+            let choice: str = scale.trim_unicode(raw)
+            if choice == "" {
+                Option.None
+            } else {
+                let idx: i64 = match base.parse_i64(choice) {
+                    .Some(n) => n,
+                    .None => fail web.Error.BadRequest("The selected dish photo was not recognised."),
+                }
+                try { library.find_draft_thumbnail_jpeg(user_id.clone(), id.clone(), idx)? } catch { e => fail base.db_error("reading a draft thumbnail", e) }
+            }
+        }
+        .None => Option.None,
+    }
+    let outcome: library.ApplyDraftOutcome = try {
+        library.apply_draft(user_id, id, generated, sources, chart_json, thumbnail)?
+    } catch {
+        e => fail base.db_error("saving a draft", e),
+    }
+    match outcome {
+        .Applied(recipe_id) => server.Reply.redirect("/recipes/$recipe_id"),
+        .Gone => expired_response(call)?,
+    }
+}
+
+/// `GET /ai/drafts/{id}/thumb/{idx}`: one candidate JPEG for a live draft.
+pub fn draft_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let id: str = call.param("id")?
+    let raw: str = call.param("idx")?
+    let idx: u64 = match parse_path_u64(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+    let user_id: str = call.session.user_id.clone()
+    try { library.find_draft(user_id.clone(), id.clone())? } catch {
+        sql.Error.NotFound => fail web.Error.NotFound,
+        e => fail base.db_error("reading a draft", e),
+    }
+    let jpeg: Option<Vec<u8>> = try { library.find_draft_thumbnail_jpeg(user_id, id, idx.to_i64())? } catch { e => fail base.db_error("reading a draft thumbnail", e) }
+    match jpeg {
+        .Some(bytes) => {
+            let etag: str = etag_hex(bytes.view_of())
+            server.Reply.Response(server.image_response(etag, move bytes))
+        }
+        .None => fail web.Error.NotFound,
+    }
+}
+
+/// `GET /ai/drafts/{id}/stills/{seconds}`: one moment still from a live draft's pool.
+pub fn draft_still(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let id: str = call.param("id")?
+    let raw: str = call.param("seconds")?
+    let seconds: i64 = match parse_path_i64(raw) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail error,
+    }
+    let jpeg: Option<Vec<u8>> = try { library.find_draft_still(call.session.user_id.clone(), id, seconds)? } catch { e => fail base.db_error("reading a draft still", e) }
+    match jpeg {
+        .Some(bytes) => {
+            let etag: str = etag_hex(bytes.view_of())
+            server.Reply.Response(server.image_response(etag, move bytes))
+        }
+        .None => fail web.Error.NotFound,
+    }
+}
+
+/// `POST /ai/drafts/{id}/cancel`: discards a draft and its candidates, and stops its job.
+pub fn cancel_draft(call: web.Call) -> server.Reply needs { sql.Db, web.Jobs } fails { web.Error } {
+    let id: str = call.param("id")?
+    let _ = web.Jobs.cancel(call.session.user_id.clone(), id.clone())
+    let _ = try { library.cancel_draft(call.session.user_id.clone(), id)? } catch { e => fail base.db_error("cancelling a draft", e) }
+    server.Reply.redirect("/")
+}
+
+/// Prunes expired drafts (kept for the app's hourly prune loop).
+pub fn prune_expired_drafts() -> (u64, bool) needs { sql.Db, std.sys.Clock, std.Log } {
+    let removed: Result<u64, sql.Error> = try {
+        Result.Ok { value: library.delete_expired_drafts(base.stamp())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match removed {
+        .Ok(n) => (n, false),
+        .Err(e) => {
+            std.Log.warn("Expired AI drafts could not be removed", [std.log.Field.Str("error", std.text.show(e))])
+            (0u64, true)
+        }
+    }
+}
+
+/// Feature 31: `/ai/generate` and `/ai/drafts/*`.
+pub layer Drafts: web.Feature needs {
+    web.Feature, web.Jobs, pages.Pages, sqlite.Db, std.Log, std.sys.Clock, std.sys.Random,
+    aiworker.Worker, MomentMatcher, VideoImport, base.Settings,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/ai/generate", web.id(DRAFTS, R_GENERATE_GET))?
+        web.route(mut b, .Post, "/ai/generate", web.id(DRAFTS, R_GENERATE_POST))?
+        web.route(mut b, .Get, "/ai/drafts/{id}", web.id(DRAFTS, R_DRAFT_PAGE))?
+        web.route(mut b, .Post, "/ai/drafts/{id}/alter", web.id(DRAFTS, R_DRAFT_ALTER))?
+        web.route(mut b, .Post, "/ai/drafts/{id}/apply", web.id(DRAFTS, R_DRAFT_APPLY))?
+        web.route(mut b, .Post, "/ai/drafts/{id}/cancel", web.id(DRAFTS, R_DRAFT_CANCEL))?
+        web.route(mut b, .Get, "/ai/drafts/{id}/thumb/{idx}", web.id(DRAFTS, R_DRAFT_THUMB))?
+        web.route(mut b, .Get, "/ai/drafts/{id}/stills/{seconds}", web.id(DRAFTS, R_DRAFT_STILL))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(DRAFTS) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_GENERATE_GET => generate_page(),
+            R_GENERATE_POST => generate_recipe(call)?,
+            R_DRAFT_PAGE => draft_page(call)?,
+            R_DRAFT_ALTER => alter_draft(call)?,
+            R_DRAFT_APPLY => apply_draft(call)?,
+            R_DRAFT_CANCEL => cancel_draft(call)?,
+            R_DRAFT_THUMB => draft_thumbnail(call)?,
+            R_DRAFT_STILL => draft_still(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

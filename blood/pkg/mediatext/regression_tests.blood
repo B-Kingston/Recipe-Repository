@@ -1,0 +1,340 @@
+namespace mediatext;
+
+// Regression tables for the reviewer's missed mutations and the linear/zero-copy speed guards.
+
+test "url boundary accepts exactly 2000 chars and refuses 2001" {
+    let prefix = "https://www.instagram.com/p/"
+    let body: str = "a".repeat(2000 - std.text.char_count(prefix))
+    let exact: str = "${prefix}${body}"
+    assert std.text.char_count(exact) == 2000
+    let _: str = try { canonical_social_url(exact)? } catch { UrlError.TooLong | UrlError.Invalid | UrlError.NotHttps | UrlError.Credentials | UrlError.Unsupported => { assert false; "" } }
+    let over: str = "${prefix}${body}a"
+    assert (try canonical_social_url(over)) is .Err(.TooLong)
+}
+
+test "url host IDNA checks reject bad punycode contextj and bidi" {
+    let invalid_hosts = [
+        "https://www.xn--kba5x.com/p/x",
+        "https://www.\u{200d}.com/p/x",
+        "https://www.\u{200c}.com/p/x",
+        "https://مΣÜ/p/x",
+        "https://\u{200d}www.facebook.com/p/ABC/",
+        "http://\u{200c}/",
+    ]
+    for raw in invalid_hosts {
+        assert (try canonical_social_url(raw)) is .Err(.Invalid)
+    }
+    // Valid RTL label with a trailing NSM passes Bidi; it is just not a social host.
+    assert (try canonical_social_url("https://م\u{0301}.com/p/x")) is .Err(.Unsupported)
+}
+
+test "url path and video id boundaries" {
+    assert (try canonical_social_url("https://fb.watch/")) is .Err(.Unsupported)
+    assert canonical_social_url("https://www.facebook.com/share/abc")? == "https://www.facebook.com/share/abc"
+}
+
+test "url keeps a 100 character watch id and trims trailing dots from hosts" {
+    let id100: str = "a".repeat(100)
+    let u100: str = "https://www.facebook.com/watch/?v=${id100}"
+    assert (try canonical_social_url(u100)) is .Ok { .. }
+    let got100: str = try { canonical_social_url(u100)? } catch { UrlError.TooLong | UrlError.Invalid | UrlError.NotHttps | UrlError.Credentials | UrlError.Unsupported => { assert false; "" } }
+    assert got100 == u100
+    let id101: str = "a".repeat(101)
+    let u101: str = "https://www.facebook.com/watch/?v=${id101}"
+    let got101: str = try { canonical_social_url(u101)? } catch { UrlError.TooLong | UrlError.Invalid | UrlError.NotHttps | UrlError.Credentials | UrlError.Unsupported => { assert false; "" } }
+    assert got101 == "https://www.facebook.com/watch/"
+}
+
+test "url trailing dot social host still canonicalises" {
+    let got: str = try { canonical_social_url("https://www.instagram.com./p/ABC/")? } catch { UrlError.TooLong | UrlError.Invalid | UrlError.NotHttps | UrlError.Credentials | UrlError.Unsupported => { assert false; "" } }
+    assert got == "https://www.instagram.com./p/ABC/"
+}
+
+test "html entity decoding handles the tenth character boundary" {
+    assert decode_entities("&#00000065;") == "A"
+    assert decode_entities("&#000000065;") == "&#000000065;"
+    assert decode_entities("&#x10FFFF;").len() == 4
+    assert decode_entities("&#1114112;") == "&#1114112;"
+}
+
+test "bounded text keeps exactly max scalars without an ellipsis" {
+    let exact: str = "a".repeat(20)
+    assert bounded_text(exact, 20) == exact
+    assert bounded_text(exact, 19) == "${"a".repeat(19)}…"
+    let over: str = "a".repeat(21)
+    assert bounded_text(over, 20) == "${"a".repeat(20)}…"
+    assert bounded_text("  hello\u{00a0}", 5) == "hello"
+    assert bounded_text("😀😀😀", 2) == "😀😀…"
+    let empty: str = ""
+    assert bounded_text(empty, 0) == ""
+    assert bounded_text("x", 0) == "…"
+}
+
+test "account title recognises both platform suffixes" {
+    assert account_title("chef.anna on Instagram: \"Quick dinner\"", "Other") == "chef.anna on Instagram"
+    assert account_title("chef.anna on Facebook: \"Quick dinner\"", "Other") == "chef.anna on Facebook"
+    assert account_title("chef.anna on Threads: \"Quick dinner\"", "Other") == "chef.anna on Threads: \"Quick dinner\""
+}
+
+test "json syntax errors keep exact serde wording and depth limit" {
+    assert serde_json_syntax_error("{\"a\" 1}") == Option.Some { value: "expected `:` at line 1 column 6" }
+    assert serde_json_syntax_error("{\"frames\":[],\"x\":01}") == Option.Some { value: "invalid number at line 1 column 19" }
+    assert serde_json_syntax_error("{\"frames\":[],\"x\":\"\\q\"}") == Option.Some { value: "invalid escape at line 1 column 20" }
+    let opens: str = "[".repeat(127)
+    let closes: str = "]".repeat(127)
+    let ok127: str = "${opens}${closes}"
+    assert serde_json_syntax_error(ok127) is Option.None
+    let opens128: str = "[".repeat(128)
+    let closes128: str = "]".repeat(128)
+    assert serde_json_syntax_error("${opens128}${closes128}") == Option.Some { value: "recursion limit exceeded at line 1 column 128" }
+}
+
+test "parse json output normalises duplicate keys order and numbers like serde_json" {
+    let dup = parse_json_output(b"{\"a\":1,\"a\":2}")?
+    assert std.json.encode(dup) == "{\"a\":2}"
+    let sorted = parse_json_output(b"{\"b\":2,\"a\":1}")?
+    assert std.json.encode(sorted) == "{\"a\":1,\"b\":2}"
+    let under = parse_json_output(b"[1e-400]")?
+    assert std.json.encode(under) == "[0.0]"
+    let big = parse_json_output(b"[18446744073709551616]")?
+    assert std.json.encode(big) == "[1.8446744073709552e+19]"
+    let neg = parse_json_output(b"[-9223372036854775809]")?
+    assert std.json.encode(neg) == "[-9.223372036854776e+18]"
+    let negzero = parse_json_output(b"{\"a\":-0}")?
+    assert std.json.encode(negzero) == "{\"a\":-0.0}"
+    let maxu = parse_json_output(b"{\"a\":18446744073709551615}")?
+    assert std.json.encode(maxu) == "{\"a\":18446744073709551615}"
+    let min = parse_json_output(b"{\"a\":-9223372036854775808}")?
+    assert std.json.encode(min) == "{\"a\":-9223372036854775808}"
+    try {
+        let _ = parse_json_output(b"} {")?
+        assert false
+    } catch {
+        JsonOutputError.Malformed { message } => assert message == "EOF while parsing a value at line 1 column 0",
+        JsonOutputError.MissingObject | JsonOutputError.IncompleteObject => assert false,
+    }
+}
+
+test "clean ocr envelope rejects serde-invalid inputs with serde messages" {
+    let cases: Vec<(str, str)> = [
+        ("{\"frames\":[],\"x\":1e309}", "number out of range at line 1 column 22"),
+        ("{\"frames\":[{\"text\":\"\\uD800\"}]}", "unexpected end of hex escape at line 1 column 27"),
+        ("{\"frames\":[],\"x\":01}", "invalid number at line 1 column 19"),
+        ("{\"frames\":[],\"x\":\"\\q\"}", "invalid escape at line 1 column 20"),
+    ]
+    for row in cases {
+        try {
+            let _ = clean_ocr_envelope(row.0)?
+            assert false
+        } catch {
+            std.json.Bad { expected, .. } => assert expected == row.1
+        }
+    }
+    let d128: str = "${"[".repeat(128)}${"]".repeat(128)}"
+    try { let _ = clean_ocr_envelope(d128)?; assert false } catch { std.json.Bad { expected, .. } => assert expected == "recursion limit exceeded at line 1 column 128" }
+    let nested127: str = "{\"frames\":[],\"x\":${"[".repeat(127)}${"]".repeat(127)}}"
+    try { let _ = clean_ocr_envelope(nested127)?; assert false } catch { std.json.Bad { expected, .. } => assert expected == "recursion limit exceeded at line 1 column 144" }
+    let accept: str = "{\"frames\":[{\"text\":\"old\",\"text\":\"Creamy Miso Protein Pasta\"}]}"
+    let out: str = try { clean_ocr_envelope(accept)? } catch { std.json.Bad { .. } => { assert false; "" } }
+    assert out.contains("Creamy Miso Protein Pasta")
+    assert !out.contains("old")
+}
+
+test "transcript budget keeps a segment exactly at the char limit" {
+    let big: str = "a".repeat(24000)
+    let body: str = "{\"segments\":[{\"start\":0,\"text\":\"${big}\"},{\"start\":1,\"text\":\"x\"}]}"
+    let segs = parse_transcript_segments(jv(body))
+    assert segs.len() == 1
+    assert std.text.char_count(segs[0].text) == 24000
+}
+
+test "probe uses the first side data rotation" {
+    let probe = parse_probe_json(jv("{\"streams\":[{\"width\":100,\"height\":200,\"side_data_list\":[{\"rotation\":90},{\"rotation\":180}]}]}"))?
+    assert probe.width == 200 && probe.height == 100
+    let probe2 = parse_probe_json(jv("{\"streams\":[{\"width\":100,\"height\":200,\"side_data_list\":[{\"rotation\":0},{\"rotation\":90}]}]}"))?
+    assert probe2.width == 100 && probe2.height == 200
+}
+
+test "ocr noise threshold accepts two noise numbers and rejects three" {
+    assert ocr_clean("Add 2 tbsp oil 11 22") == Option.Some { value: "Add 2 tbsp oil" }
+    assert ocr_clean("Add 2 tbsp oil 11 22 33") == Option.None
+}
+
+test "ocr row budget is 2400 chars" {
+    let row: str = "salt water ".repeat(200)
+    let rows: Vec<OcrRow> = Vec.new()
+    rows.push(OcrRow { text: row.clone(), score: Option.None })
+    let reading_opt = clean_ocr_rows(rows)
+    let .Some(reading) = reading_opt else { assert false; return }
+    assert reading.rows.len() == 1
+    assert reading.rows[0].text.len() == 2199
+    assert std.text.char_count(reading.rows[0].text) == 2199
+}
+
+test "ocr accepts short up token" {
+    assert ocr_clean("add up") == Option.Some { value: "add up" }
+}
+
+test "ocr suppresses nonadjacent uppercase duplicate words" {
+    assert ocr_clean("Serve with SAUCE and SAUCE") == Option.Some { value: "Serve with SAUCE and" }
+}
+
+test "ocr word fuzzy edit budget is one edit per four letters" {
+    let snippets = clean_ocr_batch(jv("{\"frames\":[{\"seconds\":0,\"text\":\"salt chocolate\"},{\"seconds\":1,\"text\":\"salt chocolxts\"}]}"), 0.5)
+    assert snippets.len() == 1
+    assert snippets[0].text == "salt chocolate"
+}
+
+test "ocr repeated-row minimum key is five letters" {
+    let snippets = clean_ocr_batch(jv("{\"frames\":[{\"text\":\"salty\\nsalty salt stuff\"}]}"), 0.5)
+    assert snippets.len() == 1
+    assert snippets[0].text == "salty salt stuff"
+}
+
+test "ocr medoid truncation keeps first 24 groups" {
+    let base: str = "salt ${"a".repeat(25)}"
+    let frames: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < 24 {
+        let p1: u64 = 5 + i
+        let p2: u64 = 5 + ((i + 1) % 25)
+        let v: str = ""
+        let k: u64 = 0
+        while k < base.len() {
+            if k == p1 || k == p2 { v.push("b") } else { v.push(base[k..k + 1]) }
+            k += 1
+        }
+        frames.push(jv("{\"text\":${std.json.encode(v)}}"))
+        i += 1
+    }
+    frames.push(jv("{\"text\":${std.json.encode(base)}}"))
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    // The 25th (base) group is truncated; variant 1 (positions 6 and 7) is the medoid.
+    let expected: str = "salt abb${"a".repeat(22)}"
+    assert snippets[0].text == expected
+}
+
+test "ocr join whole threshold is 0.7" {
+    let snippets = clean_ocr_batch(jv("{\"frames\":[{\"seconds\":0,\"text\":\"salt\\npork\"},{\"seconds\":1,\"text\":\"salt pxxk\"}]}"), 0.5)
+    assert snippets.len() == 1
+}
+
+test "ocr rejects tokens mixing latin and arabic letters" {
+    assert ocr_clean("salt pepper mixعربي") == Option.Some { value: "salt pepper" }
+}
+
+test "ocr token alnum ratio boundary accepts exactly half" {
+    assert ocr_clean("salt abc///") == Option.Some { value: "salt abc///" }
+}
+
+test "ocr readability anchor includes later" {
+    assert ocr_clean("later") == Option.Some { value: "later" }
+}
+
+// ---- speed guards: count steps/allocations, never wall time ----
+
+@budget(max_steps: 200_000_000, max_heap_allocs: 128)
+priv fn guard_decode_entities_linear(big: str) {
+    assert decode_entities(big).len() == big.len()
+}
+
+@budget(max_steps: 200_000_000, max_heap_allocs: 64)
+priv fn guard_account_title_linear(big: str) {
+    assert account_title(big, "caption").len() == big.len()
+}
+
+@budget(max_steps: 5_000_000, max_heap_allocs: 32)
+priv fn guard_html_attribute_linear(tag: str, wanted: str) {
+    assert html_attribute(tag, wanted) is Option.None
+}
+
+@budget(max_steps: 1_500_000, max_heap_allocs: 16)
+priv fn guard_bounded_text_early(big: str) {
+    assert std.text.char_count(bounded_text(big, 20000)) == 20001
+}
+
+@budget(max_steps: 2_000_000, max_heap_allocs: 0)
+priv fn guard_probe_borrow(value: std.json.Value) {
+    let p = parse_probe_json(value) ?? VideoProbe { width: 0, height: 0, frame_rate: 0.0, duration_seconds: Option.None }
+    assert p.width == 10 && p.height == 20
+}
+
+@budget(max_steps: 20_000_000, max_heap_allocs: 0)
+priv fn guard_duration_borrow(value: std.json.Value) {
+    assert metadata_duration(value) == Option.Some { value: 3 }
+}
+
+@budget(max_steps: 30_000_000, max_heap_allocs: 0)
+priv fn guard_json_f64_borrow(value: std.json.Value) {
+    assert json_f64(value) == Option.Some { value: 1.0 }
+}
+
+@budget(max_steps: 500_000, max_heap_allocs: 4)
+priv fn guard_frame_rows_borrow(value: std.json.Value) {
+    let rows = frame_rows(value)
+    assert rows.len() == 1 && rows[0].text == "Add 2 tbsp oil"
+}
+
+@budget(max_steps: 1_000_000, max_heap_allocs: 200)
+priv fn guard_frame_capture_borrow(value: std.json.Value) {
+    match frame_capture(value) {
+        .Some(cap) => assert cap.raw == "Add 2 tbsp oil" && cap.cleaned is .Some(_),
+        .None => assert false,
+    }
+}
+
+@budget(max_steps: 100_000_000, max_heap_allocs: 50000)
+priv fn guard_collapse_200(times: Vec<f64>, readings: Vec<Option<OcrReading>>) {
+    let out = collapse_ocr_readings(times, readings)
+    assert out.snippets.len() == 1
+}
+
+test "linear and borrowing speed guards stay within work and allocation budgets" {
+    let amps: str = "&".repeat(1048576)
+    guard_decode_entities_linear(amps)
+    let colons: str = ":".repeat(200000)
+    guard_account_title_linear(colons)
+    let wanted: str = "${"a".repeat(10000)}b"
+    let tag: str = "a".repeat(20000)
+    guard_html_attribute_linear(tag, wanted)
+    let big: str = "a".repeat(2000000)
+    guard_bounded_text_early(big)
+    let extra: str = "[\"x\""
+    let xi: u64 = 0
+    while xi < 4096 {
+        extra.push(",\"x\"")
+        xi += 1
+    }
+    extra.push("]")
+    let probe = jv("{\"streams\":[{\"width\":10,\"height\":20}],\"big\":${extra}}")
+    guard_probe_borrow(probe)
+    let keys: str = ""
+    let i: u64 = 0
+    while i < 100000 {
+        if i == 50000 { keys.push("\"duration\":3,") }
+        keys.push("\"k")
+        keys.push_u64(i)
+        keys.push("\":0,")
+        i += 1
+    }
+    let dur = jv("{${keys}\"duration\":3}")
+    guard_duration_borrow(dur)
+    let numtext: str = "1.${"0".repeat(1048575)}"
+    let numval = jv("{\"n\":${numtext}}")
+    let nv = numval.get("n")?
+    guard_json_f64_borrow(nv)
+    let frame = jv("{\"lines\":[{\"text\":\"Add 2 tbsp oil\",\"score\":0.99}],\"text\":\"Add 2 tbsp oil\",\"big\":${extra}}")
+    guard_frame_rows_borrow(frame)
+    guard_frame_capture_borrow(frame)
+    let rows: Vec<OcrRow> = Vec.new()
+    let ri: u64 = 0
+    while ri < 200 {
+        rows.push(OcrRow { text: "Add salt", score: Option.Some(0.99) })
+        ri += 1
+    }
+    let reading = OcrReading { rows: rows }
+    let times: Vec<f64> = [0.0, 1.0]
+    let readings: Vec<Option<OcrReading>> = [Option.Some(reading.clone()), Option.Some(reading)]
+    guard_collapse_200(times, readings)
+}

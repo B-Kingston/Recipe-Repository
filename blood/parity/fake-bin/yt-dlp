@@ -1,0 +1,21 @@
+#!/usr/bin/env node
+// Stands in for yt-dlp: "downloads" the sample video of the fixture and
+// prints a post's metadata. An address with "broken" in it fails.
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const url = args[args.length - 1];
+if (url.includes("broken")) {
+  process.stderr.write("ERROR: [stub] Video unavailable\n");
+  process.exit(1);
+}
+// The arguments are part of what is compared: they end up in the caption.
+const shown = args.slice(0, -1).filter((a, i) => args[i - 1] !== "-o" && a !== "-o").join(" ");
+const out = args.indexOf("-o");
+if (out >= 0) fs.copyFileSync(path.join(__dirname, "sample.mp4"), args[out + 1].replace("%(ext)s", "mp4"));
+if (args.includes("--dump-single-json")) {
+  process.stdout.write(JSON.stringify({
+    id: "STUB", title: "Stub toast reel", uploader: "Stub Cook", duration: 12, webpage_url: url,
+    description: `Butter toast &amp; salt\n2 slices bread\n1 tbsp butter\nyt-dlp ${shown}`,
+  }) + "\n");
+}

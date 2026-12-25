@@ -1,0 +1,544 @@
+/// Unit tests for `pkg/server`: request context decoding, peer table, middleware order/rules,
+/// ETag/304 and static-file handling.
+namespace server
+
+@derive(std.Json, std.Eq, std.Show)
+struct JsonProbe {
+    n: u64,
+    s: str,
+}
+
+priv fn parse_req(raw: str) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 20_000_000u64) {
+        http.Parsed.Whole { req: wire } => .Some(http.Request.from_wire(wire, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn body_of(res: http.Response) -> str {
+    let out: str = ""
+    match res.body {
+        .Empty | .SizedEmpty(_) => (),
+        .Text(s) => out.push(s),
+        .Bytes(v) => out.push(std.bytes.to_str(v.view_of()) ?? ""),
+    }
+    out
+}
+
+priv fn must_req(raw: str) -> http.Request {
+    let got: Option<http.Request> = parse_req(raw)
+    let .Some(req) = got else {
+        assert false
+        return http.Request.from_wire(
+            http.WireRequest {
+                head: http.RequestHead {
+                    method: http.Method.Get,
+                    target: std.bytes.Span { off: 0u32, len: 0u32 },
+                    path_len: 0u32,
+                    minor: 1u8,
+                    headers: std.bytes.Span { off: 0u32, len: 0u32 },
+                    header_count: 0u32,
+                    content_length: 0u64,
+                    chunked: false,
+                    keep_alive: false,
+                },
+                body: std.bytes.Span { off: 0u32, len: 0u32 },
+            },
+            std.bytes.Bytes.new(),
+        )
+    }
+    req
+}
+
+test "Ctx parses repeated headers, cookies, query, body and JSON" {
+    let raw: str = "POST /hello/a%20b?x=hello+world&n=7 HTTP/1.1\r\nHost: example.test\r\nX-Test: one\r\nX-Test: two\r\nCookie: a=1; c=first\r\nCookie: c=second; a=2\r\nContent-Length: 18\r\n\r\n{\"n\":42,\"s\":\"yes\"}"
+    let req: http.Request = must_req(raw)
+    let ctx: Ctx = Ctx.new(http.RequestMeta {}, req, .Some(Peer.from_bits(0x7f00_0001u32)), false)
+    assert ctx.method() is http.Method.Post
+    assert ctx.path() == "/hello/a%20b"
+    assert ctx.header("x-test") == .Some("one")
+    let all: Vec<str> = ctx.header_all("X-Test")
+    assert all.len() == 2u64 && all[0] == "one" && all[1] == "two"
+    assert ctx.header("missing") is .None
+    let cs: Vec<str> = ctx.cookie_all("c")
+    assert cs.len() == 2u64 && cs[0] == "first" && cs[1] == "second"
+    assert ctx.cookie("a") == .Some("1")
+    assert ctx.cookie("c") == .Some("first")
+    assert ctx.query("x") == .Some("hello world")
+    assert ctx.query("n") == .Some("7")
+    assert ctx.query("absent") is .None
+    assert ctx.body_len() == 18u64
+    let parsed: JsonProbe = ctx.json<JsonProbe>()?
+    assert parsed.n == 42u64 && parsed.s == "yes"
+    assert ctx.peer() is .Some(Peer { .. })
+    assert ctx.client_address() == "127.0.0.1"
+}
+
+test "Ctx decodes named and positional path parameters once" {
+    let raw: str = "GET /hello/a%2Fb HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    let req: http.Request = must_req(raw)
+    req.pattern = "/hello/{name}"
+    req.route_id = 9u32
+    req.match_status = 200u16
+    req.param_count = 1u8
+    req.params[0] = std.bytes.Span { off: 11u32, len: 5u32 }
+    let ctx: Ctx = Ctx.new(http.RequestMeta { route_id: 9u32 }, req, .None, false)
+    assert ctx.param("name") == .Some("a/b")
+    assert ctx.param_at(0u64) == .Some("a/b")
+    assert ctx.param("other") is .None
+    assert ctx.param_at(1u64) is .None
+    assert ctx.route_id() == 9u32
+}
+
+test "Ctx client_address honours trust_proxy_headers left-most X-Forwarded-For" {
+    let raw: str = "GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.9, 10.0.0.1\r\nConnection: close\r\n\r\n"
+    let req = must_req(raw)
+    let untrusted: Ctx = Ctx.new(http.RequestMeta {}, req.clone(), .Some(Peer.from_bits(0x0a00_0001u32)), false)
+    assert untrusted.client_address() == "10.0.0.1"
+    let trusted: Ctx = Ctx.new(http.RequestMeta {}, req, .Some(Peer.from_bits(0x0a00_0001u32)), true)
+    assert trusted.client_address() == "203.0.113.9"
+}
+
+test "Peer text and Peers.Memory binding/forget lifecycle" {
+    assert Peer.from_bits(0x7f00_0001u32).text() == "127.0.0.1"
+    assert Peer.from_bits(0xcb00_7109u32).text() == "203.0.113.9"
+    provide { Peers.Memory(100u64, server.MAX_CONNECTIONS_PER_PEER) } {
+        assert Peers.lookup(7u64) is .None
+        Peers.record(3i32, Peer.from_bits(0x7f00_0001u32))
+        Peers.bind(7u64, 3i32)
+        assert Peers.lookup(7u64) is .Some(Peer { .. })
+        match Peers.lookup(7u64) { .Some(p) => assert p.addr == 0x7f00_0001u32, .None => assert false }
+        Peers.bind(8u64, 3i32)
+        Peers.forget_fd(3i32)
+        assert Peers.lookup(8u64) is .None
+    }
+    provide { Peers.None } {
+        Peers.record(3i32, Peer.from_bits(1u32))
+        Peers.bind(7u64, 3i32)
+        assert Peers.lookup(7u64) is .None
+    }
+}
+
+test "same_origin_allows matches Rust same_origin_only rules" {
+    let get_req = must_req("GET /x HTTP/1.1\r\nHost: example.test\r\nOrigin: http://evil.test\r\nConnection: close\r\n\r\n")
+    let get_ctx: Ctx = Ctx.new(http.RequestMeta {}, get_req, .None, false)
+    assert same_origin_allows(get_ctx)
+
+    let good_post = must_req("POST /x HTTP/1.1\r\nHost: example.test\r\nOrigin: https://EXAMPLE.test\r\nContent-Length: 0\r\n\r\n")
+    let good_ctx: Ctx = Ctx.new(http.RequestMeta {}, good_post, .None, false)
+    assert same_origin_allows(good_ctx)
+
+    let bad_post = must_req("POST /x HTTP/1.1\r\nHost: example.test\r\nOrigin: http://evil.test\r\nContent-Length: 0\r\n\r\n")
+    let bad_ctx: Ctx = Ctx.new(http.RequestMeta {}, bad_post, .None, false)
+    assert !same_origin_allows(bad_ctx)
+
+    let sfs_bad = must_req("POST /x HTTP/1.1\r\nHost: example.test\r\nSec-Fetch-Site: cross-site\r\nOrigin: http://example.test\r\nContent-Length: 0\r\n\r\n")
+    assert !same_origin_allows(Ctx.new(http.RequestMeta {}, sfs_bad, .None, false))
+
+    let sfs_ok = must_req("POST /x HTTP/1.1\r\nHost: example.test\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n")
+    assert same_origin_allows(Ctx.new(http.RequestMeta {}, sfs_ok, .None, false))
+
+    let no_origin = must_req("POST /x HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n")
+    assert same_origin_allows(Ctx.new(http.RequestMeta {}, no_origin, .None, false))
+}
+
+test "htmx middleware matches Rust htmx_layer response headers and flash clearing" {
+    let req = must_req("POST /x HTTP/1.1\r\nHost: x\r\nHX-Request: true\r\nCookie: recipe_flash=saved\r\nContent-Length: 0\r\n\r\n")
+    let state: HtmxState = htmx_capture(req)
+    assert state.htmx && state.had_flash && !state.get
+    let html: http.Response = http.Response.text(200u16, "<html>ok</html>").with_content_type("text/html; charset=utf-8")
+    let out: http.Response = htmx_apply(state, move html)
+    assert out.status == 200u16
+    assert out.header("hx-push-url") == .Some("false")
+    let cookies: Vec<str> = response_header_all(out, "Set-Cookie")
+    assert cookies.len() == 1u64 && cookies[0].starts_with("recipe_flash=;")
+    let err: http.Response = htmx_apply(HtmxState { htmx: true, had_flash: false, get: false }, http.Response.text(404u16, "<html>err</html>").with_content_type("text/html"))
+    assert err.header("hx-retarget") == .Some(".app-shell")
+    assert err.header("hx-reselect") == .Some(".app-shell")
+    assert err.header("hx-reswap") == .Some("outerHTML show:top")
+    assert err.header("hx-push-url") == .Some("false")
+    let get_err: http.Response = htmx_apply(HtmxState { htmx: true, had_flash: false, get: true }, http.Response.text(500u16, "<html>err</html>").with_content_type("text/html"))
+    assert get_err.header("hx-push-url") is .None
+    let plain: http.Response = htmx_apply(state, http.Response.text(200u16, "ok").with_content_type("text/plain; charset=utf-8"))
+    assert plain.header("hx-push-url") is .None
+}
+
+test "set-cookie, flash redirect, etag and not_modified preserve headers" {
+    assert set_cookie("a", "b", 60i64) == "a=b; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"
+    assert set_cookie("recipe_flash", "", 0i64) == "recipe_flash=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+    let redirect: Reply = flash_redirect("/next", "saved")
+    let res: http.Response = match redirect {
+        .Response(r) => r,
+        .Sse { .. } => http.Response.empty(500u16),
+    }
+    assert res.status == 303u16
+    assert res.header("Location") == .Some("/next")
+    let cookies: Vec<str> = response_header_all(res, "Set-Cookie")
+    assert cookies.len() == 1u64 && cookies[0] == "recipe_flash=saved; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"
+
+    let jpeg: Vec<u8> = b"\xff\xd8\xff\xd9"
+    let img: http.Response = image_response("00112233445566778899aabbccddeeff", move jpeg)
+    assert img.status == 200u16
+    assert img.content_type == "image/jpeg"
+    assert img.header("Cache-Control") == .Some("private, no-cache")
+    assert img.header("ETag") == .Some("\"00112233445566778899aabbccddeeff\"")
+    let not_mod: http.Response = not_modified(.Some("\"other\", W/\"00112233445566778899aabbccddeeff\""), move img)
+    assert not_mod.status == 304u16
+    assert not_mod.header("ETag") == .Some("\"00112233445566778899aabbccddeeff\"")
+    assert not_mod.header("Cache-Control") == .Some("private, no-cache")
+
+    let base: http.Response = http.Response.text(200u16, "body")
+        .with_header("ETag", "\"abc\"")
+        .with_added_header("Set-Cookie", "a=1")
+        .with_added_header("Set-Cookie", "b=2")
+    let unchanged: http.Response = not_modified(.Some("W/\"abc\""), move base)
+    assert unchanged.status == 304u16
+    let cs: Vec<str> = response_header_all(unchanged, "Set-Cookie")
+    assert cs.len() == 2u64 && cs[0] == "a=1" && cs[1] == "b=2"
+    let base2: http.Response = http.Response.text(200u16, "body").with_header("ETag", "\"abc\"")
+    assert not_modified(.Some("\"zzz\""), base2).status == 200u16
+}
+
+test "Ctx.unmatched produces axum-compatible 404/405 responses" {
+    let miss = must_req("GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    miss.match_status = 404u16
+    let ctx: Ctx = Ctx.new(http.RequestMeta {}, miss, .None, false)
+    let res: http.Response = match ctx.unmatched() {
+        .Some(r) => r,
+        .None => { assert false; http.Response.empty(500u16) },
+    }
+    assert res.status == 404u16 && res.content_type == "" && res.body is .Empty
+    let wrong = must_req("PUT /hello/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    wrong.match_status = 405u16
+    wrong.allow = "GET, HEAD"
+    let ctx2: Ctx = Ctx.new(http.RequestMeta {}, wrong, .None, false)
+    let res2: http.Response = match ctx2.unmatched() {
+        .Some(r) => r,
+        .None => { assert false; http.Response.empty(500u16) },
+    }
+    assert res2.status == 405u16 && res2.header("Allow") == .Some("GET,HEAD") && res2.body is .Empty
+    let ok = must_req("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    ok.match_status = 200u16
+    ok.route_id = 1u32
+    let ctx3: Ctx = Ctx.new(http.RequestMeta { route_id: 1u32 }, ok, .None, false)
+    assert ctx3.unmatched() is .None
+}
+
+test "serve_static serves files, conditional 304, and refuses traversal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("srvstatic")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        std.sys.write_text(std.path.join(root, "ok.txt"), "hello static")?
+        std.sys.write_text(std.path.join(root, "index.html"), "<h1>idx</h1>")?
+
+        let req = must_req("GET /static/ok.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        req.route_id = 1u32
+        let ctx: Ctx = Ctx.new(http.RequestMeta { route_id: 1u32 }, req, .None, false)
+        let res: http.Response = serve_static(ctx, root, "/static")
+        assert res.status == 200u16
+        assert body_of(res) == "hello static"
+        assert res.content_type == "text/plain" && res.header("X-Content-Type-Options") is .None
+        let date: str = res.header("Last-Modified") ?? ""
+        let tag: str = res.header("ETag") ?? ""
+        assert date.ends_with(" GMT") && tag.len() > 2u64
+        let req_tag = must_req("GET /static/ok.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: $tag\r\n\r\n")
+        let same_tag: http.Response = serve_static(Ctx.new(http.RequestMeta {}, req_tag, .None, false), root, "/static")
+        assert same_tag.status == 304u16 && same_tag.header("ETag") == .Some(tag.clone())
+
+        let req2 = must_req("GET /static/ok.txt HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: $date\r\nConnection: close\r\n\r\n")
+        let same: http.Response = serve_static(Ctx.new(http.RequestMeta {}, req2, .None, false), root, "/static")
+        assert same.status == 304u16 && same.header("ETag") == .Some(tag)
+        let far = must_req("GET /static/ok.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=99-\r\n\r\n")
+        let past: http.Response = serve_static(Ctx.new(http.RequestMeta {}, far, .None, false), root, "/static")
+        assert past.status == 416u16 && past.header("Content-Range") == .Some("bytes */12") && past.body is .Empty
+
+        let req3 = must_req("GET /static HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let ctx3: Ctx = Ctx.new(http.RequestMeta {}, req3, .None, false)
+        let res3: http.Response = serve_static(ctx3, root, "/static")
+        assert res3.status == 200u16 && body_of(res3) == "<h1>idx</h1>"
+
+        let req4 = must_req("GET /static/%2e%2e/secret.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let ctx4: Ctx = Ctx.new(http.RequestMeta {}, req4, .None, false)
+        assert serve_static(ctx4, root, "/static").status == 404u16
+        std.sys.write_text(std.path.join(root, "x"), "outside the mount")?
+        let near = must_req("GET /staticx HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert serve_static(Ctx.new(http.RequestMeta {}, near, .None, false), root, "/static").status == 404u16
+        std.sys.Fs.symlink("ok.txt", std.path.join(root, "link.txt"))?
+        let link = must_req("GET /static/link.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert serve_static(Ctx.new(http.RequestMeta {}, link, .None, false), root, "/static").status == 404u16
+
+        let req5 = must_req("GET /static/..%2Fsecret.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let ctx5: Ctx = Ctx.new(http.RequestMeta {}, req5, .None, false)
+        assert serve_static(ctx5, root, "/static").status == 404u16
+    }
+}
+
+priv fn t_page(status: u16) -> http.Response { http.Response.text(status, "<p>").with_content_type("text/html; charset=utf-8") }
+priv fn t_response(move r: Reply) -> http.Response { match move r { .Response(res) => res, .Sse { .. } => http.Response.empty(599u16) } }
+priv fn t_tagged(status: u16) -> http.Response { http.Response.text(status, "x").with_header("ETag", "\"a\"") }
+priv fn t_bucket(text: str) -> str { match parse_ip(text) { .Some(ip) => address_bucket(ip), .None => "none" } }
+priv fn t_client(xff: str, trust: bool, peer: Option<Peer>) -> str {
+    Ctx.new(http.RequestMeta {}, must_req("GET / HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: $xff\r\n\r\n"), peer, trust).client_address()
+}
+priv fn ctx_of(raw: str) -> Ctx { Ctx.new(http.RequestMeta {}, must_req(raw), .None, false) }
+
+test "same-origin: every method, Sec-Fetch-Site and Origin form, decided as Rust does" {
+    // (method, header lines, allowed)
+    let cases: Vec<(str, str, bool)> = [
+        ("GET", "Sec-Fetch-Site: cross-site\r\n", true),
+        ("HEAD", "Sec-Fetch-Site: cross-site\r\n", true),
+        ("OPTIONS", "Sec-Fetch-Site: cross-site\r\n", true),
+        ("POST", "Sec-Fetch-Site: cross-site\r\n", false),
+        ("PUT", "Sec-Fetch-Site: cross-site\r\n", false),
+        ("PATCH", "Sec-Fetch-Site: cross-site\r\n", false),
+        ("DELETE", "Sec-Fetch-Site: cross-site\r\n", false),
+        ("POST", "Sec-Fetch-Site: same-site\r\n", false),
+        ("POST", "Sec-Fetch-Site: none\r\n", true),
+        ("POST", "Sec-Fetch-Site: same-origin\r\nOrigin: http://evil.test\r\n", true),
+        ("POST", "Origin: null\r\n", false),
+        ("POST", "Origin: http://example.test.evil\r\n", false),
+        ("POST", "Origin: http://example.test:81\r\n", false),
+        ("POST", "Origin: https://example.test\r\n", true),
+    ]
+    for c in cases {
+        let ctx: Ctx = ctx_of("${c.0} /x HTTP/1.1\r\nHost: example.test\r\n${c.1}Content-Length: 0\r\n\r\n")
+        assert same_origin_allows(ctx) == c.2
+    }
+}
+
+test "a same-origin header that is not text is refused, not read as absent" {
+    for name in ["Sec-Fetch-Site", "Origin"] {
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        rx.push_str("POST /x HTTP/1.1\r\nHost: x\r\n$name: ")
+        rx.push_byte(255u8)
+        rx.push_str("\r\nContent-Length: 0\r\n\r\n")
+        let scan: u64 = 0u64
+        match http.next_request(rx.view_of(), mut scan, 1_000u64) {
+            http.Parsed.Whole { req: wire } => {
+                let ctx: Ctx = Ctx.new(http.RequestMeta {}, http.Request.from_wire(wire, move rx), .None, false)
+                assert ctx.header(name) is .None && ctx.has_header(name)
+                assert !same_origin_allows(ctx)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+/// From `src/tests/htmx.rs`: a_flash_survives_responses_that_are_not_its_page,
+/// htmx_errors_land_in_the_main_column, a_form_shown_again_keeps_the_address_bar.
+test "the flash is cleared by its page only, and htmx headers follow method and status" {
+    let flashed: HtmxState = HtmxState { htmx: false, had_flash: true, get: true }
+    assert response_header_all(htmx_apply(flashed, t_page(200u16)), "Set-Cookie") == ["recipe_flash=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"]
+    assert response_header_all(htmx_apply(flashed, t_page(404u16)), "Set-Cookie").len() == 0u64
+    assert response_header_all(htmx_apply(flashed, http.Response.text(200u16, "{}").with_content_type("application/json")), "Set-Cookie").len() == 0u64
+    let renewed: http.Response = htmx_apply(flashed, t_page(200u16).with_added_header("Set-Cookie", flash_cookie("saved")))
+    assert response_header_all(renewed, "Set-Cookie") == ["recipe_flash=saved; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"]
+    let plain: http.Response = htmx_apply(HtmxState { htmx: false, had_flash: false, get: false }, t_page(404u16))
+    assert plain.header("hx-retarget") is .None && plain.header("hx-push-url") is .None
+}
+
+/// From `src/tests/htmx.rs`: flash_reads_only_short_lowercase_keys.
+test "flash_reads_only_short_lowercase_keys" {
+    assert flash_key(["cleaner_saved"]) == "cleaner_saved"
+    for forged in ["<script>", "Saved", "", "a%20b", "a;b", "a\r\nb"] {
+        assert !valid_flash_key(forged) && flash_key([forged.clone()]) == ""
+    }
+    let forty: str = "abcdefghijabcdefghijabcdefghijabcdefghij"
+    assert valid_flash_key(forty) && !valid_flash_key("${forty}k")
+}
+
+test "a cookie value cannot add attributes, and an invalid flash loses the redirect" {
+    assert set_cookie("a", "b;Domain=evil", 60i64) == "a=; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"
+    assert set_cookie("a", "b\r\nX: y", 60i64) == "a=; Path=/; Max-Age=60; HttpOnly; SameSite=Lax"
+    match flash_redirect("/", "a;Domain=evil") {
+        .Response(r) => assert r.header("Location") is .None && r.header("Set-Cookie") is .None,
+        .Sse { .. } => assert false,
+    }
+}
+
+/// From `src/tests/htmx.rs`: a_popup_step_ends_with_an_event_for_htmx_and_a_redirect_otherwise,
+/// signed_out_htmx_requests_load_the_sign_in_page_whole.
+test "a_popup_step_ends_with_an_event_for_htmx_and_a_redirect_otherwise" {
+    let plain: Ctx = ctx_of("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    let htmx: Ctx = ctx_of("GET / HTTP/1.1\r\nHost: x\r\nHX-Request: true\r\n\r\n")
+    let a: http.Response = t_response(finish_popup(plain, "/settings#settings-ai", "claude_connected"))
+    assert a.status == 303u16 && a.header("Location") == .Some("/settings#settings-ai")
+    let b: http.Response = t_response(finish_popup(htmx, "/settings#settings-ai", "claude_connected"))
+    assert b.status == 204u16 && b.header("hx-trigger") == .Some("popup-finished")
+    assert (b.header("Set-Cookie") ?? "").starts_with("recipe_flash=claude_connected;")
+    let c: http.Response = t_response(full_page_redirect(plain, "/login?next=/recipes/new"))
+    assert c.status == 303u16 && c.header("Location") == .Some("/login?next=/recipes/new")
+    let d: http.Response = t_response(full_page_redirect(htmx, "/login?next=/recipes/new"))
+    assert d.status == 200u16 && d.header("hx-redirect") == .Some("/login?next=/recipes/new") && d.header("Location") is .None
+    let e: http.Response = t_response(full_page_flash_redirect(htmx, "/login", "reset_done"))
+    assert e.status == 200u16 && (e.header("Set-Cookie") ?? "").starts_with("recipe_flash=reset_done;")
+}
+
+test "only a 200 becomes a 304, and a cookie already set is not added again" {
+    assert not_modified(.Some("\"a\""), t_tagged(200u16)).status == 304u16
+    assert not_modified(.Some("\"a\""), t_tagged(404u16)).status == 404u16
+    assert not_modified(.Some("*"), http.Response.text(200u16, "x")).status == 200u16
+    let set: http.Response = append_cookie_unless_set(http.Response.empty(200u16).with_added_header("Set-Cookie", "s=new; Path=/"), "s", "s=old; Path=/")
+    assert response_header_all(set, "Set-Cookie") == ["s=new; Path=/"]
+    let other: http.Response = append_cookie_unless_set(http.Response.empty(200u16).with_added_header("Set-Cookie", "ss=1; Path=/"), "s", "s=old; Path=/")
+    assert response_header_all(other, "Set-Cookie") == ["ss=1; Path=/", "s=old; Path=/"]
+}
+
+/// From `src/tests/auth.rs`: addresses_are_bucketed_per_ipv4_address_and_ipv6_64.
+test "addresses_are_bucketed_per_ipv4_address_and_ipv6_64" {
+    assert t_bucket("192.0.2.1") == "192.0.2.1"
+    assert t_bucket("::ffff:192.0.2.1") == "192.0.2.1"
+    assert t_bucket("2001:db8:1:2:aaaa::1") == "2001:db8:1:2::/64"
+    assert t_bucket("2001:db8:1:2:bbbb::9") == "2001:db8:1:2::/64"
+    assert t_bucket("2001:db8:1:3::1") != t_bucket("2001:db8:1:2::1")
+    assert t_bucket("::1") == "0:0:0:0::/64"
+    for bad in ["", "192.0.2.01", "192.0.2.256", "1.2.3", ":::", "1:2:3:4:5:6:7:8:9", "::1.2.3.4:5", "g::", " ::1"] { assert t_bucket(bad) == "none" }
+}
+
+/// The address part of `src/tests/auth.rs`: behind_a_trusted_proxy_the_forwarded_address_is_limited
+/// and its untrusted counterpart. Rust skips the limit without an address; here it is shared.
+test "client_address: forwarded only behind a trusted proxy, and never missing" {
+    let proxy: Option<Peer> = .Some(Peer.from_bits(0x0a00_0001u32))
+    assert t_client("198.51.100.7, 10.0.0.1", true, proxy) == "198.51.100.7"
+    assert t_client("198.51.100.7", false, proxy) == "10.0.0.1"
+    assert t_client("203.0.113.9:5555", true, proxy) == "203.0.113.9"
+    assert t_client("[2001:db8::1]:80", true, proxy) == "2001:db8:0:0::/64"
+    assert t_client("garbage", true, proxy) == "10.0.0.1"
+    assert t_client("garbage", true, .None) == UNKNOWN_ADDRESS
+    assert t_client("203.0.113.9", false, .None) == UNKNOWN_ADDRESS
+}
+
+test "form fields decode as Rust's form_urlencoded" {
+    let f: Fields = Fields.parse(std.bytes.of_str("a=1+2&b=%C3%A9&&a=%zz&c&=x&d=%ff%4"))
+    assert f.pairs() == [("a", "1 2"), ("b", "é"), ("a", "%zz"), ("c", ""), ("", "x"), ("d", "\u{fffd}%4")]
+    // Query parameters use the last duplicate value, as Rust's Query<HashMap> does.
+    assert f.get("a") == .Some("%zz") && f.all("a") == ["1 2", "%zz"] && f.get("e") is .None
+}
+
+test "Peers: claims are capped, replaced and given back; a closed or unreadable socket is forgotten" {
+    provide { std.os.Libc, std.sys.Net.Live, Peers.Memory(100u64, server.MAX_CONNECTIONS_PER_PEER) } {
+        assert Peers.reserve(1u64, 60u64) && !Peers.reserve(2u64, 41u64) && Peers.reserve(2u64, 40u64)
+        assert !Peers.reserve(1u64, 101u64) && Peers.reserve(1u64, 50u64) && Peers.reserved() == 90u64
+        Peers.release(1u64)
+        Peers.release(1u64)
+        assert Peers.reserved() == 40u64
+        Peers.bind(2u64, 9i32)
+        Peers.forget_fd(9i32)
+        assert Peers.reserved() == 0u64
+
+        // A listening socket has no peer: what was known under its number must not be reused.
+        let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0u16), std.sys.ListenOptions {})?
+        let raw: i32 = fd.borrow().raw_fd()
+        Peers.record(raw, Peer.from_bits(1u32))
+        Peers.bind(7u64, raw)
+        record_accepted(fd)
+        assert Peers.lookup(7u64) is .None
+        Peers.record(raw, Peer.from_bits(1u32))
+        Peers.bind(7u64, raw)
+        provide { std.sys.Clock.Live, PeerNet } { std.sys.Net.close(move fd)? }
+        assert Peers.lookup(7u64) is .None
+    }
+}
+
+test "Peers refuses new connections over the per-peer cap and keeps existing ones" {
+    provide { std.os.Libc, Peers.Memory(100u64, server.MAX_CONNECTIONS_PER_PEER) } {
+        let peer: Peer = Peer.from_bits(0x7f00_0001u32)
+        let other: Peer = Peer.from_bits(0x7f00_0002u32)
+        Peers.accept_peer(20_000i32, other)
+        Peers.bind(20_000u64, 20_000i32)
+        for i in 0u64..server.MAX_CONNECTIONS_PER_PEER + 1u64 {
+            let fd: i32 = 10_000i32 + i.to_i32()
+            let token: u64 = 10_000u64 + i
+            Peers.accept_peer(fd, peer)
+            Peers.bind(token, fd)
+        }
+        // The oldest connection stays active; only the 65th is refused.
+        assert Peers.lookup(10_000u64) is .Some(Peer { .. })
+        assert Peers.lookup(10_001u64) is .Some(Peer { .. })
+        assert Peers.lookup(10_000u64 + server.MAX_CONNECTIONS_PER_PEER) is .None
+        // Another peer's connections are not touched.
+        assert Peers.lookup(20_000u64) is .Some(Peer { .. })
+        // A refused accept never enters the peer list; closing it is harmless.
+        Peers.forget_fd(10_000i32 + server.MAX_CONNECTIONS_PER_PEER.to_i32())
+        // A closed accepted fd leaves its peer's list and frees a slot.
+        Peers.forget_fd(10_001i32)
+        assert Peers.lookup(10_001u64) is .None
+        Peers.accept_peer(30_000i32, peer)
+        Peers.bind(30_000u64, 30_000i32)
+        assert Peers.lookup(30_000u64) is .Some(Peer { .. })
+        assert Peers.lookup(10_000u64) is .Some(Peer { .. })
+    }
+}
+
+test "Peers with no per-peer cap admits more than 64 connections from one address" {
+    provide { std.os.Libc, Peers.Memory(100u64, 0u64) } {
+        let peer: Peer = Peer.from_bits(0x7f00_0001u32)
+        for i in 0u64..server.MAX_CONNECTIONS_PER_PEER + 4u64 {
+            let fd: i32 = 10_000i32 + i.to_i32()
+            Peers.accept_peer(fd, peer)
+            Peers.bind(10_000u64 + i, fd)
+        }
+        assert Peers.lookup(10_000u64) is .Some(Peer { .. })
+        assert Peers.lookup(10_000u64 + server.MAX_CONNECTIONS_PER_PEER + 3u64) is .Some(Peer { .. })
+    }
+}
+
+test "Peers armed body budget enforces 2 KiB/s after grace and disarm clears it" {
+    provide { Peers.Memory(100u64, server.MAX_CONNECTIONS_PER_PEER) } {
+        Peers.bind(7u64, 900_001i32)
+        Peers.arm_body(7u64, 4_000u64, 0u64, 300_000u64)
+        // 30 s grace + 4,000 bytes / 2,048 B/s = 31,953 ms.
+        assert Peers.read_allowed(900_001i32, 1_000u64, 1_000u64)
+        assert Peers.read_allowed(900_001i32, 1_000u64, 32_000u64)
+        assert !Peers.read_allowed(900_001i32, 1u64, 34_000u64)
+        // The rejected budget is cleared; a later read is not refused.
+        assert Peers.read_allowed(900_001i32, 1u64, 40_001u64)
+        // A completed body clears its budget before another request arrives.
+        Peers.arm_body(7u64, 500u64, 100u64, 300_000u64)
+        assert Peers.read_allowed(900_001i32, 400u64, 2_000u64)
+        assert Peers.read_allowed(900_001i32, 10_000u64, 999_999u64)
+        // max_ms caps the size-based allowance.
+        Peers.arm_body(7u64, 5_242_880u64, 0u64, 300_000u64)
+        assert Peers.read_allowed(900_001i32, 1_000u64, 1_000u64)
+        assert Peers.read_allowed(900_001i32, 1_000u64, 301_000u64)
+        assert !Peers.read_allowed(900_001i32, 1u64, 301_001u64)
+        // disarm_body drops the token's armed budget.
+        Peers.arm_body(7u64, 4_000u64, 0u64, 300_000u64)
+        Peers.disarm_body(7u64)
+        assert Peers.read_allowed(900_001i32, 1u64, 9_999_999u64)
+    }
+}
+
+test "an If-None-Match list matches as in Rust" {
+    for yes in ["\"t\"", "W/\"t\"", "W/W/\"t\"", "\"a\", \"t\"", "*", " * "] { assert etag_matches(yes, "\"t\"") }
+    for no in ["", "t", "\"a\"", "w/\"t\"", "W/"] { assert !etag_matches(no, "\"t\"") }
+}
+
+test "a header that is not ASCII is there but has no value, as in Rust" {
+    let ctx: Ctx = Ctx.new(http.RequestMeta {}, must_req("GET / HTTP/1.1\r\nHost: x\r\nCookie: recipe_flash=saved; x=\u{e9}\r\nCookie: recipe_flash=added\r\nX-Name: \u{e9}\r\nHX-Request: \u{e9}\r\n\r\n"), .None, false)
+    assert ctx.flash() == "added" && ctx.header("X-Name") is .None && ctx.has_header("X-Name") && ctx.is_htmx()
+}
+
+test "Peers.reserve_account reserves at most a quarter of the pool per account" {
+    provide { Peers.Memory(400u64, server.MAX_CONNECTIONS_PER_PEER) } {
+        assert Peers.reserve_account(1u64, 50u64, "alice")
+        assert Peers.reserve_account(2u64, 50u64, "alice")
+        assert !Peers.reserve_account(3u64, 1u64, "alice")
+        assert Peers.reserve_account(4u64, 100u64, "bob")
+        assert Peers.reserve_account(5u64, 100u64, "carol")
+        assert Peers.reserved() == 300u64
+        // Replacing a connection's own claim does not consume a second share.
+        assert Peers.reserve_account(1u64, 50u64, "alice")
+        assert Peers.reserved() == 300u64
+        assert !Peers.reserve_account(6u64, 1u64, "alice")
+        assert Peers.reserve_account(6u64, 100u64, "dave")
+        assert Peers.reserved() == 400u64
+        Peers.release(4u64)
+        assert Peers.reserved() == 300u64
+        assert Peers.reserve_account(7u64, 100u64, "bob")
+    }
+}

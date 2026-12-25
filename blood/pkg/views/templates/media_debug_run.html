@@ -1,0 +1,66 @@
+{{template "base" .}}{{define "title"}}Debug run · Recipe Repository{{end}}{{define "head"}}{{if (not $.finished)}}<noscript><meta http-equiv="refresh" content="3"></noscript>{{end}}{{end}}{{define "content"}}
+
+<div id="debug-run">
+{{if (not $.finished)}}<span hidden hx-get="{{link "/settings/media-debug/" $.run_id}}" hx-trigger="every 3s" hx-target="#debug-run" hx-select="#debug-run" hx-swap="outerHTML show:none" hx-indicator="this"></span>{{end}}
+<div class="form-intro">
+  <p class="eyebrow">Settings / Developer tools</p>
+  <h1>Extraction run</h1>
+  <p class="deck">
+    {{if $.finished}}All URLs finished. Review the extraction phases and the recipe cleaner's output below.{{else}}Running. This page updates every few seconds until the run finishes, and results appear as each phase reports.{{end}}
+    <span class="muted">Run {{$.short_run_id}}</span>
+  </p>
+  <p class="actions"><a class="button compact" href="/settings/media-debug">New run</a> <a class="button compact" href="/settings">Settings</a></p>
+</div>
+<div class="media-debug-run">
+    {{range $.urls}}
+    <section class="block debug-url-card">
+      <h2 class="debug-url-title"><span class="codex-status{{if (eq .status "done")}} codex-status--connected{{end}}{{if (eq .status "failed")}} codex-status--missing{{end}} debug-status">{{.status}}</span> {{.source_url}}</h2>
+      {{if (ne .error_message "")}}<p class="error" role="alert">{{.error_message}}</p>{{end}}
+      {{if (or (eq .status "queued") (eq .status "extracting"))}}<p class="muted">Waiting for the local media slot&hellip;</p>{{end}}
+      {{if (gt (len .warnings) 0)}}
+      <ul class="debug-warnings">{{range .warnings}}<li>{{.}}</li>{{end}}</ul>
+      {{end}}
+      {{if (or (ne .title "") (ne .description ""))}}
+      <h3>Description captures</h3>
+      {{if (ne .duration_seconds nil)}}<p class="muted">Duration: {{.duration_seconds}}s</p>{{else}}{{end}}
+      {{if (ne .title "")}}<p><strong>{{.title}}</strong></p>{{end}}
+      {{if (ne .description "")}}<p class="debug-description">{{.description}}</p>{{end}}
+      {{end}}
+      {{if (ne .transcript "")}}
+      <h3>Audio transcript</h3>
+      <div class="debug-mono">{{.transcript}}</div>
+      {{end}}
+      {{if (gt (len .captures) 0)}}
+      <h3>On-screen text captures <span class="muted">({{(len .captures)}} frames)</span></h3>
+      <div class="table-scroll">
+      <table class="debug-captures">
+        <thead><tr><th>Frame</th><th>t</th><th>Recognised text (kept)</th><th>Raw engine reading</th><th>Card</th></tr></thead>
+        <tbody>
+          {{range .captures}}
+          <tr>
+            <td class="debug-thumb">{{if (ne .image_url nil)}}<a href="{{.image_url}}" target="_blank"><img src="{{.image_url}}" alt="frame at {{.seconds}}s" loading="lazy"></a>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="debug-seconds">{{.seconds}}s</td>
+            <td class="debug-clean">{{if (ne .cleaned nil)}}{{.cleaned}}{{else}}<span class="debug-dropped">dropped by cleaner</span>{{end}}</td>
+            <td class="debug-mono debug-raw">{{.raw}}</td>
+            <td>{{if (ne .card nil)}}<span class="debug-cardref">#{{(add .card 1)}}</span>{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      </div>
+      <h3>On-screen text cards</h3>
+      <ol class="debug-final-list">
+        {{range .cards}}
+        <li class="{{if (not .kept)}}debug-dropped{{end}}">[{{.seconds}}s] {{.text}}{{if (not .kept)}} <span class="muted">(not sent to the draft)</span>{{end}}</li>
+        {{end}}
+      </ol>
+      {{end}}
+      {{if (ne .cleaned_recipe_text "")}}
+      <h3>Recipe cleaner output</h3>
+      <div class="debug-mono">{{.cleaned_recipe_text}}</div>
+      {{end}}
+    </section>
+    {{end}}
+</div>
+</div>
+{{end}}

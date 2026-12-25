@@ -1,0 +1,312 @@
+/// Settings routes (feature 30): the page, AI providers/endpoints, video cleaner,
+/// units, switches, web search key, library search engine and model catalogue.
+namespace setup
+
+priv const SETTINGS: u32 = 30
+priv const S_PAGE: u32 = 1
+priv const S_SAVE: u32 = 2
+priv const S_CLEANER: u32 = 3
+priv const S_STEP_MOMENTS: u32 = 4
+priv const S_MEASUREMENTS: u32 = 5
+priv const S_RECIPE_CHAT: u32 = 6
+priv const S_WEB_SEARCH: u32 = 7
+priv const S_WEB_SEARCH_DELETE: u32 = 8
+priv const S_SEARCH_ENGINE: u32 = 9
+priv const S_ENDPOINTS: u32 = 10
+priv const S_ENDPOINT_DELETE: u32 = 11
+priv const S_ENDPOINT_CHECK: u32 = 12
+priv const S_MODELS: u32 = 13
+
+/// What a Settings login check found.
+@derive(Copy, std.Eq, std.Show)
+pub enum LoginCheck {
+    Works,
+    Refused,
+    Unverified,
+    Failed,
+}
+
+pub fn login_check_redirect(check: LoginCheck, works: str) -> server.Reply {
+    let key: str = match check {
+        .Works => works.clone(),
+        .Refused => "login_refused",
+        .Unverified => "endpoint_key_unverified",
+        .Failed => "login_check_failed",
+    }
+    server.flash_redirect("/settings#settings-ai", key)
+}
+
+/// Back to the Settings page as a whole document (also the invite form's answer).
+pub layer SettingsPageHandler: groups.SettingsPage needs { sqlite.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, SetupPages, std.Log } {
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+
+    fn render(call: web.Call, move extras: views.GroupExtras) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let view: views.SettingsView = settings_view(call.session.user_id.clone(), call.ctx.flash(), extras)?
+        SetupPages.settings(call, move view, 200u16)?
+
+        }}
+}
+
+fn settings_page(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, SetupPages, std.Log } fails { web.Error } {
+    let view: views.SettingsView = settings_view(call.session.user_id.clone(), call.ctx.flash(), groups.extras_default())?
+    SetupPages.settings(call, move view, 200u16)?
+}
+
+fn update_settings(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["model", "claude_model", "endpoint_model", "endpoint_model_for", "reasoning_effort", "provider"], [])?
+    let provider: str = trim_text(form.get("provider") ?? "")
+    let effort_raw: str = trim_text(form.get("reasoning_effort") ?? "")
+    let effort: str = if effort_raw == "" { settings.DEFAULT_REASONING_EFFORT.clone() } else { effort_raw }
+    if !str_in(settings.REASONING_EFFORTS, effort.clone()) {
+        fail web.Error.BadRequest("Choose a supported reasoning effort.")
+    }
+    let model: str = trim_text(form.get("endpoint_model") ?? "")
+    let model_for: str = trim_text(form.get("endpoint_model_for") ?? "")
+    let user_id: str = call.session.user_id.clone()
+    if is_subscription_provider(provider.clone()) {
+        fail web.Error.BadRequest("An API key is needed: add an AI provider with an API key first.")
+    }
+    let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id.clone(), provider.clone())? })?
+    let .Some(endpoint) = endpoint_opt else {
+        fail web.Error.BadRequest("Choose a saved API endpoint.")
+    }
+    if settings.preset_for_spec(endpoint.spec.clone()) is .None {
+        fail web.Error.BadRequest("Choose a saved API endpoint.")
+    }
+    if model != "" && model_for == provider {
+        let _ = db_ok("saving the endpoint model", try { settings.update_endpoint_model(user_id.clone(), provider.clone(), model)? })?
+    }
+    let _ = db_ok("saving reasoning effort", try { settings.set_app_setting(user_id.clone(), "reasoning_effort", effort)? })?
+    let _ = db_ok("saving the AI provider", try { settings.set_app_setting(user_id.clone(), "ai_provider", provider)? })?
+    server.flash_redirect("/settings#settings-ai", "provider_saved")
+}
+
+fn update_media_cleaner(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["provider", "model"], [])?
+    let provider: str = trim_text(form.get("provider") ?? "")
+    let model: str = trim_text(form.get("model") ?? "")
+    let user_id: str = call.session.user_id.clone()
+    let known: bool = provider == ""
+        || db_ok("loading endpoint", try { settings.find_endpoint(user_id.clone(), provider.clone())? })?.is_some()
+    if !known {
+        fail web.Error.BadRequest("Choose a provider for the video cleaner.")
+    }
+    let _ = db_ok("saving the cleaner provider", try {
+        settings.set_app_setting(user_id.clone(), settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), provider)?
+    })?
+    let _ = db_ok("saving the cleaner model", try {
+        settings.set_app_setting(user_id.clone(), settings.MEDIA_CLEANER_MODEL_SETTING.clone(), model)?
+    })?
+    server.flash_redirect("/settings#settings-cleaner", "cleaner_saved")
+}
+
+fn update_measurements(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["system"], ["system"])?
+    let system: str = form.need("system")?
+    if !str_in(settings.MEASUREMENT_SYSTEMS, system.clone()) {
+        fail web.Error.BadRequest("Choose metric, imperial, or as written.")
+    }
+    let _ = db_ok("saving measurement units", try {
+        settings.set_app_setting(call.session.user_id.clone(), settings.MEASUREMENT_SETTING.clone(), system)?
+    })?
+    server.flash_redirect("/settings#settings-units", "units_saved")
+}
+
+fn update_step_moments(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["enabled"], [])?
+    let present: bool = form.get("enabled").is_some()
+    save_switch(call.session.user_id.clone(), settings.STEP_MOMENTS_SETTING.clone(), present)?
+    server.flash_redirect("/settings#settings-moments", "moments_saved")
+}
+
+fn update_recipe_chat(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["enabled"], [])?
+    let present: bool = form.get("enabled").is_some()
+    save_switch(call.session.user_id.clone(), "recipe_chat", present)?
+    server.flash_redirect("/settings#settings-chat", "chat_saved")
+}
+
+priv fn known_search_provider(provider: str) -> bool {
+    let flat: [str] = settings.WEB_SEARCH_PROVIDERS
+    let i: u64 = 0u64
+    while i + 1u64 < flat.len() {
+        if flat[i] == provider { return true }
+        i += 2u64
+    }
+    false
+}
+
+fn add_web_search_key(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["provider", "api_key"], ["provider"])?
+    let provider: str = trim_text(form.need("provider")?)
+    if !known_search_provider(provider.clone()) {
+        fail web.Error.BadRequest("Choose a search provider.")
+    }
+    let api_key: str = trim_text(form.get("api_key") ?? "")
+    if api_key == "" {
+        fail web.Error.BadRequest("Enter the search API key.")
+    }
+    if !settings.header_safe_key(api_key.clone()) {
+        fail web.Error.BadRequest("That does not look like a search API key: paste the key alone, without spaces.")
+    }
+    let _ = db_ok("saving the search key", try {
+        settings.store_web_search_key(call.session.user_id.clone(), provider, api_key)?
+    })?
+    server.flash_redirect("/settings#settings-web-search", "web_search_saved")
+}
+
+fn delete_web_search_key(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
+    let _ = db_ok("removing the search key", try {
+        settings.remove_web_search_key(call.session.user_id.clone())?
+    })?
+    server.flash_redirect("/settings#settings-web-search", "web_search_removed")
+}
+
+fn update_search_engine(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["engine"], ["engine"])?
+    let engine: str = form.need("engine")?
+    if !str_in(settings.SEARCH_ENGINES, engine.clone()) {
+        fail web.Error.BadRequest("Unknown search engine.")
+    }
+    let _ = db_ok("saving the search engine", try {
+        settings.set_app_setting(call.session.user_id.clone(), settings.SEARCH_ENGINE_SETTING.clone(), engine)?
+    })?
+    server.flash_redirect("/settings#settings-search", "search_saved")
+}
+
+fn add_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+    let form: web.Form = call.form()?
+    web.Form.validate(form, ["provider", "base_url", "api_key", "model"], ["provider"])?
+    let provider: str = form.need("provider")?
+    let base_url: str = form.get("base_url") ?? ""
+    let api_key: str = form.get("api_key") ?? ""
+    let model: str = form.get("model") ?? ""
+    let _id: str = create_endpoint(call.session.user_id.clone(), provider, base_url, api_key, model)?
+    server.flash_redirect("/settings#settings-ai", "provider_added")
+}
+
+fn delete_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, ModelStore, EndpointModels } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let _ = db_ok("removing endpoint", try { settings.remove_endpoint(user_id.clone(), id.clone())? })?
+    ModelStore.forget(id.clone())
+    EndpointModels.forget_models(id.clone())
+    let provider: str = db_ok("reading the AI provider", try { settings.ai_provider(user_id.clone())? })?
+    if provider == id {
+        let _ = db_ok("resetting the AI provider", try {
+            settings.set_app_setting(user_id.clone(), "ai_provider", settings.PROVIDER_CODEX.clone())?
+        })?
+    }
+    let cleaner: Option<str> = db_ok("loading the cleaner provider", try { settings.media_cleaner_setting(user_id.clone())? })?
+    match cleaner {
+        .Some(value) => {
+            if value == id {
+                let _ = db_ok("resetting the cleaner provider", try {
+                    settings.set_app_setting(user_id.clone(), settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), "")?
+                })?
+                let _ = db_ok("resetting the cleaner model", try {
+                    settings.set_app_setting(user_id.clone(), settings.MEDIA_CLEANER_MODEL_SETTING.clone(), "")?
+                })?
+            }
+        }
+        .None => (),
+    }
+    server.flash_redirect("/settings#settings-ai", "provider_removed")
+}
+
+fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, web.Jobs, std.Log } fails { web.Error } {
+    let id: str = call.param("id")?
+    let user_id: str = call.session.user_id.clone()
+    let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, id.clone())? })?
+    let .Some(endpoint) = endpoint_opt else {
+        fail web.Error.NotFound
+    }
+    if !web.Jobs.enter_slow(web.SlowWork.General) { fail web.busy_error() }
+    defer web.Jobs.leave_slow(web.SlowWork.General)
+    let check: LoginCheck = EndpointModels.check_key(endpoint.clone())
+    match check {
+        .Works => { let _ = mark_endpoint_login(endpoint.id.clone(), false)? },
+        .Refused => { let _ = mark_endpoint_login(endpoint.id.clone(), true)? },
+        _ => (),
+    }
+    login_check_redirect(check, "endpoint_key_works")
+}
+
+fn settings_models(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, ModelStore, web.Jobs, std.Log } fails { web.Error } {
+    let provider: str = call.ctx.query("provider") ?? ""
+    let user_id: str = call.session.user_id.clone()
+    let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider.clone())? })?
+    let .Some(endpoint) = endpoint_opt else {
+        fail web.Error.BadRequest("Unknown model provider.")
+    }
+    let selected: str = settings.endpoint_model(endpoint.clone())
+    if !web.Jobs.enter_slow(web.SlowWork.General) { fail web.busy_error() }
+    defer web.Jobs.leave_slow(web.SlowWork.General)
+    let models: Vec<str> = discover_endpoint_models(endpoint)?
+    let body: str = "{\"models\":["
+    let i: u64 = 0u64
+    for m in models {
+        if i > 0u64 { body.push(",") }
+        body.push(std.json.encode<str>(m))
+        i += 1u64
+    }
+    body.push("],\"selected\":")
+    body.push(std.json.encode<str>(selected))
+    body.push("}")
+    server.Reply.Response(web.json_text(200u16, move body))
+}
+
+/// Settings routes: the page and every AI-key settings mutator.
+pub layer Settings: web.Feature needs {
+    web.Feature, SetupPages, sqlite.Db, base.Settings, std.sys.Clock, std.sys.Random,
+    EndpointModels, ModelStore, web.Jobs, DevicesPanel, std.Log,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/settings", web.id(SETTINGS, S_PAGE))?
+        web.route(mut b, .Post, "/settings", web.id(SETTINGS, S_SAVE))?
+        web.route(mut b, .Post, "/settings/media-cleaner", web.id(SETTINGS, S_CLEANER))?
+        web.route(mut b, .Post, "/settings/step-moments", web.id(SETTINGS, S_STEP_MOMENTS))?
+        web.route(mut b, .Post, "/settings/measurements", web.id(SETTINGS, S_MEASUREMENTS))?
+        web.route(mut b, .Post, "/settings/recipe-chat", web.id(SETTINGS, S_RECIPE_CHAT))?
+        web.route(mut b, .Post, "/settings/web-search", web.id(SETTINGS, S_WEB_SEARCH))?
+        web.route(mut b, .Post, "/settings/web-search/delete", web.id(SETTINGS, S_WEB_SEARCH_DELETE))?
+        web.route(mut b, .Post, "/settings/search-engine", web.id(SETTINGS, S_SEARCH_ENGINE))?
+        web.route(mut b, .Post, "/settings/endpoints", web.id(SETTINGS, S_ENDPOINTS))?
+        web.route(mut b, .Post, "/settings/endpoints/{id}/delete", web.id(SETTINGS, S_ENDPOINT_DELETE))?
+        web.route(mut b, .Post, "/settings/endpoints/{id}/check", web.id(SETTINGS, S_ENDPOINT_CHECK))?
+        web.route(mut b, .Get, "/settings/models", web.id(SETTINGS, S_MODELS))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(SETTINGS) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            S_PAGE => settings_page(call)?,
+            S_SAVE => update_settings(call)?,
+            S_CLEANER => update_media_cleaner(call)?,
+            S_STEP_MOMENTS => update_step_moments(call)?,
+            S_MEASUREMENTS => update_measurements(call)?,
+            S_RECIPE_CHAT => update_recipe_chat(call)?,
+            S_WEB_SEARCH => add_web_search_key(call)?,
+            S_WEB_SEARCH_DELETE => delete_web_search_key(call)?,
+            S_SEARCH_ENGINE => update_search_engine(call)?,
+            S_ENDPOINTS => add_endpoint(call)?,
+            S_ENDPOINT_DELETE => delete_endpoint(call)?,
+            S_ENDPOINT_CHECK => check_endpoint(call)?,
+            S_MODELS => settings_models(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

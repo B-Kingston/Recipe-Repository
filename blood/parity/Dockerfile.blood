@@ -1,0 +1,18 @@
+# Parity image for the Blood server: the Rust image with the binary swapped,
+# so ffmpeg, node, pi/, static/ and libfaketime are the same files on both
+# sides. Build the binary with blood/tools/bd first. Strict / production wiring uses
+# app.main; partly wired branches use the parity-only app_preview.main entry (warns on stderr):
+#   blood/tools/bd blood build app.main -o kr.bin
+#   blood/tools/bd blood build app_preview.main -o kr-preview.bin
+# Then:
+#   docker build -t rr-parity-blood --build-arg BINARY=path/to/binary -f blood/parity/Dockerfile.blood .
+FROM rr-parity-rust:main
+ARG BINARY
+COPY ${BINARY} /usr/local/bin/kindle-recipes
+# The parity TLS stub signs with this CA; Node trusts it through NODE_EXTRA_CA_CERTS.
+USER root
+COPY blood/parity/certs/ca.pem /usr/local/share/ca-certificates/parity-ca.crt
+RUN update-ca-certificates
+USER app
+# The Blood app runs the backup helper through fake python3 in parity; it must exist.
+COPY pi/backup-db.py pi/check-db.py /app/pi/

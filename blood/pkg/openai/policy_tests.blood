@@ -1,0 +1,134 @@
+namespace openai;
+
+test "Chat retries transient statuses through llm policy, honors retry-after and bounds attempts" {
+    let replies: Vec<FakeOutcome> = [
+        fake_reply(503u16, "one"),
+        fake_reply_headers(429u16, [https.Header.text("Retry-After", "0")], "two"),
+        fake_json_reply(test_reply_json("ok")),
+    ]
+    let opts: Options = Options {
+        spec: "openai",
+        api_key: "sk",
+        retry: llm.RetryPolicy { max_attempts: 3u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(opts) } {
+        let reply: llm.Reply = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+        assert reply.text() == "ok"
+        assert FakeCtrl.count() == 3u64
+    }
+    let failed: Vec<FakeOutcome> = [fake_reply(503u16, "a"), fake_reply(503u16, "b"), fake_reply(503u16, "c")]
+    let opts2: Options = Options {
+        spec: "openai",
+        api_key: "sk",
+        retry: llm.RetryPolicy { max_attempts: 3u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(failed), Chat(opts2) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Server
+        assert err.retryable
+        assert FakeCtrl.count() == 3u64
+    }
+    let slow: Vec<FakeOutcome> = [fake_reply_headers(429u16, [https.Header.text("Retry-After", "999")], "slow")]
+    let opts3: Options = Options {
+        spec: "openai",
+        api_key: "sk",
+        retry: llm.RetryPolicy { max_attempts: 3u64, base_delay_ms: 0u64, max_delay_ms: 5000u64 },
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(slow), Chat(opts3) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")], deadline_ms: 100u64 })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .RateLimited
+        assert err.retry_after_ms == .Some(999_000u64)
+        assert FakeCtrl.count() == 1u64
+    }
+}
+
+test "Chat cancellation stops before a request and maps an in-flight cancellation" {
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let tok: std.tasks.CancelToken = src.token()
+    std.tasks.CancelSource.cancel(src)
+    let replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("should not run"))]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")], cancel: .Some(tok) })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Cancelled
+        assert FakeCtrl.count() == 0u64
+    }
+    std.tasks.CancelSource.close(move src)
+
+    let src2: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let tok2: std.tasks.CancelToken = src2.token()
+    let replies2: Vec<FakeOutcome> = []
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openai", "", "sk")) } {
+        FakeCtrl.simulate_cancel(true)
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")], cancel: .Some(tok2) })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Cancelled
+        assert FakeCtrl.count() == 1u64
+    }
+    std.tasks.CancelSource.close(move src2)
+}
+
+test "Chat never follows a redirect to another host with the key" {
+    let replies: Vec<FakeOutcome> = [fake_reply_headers(302u16, [https.Header.text("Location", "https://evil.example/v1/chat/completions")], "")]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk-secret-key")) } {
+        let err: llm.Error = try {
+            let _ = llm.send(llm.Request { model: "m", messages: [llm.Message.user("x")] })?
+            llm.Error.new(llm.ErrorKind.Config, "", false)
+        } catch { e => e }
+        assert err.kind is .Rejected
+        assert err.status == .Some(302u16)
+        assert FakeCtrl.count() == 1u64
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen[0].url == "https://api.openai.com/v1/chat/completions"
+        assert err.message.contains("HTTP 302")
+        assert !err.message.contains("sk-secret-key")
+    }
+}
+
+test "Chat makes one request per reply and a bounded caller stops a tool loop cleanly" {
+    let response: str = r#"{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"look","arguments":"{\"q\":\"x\"}"}}]}}]}"#
+    let replies: Vec<FakeOutcome> = [fake_json_reply(response), fake_json_reply(response), fake_json_reply(response)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk")) } {
+        let messages: Vec<llm.Message> = [llm.Message.user("start")]
+        let rounds: u64 = 0u64
+        while rounds < 3u64 {
+            let reply: llm.Reply = llm.send(llm.Request {
+                model: "m",
+                messages: messages.clone(),
+                tools: [llm.Tool { name: "look", description: "Look.", schema: j_obj([("type", j_str("object"))]) }],
+            })?
+            let calls: Vec<llm.CalledTool> = reply.tool_calls()
+            assert calls.len() == 1u64
+            messages.push(llm.Message.assistant(reply.content.clone()))
+            let results: Vec<llm.Content> = [llm.Content.tool_result(calls[0].id.clone(), "looked", false)]
+            messages.push(llm.Message.with_tool_results(move results))
+            rounds += 1u64
+        }
+        assert FakeCtrl.count() == 3u64
+        assert messages.len() == 7u64
+    }
+}
+
+test "Responses list_models and check use the native models endpoint" {
+    let replies: Vec<FakeOutcome> = [fake_json_reply(r#"{"data":[{"id":"gpt-5.6-luna","created":2},{"id":"gpt-5","created":1}]}"#), fake_json_reply(r#"{"data":[]}"#)]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test")) } {
+        let models: Vec<str> = llm.list_models()?
+        assert models == ["gpt-5.6-luna", "gpt-5"]
+        llm.check()?
+        let seen: Vec<https.Request> = FakeCtrl.requests()
+        assert seen.len() == 2u64
+        assert seen[0].url == "https://api.openai.com/v1/models"
+        assert seen[1].url == "https://api.openai.com/v1/models"
+        assert fake_header(seen[0], "authorization") == "Bearer sk-test"
+    }
+}

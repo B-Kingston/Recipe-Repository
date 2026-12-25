@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>AI Draft · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Draft for review · not saved yet</p>
+    <h1></h1>
+    <p class="deck"></p>
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Serves</dt><dd>9</dd></div>
+    <div><dt>Prep</dt><dd>61 min</dd></div>
+    <div><dt>Cook</dt><dd>59 min</dd></div>
+  </dl>
+  
+
+<details class="source-disclosure">
+  <summary>1 source</summary>
+  <ol class="source-popover">
+    
+    <li><a href=" /lead" target="_blank" rel="noopener noreferrer"> /lead</a></li>
+    
+  </ol>
+</details>
+
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    
+    <form class="inline" method="post" action="/ai/drafts/`=`/cancel" data-confirm="Discard this draft? You will need to research it again to get it back." data-busy-label="Discarding…"><button class="quiet danger">Discard</button></form>
+  </div>
+</div>
+
+<form class="panel thumb-picker" method="post" action="/ai/drafts/`=`/apply" data-busy-label="Saving…">
+  <h2 class="section-label">Dish photo</h2>
+  <p class="muted">Choose the photo for this recipe's card, then save.</p>
+  <div class="thumb-options">
+    
+    <label class="thumb-option">
+      <input type="radio" name="thumbnail" value="1000" checked>
+      <img src="/ai/drafts/`=`/thumb/1000" alt="Dish photo candidate 1, about 100 seconds into the video">
+      <span>~100s</span>
+    </label>
+    
+    <label class="thumb-option">
+      <input type="radio" name="thumbnail" value="999">
+      <img src="/ai/drafts/`=`/thumb/999" alt="Dish photo candidate 2, about 9 seconds into the video">
+      <span>~9s</span>
+    </label>
+    
+  </div>
+  <p class="actions form-actions"><button class="primary">Save recipe</button></p>
+</form>
+
+<div class="card-body draft-panel">
+  <section class="recipe-section ingredients-section">
+    <h2 class="section-label">Ingredients</h2>
+    <ul class="ingredient-list"></ul>
+  </section>
+  <section class="recipe-section method-section">
+    <h2 class="section-label">Method</h2>
+    <ol class="step-list">
+    
+    <li class="step-group">
+      <div class="block step-block"><span class="block-index">1</span><span class="block-text"></span></div>
+      
+
+<div class="step-ingredients" role="group" aria-label="Ingredients used in step 1">
+  <span class="step-ingredients-label">Add</span>
+  <span class="step-ingredient">👩‍🍳&#60;</span><span class="step-ingredient">\𐆜U뜕--&#62;a b+c𐀼javascript:alert(1)ǆ&#38;lt</span><span class="step-ingredient">	 
+</span>
+</div>
+
+      <div class="step-moment">
+  <span class="step-moment-source" title=""> in the video</span>
+  
+</div>
+    </li>
+    
+    <li class="step-group">
+      <div class="block step-block"><span class="block-index">2</span><span class="block-text">{{.x}}</span></div>
+      
+
+      <div class="step-moment">
+  <span class="step-moment-source" title="">{% if %} in the video</span>
+  
+</div>
+    </li>
+    
+    </ol>
+  </section>
+</div>
+</article>
+
+
+<form class="panel form-panel top-spacer" method="post" action="/ai/drafts/`=`/alter" data-busy-label="Generating">
+  <h2>Alter this draft</h2>
+  <label>What should change?<textarea name="prompt" required maxlength="4000" placeholder="e.g. make it vegetarian, swap the chicken for tofu, cut the servings in half…">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&#38;</textarea></label>
+  <p class="muted">The assistant returns a complete replacement draft for review. This draft stays untouched until you save one.</p>
+  <p class="actions form-actions"><button class="primary">Create altered draft</button></p>
+</form>
+
+    </div>
+  </main>
+</body>
+</html>

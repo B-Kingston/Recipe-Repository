@@ -1,0 +1,449 @@
+/// Pure conflict-merge rules from src/sync/merge.rs (sync/SCHEMA.md "Merge").
+namespace syncmerge
+
+/// One side of a document: a tombstone, or a live JSON body.
+pub enum DocState {
+    Tombstone
+    Live(Value)
+}
+
+impl std.Eq for DocState {
+    fn eq(a: DocState, b: DocState) -> bool {
+        match (a, b) {
+            (.Tombstone, .Tombstone) => true,
+            (.Live(x), .Live(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+pub fn DocState.is_deleted(d: DocState) -> bool {
+    match d {
+        .Tombstone => true,
+        .Live(_) => false,
+    }
+}
+
+pub fn DocState.body(d: DocState) -> Option<Value> {
+    match d {
+        .Tombstone => .None,
+        .Live(body) => .Some(body.clone()),
+    }
+}
+
+/// Reads a fixture/wire document: `{deleted, body}` envelope, a bare body, or `null`
+/// for absent. The `deleted` envelope flag wins; a null body under an envelope is a tombstone.
+priv fn doc_state_of(value: Option<Value>) -> Option<DocState> {
+    let Some(v) = value else { return .None }
+    if v is .Null { return .None }
+    if !(v is .Object { .. }) { return .None }
+    let deleted: bool = match Value.get_view(v, "deleted") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => false,
+    }
+    if deleted { return .Some(.Tombstone) }
+    match Value.get_view(v, "body") {
+        .None => .Some(.Live(v.clone())),
+        .Some(.Null) => .Some(.Tombstone),
+        .Some(body) => .Some(.Live(body)),
+    }
+}
+
+/// True when two document states are identical (absent equals absent).
+priv fn same_doc(a: Option<DocState>, b: Option<DocState>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn string_field(body: Value, name: str) -> str {
+    match Value.get_view(body, name) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn body_value(body: Value, name: str) -> Value {
+    match Value.get_view(body, name) {
+        .Some(v) => v,
+        .None => .Null,
+    }
+}
+
+/// Recipe body's `updatedAt`: ties go to remote, so remote wins when equal.
+priv fn remote_updated_at_at_least(local_body: Value, remote_body: Value) -> bool {
+    let local: str = string_field(local_body, "updatedAt")
+    let remote: str = string_field(remote_body, "updatedAt")
+    match newer(remote, local) {
+        .Less => false,
+        _ => true,
+    }
+}
+
+pub struct RecipeMergeResult {
+    pub winner: DocState
+    pub extra_version: Option<Value>
+    pub push_local: bool
+}
+
+/// Recipe merge: if local hasn't changed since base, take remote. Otherwise the newer
+/// `updatedAt` wins (ties remote), and the losing content becomes a new version labelled
+/// "From another device". An edit beats a tombstone.
+///
+/// Callers computing `next_version` as `max_version + 1` must use `std.i64.wrapping_add(max_version, 1)`:
+/// Rust release arithmetic wraps at `i64::MAX`; a plain Blood `+` traps.
+pub fn merge_recipe(
+    local: Option<DocState>,
+    remote: DocState,
+    local_changed: bool,
+    recipe_id: str,
+    next_version: i64,
+    now: str,
+) -> RecipeMergeResult {
+    if !local_changed || local.is_none() {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    let .Some(local_doc) = local else {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    let local_deleted: bool = local_doc.is_deleted()
+    let remote_deleted: bool = remote.is_deleted()
+    if local_deleted && remote_deleted {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    if local_deleted && !remote_deleted {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    if !local_deleted && remote_deleted {
+        return RecipeMergeResult {
+            winner: local_doc.clone(),
+            extra_version: .None,
+            push_local: true,
+        }
+    }
+    let .Some(local_body) = local_doc.body() else {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    let .Some(remote_body) = remote.body() else {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    if local_body == remote_body {
+        return RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .None,
+            push_local: false,
+        }
+    }
+    if remote_updated_at_at_least(local_body, remote_body) {
+        let extra: Value = version_of_losing_recipe(local_body, recipe_id, next_version, now)
+        RecipeMergeResult {
+            winner: remote.clone(),
+            extra_version: .Some(extra),
+            push_local: false,
+        }
+    } else {
+        let extra: Value = version_of_losing_recipe(remote_body, recipe_id, next_version, now)
+        RecipeMergeResult {
+            winner: local_doc.clone(),
+            extra_version: .Some(extra),
+            push_local: true,
+        }
+    }
+}
+
+priv fn version_of_losing_recipe(body: Value, recipe_id: str, number: i64, now: str) -> Value {
+    let ingredients: Vec<Value> = Vec.new<Value>()
+    match Value.get_view(body, "ingredients") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let ingredient: Value = items[i].clone()
+                let optional: bool = match Value.get_view(ingredient, "optional") {
+                    .Some(.Bool { value }) => value,
+                    _ => false,
+                }
+                let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
+                pairs.push(("name", .Str { value: string_field(ingredient, "name") }))
+                pairs.push(("quantity", .Str { value: string_field(ingredient, "quantity") }))
+                pairs.push(("unit", .Str { value: string_field(ingredient, "unit") }))
+                pairs.push(("optional", .Bool { value: optional }))
+                ingredients.push(Value.object(pairs))
+            }
+        },
+        _ => (),
+    }
+    let steps: Vec<Value> = Vec.new<Value>()
+    match Value.get_view(body, "steps") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let step: Value = items[i].clone()
+                let step_ingredients: Vec<Value> = Vec.new<Value>()
+                match Value.get_view(step, "ingredients") {
+                    .Some(.List { items }) => {
+                        for j in 0..items.len() {
+                            match items[j] {
+                                .Str { value } => step_ingredients.push(.Str { value: value.clone() }),
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+                let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
+                pairs.push(("text", .Str { value: string_field(step, "text") }))
+                pairs.push(("ingredients", .List { items: step_ingredients }))
+                steps.push(Value.object(pairs))
+            }
+        },
+        _ => (),
+    }
+    let snapshot_pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
+    snapshot_pairs.push(("schemaVersion", Value.from_i64(1i64)))
+    snapshot_pairs.push(("title", .Str { value: string_field(body, "title") }))
+    snapshot_pairs.push(("plateName", .Str { value: string_field(body, "plateName") }))
+    snapshot_pairs.push(("description", .Str { value: string_field(body, "description") }))
+    snapshot_pairs.push(("servings", body_value(body, "servings")))
+    snapshot_pairs.push(("prepMinutes", body_value(body, "prepMinutes")))
+    snapshot_pairs.push(("cookMinutes", body_value(body, "cookMinutes")))
+    snapshot_pairs.push(("ingredients", .List { items: ingredients }))
+    snapshot_pairs.push(("steps", .List { items: steps }))
+    let snapshot: Value = Value.object(snapshot_pairs)
+    let version_pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
+    version_pairs.push(("recipeId", .Str { value: recipe_id.clone() }))
+    version_pairs.push(("number", Value.from_i64(number)))
+    version_pairs.push(("label", .Str { value: "From another device" }))
+    version_pairs.push(("snapshot", snapshot))
+    version_pairs.push(("createdAt", .Str { value: now.clone() }))
+    Value.object(version_pairs)
+}
+
+pub struct DocMergeResult {
+    pub winner: DocState
+    pub push_local: bool
+}
+
+/// Note merge: newer `updatedAt` wins (ties remote); an edit beats a tombstone.
+pub fn merge_note(
+    local: Option<DocState>,
+    remote: DocState,
+    local_changed: bool,
+) -> DocMergeResult {
+    if !local_changed || local.is_none() {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let .Some(local_doc) = local else {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let local_deleted: bool = local_doc.is_deleted()
+    let remote_deleted: bool = remote.is_deleted()
+    if local_deleted && remote_deleted {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if local_deleted && !remote_deleted {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if !local_deleted && remote_deleted {
+        return DocMergeResult { winner: local_doc.clone(), push_local: true }
+    }
+    let .Some(local_body) = local_doc.body() else {
+        return DocMergeResult { winner: local_doc.clone(), push_local: true }
+    }
+    let .Some(remote_body) = remote.body() else {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if local_body == remote_body {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let local_at: str = string_field(local_body, "updatedAt")
+    let remote_at: str = string_field(remote_body, "updatedAt")
+    let remote_wins: bool = match newer(remote_at, local_at) {
+        .Less => false,
+        _ => true,
+    }
+    if remote_wins {
+        DocMergeResult { winner: remote.clone(), push_local: false }
+    } else {
+        DocMergeResult { winner: local_doc.clone(), push_local: true }
+    }
+}
+
+priv fn change_state_rank(state: str) -> i32 {
+    match state {
+        "" => 0i32,
+        "failed" => 1i32,
+        "ready" => 2i32,
+        "applied" | "discarded" => 3i32,
+        _ => 0i32,
+    }
+}
+
+/// Chat merge: take remote except the higher `changeState`
+/// (`"" < failed < ready < applied = discarded`, remote wins an applied/discarded tie).
+pub fn merge_chat(
+    local: Option<DocState>,
+    remote: DocState,
+    local_changed: bool,
+) -> DocMergeResult {
+    if !local_changed || local.is_none() {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let .Some(local_doc) = local else {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if remote.is_deleted() {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if local_doc.is_deleted() {
+        return DocMergeResult { winner: local_doc.clone(), push_local: true }
+    }
+    let .Some(local_body) = local_doc.body() else {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let .Some(remote_body) = remote.body() else {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let local_state: str = string_field(local_body, "changeState")
+    let remote_state: str = string_field(remote_body, "changeState")
+    if change_state_rank(local_state) > change_state_rank(remote_state) {
+        let winner_body: Value = object_insert(remote_body, "changeState", .Str { value: local_state.clone() })
+        DocMergeResult { winner: .Live(winner_body), push_local: true }
+    } else {
+        DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+}
+
+/// Version conflict by document id: deletions win; otherwise the hub copy stays put.
+pub fn merge_version(
+    local: Option<DocState>,
+    remote: DocState,
+    local_changed: bool,
+) -> DocMergeResult {
+    if !local_changed || local.is_none() {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    let .Some(local_doc) = local else {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if remote.is_deleted() {
+        return DocMergeResult { winner: remote.clone(), push_local: false }
+    }
+    if local_doc.is_deleted() {
+        return DocMergeResult { winner: local_doc.clone(), push_local: true }
+    }
+    DocMergeResult { winner: remote.clone(), push_local: false }
+}
+
+/// One local version as the clash planner reads it.
+pub struct VersionRef {
+    pub id: str
+    pub number: i64
+    pub created_at: str
+    pub body: Value
+}
+
+/// A local note's version pointer (None for a whole-recipe note).
+pub struct NoteVersionRef {
+    pub id: str
+    pub version: Option<i64>
+}
+
+pub struct VersionRenumber {
+    pub id: str
+    pub old_number: i64
+    pub new_number: i64
+    /// The version body with its number updated.
+    pub body: Value
+}
+
+pub struct NoteVersionUpdate {
+    pub id: str
+    pub version: i64
+}
+
+pub struct VersionClashPlan {
+    pub renumbered: Vec<VersionRenumber>
+    pub note_updates: Vec<NoteVersionUpdate>
+}
+
+/// Version number clash: local-only versions whose number collides with an incoming hub
+/// version get numbers above `max_number`, in `createdAt` order. Local notes pointing at
+/// the old numbers move with their version.
+pub fn plan_version_clash(
+    local_versions: Vec<VersionRef>,
+    incoming_numbers: Set<i64>,
+    max_number: i64,
+    notes: Vec<NoteVersionRef>,
+) -> VersionClashPlan {
+    let colliding: Vec<VersionRef> = Vec.new<VersionRef>()
+    for i in 0..local_versions.len() {
+        let version: VersionRef = local_versions[i].clone()
+        if incoming_numbers.contains(version.number) {
+            colliding.push(version)
+        }
+    }
+    colliding.sort_by { a, b =>
+        let by_time: std.Ordering = std.Ord.cmp(a.created_at, b.created_at)
+        if by_time is .Equal {
+            std.Ord.cmp(a.id, b.id)
+        } else {
+            by_time
+        }
+    }
+    if colliding.is_empty() {
+        return VersionClashPlan { renumbered: Vec.new<VersionRenumber>(), note_updates: Vec.new<NoteVersionUpdate>() }
+    }
+    let next: i64 = max_number
+    let renumbered: Vec<VersionRenumber> = Vec.new<VersionRenumber>()
+    let moved: Map<i64, i64> = Map.new<i64, i64>()
+    for i in 0..colliding.len() {
+        let version: VersionRef = colliding[i].clone()
+        next = std.i64.wrapping_add(next, 1i64)
+        let patched: Value = object_insert(version.body, "number", Value.from_i64(next))
+        moved.insert(version.number, next)
+        renumbered.push(VersionRenumber {
+            id: version.id.clone(),
+            old_number: version.number,
+            new_number: next,
+            body: patched,
+        })
+    }
+    let note_updates: Vec<NoteVersionUpdate> = Vec.new<NoteVersionUpdate>()
+    for i in 0..notes.len() {
+        let note: NoteVersionRef = notes[i].clone()
+        match note.version {
+            .Some(old) => {
+                match moved.lookup(old) {
+                    .Some(version) => note_updates.push(NoteVersionUpdate { id: note.id.clone(), version }),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    VersionClashPlan { renumbered, note_updates }
+}

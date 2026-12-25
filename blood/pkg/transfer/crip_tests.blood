@@ -1,0 +1,81 @@
+namespace transfer
+
+@derive(crip.SqlRival)
+priv fn foe() needs { sql.Db } fails { sql.Error } {}
+
+priv layer SeqRandom: std.sys.Random {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let idx: u64 = std.sync.Shared.with_mutex<u64, u64>(counter, |mut c: u64| -> u64 {
+            let v: u64 = c
+            c = c + 1u64
+            v
+        })
+        std.rand.stream_bytes(idx + 1u64, n)
+    }
+}
+
+const CRIP_TEXT: str = r#"{"format":"recipe-repository","version":1,"recipes":[{"title":"Shakshuka","plateName":"Skillet eggs","servings":4,"servingChoices":[1,2,4],"prepMinutes":10,"cookMinutes":25,"folder":"breakfast","cuisine":"other","ingredients":[{"name":"eggs","quantity":"6","unit":"","optional":false}],"steps":[{"text":"Poach the eggs.","ingredients":["eggs"]}],"sources":[{"title":"Reel","url":"https://example.com/reel"}],"notes":[{"version":null,"body":"Lovely.","createdAt":"2026-12-03T10:00:00+00:00","updatedAt":"2026-12-03T10:00:00+00:00"}]}]}"#
+
+priv fn count(sql_text: str) -> i64 needs { sql.Db } {
+    match (try {
+        sql.scalar<i64>(sql_text, [])?
+    }) {
+        .Ok(v) => v,
+        .Err(_) => -1i64,
+    }
+}
+
+test "crip import is all or nothing and retryable" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("import", .{ depth: 1 }) {
+            provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
+                let migrated: bool = match (try { let _ = sqlite.migrate_embedded()?; true }) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if !migrated { return .Some("migrate failed") }
+                let seeded: bool = match (try { let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('ann','ann','','2026-01-01T00:00:00+00:00')", [])?; true }) {
+                    .Ok(v) => v,
+                    .Err(_) => false,
+                }
+                if !seeded { return .Some("seed user failed") }
+                let entries: Vec<library.RecipeData> = match read(CRIP_TEXT) {
+                    .Ok { value } => value,
+                    .Err { .. } => return .Some("read failed"),
+                }
+                provide { foe.Db } {
+                    let first_ok: bool = match (try { save("ann", entries.view_of())?; true }) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    let recipes: i64 = count("SELECT COUNT(*) FROM recipes WHERE user_id='ann'")
+                    let versions: i64 = count("SELECT COUNT(*) FROM recipe_versions")
+                    let notes: i64 = count("SELECT COUNT(*) FROM recipe_notes")
+                    if first_ok && !(recipes == 1 && versions == 1 && notes == 1) {
+                        return .Some("said imported but recipes=$recipes versions=$versions notes=$notes")
+                    }
+                    if !(recipes == 0 && versions == 0 && notes == 0) && !(recipes == 1 && versions == 1 && notes == 1) {
+                        return .Some("half import: recipes=$recipes versions=$versions notes=$notes")
+                    }
+                    // A retry after a failure must work: no stuck transaction or connection.
+                    let retry_error: str = ""
+                    let retry_ok: bool = try { save("ann", entries.view_of())?; true } catch { e => { retry_error = std.text.show(e); false } }
+                    if !retry_ok { return .Some("retry after import failed: $retry_error (first_ok=$first_ok recipes=$recipes)") }
+                    let after: i64 = count("SELECT COUNT(*) FROM recipes WHERE user_id='ann'")
+                    let expect: i64 = if recipes == 0 { 1i64 } else { 2i64 }
+                    if after != expect {
+                        return .Some("after retry recipes=$after, expected $expect")
+                    }
+                    let bad: i64 = count("SELECT COUNT(*) FROM recipes r WHERE (SELECT COUNT(*) FROM recipe_versions v WHERE v.recipe_id=r.id) <> 1 OR (SELECT COUNT(*) FROM recipe_notes n WHERE n.recipe_id=r.id) <> 1")
+                    if bad != 0 { return .Some("retry left $bad partial recipes") }
+                    .None
+                }
+            }
+        }
+        dbg(report.render())
+        report.assert_survived()
+    }
+}

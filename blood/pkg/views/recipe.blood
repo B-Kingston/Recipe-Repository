@@ -1,0 +1,437 @@
+/// Recipe page (templates/recipe.html): root view, recipe-only support types,
+/// computed method fields and full-Unicode case/trim helpers.
+namespace views
+
+@derive(std.Json)
+pub struct ViewBlock {
+    pub id: str
+    pub position: i64
+    pub text: str
+    pub quantity: str
+    pub unit: str
+    pub optional: bool
+    pub editing: bool
+    pub shown_quantity: str
+}
+
+@derive(std.Json)
+pub struct ViewStep {
+    pub block: ViewBlock
+    pub ingredients: Vec<str>
+    pub ingredients_text: str
+    pub moment: Option<MomentView>
+}
+
+@derive(std.Json)
+pub struct ChartCell {
+    pub step: u64
+    pub label: str
+    pub row: u64
+    pub span: u64
+    pub active: bool
+    pub dimmed: bool
+    pub href: str
+}
+
+@derive(std.Json)
+pub struct ChartLeaf {
+    pub label: str
+    pub row: u64
+    pub active: bool
+    pub dimmed: bool
+}
+
+@derive(std.Json)
+pub struct ChartDetail {
+    pub step: u64
+    pub text: str
+    pub additions: Vec<str>
+    pub timer_seconds: i64
+    pub previous_href: str
+    pub next_href: str
+    pub has_previous: bool
+    pub has_next: bool
+    pub moment: Option<MomentView>
+}
+
+@derive(std.Json)
+pub struct ChartView {
+    pub cells: Vec<ChartCell>
+    pub leaves: Vec<ChartLeaf>
+    pub unlinked: Vec<str>
+    pub detail: Option<ChartDetail>
+    pub step_count: u64
+}
+
+/// The recipe page (templates/recipe.html). `account_menu` is the request-scoped
+/// header menu that Rust reads from a task-local; it is a field here.
+@derive(std.Json)
+pub struct RecipeView {
+    pub account_menu: Option<AccountMenu>
+    pub recipe: Recipe
+    pub ingredients: Vec<ViewBlock>
+    pub steps: Vec<ViewStep>
+    pub sources: Vec<Source>
+    pub chart: ChartView
+    pub chart_view: bool
+    pub edit_meta: bool
+    pub has_photo: bool
+    pub thumb_state: str
+    pub can_pick_video_frames: bool
+    pub moments_pending: bool
+    pub can_find_moments: bool
+    pub thumb_options: Vec<DraftThumbView>
+    pub versions: Vec<VersionListRow>
+    pub active_version: i64
+    pub servings_value: str
+    pub prep_value: str
+    pub cook_value: str
+    pub chat: Option<ChatPanel>
+    pub notes: Option<NotesPanel>
+    pub scale: Scale
+    pub filing: Option<Filing>
+    pub shared_by: str
+    pub share: Option<bool>
+}
+
+pub fn ViewBlock.to_value(move b: ViewBlock) -> html_template.Value {
+    html_template.Value.map([
+        ("id", v_url_trusted(b.id)),
+        ("position", v_int(b.position)),
+        ("text", v_str(b.text)),
+        ("quantity", v_str(b.quantity)),
+        ("unit", v_str(b.unit)),
+        ("optional", v_bool(b.optional)),
+        ("editing", v_bool(b.editing)),
+        ("shown_quantity", v_str(b.shown_quantity)),
+    ])
+}
+fn view_step_value(move s: ViewStep) -> html_template.Value {
+    // recipe.html sets `let step_number = step.block.position + 1` (wrapping).
+    let step_number: i64 = s.block.position.wrapping_add(1)
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(s.ingredients.len())
+    for item in move s.ingredients { ingredients.push(v_str(item)) }
+    html_template.Value.map([
+        ("block", s.block.to_value()),
+        ("ingredients", v_list(move ingredients)),
+        ("ingredients_text", v_str(s.ingredients_text)),
+        ("moment", opt_moment(s.moment)),
+        ("step_number", v_int(step_number)),
+    ])
+}
+pub fn ChartCell.to_value(move c: ChartCell) -> html_template.Value {
+    html_template.Value.map([
+        ("step", v_uint(c.step)),
+        ("label", v_str(c.label)),
+        ("row", v_uint(c.row)),
+        ("span", v_uint(c.span)),
+        ("active", v_bool(c.active)),
+        ("dimmed", v_bool(c.dimmed)),
+        ("href", v_url_filtered(c.href)),
+    ])
+}
+pub fn ChartLeaf.to_value(move l: ChartLeaf) -> html_template.Value {
+    html_template.Value.map([
+        ("label", v_str(l.label)),
+        ("row", v_uint(l.row)),
+        ("active", v_bool(l.active)),
+        ("dimmed", v_bool(l.dimmed)),
+    ])
+}
+pub fn ChartDetail.to_value(move d: ChartDetail) -> html_template.Value {
+    let additions: Vec<html_template.Value> = Vec.with_capacity(d.additions.len())
+    for item in move d.additions { additions.push(v_str(item)) }
+    html_template.Value.map([
+        ("step", v_uint(d.step)),
+        ("text", v_str(d.text)),
+        ("additions", v_list(move additions)),
+        ("timer_seconds", v_int(d.timer_seconds)),
+        ("previous_href", v_url_filtered(d.previous_href)),
+        ("next_href", v_url_filtered(d.next_href)),
+        ("has_previous", v_bool(d.has_previous)),
+        ("has_next", v_bool(d.has_next)),
+        ("moment", opt_moment(d.moment)),
+    ])
+}
+pub fn ChartView.to_value(move c: ChartView) -> html_template.Value {
+    let cells: Vec<html_template.Value> = Vec.with_capacity(c.cells.len())
+    for item in move c.cells { cells.push(item.to_value()) }
+    let leaves: Vec<html_template.Value> = Vec.with_capacity(c.leaves.len())
+    for item in move c.leaves { leaves.push(item.to_value()) }
+    let unlinked: Vec<html_template.Value> = Vec.with_capacity(c.unlinked.len())
+    for item in move c.unlinked { unlinked.push(v_str(item)) }
+    let detail: html_template.Value = match move c.detail {
+        .Some(d) => d.to_value(),
+        .None => html_template.Value.null(),
+    }
+    html_template.Value.map([
+        ("cells", v_list(move cells)),
+        ("leaves", v_list(move leaves)),
+        ("unlinked", v_list(move unlinked)),
+        ("detail", detail),
+        ("step_count", v_uint(c.step_count)),
+    ])
+}
+
+priv fn upper_expansion(cp: u32) -> str {
+    match cp {
+0x00DF => "SS",
+0x0149 => "\u{2bc}N",
+0x01F0 => "J\u{30c}",
+0x0390 => "\u{399}\u{308}\u{301}",
+0x03B0 => "\u{3a5}\u{308}\u{301}",
+0x0587 => "\u{535}\u{552}",
+0x1E96 => "H\u{331}",
+0x1E97 => "T\u{308}",
+0x1E98 => "W\u{30a}",
+0x1E99 => "Y\u{30a}",
+0x1E9A => "A\u{2be}",
+0x1F50 => "\u{3a5}\u{313}",
+0x1F52 => "\u{3a5}\u{313}\u{300}",
+0x1F54 => "\u{3a5}\u{313}\u{301}",
+0x1F56 => "\u{3a5}\u{313}\u{342}",
+0x1F80 => "\u{1f08}\u{399}",
+0x1F81 => "\u{1f09}\u{399}",
+0x1F82 => "\u{1f0a}\u{399}",
+0x1F83 => "\u{1f0b}\u{399}",
+0x1F84 => "\u{1f0c}\u{399}",
+0x1F85 => "\u{1f0d}\u{399}",
+0x1F86 => "\u{1f0e}\u{399}",
+0x1F87 => "\u{1f0f}\u{399}",
+0x1F88 => "\u{1f08}\u{399}",
+0x1F89 => "\u{1f09}\u{399}",
+0x1F8A => "\u{1f0a}\u{399}",
+0x1F8B => "\u{1f0b}\u{399}",
+0x1F8C => "\u{1f0c}\u{399}",
+0x1F8D => "\u{1f0d}\u{399}",
+0x1F8E => "\u{1f0e}\u{399}",
+0x1F8F => "\u{1f0f}\u{399}",
+0x1F90 => "\u{1f28}\u{399}",
+0x1F91 => "\u{1f29}\u{399}",
+0x1F92 => "\u{1f2a}\u{399}",
+0x1F93 => "\u{1f2b}\u{399}",
+0x1F94 => "\u{1f2c}\u{399}",
+0x1F95 => "\u{1f2d}\u{399}",
+0x1F96 => "\u{1f2e}\u{399}",
+0x1F97 => "\u{1f2f}\u{399}",
+0x1F98 => "\u{1f28}\u{399}",
+0x1F99 => "\u{1f29}\u{399}",
+0x1F9A => "\u{1f2a}\u{399}",
+0x1F9B => "\u{1f2b}\u{399}",
+0x1F9C => "\u{1f2c}\u{399}",
+0x1F9D => "\u{1f2d}\u{399}",
+0x1F9E => "\u{1f2e}\u{399}",
+0x1F9F => "\u{1f2f}\u{399}",
+0x1FA0 => "\u{1f68}\u{399}",
+0x1FA1 => "\u{1f69}\u{399}",
+0x1FA2 => "\u{1f6a}\u{399}",
+0x1FA3 => "\u{1f6b}\u{399}",
+0x1FA4 => "\u{1f6c}\u{399}",
+0x1FA5 => "\u{1f6d}\u{399}",
+0x1FA6 => "\u{1f6e}\u{399}",
+0x1FA7 => "\u{1f6f}\u{399}",
+0x1FA8 => "\u{1f68}\u{399}",
+0x1FA9 => "\u{1f69}\u{399}",
+0x1FAA => "\u{1f6a}\u{399}",
+0x1FAB => "\u{1f6b}\u{399}",
+0x1FAC => "\u{1f6c}\u{399}",
+0x1FAD => "\u{1f6d}\u{399}",
+0x1FAE => "\u{1f6e}\u{399}",
+0x1FAF => "\u{1f6f}\u{399}",
+0x1FB2 => "\u{1fba}\u{399}",
+0x1FB3 => "\u{391}\u{399}",
+0x1FB4 => "\u{386}\u{399}",
+0x1FB6 => "\u{391}\u{342}",
+0x1FB7 => "\u{391}\u{342}\u{399}",
+0x1FBC => "\u{391}\u{399}",
+0x1FC2 => "\u{1fca}\u{399}",
+0x1FC3 => "\u{397}\u{399}",
+0x1FC4 => "\u{389}\u{399}",
+0x1FC6 => "\u{397}\u{342}",
+0x1FC7 => "\u{397}\u{342}\u{399}",
+0x1FCC => "\u{397}\u{399}",
+0x1FD2 => "\u{399}\u{308}\u{300}",
+0x1FD3 => "\u{399}\u{308}\u{301}",
+0x1FD6 => "\u{399}\u{342}",
+0x1FD7 => "\u{399}\u{308}\u{342}",
+0x1FE2 => "\u{3a5}\u{308}\u{300}",
+0x1FE3 => "\u{3a5}\u{308}\u{301}",
+0x1FE4 => "\u{3a1}\u{313}",
+0x1FE6 => "\u{3a5}\u{342}",
+0x1FE7 => "\u{3a5}\u{308}\u{342}",
+0x1FF2 => "\u{1ffa}\u{399}",
+0x1FF3 => "\u{3a9}\u{399}",
+0x1FF4 => "\u{38f}\u{399}",
+0x1FF6 => "\u{3a9}\u{342}",
+0x1FF7 => "\u{3a9}\u{342}\u{399}",
+0x1FFC => "\u{3a9}\u{399}",
+0xFB00 => "FF",
+0xFB01 => "FI",
+0xFB02 => "FL",
+0xFB03 => "FFI",
+0xFB04 => "FFL",
+0xFB05 => "ST",
+0xFB06 => "ST",
+0xFB13 => "\u{544}\u{546}",
+0xFB14 => "\u{544}\u{535}",
+0xFB15 => "\u{544}\u{53b}",
+0xFB16 => "\u{54e}\u{546}",
+0xFB17 => "\u{544}\u{53d}",
+        _ => "",
+    }
+}
+
+priv fn upper_full(s: str) -> str {
+    let out: str = ""
+    for cp in s.chars() {
+        let exp: str = upper_expansion(cp)
+        if exp != "" {
+            out.push(exp)
+        } else {
+            let up: std.text.Char = std.text.upper_char(std.text.Char(cp))
+            std.text.push_scalar(mut out, up)
+        }
+    }
+    out
+}
+
+priv fn rust_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    let start: u64 = at
+    let end: u64 = start
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let next: u64 = at + d.len
+        if !std.text.is_whitespace(d.c) { end = next }
+        at = next
+    }
+    if start >= end { return "" }
+    let part: view str = s[start..end]
+    part.to_owned()
+}
+
+
+priv fn plate_initial(title: str) -> str {
+    for cp in title.chars() {
+        let ch = std.text.Char(cp)
+        if std.text.is_alphanumeric(ch) {
+            let s: str = ""
+            let exp: str = upper_expansion(cp)
+            if exp != "" {
+                s.push(exp)
+            } else {
+                let up: std.text.Char = std.text.upper_char(ch)
+                std.text.push_scalar(mut s, up)
+            }
+            return s
+        }
+    }
+    ""
+}
+priv fn plate_name_scale(name: str) -> f32 {
+    let longest: u64 = 0u64
+    let word: u64 = 0u64
+    for cp in name.chars() {
+        if std.text.is_whitespace(std.text.Char(cp)) {
+            if word > longest { longest = word }
+            word = 0u64
+        } else {
+            word += 1u64
+        }
+    }
+    if word > longest { longest = word }
+    if longest <= 1u64 { return 1.0f32 }
+    let denom: f32 = 0.68f32 * longest.to_f32()
+    let scale: f32 = 1.65f32 / denom
+    if scale < 0.24f32 { return 0.24f32 }
+    if scale > 0.62f32 { return 0.62f32 }
+    scale
+}
+priv fn plate_text(view: RecipeView) -> str {
+    if view.recipe.plate_name == "" { plate_initial(view.recipe.title) }
+    else { view.recipe.plate_name.clone() }
+}
+priv fn rim_title(view: RecipeView) -> str {
+    let title: str = rust_trim(view.recipe.title)
+    if std.text.char_count(title) > 26u64 { return "" }
+    upper_full(title)
+}
+priv fn rim_facts(view: RecipeView) -> str {
+    let facts: Vec<str> = []
+    match view.scale.serves {
+        .Some(n) => facts.push("SERVES $n"),
+        .None => (),
+    }
+    let time: str = total_time(view.recipe.prep_minutes, view.recipe.cook_minutes)
+    if time != "" { facts.push(upper_full(time)) }
+    std.text.join(facts, "  ★  ")
+}
+
+
+pub fn RecipeView.to_value(move view: RecipeView) -> html_template.Value {
+    let read_only: bool = view.shared_by != ""
+    let plate: str = plate_text(view)
+    let plate_scale: str = std.text.fmt_f32_fixed(plate_name_scale(plate), 2u64)
+    let rtitle: str = rim_title(view)
+    let rfacts: str = rim_facts(view)
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(view.ingredients.len())
+    for b in move view.ingredients { ingredients.push(b.to_value()) }
+    let steps: Vec<html_template.Value> = Vec.with_capacity(view.steps.len())
+    for s in move view.steps { steps.push(view_step_value(s)) }
+    let sources: Vec<html_template.Value> = Vec.with_capacity(view.sources.len())
+    for s in move view.sources { sources.push(s.to_value()) }
+    let thumb_options: Vec<html_template.Value> = Vec.with_capacity(view.thumb_options.len())
+    for t in move view.thumb_options { thumb_options.push(t.to_value()) }
+    let versions: Vec<html_template.Value> = Vec.with_capacity(view.versions.len())
+    for v in move view.versions { versions.push(v.to_value()) }
+    let chat: html_template.Value = match move view.chat {
+        .Some(c) => c.to_value(),
+        .None => html_template.Value.null(),
+    }
+    let notes: html_template.Value = match move view.notes {
+        .Some(n) => n.to_value(),
+        .None => html_template.Value.null(),
+    }
+    let filing: html_template.Value = match move view.filing {
+        .Some(f) => f.to_value(),
+        .None => html_template.Value.null(),
+    }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("recipe", view.recipe.to_value()),
+        ("ingredients", v_list(move ingredients)),
+        ("steps", v_list(move steps)),
+        ("sources", v_list(move sources)),
+        ("chart", view.chart.to_value()),
+        ("chart_view", v_bool(view.chart_view)),
+        ("edit_meta", v_bool(view.edit_meta)),
+        ("has_photo", v_bool(view.has_photo)),
+        ("thumb_state", v_str(view.thumb_state)),
+        ("can_pick_video_frames", v_bool(view.can_pick_video_frames)),
+        ("moments_pending", v_bool(view.moments_pending)),
+        ("can_find_moments", v_bool(view.can_find_moments)),
+        ("thumb_options", v_list(move thumb_options)),
+        ("versions", v_list(move versions)),
+        ("active_version", v_int(view.active_version)),
+        ("servings_value", v_str(view.servings_value)),
+        ("prep_value", v_str(view.prep_value)),
+        ("cook_value", v_str(view.cook_value)),
+        ("chat", chat),
+        ("notes", notes),
+        ("scale", view.scale.to_value()),
+        ("filing", filing),
+        ("shared_by", v_str(view.shared_by)),
+        ("share", opt_bool(view.share)),
+        ("read_only", v_bool(read_only)),
+        ("plate_text", v_str(plate)),
+        ("plate_text_scale", v_str(plate_scale)),
+        ("rim_title", v_str(rtitle)),
+        ("rim_facts", v_str(rfacts)),
+    ])
+}

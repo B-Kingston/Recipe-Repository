@@ -1,0 +1,192 @@
+/// Pure transport policy shared by provider layers: secret redaction, retry
+/// decisions, deadlines and source URL normalization.
+namespace llm;
+
+/// UTF-16 code units, like JS `s.length` (surrogate pairs count 2).
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c: u32 in s.chars() { n += if c > 65535u32 { 2u64 } else { 1u64 } }
+    n
+}
+
+/// The longest prefix of at most `max` UTF-16 code units (a cut inside a
+/// surrogate pair drops that scalar; Blood strings stay valid UTF-8).
+pub fn utf16_take(s: str, max: u64) -> str {
+    let out: str = ""
+    let used: u64 = 0u64
+    for c: u32 in s.chars() {
+        let w: u64 = if c > 65535u32 { 2u64 } else { 1u64 }
+        if used + w > max { break }
+        out.push_char(std.text.Char(c))
+        used += w
+    }
+    out
+}
+
+/// Rounds to milliseconds, never 0 for a positive remainder.
+pub fn ns_to_ms_ceil(ns: u64) -> u64 {
+    if ns == 0u64 { return 1u64 }
+    let whole: u64 = ns / 1_000_000u64
+    if whole.wrapping_mul(1_000_000u64) == ns { whole } else { whole.wrapping_add(1u64) }
+}
+
+/// `text` with every copy of non-empty `key` replaced by `[key]`. Short keys
+/// are redacted too: a secret never reaches an error or log.
+pub fn redact(text: str, key: str) -> str {
+    if key.is_empty() { return text.clone() }
+    text.replace(key, "[key]")
+}
+
+/// A key must be non-empty printable ASCII without spaces or controls to
+/// travel in a header; anything else is refused before a request is made so
+/// a transport error can never quote it.
+pub const MAX_API_KEY_BYTES: u64 = 4_096u64;
+
+pub fn header_safe_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_API_KEY_BYTES { return false }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+/// Whether an HTTP status is worth retrying (Node: 408, 409, 425, 429, 5xx,
+/// which includes Anthropic 529 overloaded).
+pub fn status_retryable(status: u16) -> bool {
+    let code: u64 = status.to_u64()
+    code == 408u64 || code == 409u64 || code == 425u64 || code == 429u64 || code >= 500u64
+}
+
+/// `retry-after` in seconds (integer) or milliseconds when already parsed.
+/// Returns None for absent, non-numeric or negative values.
+pub fn parse_retry_after(value: str) -> Option<u64> {
+    let trimmed: str = value.trim()
+    if trimmed.is_empty() { return Option.None }
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+    }
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None,
+    }
+    match parsed {
+        .Some(secs) => Option.Some(std.u64.saturating_mul(secs, 1_000u64)),
+        .None => Option.None,
+    }
+}
+
+@derive(Copy)
+pub struct RetryPolicy {
+    /// Total attempts including the first. 3 means two retries.
+    pub max_attempts: u64 = 3u64
+    pub base_delay_ms: u64 = 500u64
+    pub max_delay_ms: u64 = 30_000u64
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy { RetryPolicy {} }
+
+/// Wait before attempt `attempt` (1-based: after the first failure it is 1).
+/// `retry_after_ms` is honored up to `max_delay_ms`; the caller still checks
+/// it against the deadline.
+pub fn RetryPolicy.delay_ms(p: RetryPolicy, attempt: u64, retry_after_ms: Option<u64>) -> u64 {
+    match retry_after_ms {
+        .Some(ms) => if ms > p.max_delay_ms { p.max_delay_ms } else { ms },
+        .None => {
+            let shift: u64 = if attempt <= 1u64 { 0u64 } else if attempt >= 20u64 { 20u64 } else { attempt - 1u64 }
+            let factor: u64 = 1u64 << shift
+            let raw: u64 = std.u64.saturating_mul(p.base_delay_ms, factor)
+            if raw > p.max_delay_ms { p.max_delay_ms } else { raw }
+        },
+    }
+}
+
+/// The wait before the next attempt, or None to stop now. `attempt` is the
+/// number of attempts already made (1 after the first failure).
+pub fn plan_retry(
+    policy: RetryPolicy,
+    attempt: u64,
+    status: u16,
+    retry_after_ms: Option<u64>,
+    remaining_ms: u64,
+) -> Option<u64> {
+    if !status_retryable(status) { return Option.None }
+    if attempt >= policy.max_attempts { return Option.None }
+    let wait: u64 = policy.delay_ms(attempt, retry_after_ms)
+    if wait > remaining_ms { return Option.None }
+    Option.Some(wait)
+}
+
+/// A wall-clock deadline derived from a nanosecond clock reading.
+@derive(Copy, Eq)
+pub struct Deadline {
+    pub start_ns: u64
+    pub at_ns: u64
+}
+
+pub fn deadline_at(now_ns: u64, ms: u64) -> Deadline {
+    Deadline { start_ns: now_ns, at_ns: std.u64.saturating_add(now_ns, std.u64.saturating_mul(ms, 1_000_000u64)) }
+}
+
+/// Milliseconds left, rounded up; None once the deadline has passed.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> Option<u64> {
+    if now_ns >= d.at_ns { return Option.None }
+    Option.Some(ns_to_ms_ceil(d.at_ns - now_ns))
+}
+
+/// Canonicalizes a source URL as pi/native-search.ts normalizeSourceUrl:
+/// http/https only, no fragment, no trailing slash except on the root path.
+pub fn normalize_source_url(value: str) -> Option<str> {
+    let trimmed: str = value.trim()
+    if trimmed.is_empty() { return Option.None }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let u: std.url.Url = match parsed {
+        .Some(u) => u,
+        .None => return Option.None,
+    }
+    if !std.text.eq_ignore_ascii_case(u.scheme, "http") && !std.text.eq_ignore_ascii_case(u.scheme, "https") {
+        return Option.None
+    }
+    let path: str = u.path.clone()
+    let len: u64 = path.len()
+    let end: u64 = if len > 1u64 && path.byte(len - 1u64) == '/' {
+        let e: u64 = len
+        while e > 1u64 && path.byte(e - 1u64) == '/' { e -= 1u64 }
+        e
+    } else { len }
+    let out: str = ""
+    out.push(u.scheme)
+    out.push("://")
+    if !u.userinfo.is_empty() {
+        out.push(u.userinfo)
+        out.push("@")
+    }
+    out.push(u.host)
+    match u.port {
+        .Some(p) => {
+            out.push(":")
+            out.push_u64(p.to_u64())
+        },
+        .None => (),
+    }
+    out.push(path[0..end].clone())
+    // Node 22's WHATWG URL keeps a literal caret in the path; std.url percent-encodes it.
+    if trimmed.contains("^") {
+        let fixed: str = out.replace("%5E", "^").replace("%5e", "^")
+        out = fixed
+    }
+    match u.query {
+        .Some(q) => {
+            out.push("?")
+            out.push(q)
+        },
+        .None => (),
+    }
+    Option.Some(out)
+}

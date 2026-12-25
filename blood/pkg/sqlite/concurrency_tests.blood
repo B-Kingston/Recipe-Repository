@@ -1,0 +1,100 @@
+/// Concurrent writer/reader pool test.
+namespace sqlite
+
+priv const WRITERS: u64 = 8u64
+priv const ITERS: u64 = 25u64
+priv const READERS: u64 = 4u64
+priv const READ_ITERS: u64 = 150u64
+
+priv fn bump_once() -> Result<(), sql.Error> needs { sql.Db } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let n = tx.scalar<i64>(sql.frag("SELECT n FROM counter WHERE id = 1"))?
+            let _ = sql.Db.run(
+                .In(tx.id()),
+                .Exec,
+                "UPDATE counter SET n = ?1 WHERE id = 1",
+                [sql.int(n.wrapping_add(1i64))],
+                0u64,
+            )?
+            let _ = tx.exec(sql.frag("UPDATE pair SET a = a + 1, b = b + 1 WHERE id = 1"))?
+            ()
+        })?
+    }
+}
+
+priv fn writer_worker() -> Result<(), sql.Error> needs { sql.Db } {
+    for i in 0u64..ITERS {
+        let _ = bump_once()?
+    }
+    Result.Ok(())
+}
+
+priv fn reader_worker() -> Result<(), sql.Error> needs { sql.Db } {
+    try {
+        for i in 0u64..READ_ITERS {
+            let bad = sql.scalar<i64>("SELECT count(*) FROM pair WHERE a <> b", [])?
+            if bad != 0i64 { fail sql.Error.Internal }
+        }
+        ()
+    }
+}
+
+test "8 BEGIN IMMEDIATE writers and 4 WAL readers: no lost update, no busy, consistent snapshots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-concurrency")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "load.db")?
+        provide { Open(path, .{ readers: 4u64, busy_ms: 5_000u64 }), sqlite.SqlDb } {
+            let _ = sql.exec_script(
+                "CREATE TABLE counter(id INTEGER PRIMARY KEY, n INTEGER NOT NULL); CREATE TABLE pair(id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL); INSERT INTO counter VALUES(1, 0); INSERT INTO pair VALUES(1, 0, 0);"
+            )?
+            let r0: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r1: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r2: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r3: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r4: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r5: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r6: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r7: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r8: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r9: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r10: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            let r11: Result<(), sql.Error> = .Err(sql.Error.Internal)
+            scope {
+                let t0 = fork { writer_worker() }
+                let t1 = fork { writer_worker() }
+                let t2 = fork { writer_worker() }
+                let t3 = fork { writer_worker() }
+                let t4 = fork { writer_worker() }
+                let t5 = fork { writer_worker() }
+                let t6 = fork { writer_worker() }
+                let t7 = fork { writer_worker() }
+                let t8 = fork { reader_worker() }
+                let t9 = fork { reader_worker() }
+                let t10 = fork { reader_worker() }
+                let t11 = fork { reader_worker() }
+                r0 = std.tasks.Task.join_ok(move t0)
+                r1 = std.tasks.Task.join_ok(move t1)
+                r2 = std.tasks.Task.join_ok(move t2)
+                r3 = std.tasks.Task.join_ok(move t3)
+                r4 = std.tasks.Task.join_ok(move t4)
+                r5 = std.tasks.Task.join_ok(move t5)
+                r6 = std.tasks.Task.join_ok(move t6)
+                r7 = std.tasks.Task.join_ok(move t7)
+                r8 = std.tasks.Task.join_ok(move t8)
+                r9 = std.tasks.Task.join_ok(move t9)
+                r10 = std.tasks.Task.join_ok(move t10)
+                r11 = std.tasks.Task.join_ok(move t11)
+            }
+            assert r0 is .Ok(()) && r1 is .Ok(()) && r2 is .Ok(()) && r3 is .Ok(())
+            assert r4 is .Ok(()) && r5 is .Ok(()) && r6 is .Ok(()) && r7 is .Ok(())
+            assert r8 is .Ok(()) && r9 is .Ok(()) && r10 is .Ok(()) && r11 is .Ok(())
+            let want: i64 = (WRITERS * ITERS).to_i64()
+            assert sql.scalar<i64>("SELECT n FROM counter WHERE id = 1", [])? == want
+            assert sql.scalar<i64>("SELECT a FROM pair WHERE id = 1", [])? == want
+            assert sql.scalar<i64>("SELECT b FROM pair WHERE id = 1", [])? == want
+            assert sql.scalar<i64>("SELECT count(*) FROM pair WHERE a <> b", [])? == 0i64
+        }
+    }
+}

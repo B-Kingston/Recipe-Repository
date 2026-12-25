@@ -1,0 +1,94 @@
+namespace scale;
+
+test "unicode lower and upper follow Rust 1.88" {
+    assert lower_unicode("ΑΣ") == "ας"
+    assert lower_unicode("Σ") == "σ"
+    assert lower_unicode("ΟΔΟΣ") == "οδος"
+    assert lower_unicode("ΑΣΣ") == "ασς"
+    assert lower_unicode("ΑΣ\u{0301}Α") == "ασ\u{0301}α"
+    assert lower_unicode("İ") == "i\u{0307}"
+    assert lower_unicode("ABC") == "abc"
+    assert upper_unicode("ß") == "SS"
+    assert upper_unicode("ﬃ") == "FFI"
+    assert upper_unicode("İ") == "İ"
+    assert upper_unicode_char(0x00dfu32) == "SS"
+}
+
+test "unicode classes and whitespace follow Rust 1.88" {
+    assert char_is_alphanumeric(48u32)
+    assert char_is_alphanumeric(0x0660u32)
+    assert !char_is_alphanumeric(0x1f600u32)
+    assert char_is_whitespace(9u32) && char_is_whitespace(32u32) && char_is_whitespace(0x3000u32)
+    assert !char_is_whitespace(0x200bu32)
+    assert trim_unicode(" \u{a0}hi\t\n") == "hi"
+    assert trim_start_unicode(" \u{a0}hi ") == "hi "
+    assert trim_end_unicode(" hi ") == " hi"
+    assert split_whitespace(" a\u{a0}b  c ") == ["a", "b", "c"]
+    assert split_alphanumeric_words("Pad_thai 2x") == ["Pad", "thai", "2x"]
+}
+
+test "alnum table keeps U+00AA feminine ordinal" {
+    assert char_is_alphanumeric(0xAAu32)
+    assert !char_is_alphanumeric(0xA9u32)
+}
+
+test "case-ignorable ascii punctuation keeps final sigma" {
+    assert lower_unicode("A^Σ") == "a^ς"
+    assert lower_unicode("A`Σ") == "a`ς"
+    assert lower_unicode("AΣ") == "aς"
+    assert lower_unicode("AΣA") == "aσa"
+    assert lower_unicode("A^ΣA") == "a^σa"
+    assert lower_unicode_cp(0x03a3u32) == (0x03c3u32, 0u32, 1u8)
+    assert lower_unicode_cp(0x0130u32) == (0x0069u32, 0x0307u32, 2u8)
+    assert lower_unicode_char(0x0130u32) == "i\u{307}"
+    assert lower_unicode_char(0x03a3u32) == "σ"
+}
+
+test "unicode whitespace table includes next line and other non-ascii spaces" {
+    let spaces = [0x0085u32, 0x00a0u32, 0x1680u32, 0x2000u32, 0x2003u32, 0x2028u32, 0x2029u32, 0x202fu32, 0x205fu32, 0x3000u32]
+    for cp in spaces {
+        let ch: str = ""
+        std.text.push_scalar(mut ch, cp)
+        assert char_is_whitespace(cp)
+        let padded: str = "${ch}word${ch}"
+        assert trim_unicode(padded) == "word"
+        assert trim_start_unicode(padded) == "word${ch}"
+        assert trim_end_unicode(padded) == "${ch}word"
+        assert split_whitespace("a${ch}b") == ["a", "b"]
+        assert split_whitespace("a${ch}b").len() == 2
+    }
+    let padded_v: str = "\u{0085}word\u{0085}"
+    assert own_view(trim_unicode_view(padded_v.clone())) == "word"
+    assert own_view(trim_start_unicode_view(padded_v.clone())) == "word\u{0085}"
+    assert own_view(trim_end_unicode_view(padded_v.clone())) == "\u{0085}word"
+}
+
+test "lines splits CRLF and keeps lone final CR like Rust" {
+    assert lines_unicode("a\r\nb\r") == ["a", "b\r"]
+    assert lines_unicode("a\nb\n") == ["a", "b"]
+    assert lines_unicode("\n") == [""]
+    assert lines_unicode("") == []
+    assert lines_unicode("a\rb\n") == ["a\rb"]
+}
+
+test "alphabetic numeric and alphanumeric classes agree with Rust" {
+    let rows: Vec<(u32, bool, bool, bool)> = [
+        (48u32, false, true, true),
+        (65u32, true, false, true),
+        (0x00aau32, true, false, true),
+        (0x00b2u32, false, true, true),
+        (0x0660u32, false, true, true),
+        (0x2160u32, true, true, true),
+        (0x0301u32, false, false, false),
+        (0x200bu32, false, false, false),
+        (0x1f600u32, false, false, false),
+        (0x10ffffu32, false, false, false),
+    ]
+    for row in rows {
+        let cp: u32 = row.0
+        assert char_is_alphabetic(cp) == row.1
+        assert char_is_numeric(cp) == row.2
+        assert char_is_alphanumeric(cp) == row.3
+    }
+    assert split_alphanumeric_words("Pad_thai 2x") == ["Pad", "thai", "2x"]
+}

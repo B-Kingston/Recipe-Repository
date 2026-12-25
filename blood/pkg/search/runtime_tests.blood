@@ -1,0 +1,246 @@
+/// Tests for the live search runtime: prototype cache, home.Search/home.Sorter layers,
+/// job-backed background refresh with cancellation, failure without looping, and clean stop.
+namespace search
+
+priv fn r_sleep(ms: u64) {
+    let f: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+}
+
+priv fn r_wait_until(cond: || -> bool, tries: u64) -> bool {
+    for _ in 0u64..tries {
+        if cond() { return true }
+        r_sleep(10u64)
+    }
+    false
+}
+
+priv layer BadDocEmbeddings: embed.Embeddings {
+    fn embed_batch(_base_url: str, _timeout_ns: u64, inputs: Vec<embed.Input>) -> Vec<Vec<f32>> fails { embed.Error } {
+        bad_doc_embed(inputs)?
+    }
+    fn embed_batch_cancelled(_base_url: str, _timeout_ns: u64, inputs: Vec<embed.Input>, _cancel: std.tasks.CancelToken, _deadline_ns: u64) -> Vec<Vec<f32>> fails { embed.Error } {
+        bad_doc_embed(inputs)?
+    }
+}
+
+priv fn bad_doc_embed(inputs: Vec<embed.Input>) -> Vec<Vec<f32>> fails { embed.Error } {
+        for input in inputs {
+            match input {
+                .Text(text) => if text.contains("ALWAYSFAIL") { fail embed.Error { message: "embedding service returned 500 Internal Server Error: bad dish" } },
+                _ => (),
+            }
+        }
+        let out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(inputs.len())
+        for input in inputs {
+            match input {
+                .Text(text) => out.push(embed.synthetic_vector(text, 1u64)),
+                _ => out.push(embed.synthetic_vector("binary", 1u64)),
+            }
+        }
+        out
+}
+
+test "prototype warm embeds the folder texts once and caches them; a failure caches nothing" {
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, web.JobHooks.None, web.Jobs.Memory, SidecarHealth.Open, PrototypeCache.Live } {
+        embed.TestCtrl.reset()
+        let embedder: embed.Embedder = embed.Embedder.new("http://sidecar:8080")
+        assert PrototypeCache.get() is .None
+        PrototypeCache.warm(embedder.clone())
+        assert embed.TestCtrl.batch_count() == 9u64
+        let texts: Vec<str> = embed.TestCtrl.texts()
+        assert texts.len() == 134u64
+        let expected: (Vec<str>, Vec<str>) = prototype_texts()
+        assert texts[0u64] == expected.0[0u64]
+        assert texts[119u64] == expected.0[119u64]
+        assert texts[120u64] == expected.1[0u64]
+        assert texts[133u64] == expected.1[13u64]
+        match PrototypeCache.get() {
+            .Some(p) => {
+                assert p.dishes.len() == 15u64 && p.cuisines.len() == 14u64
+                for d in p.dishes { assert d.len() == 8u64 }
+            },
+            .None => assert false,
+        }
+        PrototypeCache.warm(embedder.clone())
+        assert embed.TestCtrl.batch_count() == 9u64
+        let waited: Prototypes = PrototypeCache.wait(embedder)?
+        assert waited.dishes.len() == 15u64
+        assert embed.TestCtrl.batch_count() == 9u64
+    }
+    provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, web.JobHooks.None, web.Jobs.Memory, SidecarHealth.Open, PrototypeCache.Live } {
+        embed.TestCtrl.reset()
+        embed.TestCtrl.set_fail(500u16, "down")
+        PrototypeCache.warm(embed.Embedder.new("http://sidecar:8080"))
+        assert PrototypeCache.get() is .None
+        embed.TestCtrl.reset()
+        PrototypeCache.warm(embed.Embedder.new("http://sidecar:8080"))
+        assert PrototypeCache.get() is .Some(_)
+    }
+}
+
+test "home.Search and home.Sorter live layers answer search, vectors, prototypes, filing and sort" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live, std.Log.Null, embed.Embeddings.Test,
+        base.Settings.Fixed(base.Config { embedding_url: .Some("http://sidecar:8080") }),
+        IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline,
+        web.JobHooks.None, web.Jobs.Memory, SidecarHealth.Open, PrototypeCache.Live, search.Library.Live,
+    } {
+        assert SearchRuntime.ready() && missing_hooks().len() == 0u64
+        TestIndexCtrl.reset()
+        embed.TestCtrl.reset()
+        let now: str = "2026-01-01T00:00:00+00:00"
+        let axis: Vec<f32> = Vec.with_capacity<f32>(embed.DIMENSIONS)
+        for i in 0u64..embed.DIMENSIONS { if i == 0u64 { axis.push(1.0f32) } else { axis.push(0.0f32) } }
+        embed.TestCtrl.set_rule("Chicken soup", axis.clone())
+        embed.TestCtrl.set_rule("query: supper", axis.clone())
+        TestIndexCtrl.add_recipe("r1", "u1", "Chicken soup", "A quick supper", now)
+        TestIndexCtrl.add_block("b1", "r1", "step", 0i64, "Simmer the stock", "", "", 0i64)
+        let found: home.SearchResult = home.Search.find("u1", "supper")
+        assert found.notice == ""
+        assert found.ids == ["r1"]
+        assert TestIndexCtrl.embedding_count() == 1u64
+        let vectors: Map<str, Vec<f32>> = home.Search.vectors("u1")
+        assert vectors.contains("r1")
+        assert vectors.len() == 1u64
+        assert home.Search.prototypes() is .None
+        let sorted: home.SortResult = home.Sorter.sort("u1")
+        assert sorted is home.SortResult.Sorted
+        assert home.Sorter.available()
+        let protos: home.Prototypes = home.Search.prototypes() ?? home.Prototypes { dishes: [], cuisines: [] }
+        assert protos.dishes.len() == 15u64 && protos.cuisines.len() == 14u64
+        // A stale backlog leaves work for the background and reports Waiting.
+        for i in 0u64..30u64 {
+            let id: str = "s$i"
+            TestIndexCtrl.add_recipe(id.clone(), "u1", "Pending $i", "pending recipe", "2026-01-02T00:00:${i}+00:00")
+        }
+        let waiting: home.SortResult = home.Sorter.sort("u1")
+        assert waiting is home.SortResult.Waiting
+        embed.TestCtrl.set_fail(500u16, "down")
+        for i in 0u64..2u64 { TestIndexCtrl.add_recipe("fail$i", "u1", "Fail $i", "fail", "2026-01-03T00:00:0${i}+00:00") }
+        let failed: home.SortResult = home.Sorter.sort("u1")
+        assert failed is home.SortResult.Failed
+    }
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.Clock.Live, std.Log.Null, embed.Embeddings.Test,
+        base.Settings.Fixed(base.Config {}),
+        IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline,
+        web.JobHooks.None, web.Jobs.Memory, SidecarHealth.Open, PrototypeCache.Live, search.Library.Live,
+    } {
+        assert !home.Sorter.available()
+        assert home.Sorter.sort("u1") is home.SortResult.Failed
+    }
+}
+
+test "ready starts one background prototype warm job and caches once" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null,
+        embed.Embeddings.Test, base.Settings.Fixed(base.Config {}),
+        IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        SidecarHealth.Open, PrototypeCache.Live, SearchWork,
+    } {
+        embed.TestCtrl.reset()
+        embed.TestCtrl.set_delay_ns(10_000_000u64)
+        scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            let embedder: embed.Embedder = embed.Embedder.new("http://sidecar:8080")
+            assert PrototypeCache.ready(embedder.clone()) is .None
+            assert PrototypeCache.ready(embedder.clone()) is .None
+            assert r_wait_until(|| -> bool { !web.Jobs.busy("folder_warm") && PrototypeCache.get() is .Some(_) }, 200u64)
+            assert embed.TestCtrl.batch_count() == 9u64
+            assert PrototypeCache.ready(embedder) is .Some(_)
+            assert embed.TestCtrl.batch_count() == 9u64
+            assert web.Jobs.list("", "folder_warm").len() == 1u64
+            web.Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "background refresh returns at once, cancels between batches and releases its slot" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null,
+        embed.Embeddings.Test, base.Settings.Fixed(base.Config { embedding_url: .Some("http://sidecar:8080") }),
+        IndexStore.Memory, IndexSlots.Memory, SearchBackground.Jobs,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        SidecarHealth.Open, PrototypeCache.Live, SearchWork,
+    } {
+        TestIndexCtrl.reset()
+        embed.TestCtrl.reset()
+        for i in 0u64..50u64 {
+            let sec: str = if i < 10u64 { "0$i" } else { "$i" }
+            let desc: str = if i == 0u64 { "slow SLOWMARK recipe" } else { "ordinary recipe" }
+            TestIndexCtrl.add_recipe("r$i", "u1", "Dish $i", desc, "2026-01-01T00:00:$sec+00:00")
+        }
+        embed.TestCtrl.set_slow("SLOWMARK", 500_000_000u64)
+        scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            let embedder: embed.Embedder = embed.Embedder.new("http://sidecar:8080")
+            let started: u64 = std.sys.Clock.now()
+            let refreshed: Result<u64, Error> = try { .Ok(refresh_user(embedder, "u1")?) } catch { e => .Err(e) }
+            let remaining: u64 = match refreshed { .Ok(v) => v, .Err(_) => { assert false; 0u64 } }
+            let elapsed: u64 = std.sys.Clock.now() - started
+            assert remaining == 26u64
+            assert elapsed < 300_000_000u64
+            assert r_wait_until(|| -> bool { TestIndexCtrl.embedding_count() >= 40u64 }, 200u64)
+            assert TestIndexCtrl.embedding_count() == 40u64
+            let jobs: Vec<web.Job> = web.Jobs.list("u1", "search_refresh")
+            assert jobs.len() == 1u64
+            let job_id: str = jobs[0u64].id.clone()
+            assert web.Jobs.cancel("u1", job_id.clone())
+            let state: Option<web.JobState> = web.Jobs.wait(job_id, 5_000_000_000u64)
+            assert state == .Some(web.JobState.Cancelled)
+            assert TestIndexCtrl.embedding_count() == 40u64
+            assert IndexSlots.claim("u1")
+            IndexSlots.release("u1")
+            web.Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "one recipe that always fails runs the background job once and never loops" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null,
+        BadDocEmbeddings, base.Settings.Fixed(base.Config { embedding_url: .Some("http://sidecar:8080") }),
+        IndexStore.Memory, IndexSlots.Memory, SearchBackground.Jobs,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        SidecarHealth.Open, PrototypeCache.Live, SearchWork,
+    } {
+        TestIndexCtrl.reset()
+        for i in 0u64..17u64 {
+            let sec: str = if i < 10u64 { "0$i" } else { "$i" }
+            let title: str = if i == 0u64 { "ALWAYSFAIL dish" } else { "Good $i" }
+            TestIndexCtrl.add_recipe("r$i", "u1", title, "text", "2026-01-01T00:00:$sec+00:00")
+        }
+        scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
+            let embedder: embed.Embedder = embed.Embedder.new("http://sidecar:8080")
+            let first: Result<u64, Error> = try { .Ok(refresh_user(embedder, "u1")?) } catch { e => .Err(e) }
+            assert first.is_err()
+            assert TestIndexCtrl.embedding_count() == 16u64
+            assert r_wait_until(|| -> bool { web.Jobs.list("u1", "search_refresh").len() == 1u64 }, 100u64)
+            let jobs: Vec<web.Job> = web.Jobs.list("u1", "search_refresh")
+            let job_id: str = jobs[0u64].id.clone()
+            let state: Option<web.JobState> = web.Jobs.wait(job_id, 5_000_000_000u64)
+            assert state is .Some(web.JobState.Failed(_))
+            r_sleep(100u64)
+            assert web.Jobs.list("u1", "search_refresh").len() == 1u64
+            assert !web.Jobs.busy("search/u1")
+            assert IndexSlots.claim("u1")
+            IndexSlots.release("u1")
+            web.Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+test "the missing search runtime layer is not ready" {
+    provide { SearchRuntime.Missing } {
+        assert !SearchRuntime.ready()
+        assert missing_hooks() == ["SearchRuntime"]
+    }
+}

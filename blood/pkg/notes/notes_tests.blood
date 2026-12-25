@@ -1,0 +1,417 @@
+/// Ported note tests from `src/tests/notes.rs` (handler and pure parts) and the upload
+/// handler table rows from `pkg/multipart`. Page rendering belongs to the recipe page.
+namespace notes
+
+priv const NOW: str = "2026-01-01T00:00:00+00:00"
+priv const TOKEN1: str = "u1tok"
+priv const TOKEN2: str = "u2tok"
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") ?? "" {
+            "u1tok" => web.Admit.Pass(web.Session { user_id: "u1", menu: .None, cookies: [] }),
+            "u2tok" => web.Admit.Pass(web.Session { user_id: "u2", menu: .None, cookies: [] }),
+            _ => web.Admit.Answer(server.full_page_redirect(ctx, "/login")),
+        }
+    }
+}
+
+priv layer TestErrors: web.ErrorPage {
+    fn render(_call: web.Call, err: web.Error) -> http.Response {
+        let v: web.ErrorView = err.view()
+        http.Response.text(v.status, "error: ${v.message}").with_content_type("text/html; charset=utf-8")
+    }
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
+    ""
+}
+priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
+    out
+}
+priv fn cookie_req(path: str, token: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", "recipe_session=$token")
+}
+priv fn post_form(token: str, path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("Cookie", "recipe_session=$token")
+        .header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+}
+
+priv fn multipart_note(body: str, about: str, back: str, photo: Option<Vec<u8>>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("--noteboundary\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\n")
+    out.push_str(body)
+    out.push_str("\r\n--noteboundary\r\nContent-Disposition: form-data; name=\"about\"\r\n\r\n")
+    out.push_str(about)
+    out.push_str("\r\n--noteboundary\r\nContent-Disposition: form-data; name=\"back\"\r\n\r\n")
+    out.push_str(back)
+    out.push_str("\r\n")
+    match photo {
+        .Some(p) => {
+            out.push_str("--noteboundary\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"dish.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+            out.push_bytes(p.view_of())
+            out.push_str("\r\n")
+        },
+        .None => (),
+    }
+    out.push_str("--noteboundary--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn add_req(token: str, recipe: str, body: str, about: str, back: str, photo: Option<Vec<u8>>) -> http.TestReq {
+    let mp: Vec<u8> = multipart_note(body, about, back, photo)
+    http.TestReq.post("/recipes/$recipe/notes").header("Cookie", "recipe_session=$token")
+        .header("Content-Type", "multipart/form-data; boundary=noteboundary")
+        .body_bytes(mp.view_of())
+}
+
+priv fn upload_req(token: str, recipe: str, body: str, about: str, back: str, photo: Option<Vec<u8>>) -> http.TestReq {
+    add_req(token, recipe, body, about, back, photo)
+}
+
+/// A 4×4 grey PNG, which ffmpeg converts to a JPEG.
+priv fn png_photo() -> Vec<u8> fails { std.Malformed } {
+    let decoded: Vec<u8> = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=", .Standard)?
+    decoded
+}
+
+priv fn undecodable_jpeg() -> Vec<u8> { [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u8, 3u8, 4u8] }
+
+priv fn is_jpeg(bytes: [u8]) -> bool {
+    bytes.len() >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8
+}
+
+priv fn seed(db: bool) {}
+
+priv fn setup_rows() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','u1','',?),('u2','u2','',?)", [sql.text(NOW), sql.text(NOW)])?
+    let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('r','Shakshuka','u1',?,?),('r2','Dal','u2',?,?)", [sql.text(NOW), sql.text(NOW), sql.text(NOW), sql.text(NOW)])?
+    ()
+}
+
+@derive(sql.Row)
+priv struct NoteRow {
+    priv version: Option<i64>,
+    priv body: str,
+    priv has_photo: bool,
+}
+
+priv fn note_rows(user_id: str, recipe_id: str) -> Vec<(Option<i64>, str, bool)> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<NoteRow>(
+        "SELECT version,body,photo_jpeg IS NOT NULL AS has_photo FROM recipe_notes WHERE user_id=? AND recipe_id=? ORDER BY created_at DESC,rowid DESC",
+        [sql.text(user_id), sql.text(recipe_id)],
+    )?
+    let out: Vec<(Option<i64>, str, bool)> = []
+    for row in move rows { out.push((row.version, row.body, row.has_photo)) }
+    out
+}
+
+// src/tests/notes.rs: about_values_and_return_targets_are_checked
+test "src/tests/notes.rs about_values_and_return_targets_are_checked" {
+    assert parse_about("")? is About.Recipe
+    assert parse_about("current")? is About.Current
+    assert parse_about(" 3 ")? is About.Version(3i64)
+    for bad in ["0", "-1", "v3", "latest"] {
+        let ok: bool = try { let _ = parse_about(bad.clone())?; true } catch { web.Error.BadRequest(_) => false, e => fail e }
+        assert !ok
+    }
+    assert return_target("r", "/recipes/r") == "/recipes/r"
+    assert return_target("r", "/recipes/r?serves=2") == "/recipes/r?serves=2"
+    assert return_target("r", "/recipes/r/versions/12") == "/recipes/r/versions/12"
+    for outside in ["/recipes/r/versions/", "/recipes/r/versions/1x", "/recipes/r/versions/1?x=1", "/recipes/r2", "/recipes/r#x", "//x"] {
+        assert return_target("r", outside) == "/recipes/r"
+    }
+    // Control characters are refused as a return target.
+    assert return_target("r", "/recipes/r?a=1\tb") == "/recipes/r"
+}
+
+// src/tests/notes.rs: a_note_goes_to_the_whole_recipe_by_default
+test "src/tests/notes.rs a_note_goes_to_the_whole_recipe_by_default" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let res: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "  Too salty with a whole stock cube.  ", "", "/recipes/r", .None))
+        assert res.status == 303u16
+        assert header_of(res, "Location") == "/recipes/r#notes"
+        assert header_of(res, "Set-Cookie").starts_with("recipe_flash=note_added;")
+        let rows = note_rows("u1", "r")?
+        assert rows.len() == 1u64
+        assert rows[0u64].0 is .None && rows[0u64].1 == "Too salty with a whole stock cube." && !rows[0u64].2
+    }
+}
+
+// src/tests/notes.rs: pointing_at_this_version_starts_the_history_and_shows_on_the_version_page
+test "src/tests/notes.rs pointing_at_this_version_starts_the_history_and_shows_on_the_version_page" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let res: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "Crust soggy at 200C", "current", "", .None))
+        assert res.status == 303u16
+        let versions = library.recipe_versions("u1", "r")?
+        assert versions.len() == 1u64
+        assert versions[0u64].label == "Original recipe"
+        let rows = note_rows("u1", "r")?
+        assert rows[0u64].0 == .Some(1i64)
+        let panel_view = panel("u1", "r", versions, .None, "/recipes/r", "")?
+        assert panel_view.notes.len() == 1u64
+        assert panel_view.notes[0u64].about == "About v1 · Original recipe"
+        assert panel_view.notes[0u64].version_link == .Some(1i64)
+        // The version page lists notes about that version and its new-note form targets v1.
+        let vp = panel("u1", "r", versions, .Some(1i64), "/recipes/r/versions/1", "")?
+        assert vp.notes.len() == 1u64
+        assert vp.fixed_version == .Some(1i64)
+    }
+}
+
+// src/tests/notes.rs: a_note_needs_text_or_a_photo_and_a_real_version
+test "src/tests/notes.rs a_note_needs_text_or_a_photo_and_a_real_version" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let empty: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "   ", "", "", .None))
+        assert empty.status == 400u16 && text_of(empty).contains("Write a note or choose a photo.")
+        let missing: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "Hi", "7", "", .None))
+        assert missing.status == 400u16 && text_of(missing).contains("Version 7 of this recipe does not exist.")
+        let long: str = ""
+        for _ in 0..4001u64 { long.push("x") }
+        let too_long: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", long, "", "", .None))
+        assert too_long.status == 400u16 && text_of(too_long).contains("Keep a note under 4000 characters.")
+        assert note_rows("u1", "r")?.is_empty()
+        // A photo alone is a note.
+        let ok: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "", "", "", .Some(png_photo()?)))
+        assert ok.status == 303u16
+        let rows = note_rows("u1", "r")?
+        assert rows.len() == 1u64 && rows[0u64].0 is .None && rows[0u64].1 == "" && rows[0u64].2
+    }
+}
+
+// src/tests/notes.rs: a_photo_ffmpeg_cannot_convert_is_refused_not_stored_raw
+test "src/tests/notes.rs a_photo_ffmpeg_cannot_convert_is_refused_not_stored_raw" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let refused: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "Crisp edges", "", "", .Some(undecodable_jpeg())))
+        assert refused.status == 400u16 && text_of(refused).contains("That file is not an image this server can process.")
+        assert note_rows("u1", "r")?.is_empty()
+        let upload = png_photo()?
+        let ok: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "", "", "", .Some(upload.clone())))
+        assert ok.status == 303u16
+        let rows = library.recipe_notes("u1", "r")?
+        let note_id: str = rows[0u64].id.clone()
+        let stored: Vec<u8> = match library.note_photo_jpeg("u1", "r", note_id)? { .Some(v) => v, .None => [] }
+        assert is_jpeg(stored.view_of())
+        assert stored != upload
+    }
+}
+
+// src/tests/notes.rs: notes_and_their_photos_are_private_to_the_account
+test "src/tests/notes.rs notes_and_their_photos_are_private_to_the_account" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let added: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "Family loved it", "", "", .Some(png_photo()?)))
+        assert added.status == 303u16
+        let id: str = library.recipe_notes("u1", "r")?[0u64].id.clone()
+        let served: http.TestRes = http.call_exchange(cookie_req("/recipes/r/notes/$id/photo", TOKEN1))
+        assert served.status == 200u16
+        assert header_of(served, "Content-Type") == "image/jpeg"
+        assert header_of(served, "Cache-Control") == "private, no-cache"
+        assert header_of(served, "ETag").starts_with("\"")
+        assert is_jpeg(served.body.view_of())
+        // Conditional GET is 304 and keeps ETag and Cache-Control.
+        let etag: str = header_of(served, "ETag")
+        let again: http.TestRes = http.call_exchange(
+            cookie_req("/recipes/r/notes/$id/photo", TOKEN1).header("If-None-Match", etag.clone()),
+        )
+        assert again.status == 304u16 && again.body.len() == 0u64
+        assert header_of(again, "ETag") == etag && header_of(again, "Cache-Control") == "private, no-cache"
+        let stranger: http.TestRes = http.call_exchange(cookie_req("/recipes/r/notes/$id/photo", TOKEN2))
+        assert stranger.status == 404u16
+        let stranger_add: http.TestRes = http.call_exchange(add_req(TOKEN2, "r", "Mine now", "", "", .None))
+        assert stranger_add.status == 404u16
+        let stranger_del: http.TestRes = http.call_exchange(post_form(TOKEN2, "/recipes/r/notes/$id/delete", "back="))
+        assert stranger_del.status == 404u16
+        // A note id from another recipe is not found under this one either.
+        let elsewhere: http.TestRes = http.call_exchange(cookie_req("/recipes/r2/notes/$id/photo", TOKEN2))
+        assert elsewhere.status == 404u16
+        assert note_rows("u1", "r")?.len() == 1u64
+        // The wrong owner's recipe has no note text from u1.
+        assert note_rows("u2", "r2")?.is_empty()
+    }
+}
+
+// src/tests/notes.rs: editing_a_note_repoints_it_and_keeps_a_deleted_version
+test "src/tests/notes.rs editing_a_note_repoints_it_and_keeps_a_deleted_version" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let _ = http.call_exchange(add_req(TOKEN1, "r", "First go", "current", "", .None))
+        let id: str = library.recipe_notes("u1", "r")?[0u64].id.clone()
+        // Version 1 goes away; the note still names it, and saving keeps it.
+        let _ = sql.exec("DELETE FROM recipe_versions WHERE recipe_id='r' AND version=1", [])?
+        let versions = library.recipe_versions("u1", "r")?
+        let shown = panel("u1", "r", versions, .None, "/recipes/r", "")?
+        assert shown.notes[0u64].about == "About v1 (deleted)"
+        assert shown.notes[0u64].version_link is .None
+        let upd: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=First+go%2C+edited&about=1&back=%2Frecipes%2Fr%2Fversions%2F1"))
+        assert upd.status == 303u16
+        assert header_of(upd, "Location") == "/recipes/r/versions/1#notes"
+        let rows = note_rows("u1", "r")?
+        assert rows.len() == 1u64 && rows[0u64].0 == .Some(1i64) && rows[0u64].1 == "First go, edited"
+        // Other missing versions are still refused.
+        let refused: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=x&about=9&back=%2Frecipes%2Fr"))
+        assert refused.status == 400u16
+        // Text cannot be emptied on a note with no photo.
+        let emptied: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=&about=&back=%2Frecipes%2Fr"))
+        assert emptied.status == 400u16 && text_of(emptied).contains("A note without a photo needs some text. Delete it instead.")
+        let whole: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=Whole+thing&about=&back=%2Frecipes%2Fr"))
+        assert whole.status == 303u16 && header_of(whole, "Location") == "/recipes/r#notes"
+        assert note_rows("u1", "r")?[0u64].0 is .None
+        let del: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id/delete", "body=&about=&back="))
+        assert del.status == 303u16 && header_of(del, "Location") == "/recipes/r#notes"
+        assert note_rows("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/notes.rs: editing_a_note_about_the_newest_version_keeps_that_version
+test "src/tests/notes.rs editing_a_note_about_the_newest_version_keeps_that_version" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let _ = http.call_exchange(add_req(TOKEN1, "r", "Crust soggy", "current", "", .None))
+        let id: str = library.recipe_notes("u1", "r")?[0u64].id.clone()
+        let versions = library.recipe_versions("u1", "r")?
+        let shown = panel("u1", "r", versions, .None, "/recipes/r", "")?
+        let own = shown.notes[0u64].choices
+        assert own[0u64].value == "" && !own[0u64].selected
+        assert own[1u64].value == "1" && own[1u64].selected
+        assert own[1u64].label == "This version (v1 · Original recipe)"
+        let fresh = shown.choices
+        assert fresh[1u64].value == "current" && !fresh[1u64].selected
+        // A version saved in another tab before the edit leaves the note where it was.
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('v2','r',2,'Less salt','{}',?)", [sql.text(NOW)])?
+        let upd: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=Crust+soggy+at+200C&about=1&back=%2Frecipes%2Fr"))
+        assert upd.status == 303u16
+        let rows = note_rows("u1", "r")?
+        assert rows[0u64].0 == .Some(1i64) && rows[0u64].1 == "Crust soggy at 200C"
+    }
+}
+
+// src/tests/notes.rs: a_note_needs_text_or_a_photo_and_a_real_version (bad multipart/upload rows)
+test "add note rejects a missing boundary and an unreadable body as axum does" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let no_boundary: http.TestRes = http.call_exchange(
+            http.TestReq.post("/recipes/r/notes").header("Cookie", "recipe_session=$TOKEN1")
+                .header("Content-Type", "multipart/form-data").body_text(""),
+        )
+        assert no_boundary.status == 400u16 && text_of(no_boundary) == multipart.INVALID_BOUNDARY_MESSAGE
+        let broken: http.TestRes = http.call_exchange(
+            http.TestReq.post("/recipes/r/notes").header("Cookie", "recipe_session=$TOKEN1")
+                .header("Content-Type", "multipart/form-data; boundary=B").body_text("--B\r\nContent-Disposition: form-data; name=\"body\"\r\n\r\nx\r\n--B"),
+        )
+        assert broken.status == 400u16 && text_of(broken).contains("The note could not be read.")
+    }
+}
+
+// src/tests/notes.rs: a_chat_answer_can_be_kept_as_a_note_once (library insert rule)
+test "src/tests/notes.rs insert_note stores a kept chat answer once and null chat ids never collide" {
+    provide { std.sys.Host, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,created_at) VALUES('m1','u1','r','assistant','done',?)", [sql.text(NOW)])?
+        library.insert_note("u1", "r", .None, "A", .None, .Some("m1"))?
+        library.insert_note("u1", "r", .None, "A", .None, .Some("m1"))?
+        assert library.recipe_notes("u1", "r")?.len() == 1u64
+        library.insert_note("u1", "r", .None, "B", .None, .None)?
+        library.insert_note("u1", "r", .None, "C", .None, .None)?
+        assert library.recipe_notes("u1", "r")?.len() == 3u64
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,created_at) VALUES('m2','u2','r2','assistant','done',?)", [sql.text(NOW)])?
+        library.insert_note("u2", "r2", .None, "D", .None, .Some("m2"))?
+        assert library.recipe_notes("u2", "r2")?.len() == 1u64
+    }
+}
+
+test "note photo upload answers the 8 MiB message for an oversized body" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        web.LiveTokens.add(.Session, web.token_hash(TOKEN1))
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let over: Vec<u8> = Vec.filled(8u64 * 1024u64 * 1024u64 + 1u64, 0x11u8)
+        let res: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "x", "", "", .Some(over)), web.http_config())
+        assert res.status == 400u16 && text_of(res).contains("Photos are limited to 8 MiB.")
+        let huge: Vec<u8> = Vec.filled(17u64 * 1024u64 * 1024u64, 0x11u8)
+        let large: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "x", "", "", .Some(huge)), web.http_config())
+        assert large.status == 400u16 && text_of(large).contains("Photos are limited to 8 MiB.")
+    }
+}
+
+test "note text folds CRLF to LF on add and edit" {
+    provide {
+        web.JobHooks.None, web.Jobs.Memory,
+        std.sys.Host, proc.Runner.Live, proc.TempStore.Live, proc.Observer.Silent,
+        photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
+        web.LiveTokens.Memory, web.Feature.End, Notes, TestGate, TestErrors, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        setup_rows()?
+        let res: http.TestRes = http.call_exchange(add_req(TOKEN1, "r", "line one\r\nline two", "", "", .None))
+        assert res.status == 303u16
+        let rows = note_rows("u1", "r")?
+        assert rows.len() == 1u64 && rows[0u64].1 == "line one\nline two"
+        let id: str = library.recipe_notes("u1", "r")?[0u64].id.clone()
+        let upd: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=a%0D%0Ab&about=&back="))
+        assert upd.status == 303u16
+        assert note_rows("u1", "r")?[0u64].1 == "a\nb"
+    }
+}

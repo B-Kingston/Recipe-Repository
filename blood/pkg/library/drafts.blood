@@ -1,0 +1,510 @@
+namespace library
+
+@derive(sql.Row)
+priv struct DraftRow {
+    priv recipe_json: str,
+    priv sources_json: str,
+    priv evidence_json: str,
+}
+
+/// One live draft of the user; NotFound when missing, expired, or another owner's.
+pub fn find_draft(user_id: str, id: str) -> Draft needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = stamp_now()
+    let row = sql.query_one<DraftRow>(
+        "SELECT recipe_json,sources_json,evidence_json FROM ai_drafts WHERE id=? AND user_id=? AND expires_at >= ?",
+        [sql.text(id), sql.text(user_id), sql.text(now)],
+    )?
+    Draft { recipe_json: row.recipe_json, sources_json: row.sources_json, evidence_json: row.evidence_json }
+}
+
+/// Stores (or replaces) a recipe's frame candidates.
+pub fn store_recipe_thumbnails(recipe_id: str, candidates: Vec<ThumbCandidate>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let exists: Option<i64> = sql.scalar_opt<i64>("SELECT 1 FROM recipes WHERE id=?", [sql.text(recipe_id)])?
+            if exists is .None { return }
+            let _ = sql.exec("DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(recipe_id)])?
+            let idx: i64 = 0i64
+            for candidate in candidates {
+                let _ = sql.exec(
+                    "INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg)VALUES(?,?,?,?)",
+                    [sql.text(recipe_id), sql.int(idx), sql.int(candidate.seconds.to_i64()), sql.bytes(candidate.jpeg.view_of())],
+                )?
+                idx += 1i64
+            }
+            ()
+        }
+    })?
+    ()
+}
+
+/// Pending frame candidate rows of a recipe, owner-scoped.
+@derive(sql.Row, Copy)
+priv struct ThumbDbRow {
+    priv idx: i64,
+    priv seconds: i64,
+}
+
+pub fn find_recipe_thumbnails(user_id: str, recipe_id: str) -> Vec<ThumbRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT c.idx AS idx,c.seconds AS seconds FROM recipe_thumbnail_candidates c JOIN recipes r ON r.id=c.recipe_id WHERE r.id=$recipe_id AND r.user_id=$user_id ORDER BY c.idx".query_as<ThumbDbRow>()?
+    let out: Vec<ThumbRow> = []
+    for row in move rows { out.push(ThumbRow { idx: row.idx, seconds: row.seconds }) }
+    out
+}
+
+/// One pending candidate JPEG of a recipe, owner-scoped.
+pub fn find_recipe_thumbnail_jpeg(user_id: str, recipe_id: str, idx: i64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<Vec<u8>>(
+        "SELECT c.jpeg FROM recipe_thumbnail_candidates c JOIN recipes r ON r.id=c.recipe_id WHERE r.id=? AND r.user_id=? AND c.idx=?",
+        [sql.text(recipe_id), sql.text(user_id), sql.int(idx)],
+    )?
+}
+
+/// Deletes pending frame candidates of a recipe.
+pub fn delete_recipe_thumbnails(recipe_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(recipe_id)])?
+    ()
+}
+
+/// The chosen dish photo for its owner or a group member while shared.
+pub fn find_recipe_thumbnail(viewer_id: str, recipe_id: str) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    let query: str = "SELECT r.thumbnail_jpeg FROM recipes r WHERE r.id=?2 AND r.thumbnail_jpeg IS NOT NULL AND $READABLE_BY_VIEWER"
+    sql.scalar_opt<Vec<u8>>(query, [sql.text(viewer_id), sql.text(recipe_id)])?
+}
+
+/// Copies the chosen candidate onto the recipe and clears the set in one transaction.
+pub fn choose_thumbnail(user_id: str, recipe_id: str, idx: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let jpeg: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>(
+                "SELECT c.jpeg FROM recipe_thumbnail_candidates c JOIN recipes r ON r.id=c.recipe_id WHERE r.id=? AND r.user_id=? AND c.idx=?",
+                [sql.text(recipe_id), sql.text(user_id), sql.int(idx)],
+            )?
+            let data: Vec<u8> = match jpeg { .Some(v) => v, .None => fail sql.Error.NotFound }
+            let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=? WHERE id=? AND user_id=?", [sql.bytes(data.view_of()), sql.text(recipe_id), sql.text(user_id)])?
+            let _ = sql.exec("DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(recipe_id)])?
+            ()
+        }
+    })?
+    ()
+}
+
+/// Uploaded dish photo: replaces the photo and pending candidates.
+pub fn set_uploaded_thumbnail(user_id: str, recipe_id: str, jpeg: Vec<u8>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = find_recipe(user_id, recipe_id)?
+            let _ = sql.exec("DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(recipe_id)])?
+            let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=? WHERE id=? AND user_id=?", [sql.bytes(jpeg.view_of()), sql.text(recipe_id), sql.text(user_id)])?
+            ()
+        }
+    })?
+    ()
+}
+
+/// Clears the dish photo and pending candidates.
+pub fn remove_recipe_thumbnail(user_id: str, recipe_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = find_recipe(user_id, recipe_id)?
+            let _ = sql.exec("DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(recipe_id)])?
+            let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=NULL WHERE id=? AND user_id=?", [sql.text(recipe_id), sql.text(user_id)])?
+            ()
+        }
+    })?
+    ()
+}
+
+/// Stores a draft's frame candidates, replacing any earlier set.
+pub fn store_draft_thumbnails(draft_id: str, candidates: Vec<ThumbCandidate>) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let idx: i64 = 0i64
+            for candidate in candidates {
+                let _ = sql.exec(
+                    "INSERT OR REPLACE INTO draft_thumbnails(draft_id,idx,seconds,jpeg) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM ai_drafts WHERE id=?)",
+                    [sql.text(draft_id), sql.int(idx), sql.int(candidate.seconds.to_i64()), sql.bytes(candidate.jpeg.view_of()), sql.text(draft_id)],
+                )?
+                idx += 1i64
+            }
+            ()
+        }
+    })?
+    ()
+}
+
+/// Carries draft candidates to an altered draft.
+pub fn copy_draft_thumbnails(from_draft_id: str, to_draft_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO draft_thumbnails(draft_id,idx,seconds,jpeg) SELECT ?,idx,seconds,jpeg FROM draft_thumbnails WHERE draft_id=? AND EXISTS(SELECT 1 FROM ai_drafts WHERE id=?)",
+        [sql.text(to_draft_id), sql.text(from_draft_id), sql.text(to_draft_id)],
+    )?
+    ()
+}
+
+/// Deletes a draft's frame candidates.
+pub fn delete_draft_thumbnails(draft_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM draft_thumbnails WHERE draft_id=?", [sql.text(draft_id)])?
+    ()
+}
+
+/// Deletes every draft that expired before `now` and returns how many went.
+@derive(sql.Row)
+priv struct DraftIdOnlyRow { priv id: str }
+
+pub fn delete_expired_drafts(now: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let removed = sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        provide { sql.InTx(tx.id()) } {
+            let ids = sql.query_as<DraftIdOnlyRow>("SELECT id FROM ai_drafts WHERE expires_at < ?", [sql.text(now.clone())])?
+            for row in move ids {
+                let _ = sql.exec("DELETE FROM draft_thumbnails WHERE draft_id=?", [sql.text(row.id)])?
+            }
+            let n: i64 = sql.exec("DELETE FROM ai_drafts WHERE expires_at < ?", [sql.text(now)])?
+            n.to_u64()
+        }
+    })?
+    removed
+}
+
+/// Draft frame candidate rows for a live draft of the user.
+pub fn find_draft_thumbnails(user_id: str, draft_id: str) -> Vec<ThumbRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = stamp_now()
+    let rows = sql.query_as<ThumbDbRow>(
+        "SELECT t.idx AS idx,t.seconds AS seconds FROM draft_thumbnails t JOIN ai_drafts d ON d.id=t.draft_id WHERE d.id=? AND d.user_id=? AND d.expires_at >= ? ORDER BY t.idx",
+        [sql.text(draft_id), sql.text(user_id), sql.text(now)],
+    )?
+    let out: Vec<ThumbRow> = []
+    for row in move rows { out.push(ThumbRow { idx: row.idx, seconds: row.seconds }) }
+    out
+}
+
+/// One candidate JPEG of a live draft of the user.
+pub fn find_draft_thumbnail_jpeg(user_id: str, draft_id: str, idx: i64) -> Option<Vec<u8>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = stamp_now()
+    sql.scalar_opt<Vec<u8>>(
+        "SELECT t.jpeg FROM draft_thumbnails t JOIN ai_drafts d ON d.id=t.draft_id WHERE d.id=? AND d.user_id=? AND d.expires_at >= ? AND t.idx=?",
+        [sql.text(draft_id), sql.text(user_id), sql.text(now), sql.int(idx)],
+    )?
+}
+
+@derive(sql.Row)
+priv struct MomentVectorRow {
+    priv kind: str,
+    priv seconds: f64,
+    priv vector: Vec<u8>,
+}
+
+priv fn moment_vectors(move rows: Vec<MomentVectorRow>) -> Vec<MomentVector> {
+    let out: Vec<MomentVector> = []
+    for row in move rows {
+        let kind: Option<MomentKind> = MomentKind.parse(row.kind)
+        if kind is .Some(k) {
+            let vector: Option<Vec<f32>> = from_blob(row.vector)
+            if vector is .Some(v) {
+                out.push(MomentVector { kind: k, seconds: row.seconds, vector: v })
+            }
+        }
+    }
+    out
+}
+
+/// Stores a video import's moment pool with its draft.
+pub fn store_draft_moment_pool(draft_id: str, pool: MomentPool) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            for vector in pool.vectors {
+                let blob: Vec<u8> = to_blob(vector.vector.view_of())
+                let _ = sql.exec(
+                    "INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES(?,?,?,?)",
+                    [sql.text(draft_id), sql.text(vector.kind.as_str()), sql.real(vector.seconds), sql.bytes(blob.view_of())],
+                )?
+            }
+            for still in pool.stills {
+                let _ = sql.exec(
+                    "INSERT OR REPLACE INTO draft_moment_stills(draft_id,seconds,jpeg)VALUES(?,?,?)",
+                    [sql.text(draft_id), sql.int(still.seconds.to_i64()), sql.bytes(still.jpeg.view_of())],
+                )?
+            }
+            ()
+        }
+    })?
+    ()
+}
+
+/// Carries a draft's moment pool to the next draft of its alteration chain.
+pub fn copy_draft_moment_pool(from_draft_id: str, to_draft_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec(
+                "INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector) SELECT ?,kind,seconds,vector FROM draft_moment_vectors WHERE draft_id=?",
+                [sql.text(to_draft_id), sql.text(from_draft_id)],
+            )?
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO draft_moment_stills(draft_id,seconds,jpeg) SELECT ?,seconds,jpeg FROM draft_moment_stills WHERE draft_id=?",
+                [sql.text(to_draft_id), sql.text(from_draft_id)],
+            )?
+            ()
+        }
+    })?
+    ()
+}
+
+/// The pool a draft's steps are matched against.
+pub fn draft_moment_vectors(draft_id: str) -> Vec<MomentVector> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<MomentVectorRow>(
+        "SELECT kind,seconds,vector FROM draft_moment_vectors WHERE draft_id=? ORDER BY seconds",
+        [sql.text(draft_id)],
+    )?
+    moment_vectors(move rows)
+}
+
+@derive(sql.Row)
+priv struct StepMomentRow {
+    priv step_index: i64,
+    priv seconds: i64,
+    priv source: str,
+}
+
+/// Replaces the matched moments of a draft's steps.
+pub fn replace_draft_step_moments(draft_id: str, moments: [StepMoment]) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql.exec("DELETE FROM draft_step_moments WHERE draft_id=?", [sql.text(draft_id)])?
+            for moment in moments {
+                let _ = sql.exec(
+                    "INSERT INTO draft_step_moments(draft_id,step_index,seconds,source)VALUES(?,?,?,?)",
+                    [sql.text(draft_id), sql.int(moment.step_index.to_i64()), sql.int(moment.seconds.to_i64()), sql.text(moment.source.as_str())],
+                )?
+            }
+            ()
+        }
+    })?
+    ()
+}
+
+/// Matched moments of a draft's steps.
+pub fn draft_step_moments(draft_id: str) -> Vec<StepMoment> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<StepMomentRow>(
+        "SELECT step_index,seconds,source FROM draft_step_moments WHERE draft_id=? ORDER BY step_index",
+        [sql.text(draft_id)],
+    )?
+    let out: Vec<StepMoment> = []
+    for row in move rows {
+        if row.step_index < 0i64 || row.seconds < 0i64 { continue }
+        let source: Option<MomentKind> = MomentKind.parse(row.source)
+        if source is .Some(src) {
+            out.push(StepMoment { step_index: row.step_index.to_u64(), seconds: row.seconds.to_u64(), source: src })
+        }
+    }
+    out
+}
+
+@derive(sql.Row, Copy)
+priv struct SecondsRow {
+    priv seconds: i64,
+}
+
+/// Seconds of the stills a draft can show.
+pub fn draft_still_seconds(draft_id: str) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SecondsRow>(
+        "SELECT seconds FROM draft_moment_stills WHERE draft_id=? ORDER BY seconds",
+        [sql.text(draft_id)],
+    )?
+    let out: Vec<u64> = []
+    for row in move rows { out.push(if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }) }
+    out
+}
+
+/// One still from the moment pool of a live draft of this user.
+pub fn find_draft_still(user_id: str, draft_id: str, seconds: i64) -> Option<Vec<u8>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = stamp_now()
+    sql.scalar_opt<Vec<u8>>(
+        "SELECT s.jpeg FROM draft_moment_stills s JOIN ai_drafts d ON d.id=s.draft_id WHERE d.id=? AND d.user_id=? AND d.expires_at >= ? AND s.seconds=?",
+        [sql.text(draft_id), sql.text(user_id), sql.text(now), sql.int(seconds)],
+    )?
+}
+
+/// Inside apply_draft's transaction: a video draft's pool replaces the recipe's pool and
+/// matches steps by index.
+priv fn apply_draft_moments(draft_id: str, recipe_id: str, step_ids: [str]) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            apply_draft_moments_body(draft_id, recipe_id, step_ids)?
+        }
+    })?
+    ()
+}
+
+priv fn apply_draft_moments_body(draft_id: str, recipe_id: str, step_ids: [str]) -> () needs { sql.Db } fails { sql.Error } {
+    let has_pool: i64 = sql.scalar<i64>(
+        "SELECT EXISTS(SELECT 1 FROM draft_moment_vectors WHERE draft_id=?) OR EXISTS(SELECT 1 FROM draft_moment_stills WHERE draft_id=?)",
+        [sql.text(draft_id), sql.text(draft_id)],
+    )?
+    if has_pool != 0i64 {
+        let _ = sql.exec("DELETE FROM recipe_moment_vectors WHERE recipe_id=?", [sql.text(recipe_id)])?
+        let _ = sql.exec("DELETE FROM recipe_moment_stills WHERE recipe_id=?", [sql.text(recipe_id)])?
+        let _ = sql.exec(
+            "INSERT INTO recipe_moment_vectors(recipe_id,kind,seconds,vector) SELECT ?,kind,seconds,vector FROM draft_moment_vectors WHERE draft_id=?",
+            [sql.text(recipe_id), sql.text(draft_id)],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) SELECT ?,seconds,jpeg FROM draft_moment_stills WHERE draft_id=?",
+            [sql.text(recipe_id), sql.text(draft_id)],
+        )?
+    }
+    let rows = sql.query_as<StepMomentRow>(
+        "SELECT step_index,seconds,source FROM draft_step_moments WHERE draft_id=?",
+        [sql.text(draft_id)],
+    )?
+    for row in move rows {
+        if row.step_index < 0i64 { continue }
+        let idx: u64 = row.step_index.to_u64()
+        if idx < step_ids.len() {
+            let step_id: str = step_ids[idx].clone()
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO recipe_step_moments(step_id,seconds,source)VALUES(?,?,?)",
+                [sql.text(step_id), sql.int(row.seconds), sql.text(row.source)],
+            )?
+        }
+    }
+    ()
+}
+
+/// Creates a draft row for an existing account under a caller-chosen id; returns the id.
+pub fn create_draft_as(
+    user_id: str,
+    id: str,
+    recipe_json: str,
+    sources_json: str,
+    evidence_json: str,
+    now: str,
+    expires_at: str,
+) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } {
+            let _ = delete_expired_drafts(now.clone())?
+            let inserted: i64 = sql.exec(
+                "INSERT INTO ai_drafts(id,recipe_json,sources_json,user_id,created_at,expires_at,evidence_json) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM users WHERE id=?)",
+                [sql.text(id.clone()), sql.text(recipe_json), sql.text(sources_json), sql.text(user_id), sql.text(now), sql.text(expires_at), sql.text(evidence_json), sql.text(user_id)],
+            )?
+            if inserted == 0i64 { fail sql.Error.NotFound }
+            ()
+        }
+    })?
+    id.clone()
+}
+
+/// Creates a draft row for an existing account; returns its id.
+pub fn create_draft(
+    user_id: str,
+    recipe_json: str,
+    sources_json: str,
+    evidence_json: str,
+    now: str,
+    expires_at: str,
+) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let id: str = fresh_id()?
+    create_draft_as(user_id, id.clone(), recipe_json, sources_json, evidence_json, now, expires_at)?
+    id
+}
+
+/// Cancels one of the user's drafts, dropping its thumbnail candidates when it was there.
+pub fn cancel_draft(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let removed = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let removed: i64 = sql.exec("DELETE FROM ai_drafts WHERE id=? AND user_id=?", [sql.text(id), sql.text(user_id)])?
+            if removed > 0i64 {
+                delete_draft_thumbnails(id)?
+                return true
+            }
+            false
+        }
+    })?
+    removed
+}
+
+/// Saves a draft as a new recipe; Gone when expired, absent or taken meanwhile.
+pub fn apply_draft(
+    user_id: str,
+    draft_id: str,
+    generated: recipe.GeneratedRecipe,
+    sources: Vec<recipe.Source>,
+    chart_json: str,
+    thumbnail: Option<Vec<u8>>,
+) -> ApplyDraftOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let _ = try { find_draft(user_id, draft_id)? } catch {
+        sql.Error.NotFound => return ApplyDraftOutcome.Gone,
+        e => fail e,
+    }
+    let ingredients: Vec<recipe.SnapshotIngredient> = []
+    for item in generated.ingredients {
+        ingredients.push(recipe.SnapshotIngredient {
+            name: item.name.clone(),
+            quantity: item.quantity.clone(),
+            unit: item.unit.clone(),
+            optional: item.optional,
+        })
+    }
+    let steps: Vec<recipe.SnapshotStep> = []
+    for step in generated.steps {
+        steps.push(recipe.SnapshotStep {
+            text: step.text.clone(),
+            ingredients: step.ingredients.clone(),
+        })
+    }
+    let applied: str = try {
+        sql.tx_write(|mut tx: sql.Tx| -> str {
+            provide { sql.InTx(tx.id()) } {
+                let now: str = stamp_now()
+                let recipe_id: str = fresh_id()?
+                let choices: str = scale.encode_choices(generated.serving_choices.view_of())
+                let photo: sql.Val = match thumbnail {
+                    .Some(v) => sql.bytes(v.view_of()),
+                    .None => sql.null(),
+                }
+                let q1: str = "INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,"
+                let q2: str = "prep_minutes,cook_minutes,chart_json,thumbnail_jpeg,user_id,created_at,updated_at)"
+                let q3: str = " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                let ins: str = "$q1$q2$q3"
+                let _ = sql.exec(ins, [
+                    sql.text(recipe_id),
+                    sql.text(generated.title),
+                    sql.text(generated.plate_name),
+                    sql.text(generated.description),
+                    sql.int(generated.servings),
+                    sql.text(choices),
+                    sql.int(generated.prep_minutes),
+                    sql.int(generated.cook_minutes),
+                    sql.text(chart_json),
+                    photo,
+                    sql.text(user_id),
+                    sql.text(now),
+                    sql.text(now),
+                ])?
+                let step_ids: Vec<str> = insert_blocks(recipe_id, ingredients.clone(), steps.clone())?
+                let source_pos: i64 = 0i64
+                for source in sources {
+                    let sid: str = fresh_id()?
+                    let _ = sql.exec(
+                        "INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)",
+                        [sql.text(sid), sql.text(recipe_id), sql.int(source_pos), sql.text(source.title), sql.text(source.url)],
+                    )?
+                    source_pos += 1i64
+                }
+                record_version(user_id, recipe_id, "Recipe created with AI")?
+                apply_draft_moments(draft_id, recipe_id, step_ids)?
+                delete_draft_thumbnails(draft_id)?
+                let consumed: i64 = sql.exec(
+                    "DELETE FROM ai_drafts WHERE id=? AND user_id=?",
+                    [sql.text(draft_id), sql.text(user_id)],
+                )?
+                if consumed == 0i64 { fail sql.Error.NotFound }
+                recipe_id
+            }
+        })?
+    } catch {
+        sql.Error.NotFound => return ApplyDraftOutcome.Gone,
+        e => fail e,
+    }
+    ApplyDraftOutcome.Applied(applied)
+}

@@ -1,0 +1,394 @@
+namespace proc;
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000i64 })
+}
+
+priv fn no_permit(l: Limiter, move o: Option<LimiterPermit>) -> bool {
+    match move o {
+        Option.None => true,
+        Option.Some { value: p } => {
+            l.release(move p)
+            false
+        },
+    }
+}
+
+test "limiter counts two AI workers and one media permit" {
+    provide { std.sys.Host, proc.Observer.Silent } {
+        let ai = Limiter.new(2u64)
+        let ai_ok: bool = match ai.acquire(0u64) {
+            Option.Some { value: a1 } => match ai.acquire(0u64) {
+                Option.Some { value: a2 } => {
+                    let none_ok: bool = no_permit(ai, ai.try_acquire())
+                    let full: bool = ai.available() == 0u64 && ai.held() == 2u64
+                    ai.release(move a1)
+                    let one: bool = ai.available() == 1u64 && ai.held() == 1u64
+                    let three: bool = match ai.try_acquire() {
+                        Option.Some { value: a3 } => {
+                            ai.release(move a2)
+                            ai.release(move a3)
+                            true
+                        },
+                        Option.None => {
+                            ai.release(move a2)
+                            false
+                        },
+                    }
+                    none_ok && full && one && three && ai.available() == 2u64 && ai.held() == 0u64 && ai.capacity() == 2u64
+                },
+                Option.None => {
+                    ai.release(move a1)
+                    false
+                },
+            },
+            Option.None => false,
+        }
+        assert ai_ok
+
+        let media = Limiter.new(1u64)
+        let media_ok: bool = match media.acquire(0u64) {
+            Option.Some { value: m1 } => {
+                let none_now: bool = no_permit(media, media.try_acquire())
+                let none_timeout: bool = no_permit(media, media.acquire(20_000_000u64))
+                media.release(move m1)
+                none_now && none_timeout && media.available() == 1u64 && media.held() == 0u64
+            },
+            Option.None => false,
+        }
+        assert media_ok
+        let got_opt: Option<u64> = media.with_permit<u64, std.NotFound>(0u64) { 7u64 }
+        assert got_opt == Option.Some { value: 7u64 }
+        assert media.available() == 1u64 && media.held() == 0u64
+    }
+}
+
+test "limiter waits for a permit and wakes when one is released" {
+    provide { std.sys.Host, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let lim = Limiter.new(1u64)
+        let got = std.sync.Atomic.new<u64>(0u64)
+        let ok: bool = match lim.acquire(0u64) {
+            Option.Some { value: held } => {
+                scope {
+                    let t = fork {
+                        match lim.acquire(2_000_000_000u64) {
+                            Option.Some { value: permit } => {
+                                got.store(1u64, std.sync.Ordering.Release)
+                                lim.release(move permit)
+                            },
+                            Option.None => (),
+                        }
+                    };
+                    sleep_ms(60u64)
+                    assert got.load(std.sync.Ordering.Acquire) == 0u64
+                    lim.release(move held)
+                    let _ = std.tasks.Task.join_ok(move t)
+                }
+                got.load(std.sync.Ordering.Acquire) == 1u64 && lim.available() == 1u64 && lim.held() == 0u64
+            },
+            Option.None => false,
+        }
+        assert ok
+        let _ = std.sync.Atomic.into_inner<u64>(move got)
+    }
+}
+
+test "limiter cancellation stops a waiter and leaves permits untouched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let lim = Limiter.new(1u64)
+        let src = std.tasks.CancelSource.new()
+        let peer = std.tasks.CancelSource.share(src)
+        let waited = std.sync.Atomic.new<u64>(0u64)
+        let started = std.sync.WaitFlag.new()
+        let ok: bool = match lim.acquire(0u64) {
+            Option.Some { value: held } => {
+                scope {
+                    let canceller = fork {
+                        started.notify_all()
+                        sleep_ms(60u64)
+                        std.tasks.CancelSource.cancel(peer)
+                    };
+                    let task = fork {
+                        started.notify_all()
+                        match lim.acquire_or_cancel(src, 0u64) {
+                            Option.Some { value: permit } => {
+                                lim.release(move permit)
+                                waited.store(1u64, std.sync.Ordering.Release)
+                            },
+                            Option.None => waited.store(2u64, std.sync.Ordering.Release),
+                        }
+                    };
+                    let _ = std.tasks.Task.join_ok(move canceller)
+                    let _ = std.tasks.Task.join_ok(move task)
+                }
+                let still_held: bool = lim.available() == 0u64 && lim.held() == 1u64
+                lim.release(move held)
+                still_held && lim.available() == 1u64 && lim.held() == 0u64
+            },
+            Option.None => false,
+        }
+        std.tasks.CancelSource.close(move peer)
+        std.tasks.CancelSource.close(move src)
+        std.sync.WaitFlag.close(move started)
+        let w = std.sync.Atomic.into_inner<u64>(move waited)
+        assert ok && w == 2u64
+    }
+}
+
+test "limiter permits are owned and release exactly one permit" {
+    provide { std.sys.Host, proc.Observer.Silent } {
+        let lim = Limiter.new(2u64)
+        let ok: bool = match lim.acquire(0u64) {
+            Option.Some { value: p1 } => match lim.acquire(0u64) {
+                Option.Some { value: p2 } => {
+                    let full: bool = lim.available() == 0u64 && lim.held() == 2u64
+                    lim.release(move p1)
+                    let one: bool = lim.available() == 1u64 && lim.held() == 1u64
+                    lim.release(move p2)
+                    let zero: bool = lim.available() == 2u64 && lim.held() == 0u64
+                    let again: bool = match lim.acquire(0u64) {
+                        Option.Some { value: p3 } => {
+                            lim.release(move p3)
+                            lim.available() == 2u64 && lim.held() == 0u64
+                        },
+                        Option.None => false,
+                    }
+                    full && one && zero && again
+                },
+                Option.None => {
+                    lim.release(move p1)
+                    false
+                },
+            },
+            Option.None => false,
+        }
+        assert ok
+    }
+}
+
+test "with_permit releases the permit when the body fails" {
+    provide { std.sys.Host, proc.Observer.Silent } {
+        let lim = Limiter.new(1u64)
+        let failed: bool = try {
+            let _ = lim.with_permit<u64, std.NotFound>(0u64, || -> u64 {
+                fail std.NotFound {}
+            })?;
+            false
+        } catch {
+            std.NotFound { .. } => true,
+        }
+        assert failed
+        assert lim.available() == 1u64 && lim.held() == 0u64
+        let ok: bool = match lim.acquire(0u64) {
+            Option.Some { value: p } => {
+                lim.release(move p)
+                lim.available() == 1u64 && lim.held() == 0u64
+            },
+            Option.None => false,
+        }
+        assert ok
+    }
+}
+
+test "limiter scope cancellation ends a parked wait without acquiring" {
+    provide { std.sys.Host, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let lim = Limiter.new(1u64)
+        let done = std.sync.Atomic.new<u64>(0u64)
+        let got = std.sync.Atomic.new<u64>(0u64)
+        let before = std.sync.Atomic.new<u64>(0u64)
+        let ok: bool = match lim.acquire(0u64) {
+            Option.Some { value: held } => {
+                scope {
+                    let waiter = fork {
+                        match lim.acquire(0u64) {
+                            Option.Some { value: permit } => {
+                                lim.release(move permit)
+                                got.store(1u64, std.sync.Ordering.Release)
+                            },
+                            Option.None => got.store(2u64, std.sync.Ordering.Release),
+                        }
+                        done.store(1u64, std.sync.Ordering.Release)
+                    };
+                    sleep_ms(60u64)
+                    std.tasks.Task.cancel(move waiter);
+                    sleep_ms(120u64)
+                    before.store(done.load(std.sync.Ordering.Acquire), std.sync.Ordering.Release)
+                    lim.release(move held)
+                }
+                lim.available() == 1u64 && lim.held() == 0u64
+            },
+            Option.None => false,
+        }
+        assert ok
+        assert before.load(std.sync.Ordering.Acquire) == 1u64
+        assert done.load(std.sync.Ordering.Acquire) == 1u64
+        assert got.load(std.sync.Ordering.Acquire) == 2u64
+    }
+}
+
+test "limiter parked waiters all wake when permits are released" {
+    provide { std.sys.Host, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let lim = Limiter.new(5u64)
+        let held: Vec<LimiterPermit> = Vec.new_linear<LimiterPermit>()
+        for _ in 0..5u64 {
+            match lim.acquire(0u64) {
+                Option.Some { value: p } => held.push_linear(p),
+                Option.None => (),
+            }
+        }
+        let acquired = std.sync.Atomic.new<u64>(0u64)
+        let started: u64 = std.sys.Clock.now()
+        let ok: bool = if held.len_linear() == 5u64 {
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+                for _ in 0..10u64 {
+                    let t = fork {
+                        match lim.acquire(2_000_000_000u64) {
+                            Option.Some { value: permit } => {
+                                let _ = acquired.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                sleep_ms(10u64)
+                                lim.release(move permit)
+                            },
+                            Option.None => (),
+                        }
+                    };
+                    tasks.push_linear(t)
+                }
+                sleep_ms(50u64)
+                std.Vec.drain_with<LimiterPermit>(move held, |move p: LimiterPermit| -> () {
+                    lim.release(move p)
+                })
+                std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| -> () {
+                    let _ = std.tasks.Task.join_ok(move t)
+                })
+            }
+            true
+        } else {
+            std.Vec.drain_with<LimiterPermit>(move held, |move p: LimiterPermit| -> () {
+                lim.release(move p)
+            })
+            false
+        }
+        assert ok
+        assert std.sys.Clock.now() - started < 2_000_000_000u64
+        assert acquired.load(std.sync.Ordering.Acquire) == 10u64
+        assert lim.available() == 5u64 && lim.held() == 0u64
+    }
+}
+
+test "keyed limiter serializes one key, runs different keys together and prunes old keys" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, proc.KeyedLimiters.Live } {
+        let serialized: bool = match KeyedLimiters.acquire("key-a", 1u64, 0u64) {
+            Option.Some { value: permit_a } => {
+                let other_key: bool = match KeyedLimiters.acquire("key-b", 1u64, 0u64) {
+                    Option.Some { value: permit_b } => {
+                        KeyedLimiters.release(move permit_b)
+                        true
+                    },
+                    Option.None => false,
+                };
+                let same_key_waited: bool = match KeyedLimiters.acquire("key-a", 1u64, 80_000_000u64) {
+                    Option.Some { value: unexpected } => {
+                        KeyedLimiters.release(move unexpected)
+                        false
+                    },
+                    Option.None => true,
+                };
+                KeyedLimiters.release(move permit_a);
+                other_key && same_key_waited
+            },
+            Option.None => false,
+        };
+        assert serialized
+        assert !KeyedLimiters.has_key("key-a") && KeyedLimiters.key_count() == 0u64
+        let tmp_b: bool = match KeyedLimiters.acquire("key-b", 1u64, 0u64) {
+            Option.Some { value: p } => {
+                assert KeyedLimiters.has_key("key-b") && KeyedLimiters.key_count() == 1u64
+                KeyedLimiters.release(move p)
+                true
+            },
+            Option.None => false,
+        };
+        assert tmp_b
+        assert !KeyedLimiters.has_key("key-b") && KeyedLimiters.key_count() == 0u64
+        let tmp_c: bool = match KeyedLimiters.acquire("key-c", 1u64, 0u64) {
+            Option.Some { value: p } => {
+                KeyedLimiters.release(move p)
+                true
+            },
+            Option.None => false,
+        };
+        assert tmp_c
+        assert !KeyedLimiters.has_key("key-c") && KeyedLimiters.key_count() == 0u64
+        let active = std.sync.Atomic.new<u64>(0u64)
+        let both = std.sync.Atomic.new<u64>(0u64)
+        let overlapped = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            let t1 = fork {
+                let got: Option<bool> = keyed_with_permit<bool, std.NotFound>("key-a", 1u64, 1_000_000_000u64, || -> bool {
+                    let count: u64 = active.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                    if count >= 2u64 { overlapped.store(1u64, std.sync.Ordering.Release) }
+                    sleep_ms(120u64)
+                    let _ = active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    true
+                });
+                match got {
+                    Option.Some { value: true } => { let _ = both.fetch_add(1u64, std.sync.Ordering.AcqRel) },
+                    _ => (),
+                }
+            };
+            let t2 = fork {
+                let got: Option<bool> = keyed_with_permit<bool, std.NotFound>("key-b", 1u64, 1_000_000_000u64, || -> bool {
+                    let count: u64 = active.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                    if count >= 2u64 { overlapped.store(1u64, std.sync.Ordering.Release) }
+                    sleep_ms(120u64)
+                    let _ = active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    true
+                });
+                match got {
+                    Option.Some { value: true } => { let _ = both.fetch_add(1u64, std.sync.Ordering.AcqRel) },
+                    _ => (),
+                }
+            };
+            let _ = std.tasks.Task.join_ok(move t1);
+            let _ = std.tasks.Task.join_ok(move t2);
+        }
+        assert both.load(std.sync.Ordering.Acquire) == 2u64
+        assert overlapped.load(std.sync.Ordering.Acquire) == 1u64
+    }
+}
+
+test "keyed limiter scope cancellation ends a parked wait without acquiring" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, proc.KeyedLimiters.Live } {
+        let done = std.sync.Atomic.new<u64>(0u64)
+        let got = std.sync.Atomic.new<u64>(0u64)
+        let before = std.sync.Atomic.new<u64>(0u64)
+        let held: bool = match KeyedLimiters.acquire("login", 1u64, 0u64) {
+            Option.Some { value: permit } => {
+                scope {
+                    let waiter = fork {
+                        match KeyedLimiters.acquire("login", 1u64, 0u64) {
+                            Option.Some { value: p } => {
+                                KeyedLimiters.release(move p)
+                                got.store(1u64, std.sync.Ordering.Release)
+                            },
+                            Option.None => got.store(2u64, std.sync.Ordering.Release),
+                        }
+                        done.store(1u64, std.sync.Ordering.Release)
+                    };
+                    sleep_ms(60u64)
+                    std.tasks.Task.cancel(move waiter);
+                    sleep_ms(120u64)
+                    before.store(done.load(std.sync.Ordering.Acquire), std.sync.Ordering.Release)
+                    KeyedLimiters.release(move permit);
+                }
+                true
+            },
+            Option.None => false,
+        };
+        assert held
+        assert before.load(std.sync.Ordering.Acquire) == 1u64
+        assert done.load(std.sync.Ordering.Acquire) == 1u64
+        assert got.load(std.sync.Ordering.Acquire) == 2u64
+    }
+}

@@ -1,0 +1,10 @@
+/// Child processes: one-shot runs, a live-line worker, a counting limiter and private
+/// temporary files and directories. Live layers spawn real processes through
+/// `std.sys.Process`; test layers answer without running anything.
+Package {
+    name: "proc"
+    src: "."
+    caps: [.Process, .Fs, .Random, .Clock, .Env, .Scheduler]
+    test_caps: [.Process, .Fs, .Random, .Clock, .Env, .Scheduler]
+    ffi: Ffi {}
+}

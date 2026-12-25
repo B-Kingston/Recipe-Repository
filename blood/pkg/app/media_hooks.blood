@@ -1,0 +1,313 @@
+/// Live adapters joining the media packages to the AI worker, embeddings, drafts,
+/// photos and account cleanup. Each seam the review found as a no-op or failing
+/// default in `main` has its real implementation here.
+namespace app;
+
+/// The active media job id recorded by the process observer while a job holds the
+/// media permit; the cleaner and draft jobs run inside that window.
+priv fn active_job() -> str needs { proc.Observer } {
+    proc.Observer.work_job()
+}
+
+/// Live video cleaner over the Node recipe worker.
+pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.Observer, std.Log } {
+    fn cleaner_configured(user_id: str) -> bool {
+        provide { sqlite.SqlDb } {
+        let ai_user: str = try { settings.ai_account(user_id)? } catch {
+            e => {
+                std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+                return false
+            },
+        }
+        let provider: str = try {
+            match settings.media_cleaner_setting(ai_user.clone())? {
+                .Some(p) => p,
+                .None => settings.ai_provider(ai_user.clone())?,
+            }
+        } catch {
+            e => {
+                std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+                return false
+            },
+        }
+        let ok: std.Result<bool, sql.Error> = try {
+            std.Result.Ok { value: settings.provider_configured(ai_user, provider)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match ok {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: e } => {
+                std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+                false
+            },
+        }
+
+        }}
+
+    fn ensure_cleaner(user_id: str) -> () fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let ai_user: str = try { settings.ai_account(user_id)? } catch {
+            e => fail base.db_error("resolving the AI account", e),
+        }
+        let provider: str = try {
+            match settings.media_cleaner_setting(ai_user.clone())? {
+                .Some(p) => p,
+                .None => settings.ai_provider(ai_user.clone())?,
+            }
+        } catch {
+            e => fail base.db_error("reading the cleaner provider", e),
+        }
+        let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch {
+            e => fail base.db_error("checking the cleaner provider", e),
+        }
+        if !ok { fail web.Error.MediaCleanerNotConfigured }
+        ()
+
+        }}
+
+    fn ensure_ai(user_id: str) -> () fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let ai_user: str = try { settings.ai_account(user_id)? } catch {
+            e => fail base.db_error("resolving the AI account", e),
+        }
+        let provider: str = try { settings.ai_provider(ai_user.clone())? } catch {
+            e => fail base.db_error("reading the AI provider", e),
+        }
+        let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch {
+            e => fail base.db_error("checking the AI provider", e),
+        }
+        if !ok { fail web.Error.AiNotConfigured }
+        ()
+
+        }}
+
+    fn clean(user_id: str, evidence: mediatext.MediaEvidence) -> str fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        aiworker.Worker.clean(aiworker.CleanInput {
+            user_id: user_id.clone(),
+            evidence: evidence.clone(),
+            job: active_job(),
+        })?
+
+        }}
+}
+
+/// Live embedding/ranking adapter over the final e1 `embed.Embeddings` service,
+/// configured from the same `EMBEDDING_URL` setting as library search and folder
+/// prototypes.
+pub layer MediaRanker: media.Ranker needs { base.Settings, embed.Embeddings, std.sys.Clock } {
+    fn configured() -> bool {
+        base.Settings.config().embedding_url is Option.Some { .. }
+    }
+
+    fn embed(move inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+        let url: str = match base.Settings.config().embedding_url {
+            Option.Some { value: u } => u,
+            Option.None => return std.Result.Err { error: "embedding service is not configured" },
+        }
+        let converted: Vec<embed.Input> = Vec.with_capacity(inputs.len())
+        for i in 0..inputs.len() {
+            match inputs[i].clone() {
+                media.EmbedInput.Text(t) => converted.push(embed.Input.Text(t)),
+                media.EmbedInput.Image(b) => converted.push(embed.Input.Image(b)),
+                media.EmbedInput.Audio(b) => converted.push(embed.Input.Audio(b)),
+            }
+        }
+        let embedder: embed.Embedder = embed.Embedder.new(url)
+        let res: std.Result<Vec<Vec<f32>>, embed.Error> = try {
+            std.Result.Ok { value: embedder.embed(converted)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match res {
+            std.Result.Ok { value: v } => std.Result.Ok { value: v },
+            std.Result.Err { error: e } => std.Result.Err { error: embed.Error.text(e) },
+        }
+    }
+
+    fn embed_cancelled(move inputs: Vec<media.EmbedInput>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> {
+        let url: str = match base.Settings.config().embedding_url {
+            Option.Some { value: u } => u,
+            Option.None => return std.Result.Err { error: "embedding service is not configured" },
+        }
+        let converted: Vec<embed.Input> = Vec.with_capacity(inputs.len())
+        for i in 0..inputs.len() {
+            match inputs[i].clone() {
+                media.EmbedInput.Text(t) => converted.push(embed.Input.Text(t)),
+                media.EmbedInput.Image(b) => converted.push(embed.Input.Image(b)),
+                media.EmbedInput.Audio(b) => converted.push(embed.Input.Audio(b)),
+            }
+        }
+        let embedder: embed.Embedder = embed.Embedder.new(url)
+        let res: std.Result<Vec<Vec<f32>>, embed.Error> = try {
+            std.Result.Ok { value: embedder.embed_cancelled(converted, cancel, deadline_ns)? }
+        } catch {
+            e => std.Result.Err { error: e },
+        }
+        match res {
+            std.Result.Ok { value: v } => std.Result.Ok { value: v },
+            std.Result.Err { error: e } => std.Result.Err { error: embed.Error.text(e) },
+        }
+    }
+}
+
+/// Live draft creator over the same generation worker as the Add recipe card.
+pub layer MediaDraftCreator: mediapages.DraftCreator needs {
+    sqlite.Db, std.Log, std.sys.Clock, std.sys.Random, aiworker.Worker, proc.Observer,
+} {
+    fn create_draft(
+        user_id: str,
+        prompt: str,
+        evidence_json: Option<str>,
+        source: Option<recipe.Source>,
+    ) -> str fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let evidence: str = match evidence_json {
+            Option.Some { value: v } => v,
+            Option.None => "",
+        }
+        drafts.create_generated_draft(user_id, prompt, evidence, source, active_job())?
+
+        }}
+}
+
+/// Live `photos.PhotoJobs` layer: the photo routes start media's extractor jobs.
+pub layer MediaPhotoJobs: photos.PhotoJobs needs {
+    web.Jobs, media.MediaEnv, media.Ranker, std.sys.Random,
+} {
+    fn ready() -> bool { true }
+    fn thumbs_enabled() -> bool { mediapages.photo_thumbs_enabled() }
+    fn embedder_available() -> bool { mediapages.photo_embedder_available() }
+    fn social_source(sources: Vec<recipe.Source>) -> Option<str> {
+        mediapages.social_source_url(sources)
+    }
+    fn start_recompute(user_id: str, recipe_id: str, title: str, video_url: str) -> bool {
+        mediapages.start_recompute_job(user_id, recipe_id, title, video_url)
+    }
+    fn start_moments(user_id: str, recipe_id: str, video_url: str) -> bool {
+        mediapages.start_moments_job(user_id, recipe_id, video_url)
+    }
+}
+
+/// Live `drafts.VideoImport` layer: Add recipe video links start media's import.
+pub layer MediaVideoImport: drafts.VideoImport needs {
+    web.Jobs, mediapages.RunStore, media.Cleaner, std.sys.Clock, std.sys.Fs,
+    std.sys.Random, media.MediaEnv,
+} {
+    fn start(user_id: str, raw_url: str, notes: str, channels: mediatext.MediaChannels) -> str fails { web.Error } {
+        mediapages.start_import(user_id, raw_url, notes, channels)?
+    }
+}
+
+/// Matches a newly stored draft's steps to its video moment pool.
+pub layer MediaMomentMatcher: drafts.MomentMatcher needs {
+    sqlite.Db, media.Ranker, std.sys.Clock, std.Log, proc.Observer,
+} {
+    fn on_new_draft(user_id: str, draft_id: str) {
+        provide { sqlite.SqlDb } {
+        match mediapages.match_new_draft(user_id, draft_id.clone()) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => {
+                std.Log.warn("Step moments were not matched", [
+                    std.log.Field.Str("draft_id", draft_id),
+                    std.log.Field.Str("error", web.Error.detail(error)),
+                ])
+            },
+        }
+
+        }}
+}
+
+/// Re-matches a recipe's moments in the background after a chat proposal is accepted.
+pub layer MediaRecipeRefresh: chat.RecipeRefresh needs {
+    web.Jobs, media.Ranker, std.sys.Random, std.Log,
+} {
+    fn refresh_recipe(user_id: str, recipe_id: str) {
+        mediapages.spawn_recipe_refresh(user_id, recipe_id)
+    }
+}
+
+/// Live base account cleanup: cancels and forgets the account's jobs and streams
+/// (model lists are cleared by AiAccountCleanup and media runs by MediaAccountCleanup).
+pub layer AccountCleanup.Live: accounts.AccountCleanup needs { web.Jobs } {
+    fn ready() -> bool { true }
+    fn forget_account(user_id: str) {
+        web.Jobs.forget_owner(user_id)
+    }
+    fn forget_recipes(_endpoints: Vec<str>, _recipes: Vec<str>) {}
+    fn revoke_cloud_token(_hub_url: str, _token: str) {}
+}
+
+/// Account deletion drops the deleted account's media runs and retained frames,
+/// then continues to the next cleanup layer.
+pub layer MediaAccountCleanup: accounts.AccountCleanup needs {
+    accounts.AccountCleanup, mediapages.RunStore, web.Jobs, std.sys.Fs,
+} {
+    fn forget_account(user_id: str) {
+        mediapages.forget_account_runs(user_id)
+        accounts.AccountCleanup.forget_account(user_id)
+    }
+    ..
+}
+
+/// Account deletion drops cached AI catalogues for the deleted endpoints, then
+/// continues to the next cleanup layer.
+pub layer AiAccountCleanup: accounts.AccountCleanup needs {
+    accounts.AccountCleanup, setup.ModelStore, aiworker.Worker,
+} {
+    fn forget_recipes(endpoints: Vec<str>, recipes: Vec<str>) {
+        for endpoint in endpoints.clone() {
+            setup.ModelStore.forget(endpoint.clone())
+            aiworker.Worker.forget_models(endpoint.clone())
+        }
+        accounts.AccountCleanup.forget_recipes(endpoints, recipes)
+    }
+    ..
+}
+
+/// Logs process diagnostics through the normal logger instead of dropping them.
+pub layer LogObserver: proc.Observer needs { proc.Observer, std.Log } {
+    fn stderr_line(label: str, line: str, warn: bool) {
+        if warn {
+            std.Log.warn(line, [std.log.Field.Str("worker", label)])
+        } else {
+            std.Log.debug(line, [std.log.Field.Str("worker", label)])
+        }
+    }
+    fn cleanup_failed(label: str, path: str, kind: std.sys.IoKind) {
+        std.Log.warn(label, [
+            std.log.Field.Str("path", path),
+            std.log.Field.Str("error", kind.message()),
+        ])
+    }
+    fn shutdown_unclean(event: proc.ObserverShutdown) {
+        std.Log.warn("A worker did not shut down cleanly", [
+            std.log.Field.Str("worker", event.label),
+            std.log.Field.Bool("incomplete", event.incomplete),
+            std.log.Field.Bool("cancelled", event.cancelled),
+            std.log.Field.Bool("group_alive", event.group_alive),
+        ])
+    }
+    fn log_info(message: str, fields: Vec<(str, str)>) {
+        let summary: str = ""
+        for i in 0..fields.len() {
+            if i > 0u64 { summary.push(" ") }
+            summary.push(fields[i].0.clone())
+            summary.push("=")
+            summary.push(fields[i].1.clone())
+        }
+        std.Log.info(message, [std.log.Field.Str("fields", summary.clone())])
+    }
+    fn log_warn(message: str, fields: Vec<(str, str)>) {
+        let summary: str = ""
+        for i in 0..fields.len() {
+            if i > 0u64 { summary.push(" ") }
+            summary.push(fields[i].0.clone())
+            summary.push("=")
+            summary.push(fields[i].1.clone())
+        }
+        std.Log.warn(message, [std.log.Field.Str("fields", summary.clone())])
+    }
+    ..
+}

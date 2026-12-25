@@ -1,0 +1,120 @@
+/// Differential tests for migration 0100: old vs rewritten sync triggers on C, then on bsqlite.
+namespace sqlite
+
+priv fn trigger_dump_script() -> str {
+    let s: str = ""
+    s.push("SELECT 'sync|'||doc_id||'|'||user_id||'|'||kind||'|'||recipe_id||'|'||seq||'|'||deleted||'|'||(deleted_at IS NOT NULL) FROM sync_docs ORDER BY doc_id;\n")
+    s.push("SELECT 'counter|'||id||'|'||seq FROM sync_counter;\n")
+    s.push("SELECT 'users|'||id||'|'||username FROM users ORDER BY id;\n")
+    s.push("SELECT 'recipes|'||id||'|'||user_id||'|'||title||'|'||description FROM recipes ORDER BY id;\n")
+    s.push("SELECT 'blocks|'||id||'|'||recipe_id||'|'||section||'|'||position||'|'||text||'|'||optional FROM recipe_blocks ORDER BY id;\n")
+    s.push("SELECT 'versions|'||id||'|'||recipe_id||'|'||version||'|'||label FROM recipe_versions ORDER BY id;\n")
+    s.push("SELECT 'notes|'||id||'|'||user_id||'|'||recipe_id||'|'||coalesce(version, -1)||'|'||body FROM recipe_notes ORDER BY id;\n")
+    s.push("SELECT 'chat|'||id||'|'||user_id||'|'||recipe_id||'|'||role||'|'||status||'|'||change_state||'|'||content FROM recipe_chat_messages ORDER BY id;\n")
+    s.push("SELECT 'sources|'||id||'|'||recipe_id||'|'||position FROM recipe_sources ORDER BY id;\n")
+    s.push("SELECT 'steps|'||id||'|'||step_id||'|'||position||'|'||text FROM recipe_step_ingredients ORDER BY id;\n")
+    s
+}
+
+priv fn trigger_ops_script(include_portable: bool) -> str {
+    let all: Vec<Migration> = migrations()
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..all.len() {
+        let portable: bool = all[i].description == "portable sync triggers"
+        if include_portable || !portable {
+            b.push_str(all[i].up)
+            b.push_byte(59u8)
+            b.push_byte(10u8)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+test "0100 triggers equal original triggers on C and give the same sync_docs on bsqlite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-triggers")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let old_db = std.r#test.TempDir.join(dir, "old.db")?
+        let new_db = std.r#test.TempDir.join(dir, "new.db")?
+        let b_db = std.r#test.TempDir.join(dir, "b.db")?
+        let old_sql = std.r#test.TempDir.join(dir, "old.sql")?
+        let new_sql = std.r#test.TempDir.join(dir, "new.sql")?
+        let ops_sql = std.r#test.TempDir.join(dir, "ops.sql")?
+        let dump_sql = std.r#test.TempDir.join(dir, "dump.sql")?
+        std.sys.Fs.write_atomic(old_sql, trigger_ops_script(false))?
+        std.sys.Fs.write_atomic(new_sql, trigger_ops_script(true))?
+        std.sys.Fs.write_atomic(dump_sql, trigger_dump_script())?
+        let gen_script = if std.sys.Fs.exists("pkg/sqlite/fixtures/gen_trigger_ops.py")? {
+            "pkg/sqlite/fixtures/gen_trigger_ops.py"
+        } else if std.sys.Fs.exists("fixtures/gen_trigger_ops.py")? {
+            "fixtures/gen_trigger_ops.py"
+        } else {
+            "../pkg/sqlite/fixtures/gen_trigger_ops.py"
+        }
+        let gen = sh_status("python3 '$gen_script' 12345 > '$ops_sql'")?
+        assert gen.status is std.sys.Exit.Code { code: 0 }
+        let ops_text = std.sys.Fs.read_text(ops_sql)?
+        let o0 = sh_status("sqlite3 -bail '$old_db' < '$old_sql'")?
+        assert o0.status is std.sys.Exit.Code { code: 0 }
+        let n0 = sh_status("sqlite3 -bail '$new_db' < '$new_sql'")?
+        assert n0.status is std.sys.Exit.Code { code: 0 }
+        let o1 = sh_status("sqlite3 -bail '$old_db' < '$ops_sql'")?
+        assert o1.status is std.sys.Exit.Code { code: 0 }
+        let n1 = sh_status("sqlite3 -bail '$new_db' < '$ops_sql'")?
+        assert n1.status is std.sys.Exit.Code { code: 0 }
+        let old_dump = sh_status("sqlite3 -bail '$old_db' < '$dump_sql'")?
+        let new_dump = sh_status("sqlite3 -bail '$new_db' < '$dump_sql'")?
+        assert old_dump.status is std.sys.Exit.Code { code: 0 }
+        assert new_dump.status is std.sys.Exit.Code { code: 0 }
+        assert old_dump.stdout == new_dump.stdout
+        assert old_dump.stdout.len() > 100u64
+        // Our fresh baseline schema (bsqlite) runs the same sequence identically.
+        provide { Open(b_db, .{}), sqlite.SqlDb } {
+            let n = migrate_embedded()?
+            assert n == migrations().len()
+            sql.exec_script(ops_text)?
+        }
+        let b_dump = sh_status("sqlite3 -bail '$b_db' < '$dump_sql'")?
+        assert b_dump.status is std.sys.Exit.Code { code: 0 }
+        assert b_dump.stdout == old_dump.stdout
+        let check = sh_status("sqlite3 -bail '$b_db' 'pragma integrity_check; pragma foreign_key_check;'")?
+        assert check.status is std.sys.Exit.Code { code: 0 }
+        assert check.stdout == "ok\n"
+        // A C-made schema with 0100 applied also works directly through our driver.
+        let c100_copy = std.r#test.TempDir.join(dir, "c100copy.db")?
+        let copy = sh_status("cp '$new_db' '$c100_copy'")?
+        assert copy.status is std.sys.Exit.Code { code: 0 }
+        provide { Open(c100_copy, .{}), sqlite.SqlDb } {
+            assert sql.scalar<i64>("SELECT count(*) FROM sync_docs", [])? > 0i64
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u_extra','u_extra','x','t')", [])?
+            let _ = sql.exec("INSERT INTO recipes(id,user_id,title,description,created_at,updated_at) VALUES('r_extra','u_extra','t','d','t','t')", [])?
+            assert sql.scalar<str>("SELECT kind FROM sync_docs WHERE doc_id='r_extra'", [])? == "recipe"
+        }
+    }
+}
+
+test "step ingredient and block deletes raise the recipe sync counter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite-step-del")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "step.db")?
+        provide { Open(path, .{}), sqlite.SqlDb } {
+            let _ = migrate_embedded()?
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u0','u','h','t')", [])?
+            let _ = sql.exec("INSERT INTO recipes(id,user_id,title,description,created_at,updated_at) VALUES('r1','u0','t','d','t','t')", [])?
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('b1','r1','step',0,'s')", [])?
+            let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('si1','b1',0,'ing')", [])?
+            let before = sql.scalar<i64>("SELECT seq FROM sync_counter", [])?
+            let _ = sql.exec("DELETE FROM recipe_step_ingredients WHERE id='si1'", [])?
+            let after_step = sql.scalar<i64>("SELECT seq FROM sync_counter", [])?
+            assert after_step == before + 1i64
+            assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id='r1'", [])? == after_step
+            let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('si2','b1',0,'ing')", [])?
+            let before_block = sql.scalar<i64>("SELECT seq FROM sync_counter", [])?
+            let _ = sql.exec("DELETE FROM recipe_blocks WHERE id='b1'", [])?
+            let after_block = sql.scalar<i64>("SELECT seq FROM sync_counter", [])?
+            assert after_block == before_block + 1i64
+            assert sql.scalar<i64>("SELECT seq FROM sync_docs WHERE doc_id='r1'", [])? == after_block
+        }
+    }
+}

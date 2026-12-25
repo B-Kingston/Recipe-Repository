@@ -1,0 +1,228 @@
+/// Shared constants, document types and services of the sync hub.
+namespace syncstore
+
+pub const PAIR_MINUTES: i64 = 10i64
+pub const PAIR_WRONG_ADDRESS_MESSAGE: str = "Too many wrong pairing codes."
+pub const PAIR_INVALIDATED_MESSAGE: str = "Too many wrong codes were tried. Make a new one."
+pub const INVALID_PAIR_CODE_MESSAGE: str = "That pairing code is invalid or has expired."
+pub const MAX_DEVICE_NAME_CHARS: u64 = 80u64
+pub const MAX_BLOB_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+pub const PUSH_DOC_LIMIT: u64 = 100u64
+pub const TOMBSTONE_DAYS: i64 = 180i64
+pub const MAX_SOURCES: u64 = 8u64
+pub const MAX_SOURCE_TITLE_CHARS: u64 = 160u64
+pub const MAX_SOURCE_URL_CHARS: u64 = 600u64
+
+/// One synchronized recipe's checked content, as `RecipeData` carries it into the
+/// library tables.
+pub struct RecipeContent {
+    pub title: str
+    pub plate_name: str
+    pub description: str
+    pub servings: Option<i64>
+    pub serving_choices: Vec<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub folder: str
+    pub cuisine: str
+    pub ingredients: Vec<recipe.SnapshotIngredient>
+    pub steps: Vec<recipe.SnapshotStep>
+    pub sources: Vec<syncmerge.TransferSource>
+}
+
+/// A checked saved-version snapshot (fields of `RecipeSnapshot` in `src/main.rs`).
+pub struct ParsedSnapshot {
+    pub schema_version: u8
+    pub title: str
+    pub plate_name: Option<str>
+    pub description: str
+    pub servings: Option<i64>
+    pub prep_minutes: Option<i64>
+    pub cook_minutes: Option<i64>
+    pub ingredients: Vec<recipe.SnapshotIngredient>
+    pub steps: Vec<recipe.SnapshotStep>
+}
+
+/// Checked content of one synchronized recipe document, matching `SyncedRecipe`.
+pub struct SyncedRecipe {
+    pub id: str
+    pub content: RecipeContent
+    pub ingredient_ids: Vec<str>
+    pub step_ids: Vec<str>
+    pub chart_json: str
+    pub photo: Option<Vec<u8>>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Checked content of one synchronized note document, matching `SyncedNote`.
+pub struct SyncedNote {
+    pub id: str
+    pub recipe_id: str
+    pub version: Option<i64>
+    pub body: str
+    pub photo: Option<Vec<u8>>
+    pub chat_message_id: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Checked content of one synchronized chat document, matching `SyncedChat`.
+pub struct SyncedChat {
+    pub id: str
+    pub recipe_id: str
+    pub role: str
+    pub content: str
+    pub status: str
+    pub change_label: str
+    pub change_state: str
+    pub proposal_json: str
+    pub proposal_base: str
+    pub sources: Vec<syncmerge.TransferSource>
+    pub created_at: str
+}
+
+/// The recipe-table writes of `src/recipes.rs` used when applying a push. The
+/// `library` package provides the database layer; `Library.Test` is the test
+/// layer with the same SQL.
+pub shareable service Library {
+    fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: SyncedRecipe) fails { web.Error };
+    fn delete_synced_recipe(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+    fn apply_synced_version(tx: sql.Tx, user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) fails { web.Error };
+    fn delete_synced_version(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+    fn apply_synced_note(tx: sql.Tx, user_id: str, synced: SyncedNote) fails { web.Error };
+    fn delete_synced_note(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+    fn apply_synced_chat(tx: sql.Tx, user_id: str, synced: SyncedChat) fails { web.Error };
+    fn delete_synced_chat(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+}
+
+/// The QR library boundary (separate package): `(viewBox size, SVG path)` for `text`,
+/// including the four-module quiet zone, as `sync::qr_svg_path` produces with fast_qr.
+pub struct QrError {
+    pub message: str
+}
+
+pub shareable service Qr {
+    fn svg(text: str) -> (u64, str) fails { QrError };
+}
+
+/// One authenticated device row (`src/sync.rs SyncDevice`).
+@derive(Eq)
+pub struct SyncDevice {
+    pub id: str
+    pub user_id: str
+}
+
+/// A device row and its plaintext token (only the token hash is stored).
+pub struct DeviceToken {
+    pub id: str
+    pub token: str
+}
+
+/// One row of `sync_devices` as Settings and `/v1/devices` show it.
+@derive(Eq)
+pub struct DeviceRow {
+    pub id: str
+    pub name: str
+    pub created_at: str
+    pub last_seen_at: str
+    /// Highest number of foreign live recipes ignored by this device since linking.
+    pub ignored_recipes: i64 = 0i64
+}
+
+/// The pairing block shown in Settings after a code is made.
+pub struct PairingView {
+    pub code: str
+    /// `rrhub:1:<base URL>#<code>`, the string the QR encodes.
+    pub url: str
+    pub base_url: str
+    pub svg_path: str
+    pub svg_size: u64
+}
+
+/// `/v1/changes` response fields.
+pub struct ChangesPage {
+    pub docs: Vec<syncmerge.Envelope>
+    pub next: i64
+    pub more: bool
+    pub reset: bool
+}
+
+/// A validated push document ready to apply (`PreparedDoc` in `src/sync.rs`).
+pub struct PreparedDoc {
+    pub id: str
+    pub kind: str
+    pub base_rev: i64
+    pub deleted: bool
+    pub blobs: Vec<str>
+    pub recipe_id: str
+    priv prepared: Option<PreparedKind>
+}
+
+priv enum PreparedKind {
+    Recipe {
+        content: RecipeContent,
+        ingredient_ids: Vec<str>,
+        step_ids: Vec<str>,
+        chart_json: str,
+        photo: Option<str>,
+        created_at: str,
+        updated_at: str,
+    }
+    Version {
+        recipe_id: str,
+        number: i64,
+        label: str,
+        snapshot_json: str,
+        created_at: str,
+    }
+    Note {
+        recipe_id: str,
+        version: Option<i64>,
+        body: str,
+        photo: Option<str>,
+        chat_message_id: Option<str>,
+        created_at: str,
+        updated_at: str,
+    }
+    Chat {
+        recipe_id: str,
+        role: str,
+        content: str,
+        status: str,
+        change_label: str,
+        change_state: str,
+        proposal_json: str,
+        proposal_base: str,
+        sources: Vec<syncmerge.TransferSource>,
+        created_at: str,
+    }
+}
+
+/// Result of applying prepared documents (`ApplyOutcome` in `src/sync.rs`).
+pub struct ApplyOutcome {
+    pub revs: Map<str, i64>
+    pub next: i64
+    /// Recipes whose step moments should be refreshed after commit.
+    pub refresh_recipes: Vec<str>
+    /// Cross-account ids skipped in this batch (revs[id] = 0).
+    pub ignored: Vec<str>
+    /// Distinct foreign live recipes among the ignored documents.
+    pub ignored_recipe_count: u64 = 0u64
+}
+
+/// Result of a push: applied revs, next sequence and recipes to refresh.
+pub struct PushOutcome {
+    pub revs: Map<str, i64>
+    pub next: i64
+    pub refresh_recipes: Vec<str>
+    pub ignored: Vec<str>
+    pub ignored_recipe_count: u64 = 0u64
+}
+
+/// A freshly stored pairing code, and whether no live code existed before it
+/// (so the caller can clear the server-wide pairing limiter, as `pair_settings` does).
+pub struct CreatedPairCode {
+    pub code: str
+    pub taken_empty: bool
+}

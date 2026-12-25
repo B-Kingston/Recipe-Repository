@@ -1,0 +1,235 @@
+namespace proc;
+
+priv fn sh_shell(script: str, timeout_ns: u64, cap: u64) -> RunRequest {
+    let args: Vec<str> = ["-c", script.clone()]
+    RunRequest { program: "/bin/sh", args, timeout_ns, max_output_bytes: cap }
+}
+
+priv fn sh_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000i64 })
+}
+
+priv fn sh_kill_gone(pid: u64) needs { std.sys.Process, std.sys.Clock } {
+    if pid > 0u64 {
+        let _ = try { std.sys.Process.kill(pid, 9i32)?; true } catch { std.os.Errno { .. } => false }
+        let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+        let alive: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
+        while alive && std.sys.Clock.now() < deadline {
+            sh_sleep_ms(10u64)
+            alive = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+}
+
+priv fn sh_outcome_text(o: RunOutcome) -> str {
+    let raw: str = std.text.from_utf8_lossy(o.stdout.view_of())
+    let esc: str = std.text.replace(raw, "\n", "\\n")
+    "ok=true outlen=${o.stdout.len()} inc=${o.incomplete} trunc=${o.truncated} timed=${o.timed_out} cancelled=${o.cancelled} status=${std.text.show(o.status)} out='${esc}'"
+}
+
+/// Returns (incomplete, truncated, timed_out, cancelled) for one way out of the drain rule.
+priv fn sh_case_flags(kind: str) -> (bool, bool, bool, bool)
+    needs { Runner, Observer, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { RunError, std.sys.IoError } {
+    if kind == "eof" {
+        let o = proc.run(sh_shell("printf ok", 5_000_000_000u64, 1024u64))?
+        return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
+    }
+    if kind == "cap" {
+        let o = proc.run(sh_shell("yes o", 5_000_000_000u64, 16u64))?
+        return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
+    }
+    if kind == "timeout" {
+        let o = proc.run(sh_shell("sleep 30", 150_000_000u64, 1024u64))?
+        return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
+    }
+    if kind == "cancel" {
+        let src = std.tasks.CancelSource.new()
+        let peer = std.tasks.CancelSource.share(src)
+        defer std.tasks.CancelSource.close(move peer)
+        defer std.tasks.CancelSource.close(move src)
+        let req = sh_shell("printf 'before\\n'; sleep 30", 30_000_000_000u64, 1024u64)
+        let res: std.Result<RunOutcome, RunError> = scope {
+            let c = fork {
+                sh_sleep_ms(100u64)
+                std.tasks.CancelSource.cancel(peer)
+            }
+            let got: std.Result<RunOutcome, RunError> = try {
+                std.Result.Ok { value: proc.run_cancellable(req, src)? }
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            let _ = std.tasks.Task.join_ok(move c)
+            got
+        }
+        let o: RunOutcome = match res {
+            std.Result.Ok { value } => value,
+            std.Result.Err { error } => fail error,
+        }
+        return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
+    }
+    if kind == "deadline" || kind == "backstop" {
+        let dir: TempDir = TempDir.create_in("/tmp", "sh-case-")?
+        defer TempDir.close_quiet(move dir)
+        let pidfile: str = std.path.join(TempDir.path(dir), "pid")
+        let ready: str = std.path.join(TempDir.path(dir), "ready")
+        let tpl: str = if kind == "deadline" {
+            r#"setsid sh -c 'echo $$ > "@PID@"; touch "@READY@"; sleep 0.2; echo a; sleep 0.4; echo b; sleep 30' & while [ ! -s "@PID@" ] || [ ! -e "@READY@" ]; do sleep 0.01; done
+exit 0
+"#
+        } else {
+            r#"setsid sh -c 'echo $$ > "@PID@"; echo helper; touch "@READY@"; sleep 30' & while [ ! -s "@PID@" ] || [ ! -e "@READY@" ]; do sleep 0.01; done
+exit 0
+"#
+        };
+        let s1: str = std.text.replace(tpl, "@PID@", pidfile)
+        let script: str = std.text.replace(s1, "@READY@", ready)
+        let timeout_ns: u64 = if kind == "deadline" { 400_000_000u64 } else { 5_000_000_000u64 }
+        let o = proc.run(sh_shell(script, timeout_ns, 1024u64))?
+        let pid: u64 = std.num.parse_u64((std.sys.Fs.read_text(pidfile) ?? "").trim()) ?? 0u64
+        sh_kill_gone(pid)
+        return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
+    }
+    if kind == "stop" {
+        let cmd: std.sys.Command = std.sys.command("/bin/sh")
+        let args: Vec<str> = ["-c", "sleep 30"]
+        for a in args { std.sys.arg(mut cmd, a) }
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+        let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+        let pid: i32 = std.sys.IoChild.pid(child).to_i32()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let err: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out_open: bool = true
+        let err_open: bool = true
+        let cap: ShutdownCapture = shutdown_and_capture(
+            move child, pid, move out, move err,
+            1024u64, 1024u64, false, mut out_open, mut err_open,
+            SHUTDOWN_IDLE_NS, 0u64,
+            || -> bool { true },
+            "stop-case",
+        )
+        return (cap.incomplete, cap.truncated, false, cap.cancelled)
+    }
+    // "scope_cancel": cancel the task while the child is still running.
+    let bits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let req = sh_shell("printf 'first\\n'; sleep 0.3; printf 'second\\n'; exit 0", 30_000_000_000u64, 1024u64)
+    scope {
+        let t = fork {
+            let o: std.Result<RunOutcome, RunError> = try { std.Result.Ok { value: proc.run(req)? } } catch { e => std.Result.Err { error: e } }
+            match o {
+                std.Result.Ok { value: out } => {
+                    let b: u64 = (if out.incomplete { 1u64 } else { 0u64 })
+                        | (if out.truncated { 2u64 } else { 0u64 })
+                        | (if out.timed_out { 4u64 } else { 0u64 })
+                        | (if out.cancelled { 8u64 } else { 0u64 })
+                    bits.store(b, std.sync.Ordering.Release)
+                },
+                std.Result.Err { .. } => bits.store(1u64, std.sync.Ordering.Release),
+            }
+        }
+        sh_sleep_ms(150u64)
+        std.tasks.Task.cancel(move t)
+    }
+    let b: u64 = bits.load(std.sync.Ordering.Acquire)
+    let _ = std.sync.Atomic.into_inner<u64>(move bits)
+    return ((b & 1u64) != 0u64, (b & 2u64) != 0u64, (b & 4u64) != 0u64, (b & 8u64) != 0u64)
+}
+
+test "stream read rule: only a zero read is EOF" {
+    let cases: Vec<(std.Result<u64, std.sys.IoError>, bool, StreamStep)> = [
+        (std.Result.Ok { value: 0u64 }, false, StreamStep.Eof),
+        (std.Result.Ok { value: 7u64 }, false, StreamStep.Data),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.TimedOut, "") }, false, StreamStep.Idle),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.WouldBlock, "") }, false, StreamStep.Idle),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.Other { code: 4i32 }, "") }, false, StreamStep.Failed),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.BrokenPipe, "") }, false, StreamStep.Failed),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.Denied, "") }, false, StreamStep.Failed),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.Other { code: 4i32 }, "") }, true, StreamStep.Cancelled),
+        (std.Result.Err { error: std.sys.io(std.sys.IoKind.BrokenPipe, "") }, true, StreamStep.Cancelled),
+    ]
+    for i in 0..cases.len() {
+        let (result, scope_cancelled, want) = cases[i]
+        assert classify_stream_read(result, scope_cancelled) == want
+    }
+}
+
+test "drain exit table: every non-EOF way out sets a flag" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent } {
+        let cases: Vec<(str, bool, bool, bool, bool)> = [
+            ("eof", false, false, false, false),
+            ("cap", false, true, false, false),
+            ("timeout", false, false, true, false),
+            ("cancel", false, false, false, true),
+            ("deadline", true, false, false, false),
+            ("backstop", true, false, false, false),
+            ("stop", false, false, false, true),
+            ("scope_cancel", true, false, false, true),
+        ]
+        for i in 0..cases.len() {
+            let (kind, want_inc, want_trunc, want_timed, want_cancel) = cases[i]
+            let (inc, trunc, timed, cancelled) = sh_case_flags(kind)?
+            assert inc == want_inc && trunc == want_trunc && timed == want_timed && cancelled == want_cancel
+            if kind != "eof" {
+                assert inc || trunc || timed || cancelled
+            }
+        }
+    }
+}
+
+test "f_scope_cancel_task150 marks cancelled and incomplete without losing clean-success rule" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "f-sct-")?
+        defer TempDir.close_quiet(move dir)
+        let pidfile: str = std.path.join(TempDir.path(dir), "pid")
+        let ready: str = std.path.join(TempDir.path(dir), "ready")
+        let outfile: str = std.path.join(TempDir.path(dir), "out")
+        let script: str = "setsid sh -c 'echo $$ > '$pidfile'; echo first; touch '$ready'; sleep 0.3; echo second; sleep 30' & while [ ! -s '$pidfile' ] || [ ! -e '$ready' ]; do sleep 0.01; done; exit 0"
+        scope {
+            let t = fork {
+                let o: std.Result<RunOutcome, RunError> = try { std.Result.Ok { value: proc.run(sh_shell(script, 10_000_000_000u64, 1024u64))? } } catch { e => std.Result.Err { error: e } }
+                let txt: str = match o {
+                    std.Result.Ok { value: out } => sh_outcome_text(out),
+                    std.Result.Err { error: e } => "ok=false err=${std.text.show(e)}",
+                }
+                std.sys.write_text(outfile, txt) ?? ()
+            }
+            sh_sleep_ms(150u64)
+            std.tasks.Task.cancel(move t)
+        }
+        let txt: str = std.sys.Fs.read_text(outfile) ?? "noout"
+        let pid: u64 = std.num.parse_u64((std.sys.Fs.read_text(pidfile) ?? "").trim()) ?? 0u64
+        sh_kill_gone(pid)
+        assert txt.contains("ok=true")
+        assert txt.contains("cancelled=true")
+        assert txt.contains("inc=true")
+        assert !txt.contains("trunc=true") && !txt.contains("timed=true")
+        assert txt.contains("out='first\\n'")
+    }
+}
+
+test "f_scope_cancel_running_child marks cancelled and incomplete" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent } {
+        let dir: TempDir = TempDir.create_in("/tmp", "f-scr-")?
+        defer TempDir.close_quiet(move dir)
+        let outfile: str = std.path.join(TempDir.path(dir), "out")
+        let script: str = "echo first; sleep 0.3; echo second; exit 0"
+        scope {
+            let t = fork {
+                let o: std.Result<RunOutcome, RunError> = try { std.Result.Ok { value: proc.run(sh_shell(script, 10_000_000_000u64, 1024u64))? } } catch { e => std.Result.Err { error: e } }
+                let txt: str = match o {
+                    std.Result.Ok { value: out } => sh_outcome_text(out),
+                    std.Result.Err { error: e } => "ok=false err=${std.text.show(e)}",
+                }
+                std.sys.write_text(outfile, txt) ?? ()
+            }
+            sh_sleep_ms(150u64)
+            std.tasks.Task.cancel(move t)
+        }
+        let txt: str = std.sys.Fs.read_text(outfile) ?? "noout"
+        assert txt.contains("ok=true")
+        assert txt.contains("cancelled=true")
+        assert txt.contains("inc=true")
+        assert !txt.contains("trunc=true") && !txt.contains("timed=true")
+        assert txt.contains("out='first\\n'")
+    }
+}

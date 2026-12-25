@@ -1,0 +1,15 @@
+/// Delete-recipe confirmation page (templates/delete.html).
+namespace views
+
+@derive(std.Json)
+pub struct DeleteView {
+    pub account_menu: Option<AccountMenu>
+    pub recipe: Recipe
+}
+
+pub fn DeleteView.to_value(move view: DeleteView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("recipe", view.recipe.to_value()),
+    ])
+}

@@ -1,0 +1,185 @@
+/// Small JSON value helpers used by the OpenAI-style layers.
+namespace openai;
+
+priv const JSON_OPTIONS: std.json.ParseOptions = std.json.ParseOptions {
+    max_depth: 127u64,
+    surrogates: .Reject,
+}
+
+/// Structural tokens (`{`, `[`, `,`, `:`) outside strings. Bounds DOM memory before
+/// parsing: an 8 MiB body of empty objects would otherwise allocate millions of values.
+/// Recipe replies and other bodies keep the small 131,072 limit. The saved live OpenRouter
+/// model list (924,561 bytes) has 77,473 structural tokens; model lists get 524,288
+/// (6.7x today, over four times room for larger catalogues) without raising reply limits.
+priv const MAX_JSON_STRUCTURE_TOKENS: u64 = 131_072u64;
+pub const MAX_MODEL_LIST_STRUCTURE_TOKENS: u64 = 524_288u64;
+
+/// Counts structural tokens outside JSON strings.
+pub fn json_structure_tokens(bytes: [u8]) -> u64 {
+    let count: u64 = 0u64
+    let in_string: bool = false
+    let escaped: bool = false
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if in_string {
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { in_string = false }
+        } else if b == '"' { in_string = true }
+        else if b == '{' || b == '[' || b == ',' || b == ':' {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn json_structure_within_limit(bytes: [u8], limit: u64) -> bool {
+    let count: u64 = 0u64
+    let in_string: bool = false
+    let escaped: bool = false
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if in_string {
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { in_string = false }
+        } else if b == '"' { in_string = true }
+        else if b == '{' || b == '[' || b == ',' || b == ':' {
+            count += 1u64
+            if count > limit { return false }
+        }
+    }
+    true
+}
+
+/// Parses one strict JSON value, or None. A body with absurd structural token
+/// counts is refused before the DOM is built.
+pub fn parse_json_bytes(bytes: [u8]) -> Option<std.json.Value> {
+    parse_json_bytes_with_limit(bytes, MAX_JSON_STRUCTURE_TOKENS)
+}
+
+pub fn parse_json_bytes_with_limit(bytes: [u8], limit: u64) -> Option<std.json.Value> {
+    if !json_structure_within_limit(bytes, limit) { return .None }
+    try {
+        let doc: std.json.Doc = std.json.Doc.parse_bytes_with(bytes, JSON_OPTIONS)?
+        .Some(doc.root().to_value())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn parse_json_text(text: str) -> Option<std.json.Value> {
+    parse_json_bytes(text)
+}
+
+pub fn parse_json_text_with_limit(text: str, limit: u64) -> Option<std.json.Value> {
+    parse_json_bytes_with_limit(text, limit)
+}
+
+pub fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn j_bool(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn j_null() -> std.json.Value { .Null }
+
+pub fn j_u64(n: u64) -> std.json.Value {
+    let s: str = ""
+    s.push_u64(n)
+    .Number { value: std.json.Number { text: s } }
+}
+
+pub fn j_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    for e in entries { ob.push(e.0, e.1) }
+    ob.finish()
+}
+
+pub fn j_arr(move items: Vec<std.json.Value>) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in move items { list.push(item) }
+    .List { items: list }
+}
+
+/// ASCII case-insensitive substring search for error matching.
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h: str = std.text.ascii_lower_str(haystack)
+    let n: str = std.text.ascii_lower_str(needle)
+    h.contains(n)
+}
+
+/// First value of `key` in a JSON object, cloned, or None.
+pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Elements of an array value, or None when it is not an array.
+pub fn items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items: list } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..list.len() { out.push(list.get(i).clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn get_items(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match v.get_view(key) {
+        .Some(x) => items(x.clone()),
+        .None => .None,
+    }
+}
+
+/// Removes NULs the way the Node worker's sanitizer does not need to; keeps text intact.
+pub fn bounded_detail(text: str, max_bytes: u64) -> str {
+    let trimmed: str = text.trim()
+    let n: u64 = trimmed.len()
+    if n <= max_bytes { return trimmed.clone() }
+    let end: u64 = max_bytes
+    while end > 0u64 && !trimmed.is_char_boundary(end) { end -= 1u64 }
+    trimmed[0..end].clone()
+}
+
+/// Parses a tool call's arguments: an object value verbatim, or a JSON text that must
+/// hold an object (empty/whitespace means an empty object). Anything else is a clean error.
+pub fn parse_tool_arguments(a: std.json.Value) -> std.json.Value fails { llm.Error } {
+    match a {
+        .Object { .. } => a,
+        .Str { value } => {
+            if value.trim().is_empty() { return j_obj([]) }
+            match parse_json_text(value) {
+                .Some(v) => match v {
+                    .Object { .. } => v,
+                    _ => fail llm.Error.bad_reply("Tool call arguments were not a JSON object."),
+                },
+                .None => fail llm.Error.bad_reply("Tool call arguments were not valid JSON."),
+            }
+        },
+        .Null => j_obj([]),
+        _ => fail llm.Error.bad_reply("Tool call arguments had the wrong type."),
+    }
+}

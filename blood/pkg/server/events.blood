@@ -1,0 +1,14 @@
+/// Publishing to live SSE streams from outside the reactor requires waking the reactor's poller:
+/// `http.SseHub.publish` only queues frames in memory. Use [[publish_event]] from background
+/// tasks/channels instead of calling `SseHub.publish` directly.
+namespace server
+
+/// Publishes `frame` to SSE `topic` and wakes the server reactor with `wake` when at least one
+/// subscriber accepted the frame. Returns the number of subscribers the hub queued it for.
+pub fn publish_event(wake: http.ServerHandle, topic: str, frame: http.SseFrame) -> u64 needs { http.SseHub } {
+    let n: u64 = http.SseHub.publish(topic, frame)
+    if n > 0u64 {
+        wake.wake()
+    }
+    n
+}

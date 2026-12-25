@@ -1,0 +1,14 @@
+/// `base`: the small shared pieces of `src/main.rs` that every feature needs: timestamps, ids,
+/// settings read once at start, form text helpers and database errors.
+Package {
+    name: "base"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["getpeername"] }
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "scale", caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

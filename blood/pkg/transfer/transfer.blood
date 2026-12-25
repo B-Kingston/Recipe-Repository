@@ -1,0 +1,1322 @@
+/// `transfer`: JSON export and import of recipes (feature 25), from `src/transfer.rs`.
+/// Exports are byte-identical to the Android app's `RecipeTransfer.kt` format.
+namespace transfer
+
+priv const FEATURE: u32 = 25
+priv const R_PAGE: u32 = 1
+priv const R_IMPORT: u32 = 2
+priv const R_EXPORT_ALL: u32 = 3
+priv const R_EXPORT_ONE: u32 = 4
+
+/// Largest upload the import accepts.
+pub const IMPORT_LIMIT: u64 = 67_108_864u64
+const FORMAT: str = "recipe-repository"
+const VERSION: u64 = 1u64
+
+fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
+fn bytes_vec(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(d.len)
+    for b in d { v.push(b) }
+    v
+}
+
+@derive(Eq)
+priv struct TransferRecipe {
+    priv title: str = ""
+    priv plate_name: str = ""
+    priv description: str = ""
+    priv servings: Option<i64> = .None
+    priv serving_choices: Vec<i64> = []
+    priv prep_minutes: Option<i64> = .None
+    priv cook_minutes: Option<i64> = .None
+    priv folder: str = ""
+    priv cuisine: str = ""
+    priv ingredients: Vec<TransferIngredient> = []
+    priv steps: Vec<TransferStep> = []
+    priv sources: Vec<TransferSource> = []
+    priv photo: Option<str> = .None
+    priv versions: Vec<TransferVersion> = []
+    priv chat: Vec<TransferChat> = []
+    priv notes: Vec<TransferNote> = []
+}
+
+@derive(Eq)
+priv struct TransferIngredient {
+    priv name: str = ""
+    priv quantity: str = ""
+    priv unit: str = ""
+    priv optional: bool = false
+}
+
+@derive(Eq)
+priv struct TransferStep {
+    priv text: str = ""
+    priv ingredients: Vec<str> = []
+}
+
+@derive(Eq)
+priv struct TransferSource {
+    priv title: str = ""
+    priv url: str = ""
+}
+
+@derive(Eq)
+priv struct TransferVersion {
+    priv version: i64 = 0i64
+    priv label: str = ""
+    priv created_at: str = ""
+    priv snapshot: std.json.Value = .Null
+}
+
+@derive(Eq)
+priv struct TransferChat {
+    priv role: str = ""
+    priv content: str = ""
+    priv status: str = ""
+    priv change_label: str = ""
+    priv change_state: str = ""
+    priv sources: Vec<TransferSource> = []
+    priv created_at: str = ""
+}
+
+@derive(Eq)
+priv struct TransferNote {
+    priv version: Option<i64> = .None
+    priv body: str = ""
+    priv photo: Option<str> = .None
+    priv chat_message: Option<i64> = .None
+    priv created_at: str = ""
+    priv updated_at: str = ""
+}
+
+// ---- JSON value access and serde-like errors ----
+
+fn field_of(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let idx: Option<u64> = .None
+            for i in 0u64..n {
+                if keys.get(i) == key { idx = .Some(i) }
+            }
+            match idx {
+                .Some(i) => .Some(values.get(i).clone()),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn debug_str(s: str) -> str {
+    let out: str = "\""
+    for cp: u32 in s.chars() {
+        if cp == '"' { out.push("\\\"") }
+        else if cp == '\\' { out.push("\\\\") }
+        else if cp == '\n' { out.push("\\n") }
+        else if cp == '\r' { out.push("\\r") }
+        else if cp == '\t' { out.push("\\t") }
+        else if cp < 32u32 { out.push("\\u{"); out.push(hex_lower(cp)); out.push("}") }
+        else { out.push(std.text.from_scalar(cp)) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_lower(n: u32) -> str {
+    let out: str = ""
+    let digits: str = "0123456789abcdef"
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let shift: u32 = 28u32 - i * 4u32
+        let v: u64 = ((n >> shift) & 15u32).to_u64()
+        out.push(digits[v..v + 1u64].clone())
+        i += 1u32
+    }
+    out
+}
+
+priv fn describe(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => "boolean `$value`",
+        .Number { value } => num_describe(value),
+        .Str { value } => "string ${debug_str(value)}",
+        .List { .. } => "sequence",
+        .Object { .. } => "map",
+    }
+}
+
+priv fn num_describe(num: std.json.Number) -> str {
+    let text: str = num.text
+    let is_float: bool = false
+    for i in 0u64..text.len() {
+        let c: u8 = text.byte(i)
+        if c == '.' || c == 'e' || c == 'E' { is_float = true }
+    }
+    if is_float {
+        "floating point `$text`"
+    } else {
+        "integer `$text`"
+    }
+}
+
+priv fn invalid_type(v: std.json.Value, expected: str) -> str {
+    "invalid type: ${describe(v)}, expected $expected"
+}
+
+fn get_str_field(obj: std.json.Value, key: str, default: str) -> Result<str, str> {
+    match field_of(obj, key) {
+        .None => .Ok(default.clone()),
+        .Some(v) => match v {
+            .Str { value } => .Ok(value.clone()),
+            _ => .Err(invalid_type(v, "a string")),
+        },
+    }
+}
+
+fn get_opt_str(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match field_of(obj, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Null => .Ok(.None),
+            .Str { value } => .Ok(.Some(value.clone())),
+            _ => .Err(invalid_type(v, "a string")),
+        },
+    }
+}
+
+fn get_bool_field(obj: std.json.Value, key: str) -> Result<bool, str> {
+    match field_of(obj, key) {
+        .None => .Ok(false),
+        .Some(v) => match v {
+            .Bool { value } => .Ok(value),
+            _ => .Err(invalid_type(v, "a boolean")),
+        },
+    }
+}
+
+fn parse_u64_text(text: str) -> Option<u64> {
+    if text.len() == 0u64 { return .None }
+    if text.byte(0u64) == '0' && text.len() > 1u64 { return .None }
+    let n: u64 = 0u64
+    for i in 0u64..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10u64 { return .None }
+        n = n * 10u64 + d
+    }
+    .Some(n)
+}
+
+priv fn i64_of_value(v: std.json.Value) -> Result<i64, str> {
+    match v {
+        .Number { value } => {
+            let text: str = value.text
+            let is_float: bool = false
+            for i in 0u64..text.len() {
+                let c: u8 = text.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { is_float = true }
+            }
+            if is_float {
+                return .Err("invalid type: floating point `${text}`, expected i64")
+            }
+            if text.starts_with("-") {
+                match base.parse_i64(text.clone()) {
+                    .Some(n) => .Ok(n),
+                    .None => .Err("invalid type: floating point `${text}`, expected i64"),
+                }
+            } else {
+                match base.parse_i64(text.clone()) {
+                    .Some(n) => .Ok(n),
+                    .None => match parse_u64_text(text.clone()) {
+                        .Some(u) => .Err("invalid value: integer `$u`, expected i64"),
+                        .None => .Err("invalid type: floating point `${text}`, expected i64"),
+                    },
+                }
+            }
+        },
+        .Null => .Err("invalid type: null, expected i64"),
+        .Bool { value } => .Err("invalid type: boolean `$value`, expected i64"),
+        .Str { value } => .Err("invalid type: string ${debug_str(value)}, expected i64"),
+        .List { .. } => .Err("invalid type: sequence, expected i64"),
+        .Object { .. } => .Err("invalid type: map, expected i64"),
+    }
+}
+
+fn get_i64_field(obj: std.json.Value, key: str) -> Result<i64, str> {
+    match field_of(obj, key) {
+        .None => .Ok(0i64),
+        .Some(v) => i64_of_value(v),
+    }
+}
+
+fn get_opt_i64(obj: std.json.Value, key: str) -> Result<Option<i64>, str> {
+    match field_of(obj, key) {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Null => .Ok(.None),
+            _ => match i64_of_value(v) {
+                .Ok(n) => .Ok(.Some(n)),
+                .Err(e) => .Err(e),
+            },
+        },
+    }
+}
+
+fn get_list(obj: std.json.Value, key: str) -> Result<std.json.Value, str> {
+    match field_of(obj, key) {
+        .None => .Ok(.List { items: std.buf.new<std.json.Value>() }),
+        .Some(v) => match v {
+            .List { .. } => .Ok(v),
+            _ => .Err(invalid_type(v, "a sequence")),
+        },
+    }
+}
+
+fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() { out.push(items.get(i).clone()) }
+        },
+        _ => (),
+    }
+    out
+}
+
+// ---- Entry parsing (serde_json::from_value equivalent) ----
+
+fn parse_source(v: std.json.Value) -> Result<TransferSource, str> {
+    match v {
+        .Object { .. } => {
+            let title: str = match get_str_field(v, "title", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let url: str = match get_str_field(v, "url", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(TransferSource { title, url })
+        },
+        _ => .Err(invalid_type(v, "struct TransferSource")),
+    }
+}
+
+fn parse_sources(v: std.json.Value) -> Result<Vec<TransferSource>, str> {
+    let out: Vec<TransferSource> = []
+    for item in list_items(v) {
+        match parse_source(item) {
+            .Ok(s) => out.push(s),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(out)
+}
+
+fn parse_ingredient(v: std.json.Value) -> Result<TransferIngredient, str> {
+    match v {
+        .Object { .. } => {
+            let name: str = match get_str_field(v, "name", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let quantity: str = match get_str_field(v, "quantity", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let unit: str = match get_str_field(v, "unit", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let optional: bool = match get_bool_field(v, "optional") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(TransferIngredient { name, quantity, unit, optional })
+        },
+        _ => .Err(invalid_type(v, "struct TransferIngredient")),
+    }
+}
+
+fn parse_step(v: std.json.Value) -> Result<TransferStep, str> {
+    match v {
+        .Object { .. } => {
+            let text: str = match get_str_field(v, "text", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let list = match get_list(v, "ingredients") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let lines: Vec<str> = []
+            for item in list_items(list) {
+                match item.clone() {
+                    .Str { value } => lines.push(value.clone()),
+                    _ => return .Err(invalid_type(item.clone(), "a string")),
+                }
+            }
+            .Ok(TransferStep { text, ingredients: lines })
+        },
+        _ => .Err(invalid_type(v, "struct TransferStep")),
+    }
+}
+
+fn parse_version(v: std.json.Value) -> Result<TransferVersion, str> {
+    match v {
+        .Object { .. } => {
+            let version: i64 = match get_i64_field(v, "version") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let label: str = match get_str_field(v, "label", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let created_at: str = match get_str_field(v, "createdAt", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let snapshot: std.json.Value = match field_of(v, "snapshot") { .Some(s) => s, .None => .Null }
+            .Ok(TransferVersion { version, label, created_at, snapshot })
+        },
+        _ => .Err(invalid_type(v, "struct TransferVersion")),
+    }
+}
+
+fn parse_chat(v: std.json.Value) -> Result<TransferChat, str> {
+    match v {
+        .Object { .. } => {
+            let role: str = match get_str_field(v, "role", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let content: str = match get_str_field(v, "content", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let status: str = match get_str_field(v, "status", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let change_label: str = match get_str_field(v, "changeLabel", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let change_state: str = match get_str_field(v, "changeState", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let list = match get_list(v, "sources") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let sources: Vec<TransferSource> = match parse_sources(list) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let created_at: str = match get_str_field(v, "createdAt", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(TransferChat { role, content, status, change_label, change_state, sources, created_at })
+        },
+        _ => .Err(invalid_type(v, "struct TransferChat")),
+    }
+}
+
+fn parse_note(v: std.json.Value) -> Result<TransferNote, str> {
+    match v {
+        .Object { .. } => {
+            let version: Option<i64> = match get_opt_i64(v, "version") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let body: str = match get_str_field(v, "body", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let photo: Option<str> = match get_opt_str(v, "photo") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let chat_message: Option<i64> = match get_opt_i64(v, "chatMessage") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let created_at: str = match get_str_field(v, "createdAt", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let updated_at: str = match get_str_field(v, "updatedAt", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            .Ok(TransferNote { version, body, photo, chat_message, created_at, updated_at })
+        },
+        _ => .Err(invalid_type(v, "struct TransferNote")),
+    }
+}
+
+fn parse_recipe(v: std.json.Value) -> Result<TransferRecipe, str> {
+    match v {
+        .Object { .. } => {
+            let title: str = match get_str_field(v, "title", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let plate_name: str = match get_str_field(v, "plateName", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let description: str = match get_str_field(v, "description", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let servings: Option<i64> = match get_opt_i64(v, "servings") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let choices_list = match get_list(v, "servingChoices") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let serving_choices: Vec<i64> = []
+            for item in list_items(choices_list) {
+                match i64_of_value(item) {
+                    .Ok(n) => serving_choices.push(n),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let prep_minutes: Option<i64> = match get_opt_i64(v, "prepMinutes") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let cook_minutes: Option<i64> = match get_opt_i64(v, "cookMinutes") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let folder: str = match get_str_field(v, "folder", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let cuisine: str = match get_str_field(v, "cuisine", "") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let ing_list = match get_list(v, "ingredients") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let ingredients: Vec<TransferIngredient> = []
+            for item in list_items(ing_list) {
+                match parse_ingredient(item) {
+                    .Ok(i) => ingredients.push(i),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let step_list = match get_list(v, "steps") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let steps: Vec<TransferStep> = []
+            for item in list_items(step_list) {
+                match parse_step(item) {
+                    .Ok(s) => steps.push(s),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let src_list = match get_list(v, "sources") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let sources: Vec<TransferSource> = match parse_sources(src_list) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            let photo: Option<str> = match get_opt_str(v, "photo") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let ver_list = match get_list(v, "versions") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let versions: Vec<TransferVersion> = []
+            for item in list_items(ver_list) {
+                match parse_version(item) {
+                    .Ok(x) => versions.push(x),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let chat_list = match get_list(v, "chat") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let chat: Vec<TransferChat> = []
+            for item in list_items(chat_list) {
+                match parse_chat(item) {
+                    .Ok(x) => chat.push(x),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let note_list = match get_list(v, "notes") { .Ok(x) => x, .Err(e) => return .Err(e) }
+            let notes: Vec<TransferNote> = []
+            for item in list_items(note_list) {
+                match parse_note(item) {
+                    .Ok(x) => notes.push(x),
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .Ok(TransferRecipe {
+                title, plate_name, description, servings, serving_choices, prep_minutes, cook_minutes,
+                folder, cuisine, ingredients, steps, sources, photo, versions, chat, notes,
+            })
+        },
+        _ => .Err(invalid_type(v, "struct TransferRecipe")),
+    }
+}
+
+// ---- Envelope and checks ----
+
+/// One-based line and column of byte `at`, as `std.json.Bad.location` reports them.
+priv fn error_location(input: str, at: u64) -> (u64, u64) {
+    let b: [u8] = input
+    let limit: u64 = if at < b.len { at } else { b.len }
+    let line: u64 = 1u64
+    let column: u64 = 1u64
+    for i in 0..limit {
+        if b[i] == '\n' {
+            line += 1u64
+            column = 1u64
+        } else {
+            column += 1u64
+        }
+    }
+    (line, column)
+}
+
+priv fn envelope(input: str) -> Result<Vec<std.json.Value>, str> {
+    // serde_json accepts at most 127 nested containers (its remaining_depth starts at 128).
+    let opts: std.json.ParseOptions = std.json.ParseOptions { max_depth: 127u64, surrogates: .Reject }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes_with(input, opts)?
+    } catch {
+        std.json.Bad { at, .. } => {
+            let loc: (u64, u64) = error_location(input, at)
+            return .Err("The JSON could not be read: not valid JSON at line ${loc.0}, column ${loc.1}.")
+        },
+    }
+    let text_json: std.json.Value = doc.root().to_value()
+    if !(text_json is .Object { .. }) {
+        return .Err("This is not a Recipe Repository JSON file.")
+    }
+    let format: Option<str> = match field_of(text_json, "format") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    if format != .Some(FORMAT.clone()) {
+        return .Err("This is not a Recipe Repository JSON file.")
+    }
+    let version_ok: bool = match field_of(text_json, "version") {
+        .Some(.Number { value }) => parse_u64_text(value.text) == .Some(VERSION),
+        _ => false,
+    }
+    if !version_ok {
+        let shown: str = match field_of(text_json, "version") {
+            .None => "none",
+            .Some(v) => value_to_string(v),
+        }
+        return .Err("This file is version $shown; this app reads version 1.")
+    }
+    match field_of(text_json, "recipes") {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(items.get(i).clone()) }
+            .Ok(out)
+        },
+        _ => .Err("The file has no \"recipes\" list."),
+    }
+}
+
+/// Compact JSON for the version error, sorted object keys as serde_json's BTreeMap.
+priv fn value_to_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => value.text.clone()
+        .Str { value } => std.json.encode<str>(value)
+        .List { items } => {
+            let out: str = "["
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(value_to_string(items.get(i).clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let unique: Vec<str> = []
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                if !unique.contains(k.clone()) { unique.push(k) }
+            }
+            unique.sort()
+            let out: str = "{"
+            let first: bool = true
+            for k in unique {
+                if !first { out.push(",") }
+                first = false
+                let idx: u64 = 0u64
+                for j in 0u64..n { if keys.get(j) == k { idx = j } }
+                out.push(std.json.encode<str>(k.clone()))
+                out.push(":")
+                out.push(value_to_string(values.get(idx).clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Reads an import file. Every recipe must pass, or the file is refused with one line per problem.
+pub fn read(input: str) -> Result<Vec<library.RecipeData>, Vec<str>> {
+    let entries: Vec<std.json.Value> = match envelope(input) {
+        .Ok(v) => v,
+        .Err(e) => return .Err([e]),
+    }
+    if entries.is_empty() { return .Err(["The file has no recipes."]) }
+    let recipes: Vec<library.RecipeData> = []
+    let errors: Vec<str> = []
+    for index in 0u64..entries.len() {
+        let number: u64 = index + 1u64
+        match parse_recipe(entries[index].clone()) {
+            .Err(e) => errors.push("Recipe $number: $e"),
+            .Ok(recipe) => match checked(number, recipe) {
+                .Ok(data) => recipes.push(data),
+                .Err(e) => errors.push(e),
+            },
+        }
+    }
+    if errors.is_empty() { .Ok(recipes) } else { .Err(errors) }
+}
+
+/// An RFC3339 timestamp as chrono 0.4 parses it, rewritten in UTC as `to_rfc3339` writes it.
+pub fn timestamp(text: str) -> Option<str> {
+    let trimmed: str = scale.trim_unicode(text)
+    match scale.parse_rfc3339(trimmed) {
+        .Some(dt) => .Some(scale.UtcTime.format_rfc3339(dt)),
+        .None => .None,
+    }
+}
+
+priv fn non_negative(number: u64, label: str, value: Option<i64>) -> Result<Option<i64>, str> {
+    match value {
+        .Some(n) if n < 0i64 => .Err("Recipe $number: $label cannot be negative."),
+        _ => .Ok(value),
+    }
+}
+
+priv fn is_web_link(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv fn decode_photo(text: str) -> Option<Vec<u8>> {
+    let compact: str = ""
+    for cp: u32 in text.chars() {
+        if !scale.char_is_whitespace(cp) { compact.push(std.text.from_scalar(cp)) }
+    }
+    if compact == "" { return .None }
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(compact, .Standard)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if bytes.len() == 0u64 { .None } else { .Some(bytes) }
+}
+
+priv fn clean_plate_name(name: str) -> str {
+    let words: Vec<str> = []
+    for word in scale.split_whitespace(name) { words.push(word.clone()) }
+    if words.len() == 0u64 { return "" }
+    let joined: str = std.text.join(words, " ")
+    if words.len() > 2u64 || std.text.char_count(joined) > 16u64 { "" } else { joined }
+}
+
+/// Checks one entry and turns it into a `RecipeData`.
+priv fn checked(number: u64, move recipe: TransferRecipe) -> Result<library.RecipeData, str> {
+    let title: str = scale.trim_unicode(recipe.title.clone())
+    if title == "" { return .Err("Recipe $number: the title is required.") }
+    let servings: Option<i64> = match non_negative(number, "servings", recipe.servings) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let choices: Vec<i64> = scale.serving_choices(servings, recipe.serving_choices.view_of())
+    let prep_minutes: Option<i64> = match non_negative(number, "prep time", recipe.prep_minutes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cook_minutes: Option<i64> = match non_negative(number, "cook time", recipe.cook_minutes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ingredients: Vec<recipe.SnapshotIngredient> = []
+    for index in 0u64..recipe.ingredients.len() {
+        let ing = recipe.ingredients[index].clone()
+        let name: str = scale.trim_unicode(ing.name.clone())
+        if name == "" { return .Err("Recipe $number: ingredient ${index + 1u64} has no name.") }
+        ingredients.push(recipe.SnapshotIngredient {
+            name,
+            quantity: scale.trim_unicode(ing.quantity.clone()),
+            unit: scale.trim_unicode(ing.unit.clone()),
+            optional: ing.optional,
+        })
+    }
+    let steps: Vec<recipe.SnapshotStep> = []
+    for index in 0u64..recipe.steps.len() {
+        let step = recipe.steps[index].clone()
+        let text: str = scale.trim_unicode(step.text.clone())
+        if text == "" { return .Err("Recipe $number: step ${index + 1u64} has no text.") }
+        let lines: Vec<str> = []
+        for line in step.ingredients {
+            let t: str = scale.trim_unicode(line.clone())
+            if t != "" { lines.push(t) }
+        }
+        steps.push(recipe.SnapshotStep { text, ingredients: lines })
+    }
+    let sources: Vec<recipe.Source> = []
+    let seen: Vec<str> = []
+    for index in 0u64..recipe.sources.len() {
+        let src = recipe.sources[index].clone()
+        let url: str = scale.trim_unicode(src.url.clone())
+        if !is_web_link(url.clone()) { return .Err("Recipe $number: source ${index + 1u64} is not a web link.") }
+        if !seen.contains(url.clone()) {
+            seen.push(url.clone())
+            sources.push(recipe.Source { title: scale.trim_unicode(src.title.clone()), url })
+        }
+    }
+    let photo: Option<Vec<u8>> = match recipe.photo {
+        .Some(text) => match decode_photo(text) {
+            .Some(bytes) => .Some(bytes),
+            .None => return .Err("Recipe $number: the photo could not be read."),
+        },
+        .None => .None,
+    }
+    let versions: Vec<library.VersionData> = match checked_versions(number, recipe.versions.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let chat: Vec<library.ChatData> = match checked_chat(number, recipe.chat.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let newest_version: i64 = match versions.len() {
+        0u64 => 1i64,
+        _ => versions[versions.len() - 1u64].version.wrapping_add(1i64),
+    }
+    let notes: Vec<library.NoteData> = match checked_notes(number, recipe.notes.clone(), newest_version, chat.len()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let folder: str = match home.Shelf.Dishes.pinnable(scale.trim_unicode(recipe.folder.clone())) {
+        .Some(f) => f.slug,
+        .None => "",
+    }
+    let cuisine: str = match home.Shelf.Cuisines.pinnable(scale.trim_unicode(recipe.cuisine.clone())) {
+        .Some(f) => f.slug,
+        .None => "",
+    }
+    .Ok(library.RecipeData {
+        title,
+        plate_name: clean_plate_name(scale.trim_unicode(recipe.plate_name.clone())),
+        description: scale.trim_unicode(recipe.description.clone()),
+        servings,
+        serving_choices: choices,
+        prep_minutes,
+        cook_minutes,
+        folder,
+        cuisine,
+        ingredients,
+        steps,
+        sources,
+        photo,
+        versions,
+        chat,
+        notes,
+    })
+}
+
+fn checked_versions(number: u64, versions: Vec<TransferVersion>) -> Result<Vec<library.VersionData>, str> {
+    let out: Vec<library.VersionData> = []
+    for index in 0u64..versions.len() {
+        let version = versions[index].clone()
+        let place: u64 = index + 1u64
+        if version.version < 1i64 {
+            return .Err("Recipe $number: saved version $place must be numbered 1 or more.")
+        }
+        if version.version > 1_000_000_000i64 {
+            return .Err("Recipe $number: saved version $place must be numbered at most 1,000,000,000.")
+        }
+        if out.len() > 0u64 && version.version <= out[out.len() - 1u64].version {
+            return .Err("Recipe $number: saved versions must be in ascending order, and version ${version.version} is not.")
+        }
+        let snap_text: str = value_to_string(version.snapshot.clone())
+        let snapshot: recipe.Snapshot = try {
+            std.json.decode<recipe.Snapshot>(snap_text)?
+        } catch {
+            std.json.Bad { .. } => return .Err("Recipe $number: version ${version.version} has a snapshot that could not be read."),
+        }
+        if snapshot.schema_version != library.SNAPSHOT_SCHEMA_VERSION {
+            return .Err("Recipe $number: version ${version.version} has a snapshot that could not be read.")
+        }
+        let created_at: str = match timestamp(version.created_at.clone()) {
+            .Some(v) => v,
+            .None => return .Err("Recipe $number: version ${version.version} has no valid date."),
+        }
+        out.push(library.VersionData {
+            version: version.version,
+            label: scale.trim_unicode(version.label.clone()),
+            created_at,
+            snapshot,
+        })
+    }
+    .Ok(out)
+}
+
+fn checked_chat(number: u64, chat: Vec<TransferChat>) -> Result<Vec<library.ChatData>, str> {
+    let out: Vec<library.ChatData> = []
+    for index in 0u64..chat.len() {
+        let message = chat[index].clone()
+        let data: library.ChatData = match checked_chat_message(
+            number, index + 1u64, message.role.clone(), message.content.clone(),
+            message.status.clone(), message.change_label.clone(), message.change_state.clone(),
+            message.sources.clone(), message.created_at.clone(), false,
+        ) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        out.push(data)
+    }
+    .Ok(out)
+}
+
+fn checked_chat_message(
+    number: u64,
+    place: u64,
+    role: str,
+    content: str,
+    status: str,
+    change_label: str,
+    change_state: str,
+    source_list: Vec<TransferSource>,
+    created_at: str,
+    allow_ready: bool,
+) -> Result<library.ChatData, str> {
+    if !(role == "user" || role == "assistant" || role == "change") {
+        return .Err("Recipe $number: chat message $place has an unknown role.")
+    }
+    if !(status == "done" || status == "failed" || status == "needs_settings") {
+        return .Err("Recipe $number: chat message $place has an unknown status.")
+    }
+    let state_ok: bool = change_state == "" || change_state == "applied" || change_state == "discarded" || change_state == "failed"
+        || (allow_ready && change_state == "ready")
+    if !state_ok {
+        return .Err("Recipe $number: chat message $place has an unknown change state.")
+    }
+    let sources: Vec<recipe.Source> = []
+    for index in 0u64..source_list.len() {
+        let source = source_list[index].clone()
+        let url: str = scale.trim_unicode(source.url.clone())
+        if !is_web_link(url.clone()) {
+            return .Err("Recipe $number: chat message $place has a source that is not a web link.")
+        }
+        sources.push(recipe.Source { title: scale.trim_unicode(source.title.clone()), url })
+    }
+    let created: str = match timestamp(created_at.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Recipe $number: chat message $place has no valid date."),
+    }
+    .Ok(library.ChatData {
+        role: role.clone(),
+        content: content.clone(),
+        status: status.clone(),
+        change_label: scale.trim_unicode(change_label.clone()),
+        change_state: change_state.clone(),
+        sources,
+        created_at: created,
+    })
+}
+
+/// The text of one note, trimmed with Windows line endings folded to `\n`.
+pub fn checked_note_body(number: u64, place: u64, body: str, has_photo: bool) -> Result<str, str> {
+    let text: str = scale.trim_unicode(body.clone()).replace("\r\n", "\n")
+    if text == "" && !has_photo {
+        return .Err("Recipe $number: note $place has no text and no photo.")
+    }
+    .Ok(text)
+}
+
+/// A note's two RFC3339 timestamps, rewritten in UTC.
+pub fn checked_note_dates(number: u64, place: u64, created_at: str, updated_at: str) -> Result<(str, str), str> {
+    let created: str = match timestamp(created_at.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Recipe $number: note $place has no valid date."),
+    }
+    let updated: str = match timestamp(updated_at.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Recipe $number: note $place has no valid date."),
+    }
+    .Ok((created, updated))
+}
+
+fn checked_notes(
+    number: u64,
+    notes: Vec<TransferNote>,
+    newest_version: i64,
+    chat_len: u64,
+) -> Result<Vec<library.NoteData>, str> {
+    let out: Vec<library.NoteData> = []
+    for index in 0u64..notes.len() {
+        let note = notes[index].clone()
+        let place: u64 = index + 1u64
+        let photo: Option<Vec<u8>> = match note.photo {
+            .Some(text) => match decode_photo(text) {
+                .Some(bytes) => .Some(bytes),
+                .None => return .Err("Recipe $number: note $place's photo could not be read."),
+            },
+            .None => .None,
+        }
+        let body: str = match checked_note_body(number, place, note.body.clone(), photo is .Some(_)) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if note.version is .Some(version) && (version < 1i64 || version > newest_version) {
+            return .Err("Recipe $number: note $place is about a version the recipe will not have.")
+        }
+        let chat_message: Option<u64> = match note.chat_message {
+            .None => .None,
+            .Some(at) => {
+                if at >= 0i64 && at.to_u64() < chat_len {
+                    .Some(at.to_u64())
+                } else {
+                    return .Err("Recipe $number: note $place points at a chat message that is not there.")
+                }
+            },
+        }
+        let dates: (str, str) = match checked_note_dates(number, place, note.created_at.clone(), note.updated_at.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        out.push(library.NoteData {
+            version: note.version,
+            body,
+            photo,
+            chat_message,
+            created_at: dates.0,
+            updated_at: dates.1,
+        })
+    }
+    .Ok(out)
+}
+
+// ---- Photos through ffmpeg before saving ----
+
+/// Runs every photo of the file through the upload conversion (dish photo like a
+/// dish-photo upload, note photos like a note-photo upload).
+pub fn normalize_photos(entries: Vec<library.RecipeData>) -> Result<Vec<library.RecipeData>, Vec<str>> needs { photos.Images } {
+    let out: Vec<library.RecipeData> = []
+    let errors: Vec<str> = []
+    for index in 0u64..entries.len() {
+        let number: u64 = index + 1u64
+        let entry = entries[index].clone()
+        let updated = entry.clone()
+        if entry.photo is .Some(raw) {
+            updated.photo = .None
+            let raw_data: Vec<u8> = raw.clone()
+            try {
+                let jpeg: Vec<u8> = photos.Images.normalize(raw_data, photos.DISH_PHOTO_FILTER, true)?
+                updated.photo = .Some(jpeg)
+            } catch {
+                photos.ImageError.Internal(_) => errors.push("Recipe $number: the photo could not be read."),
+                photos.ImageError.BadImage => errors.push("Recipe $number: the photo could not be read."),
+            }
+        }
+        for position in 0u64..entry.notes.len() {
+            if entry.notes[position].photo is .Some(raw) {
+                let raw_data: Vec<u8> = raw.clone()
+                let note_copy = entry.notes[position].clone()
+                note_copy.photo = .None
+                try {
+                    let jpeg: Vec<u8> = photos.Images.normalize(raw_data, photos.NOTE_PHOTO_FILTER, false)?
+                    note_copy.photo = .Some(jpeg)
+                } catch {
+                    photos.ImageError.Internal(_) => errors.push("Recipe $number: note ${position + 1u64}'s photo could not be read."),
+                    photos.ImageError.BadImage => errors.push("Recipe $number: note ${position + 1u64}'s photo could not be read."),
+                }
+                updated.notes[position] = note_copy
+            }
+        }
+        out.push(updated)
+    }
+    if errors.is_empty() { .Ok(out) } else { .Err(errors) }
+}
+
+/// Saves each recipe as a new one in one transaction.
+pub fn save(user_id: str, entries: [library.RecipeData]) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    library.import_recipes(user_id, entries)?
+    ()
+}
+
+// ---- Export JSON ----
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode<str>(s.clone()))
+}
+
+priv fn put_key(mut out: std.bytes.Bytes, key: str) {
+    out.push_str("\"$key\":")
+}
+
+priv fn put_opt_i64(mut out: std.bytes.Bytes, value: Option<i64>) {
+    match value {
+        .Some(n) => out.push_i64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn put_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn put_sources(mut out: std.bytes.Bytes, sources: [recipe.Source]) {
+    out.push_byte('[')
+    for i in 0u64..sources.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"title\":")
+        put_str(mut out, sources[i].title.clone())
+        out.push_str(",\"url\":")
+        put_str(mut out, sources[i].url.clone())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// serde_json's `to_value(RecipeSnapshot)` sorts the keys of the object (a
+/// BTreeMap), unlike the struct-order encoding used in stored snapshots.
+priv fn put_snapshot(mut out: std.bytes.Bytes, snap: recipe.Snapshot) {
+    out.push_str("{\"cookMinutes\":")
+    put_opt_i64(mut out, snap.cook_minutes)
+    out.push_str(",\"description\":")
+    put_str(mut out, snap.description.clone())
+    out.push_str(",\"ingredients\":[")
+    for i in 0u64..snap.ingredients.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ing = snap.ingredients[i].clone()
+        out.push_str("{\"name\":")
+        put_str(mut out, ing.name.clone())
+        out.push_str(",\"optional\":")
+        put_bool(mut out, ing.optional)
+        out.push_str(",\"quantity\":")
+        put_str(mut out, ing.quantity.clone())
+        out.push_str(",\"unit\":")
+        put_str(mut out, ing.unit.clone())
+        out.push_byte('}')
+    }
+    if snap.plate_name is .Some(plate) {
+        out.push_str("],\"plateName\":")
+        put_str(mut out, plate)
+    } else {
+        out.push_byte(']')
+    }
+    out.push_str(",\"prepMinutes\":")
+    put_opt_i64(mut out, snap.prep_minutes)
+    out.push_str(",\"schemaVersion\":")
+    out.push_i64(snap.schema_version.to_i64())
+    out.push_str(",\"servings\":")
+    put_opt_i64(mut out, snap.servings)
+    out.push_str(",\"steps\":[")
+    for i in 0u64..snap.steps.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let step = snap.steps[i].clone()
+        out.push_str("{\"ingredients\":[")
+        for j in 0u64..step.ingredients.len() {
+            if j > 0u64 { out.push_byte(',') }
+            put_str(mut out, step.ingredients[j].clone())
+        }
+        out.push_str("],\"text\":")
+        put_str(mut out, step.text.clone())
+        out.push_byte('}')
+    }
+    out.push_str("],\"title\":")
+    put_str(mut out, snap.title)
+    out.push_byte('}')
+}
+
+priv fn base64_of(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
+    out.push_str("{\"title\":")
+    put_str(mut out, data.title.clone())
+    out.push_str(",\"plateName\":")
+    put_str(mut out, data.plate_name.clone())
+    out.push_str(",\"description\":")
+    put_str(mut out, data.description.clone())
+    out.push_str(",\"servings\":")
+    put_opt_i64(mut out, data.servings)
+    if data.serving_choices.len() > 0u64 {
+        out.push_str(",\"servingChoices\":[")
+        for i in 0u64..data.serving_choices.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_i64(data.serving_choices[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"prepMinutes\":")
+    put_opt_i64(mut out, data.prep_minutes)
+    out.push_str(",\"cookMinutes\":")
+    put_opt_i64(mut out, data.cook_minutes)
+    out.push_str(",\"folder\":")
+    put_str(mut out, data.folder.clone())
+    out.push_str(",\"cuisine\":")
+    put_str(mut out, data.cuisine.clone())
+    out.push_str(",\"ingredients\":[")
+    for i in 0u64..data.ingredients.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ing = data.ingredients[i].clone()
+        out.push_str("{\"name\":")
+        put_str(mut out, ing.name.clone())
+        out.push_str(",\"quantity\":")
+        put_str(mut out, ing.quantity.clone())
+        out.push_str(",\"unit\":")
+        put_str(mut out, ing.unit.clone())
+        out.push_str(",\"optional\":")
+        put_bool(mut out, ing.optional)
+        out.push_byte('}')
+    }
+    out.push_str("],\"steps\":[")
+    for i in 0u64..data.steps.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let step = data.steps[i].clone()
+        out.push_str("{\"text\":")
+        put_str(mut out, step.text.clone())
+        out.push_str(",\"ingredients\":[")
+        for j in 0u64..step.ingredients.len() {
+            if j > 0u64 { out.push_byte(',') }
+            put_str(mut out, step.ingredients[j].clone())
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"sources\":")
+    put_sources(mut out, data.sources.view_of())
+    if data.photo is .Some(photo) {
+        out.push_str(",\"photo\":")
+        put_str(mut out, base64_of(photo.view_of()))
+    }
+    if data.versions.len() > 0u64 {
+        out.push_str(",\"versions\":[")
+        for i in 0u64..data.versions.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let ver = data.versions[i].clone()
+            out.push_str("{\"version\":")
+            out.push_i64(ver.version)
+            out.push_str(",\"label\":")
+            put_str(mut out, ver.label.clone())
+            out.push_str(",\"createdAt\":")
+            put_str(mut out, ver.created_at.clone())
+            out.push_str(",\"snapshot\":")
+            put_snapshot(mut out, ver.snapshot.clone())
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if data.chat.len() > 0u64 {
+        out.push_str(",\"chat\":[")
+        for i in 0u64..data.chat.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let msg = data.chat[i].clone()
+            out.push_str("{\"role\":")
+            put_str(mut out, msg.role.clone())
+            out.push_str(",\"content\":")
+            put_str(mut out, msg.content.clone())
+            out.push_str(",\"status\":")
+            put_str(mut out, msg.status.clone())
+            out.push_str(",\"changeLabel\":")
+            put_str(mut out, msg.change_label.clone())
+            out.push_str(",\"changeState\":")
+            put_str(mut out, msg.change_state.clone())
+            out.push_str(",\"sources\":")
+            put_sources(mut out, msg.sources.view_of())
+            out.push_str(",\"createdAt\":")
+            put_str(mut out, msg.created_at.clone())
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if data.notes.len() > 0u64 {
+        out.push_str(",\"notes\":[")
+        for i in 0u64..data.notes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let note = data.notes[i].clone()
+            out.push_str("{\"version\":")
+            put_opt_i64(mut out, note.version)
+            out.push_str(",\"body\":")
+            put_str(mut out, note.body.clone())
+            if note.photo is .Some(photo) {
+                out.push_str(",\"photo\":")
+                put_str(mut out, base64_of(photo.view_of()))
+            }
+            out.push_str(",\"chatMessage\":")
+            match note.chat_message {
+                .Some(index) => out.push_i64(index.to_i64()),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"createdAt\":")
+            put_str(mut out, note.created_at.clone())
+            out.push_str(",\"updatedAt\":")
+            put_str(mut out, note.updated_at.clone())
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn json_text(entries: Vec<library.RecipeData>, exported_at: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"format\":\"recipe-repository\",\"version\":1,\"exportedAt\":")
+    put_str(mut out, exported_at)
+    out.push_str(",\"recipes\":[")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push_byte(',') }
+        write_recipe(mut out, entries[i].clone())
+    }
+    out.push_str("]}")
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn file_stem(title: str) -> str {
+    let out: str = ""
+    let pending_hyphen: bool = false
+    for cp: u32 in title.chars() {
+        let ascii_alnum: bool = (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9')
+        if ascii_alnum {
+            if pending_hyphen && out.len() > 0u64 { out.push("-") }
+            pending_hyphen = false
+            let lower: str = if cp >= 'A' && cp <= 'Z' { std.text.from_scalar(cp + 32u32) } else { std.text.from_scalar(cp) }
+            out.push(lower)
+        } else {
+            pending_hyphen = true
+        }
+    }
+    if out == "" { "recipe" } else { out }
+}
+
+priv fn json_download(filename: str, entries: Vec<library.RecipeData>) -> server.Reply needs { std.sys.Clock } {
+    let body: str = json_text(entries, library.stamp_now())
+    let disposition: str = "attachment; filename=\"$filename\""
+    let res: http.Response = http.Response.text(200u16, body)
+        .with_content_type("application/json")
+        .with_header("Content-Disposition", disposition)
+    server.Reply.Response(res)
+}
+
+pub fn export_all(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let entries: Vec<library.RecipeData> = try {
+        library.export_library_data(call.session.user_id)?
+    } catch { e => fail sql_failure(e) }
+    let stamp: str = library.stamp_now()
+    let date: str = stamp[0u64..10u64].clone()
+    json_download("recipes-$date.json", entries)
+}
+
+pub fn export_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let id: str = call.param("id")?
+    let data: library.RecipeData = try { library.recipe_data(call.session.user_id, id)? } catch { e => fail sql_failure(e) }
+    let stem: str = file_stem(data.title.clone())
+    json_download("$stem.json", [data])
+}
+
+pub fn page(call: web.Call) -> server.Reply needs { sql.Db, pages.Pages, site.HealthDetail } fails { web.Error } {
+    let notice: str = if call.ctx.flash() == "library_imported" {
+        "Recipes imported. They are in your library now."
+    } else {
+        ""
+    }
+    library_data_page(call, notice, [])?
+}
+
+priv fn library_data_page(call: web.Call, notice: str, errors: Vec<str>) -> server.Reply needs { sql.Db, pages.Pages, site.HealthDetail } fails { web.Error } {
+    let ids: Vec<str> = try { library.library_ids(call.session.user_id)? } catch { e => fail sql_failure(e) }
+    let health: site.HealthStatus = site.HealthDetail.health()
+    let view: views.LibraryDataView = views.LibraryDataView {
+        account_menu: .None,
+        total: ids.len(),
+        notice: notice.clone(),
+        errors: errors.clone(),
+        backup_state: health.backup,
+        backup_at: health.backup_at,
+    }
+    pages.Pages.library_data(call, move view, 200u16)?
+}
+
+priv fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
+    let content_type: str = ctx.header("Content-Type") ?? ""
+    match (try { multipart.boundary_of(content_type)? }) {
+        .Ok(b) => b,
+        .Err(_) => fail web.Error.Rejected { status: 400u16, message: multipart.INVALID_BOUNDARY_MESSAGE },
+    }
+}
+
+pub fn import(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, photos.Images, pages.Pages, site.HealthDetail, web.Jobs } fails { web.Error } {
+    let boundary: str = boundary_for(call.ctx)?
+    let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.import())
+    let upload: Vec<u8> = []
+    let done: bool = false
+    while !done {
+        let part: Option<multipart.Part> = try { cursor.next_part()? } catch {
+            _ => return refused(call, ["The import could not be read. Files are limited to 64 MiB."])?,
+        }
+        match part {
+            .Some(p) => {
+                if p.name == .Some("file") {
+                    let data: [u8] = try { cursor.data()? } catch {
+                        _ => return refused(call, ["The import could not be read. Files are limited to 64 MiB."])?,
+                    }
+                    upload = bytes_vec(data)
+                }
+            },
+            .None => done = true,
+        }
+    }
+    let text: str = try {
+        std.bytes.to_str(upload.view_of())?
+    } catch {
+        std.Malformed { .. } => return refused(call, ["The file is not UTF-8 text."])?,
+    }
+    if scale.trim_unicode(text.clone()) == "" {
+        return refused(call, ["Choose a JSON file to import."])?
+    }
+    let entries: Vec<library.RecipeData> = match read(text) {
+        .Ok(v) => v,
+        .Err(errors) => return refused(call, errors)?,
+    }
+    if !web.Jobs.enter_slow(web.SlowWork.Photo) { fail web.busy_error() }
+    defer web.Jobs.leave_slow(web.SlowWork.Photo)
+    let normalized: Vec<library.RecipeData> = match normalize_photos(entries) {
+        .Ok(v) => v,
+        .Err(errors) => return refused(call, errors)?,
+    }
+    try {
+        save(call.session.user_id, normalized.view_of())?
+    } catch { e => fail sql_failure(e) }
+    server.flash_redirect("/settings/library-data#library-data-import", "library_imported")
+}
+
+priv fn refused(call: web.Call, errors: Vec<str>) -> server.Reply needs { sql.Db, pages.Pages, site.HealthDetail } fails { web.Error } {
+    library_data_page(call, "", errors)?
+}
+
+pub layer Transfer: web.Feature needs { web.Feature, pages.Pages, sqlite.Db, std.sys.Clock, std.sys.Random, photos.Images, site.HealthDetail, web.Jobs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { sqlite.SqlDb } {
+        web.route(mut b, .Get, "/settings/library-data", web.id(FEATURE, R_PAGE))?
+        web.route(mut b, .Post, "/settings/library-data", web.id(FEATURE, R_IMPORT), .Some(multipart.IMPORT_ROUTE_LIMIT))?
+        web.route(mut b, .Get, "/settings/library-data/export", web.id(FEATURE, R_EXPORT_ALL))?
+        web.route(mut b, .Get, "/recipes/{id}/export", web.id(FEATURE, R_EXPORT_ONE))?
+        web.Feature.routes(mut b)?
+
+        }}
+
+    fn handle(mut call: web.Call) -> server.Reply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if !call.is_for(FEATURE) { return web.Feature.handle(mut call)? }
+        match call.route() {
+            R_PAGE => page(call)?,
+            R_IMPORT => import(call)?,
+            R_EXPORT_ALL => export_all(call)?,
+            R_EXPORT_ONE => export_recipe(call)?,
+            _ => fail web.Error.NotFound,
+        }
+
+        }}
+}

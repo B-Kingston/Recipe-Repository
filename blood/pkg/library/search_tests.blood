@@ -1,0 +1,40 @@
+namespace library
+
+test "search index sources candidates embeddings and top vector" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r1", "u1", "Alpha")?
+        seed_recipe("r2", "u2", "Beta")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('b1','r1','ingredient',0,'salt','1','g',0),('b2','r1','step',0,'mix','','',0),('b3','r2','step',0,'cook','','',0)", [])?
+        let all_sources = index_sources(.None)?
+        assert all_sources.len() == 2u64
+        assert all_sources[0u64].blocks.len() == 2u64
+        let only = index_sources(.Some("u1"))?
+        assert only.len() == 1u64 && only[0u64].id == "r1"
+        assert only[0u64].blocks.len() == 2u64
+        let cands = index_candidates(.Some("u1"), false)?
+        assert cands.len() == 1u64 && cands[0u64].stored is .None
+        let base = find_recipe("u1", "r1")?.updated_at
+        store_embedding("r1", "doc one", vector_blob(1.0f32), base)?
+        let cands2 = index_candidates(.Some("u1"), false)?
+        assert cands2.is_empty()
+        let cands_all = index_candidates(.Some("u1"), true)?
+        assert cands_all.len() == 1u64 && cands_all[0u64].stored == .Some("doc one")
+        assert newest_embedding()?.is_none() == false
+        let indexed = indexed_recipes("u1")?
+        assert indexed.len() == 1u64 && indexed[0u64].id == "r1"
+        assert indexed_recipes("u2")?.len() == 0u64
+        confirm_embedding("r1", "doc one", "later")?
+        let stored: str = sql.scalar<str>("SELECT updated_at FROM recipe_embeddings WHERE recipe_id='r1'", [])?
+        assert stored == "later"
+        assert recipe_vector("r1")?.is_some()
+        clear_embeddings()?
+        assert recipe_vector("r1")? is .None
+        assert indexed_recipes("u1")?.is_empty()
+        // A stale built_from skips the store.
+        store_embedding("r1", "old", vector_blob(0.5f32), "never-current")?
+        assert recipe_vector("r1")? is .None
+    }
+}

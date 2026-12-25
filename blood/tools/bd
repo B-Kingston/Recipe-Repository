@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Runs a command in the pinned Blood 0.0.22 container, in the current checkout.
+#   tools/bd blood check
+#   BD_CPUS=1 BD_EXCLUSIVE=1 tools/bd ./bench   (alone, for timing runs)
+# At most BD_SLOTS containers run at once across every checkout on this machine.
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+rel=$(realpath --relative-to="$root" "$PWD")
+slots=${BD_SLOTS:-4}
+lockdir=/tmp/opencode/bd-slots
+mkdir -p "$lockdir"
+# Timing runs hold the gate exclusively; everything else shares it.
+exec 8>"$lockdir/gate"
+if [ -n "${BD_EXCLUSIVE:-}" ]; then flock -x 8; else flock -s 8; fi
+while :; do
+  for i in $(seq 1 "$slots"); do
+    exec 9>"$lockdir/$i"
+    if flock -n 9; then break 2; fi
+  done
+  sleep 1
+done
+# One cache per checkout: Blood's store and object cache are not shared.
+key=$(printf %s "$root" | sha256sum | cut -c1-12)
+home=$HOME/.cache/blood-port/bd-home/$key
+mkdir -p "$home"
+image=${BD_IMAGE:-blood-dev:0.0.22}
+extra=()
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  # Until the image is built: check, lint and VM tests work, native ones do not.
+  echo "bd: $image is missing; only 'blood check', 'blood lint' and 'blood test --engine vm' work" >&2
+  image=rust:1.88-slim
+  extra=(-v "$(realpath "$HOME/.blood/toolchains/v0.0.22"):/opt/blood:ro" -e PATH=/opt/blood:/usr/local/cargo/bin:/usr/bin:/bin)
+fi
+# A linked worktree keeps its Git directory in the main checkout.
+common=$(realpath "$(git rev-parse --git-common-dir)")
+mounts=(-v "$root:$root" -v "$home:/home/dev")
+case "$common" in "$root"/*) ;; *) mounts+=(-v "$common:$common:ro") ;; esac
+for m in ${BD_MOUNTS:-}; do mounts+=(-v "$m"); done
+exec docker run --rm -i --init --log-driver none --user "$(id -u):$(id -g)" \
+  --cpus "${BD_CPUS:-3}" --memory "${BD_MEMORY:-4g}" --pids-limit 2048 \
+  -e HOME=/home/dev -e BLOOD_JOBS="${BD_CPUS:-3}" ${BD_ARGS:-} \
+  "${mounts[@]}" "${extra[@]}" -w "$root/$rel" "$image" "$@"

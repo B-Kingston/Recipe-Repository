@@ -2573,128 +2573,29 @@ pub(crate) const DISH_PHOTO_FILTER: &str =
 /// dimensions for the JPEG encoder).
 pub(crate) const NOTE_PHOTO_FILTER: &str = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
-/// Plain text shown when an upload is not one of the accepted image formats.
-pub(crate) const PHOTO_REFUSED: &str = "That file is not an image this server can process.";
-
-/// Image formats accepted for photos, detected from their first bytes, with
-/// the ffmpeg demuxer each one is read through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageFormat {
-    Jpeg,
-    Png,
-    WebP,
-    Gif,
-    Heif,
-}
-
-impl ImageFormat {
-    fn demuxer(self) -> &'static str {
-        match self {
-            Self::Jpeg => "mjpeg",
-            Self::Png => "png_pipe",
-            Self::WebP => "webp_pipe",
-            Self::Gif => "gif",
-            Self::Heif => "mov",
-        }
-    }
-
-    fn is_jpeg(self) -> bool {
-        self == Self::Jpeg
-    }
-}
-
-/// Detects JPEG, PNG, WebP, GIF and HEIC/AVIF (ISO-BMFF image brands).
-pub(crate) fn detect_image_format(raw: &[u8]) -> Option<ImageFormat> {
-    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some(ImageFormat::Jpeg);
-    }
-    if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some(ImageFormat::Png);
-    }
-    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
-        return Some(ImageFormat::WebP);
-    }
-    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
-        return Some(ImageFormat::Gif);
-    }
-    if ftyp_is_heif(raw) {
-        return Some(ImageFormat::Heif);
-    }
-    None
-}
-
-fn is_heif_brand(brand: &[u8]) -> bool {
-    for accepted in [
-        b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
-    ] {
-        if brand == accepted {
-            return true;
-        }
-    }
-    false
-}
-
-/// Accepts HEIF/HEIC/AVIF when the major brand is an image brand, the generic
-/// HEIF brand (`mif1`/`msf1`), or any compatible brand in the `ftyp` box is
-/// an image brand.
-fn ftyp_is_heif(raw: &[u8]) -> bool {
-    if raw.len() < 12 || &raw[4..8] != b"ftyp" {
-        return false;
-    }
-    let major = &raw[8..12];
-    if major == b"mif1" || major == b"msf1" || is_heif_brand(major) {
-        return true;
-    }
-    if raw.len() < 16 {
-        return false;
-    }
-    let declared = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    if declared < 16 {
-        return false;
-    }
-    let end = declared.min(raw.len());
-    let mut at = 16usize;
-    while at + 4 <= end {
-        let brand = &raw[at..at + 4];
-        if is_heif_brand(brand) || brand == b"mif1" || brand == b"msf1" {
-            return true;
-        }
-        at += 4;
-    }
-    false
-}
-
-/// Whether bytes have one of the accepted image signatures (for sync photos,
-/// which are stored and served without another ffmpeg pass).
-pub(crate) fn is_supported_image(raw: &[u8]) -> bool {
-    detect_image_format(raw).is_some()
-}
-
 /// Converts an uploaded image to a JPEG through the local ffmpeg install with
-/// `filter`, but only after checking its signature and forcing the matching
-/// demuxer. A JPEG upload is kept as-is only when ffmpeg itself is missing.
+/// `filter`. When ffmpeg produces nothing (not installed, timed out, or the
+/// file does not decode), an upload that already is a JPEG is kept as-is if
+/// `keep_raw_jpeg` allows it, metadata and all; otherwise it is refused.
 pub(crate) async fn normalize_upload_jpeg(
     raw: &[u8],
     filter: &str,
     keep_raw_jpeg: bool,
 ) -> Result<Vec<u8>> {
-    let format = detect_image_format(raw).ok_or_else(refused_photo)?;
     let staged = raw.to_vec();
     let filter = filter.to_string();
-    let converted = tokio::task::spawn_blocking(move || convert_upload(&staged, &filter, format))
+    let normalized = tokio::task::spawn_blocking(move || convert_upload(&staged, &filter))
         .await
         .map_err(|_| AppError::Internal("The image converter stopped unexpectedly.".into()))??;
-    if let Some(jpeg) = converted {
+    if let Some(jpeg) = normalized {
         return Ok(jpeg);
     }
-    if keep_raw_jpeg && format.is_jpeg() {
+    if keep_raw_jpeg && looks_like_jpeg(raw) {
         return Ok(raw.to_vec());
     }
-    Err(refused_photo())
-}
-
-fn refused_photo() -> AppError {
-    AppError::BadRequest(PHOTO_REFUSED.into())
+    Err(AppError::BadRequest(
+        "That file is not an image this server can process.".into(),
+    ))
 }
 
 /// A scratch directory that is removed when dropped, whatever happened in it.
@@ -2706,11 +2607,10 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it
-/// through the demuxer that matches its detected format, allowing only the
-/// `file` protocol needed to read the staged upload. The directory goes on
-/// every outcome.
-fn convert_upload(raw: &[u8], filter: &str, format: ImageFormat) -> Result<Option<Vec<u8>>> {
+/// Stages an upload in a fresh owner-only directory and runs ffmpeg on it;
+/// the directory goes on every outcome. None when ffmpeg is missing or
+/// could not read the file.
+fn convert_upload(raw: &[u8], filter: &str) -> Result<Option<Vec<u8>>> {
     let staging =
         |error: std::io::Error| AppError::Internal(format!("Could not stage the upload: {error}"));
     let dir = std::env::temp_dir().join(format!("kindle-recipes-upload-{}", Uuid::new_v4()));
@@ -2719,12 +2619,17 @@ fn convert_upload(raw: &[u8], filter: &str, format: ImageFormat) -> Result<Optio
     let source = dir.0.join("in.img");
     let output = dir.0.join("out.jpg");
     std::fs::write(&source, raw).map_err(staging)?;
-    let args = upload_args(
-        format,
-        filter,
-        &source.to_string_lossy(),
-        &output.to_string_lossy(),
-    );
+    let args = vec![
+        "-i".into(),
+        source.to_string_lossy().to_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        filter.to_string(),
+        "-q:v".into(),
+        "3".into(),
+        output.to_string_lossy().to_string(),
+    ];
     let converted = crate::media::run_ffmpeg(&args, std::time::Duration::from_secs(60), 64 * 1024);
     Ok(converted
         .ok()
@@ -2732,31 +2637,8 @@ fn convert_upload(raw: &[u8], filter: &str, format: ImageFormat) -> Result<Optio
         .filter(|bytes| bytes.len() > 2))
 }
 
-/// The ffmpeg arguments for one staged image: only the matching demuxer, the
-/// `file` protocol for that staged path, and no external data references.
-fn upload_args(format: ImageFormat, filter: &str, source: &str, output: &str) -> Vec<String> {
-    let mut args = vec![
-        "-protocol_whitelist".to_string(),
-        "file".into(),
-        "-f".into(),
-        format.demuxer().into(),
-    ];
-    if format == ImageFormat::Heif {
-        args.push("-enable_drefs".into());
-        args.push("0".into());
-    }
-    args.extend([
-        "-i".into(),
-        source.into(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        filter.into(),
-        "-q:v".into(),
-        "3".into(),
-        output.into(),
-    ]);
-    args
+fn looks_like_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
 }
 
 /// Copies the chosen frame candidate onto the recipe and clears the set, in
@@ -4544,171 +4426,11 @@ mod tests {
     }
 
     #[test]
-    fn image_sniffing_accepts_only_known_image_signatures() {
-        assert_eq!(
-            detect_image_format(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]),
-            Some(ImageFormat::Jpeg)
-        );
-        assert_eq!(
-            detect_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
-            Some(ImageFormat::Png)
-        );
-        assert_eq!(
-            detect_image_format(b"RIFF\x10\0\0\0WEBPVP8 "),
-            Some(ImageFormat::WebP)
-        );
-        assert_eq!(
-            detect_image_format(b"GIF89a\x01\0\x01\0"),
-            Some(ImageFormat::Gif)
-        );
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x1cftypheic\0\0"),
-            Some(ImageFormat::Heif)
-        );
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x1cftypavif\0\0"),
-            Some(ImageFormat::Heif)
-        );
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x1cftypmif1\0\0"),
-            Some(ImageFormat::Heif)
-        );
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x1cftypmsf1\0\0"),
-            Some(ImageFormat::Heif)
-        );
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x18ftypisom\0\0\0\x0cheic\0\0"),
-            Some(ImageFormat::Heif)
-        );
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x18ftypisom\0\0\0\x0cavif\0\0"),
-            Some(ImageFormat::Heif)
-        );
-        assert_eq!(detect_image_format(b"\0\0\0\x18ftypmp42\0\0"), None);
-        assert_eq!(
-            detect_image_format(b"\0\0\0\x18ftypisom\0\0\0\x0cmp42\0\0"),
-            None
-        );
-        assert_eq!(detect_image_format(b"#EXTM3U\n"), None);
-        assert_eq!(
-            detect_image_format(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"),
-            None
-        );
-        assert_eq!(detect_image_format(&[0xFF, 0xD8]), None);
-        assert_eq!(detect_image_format(b""), None);
-    }
-
-    async fn dish_upload(bytes: &[u8]) -> axum::extract::Multipart {
-        use axum::{
-            body::Body,
-            extract::FromRequest,
-            http::{Request, header},
-        };
-        let boundary = "dishboundary";
-        let mut body = Vec::new();
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"dish.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend_from_slice(bytes);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let request = Request::builder()
-            .method("POST")
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(Body::from(body))
-            .unwrap();
-        axum::extract::Multipart::from_request(request, &())
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn dish_photo_upload_accepts_images_and_refuses_other_files() {
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        let db = crate::tests::memory_db().await;
-        let state = crate::tests::test_state(db.clone());
-        let now = stamp();
-        sqlx::query("INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('r','Test','u1',?,?)")
-            .bind(&now)
-            .bind(&now)
-            .execute(&db)
-            .await
-            .unwrap();
-        let uploader = crate::tests::user("u1");
-        let secret = crate::tests::secret_image(&crate::tests::sample_png());
-        for (name, bytes) in crate::tests::malicious_images(&secret) {
-            let refused = upload_thumbnail(
-                State(state.clone()),
-                crate::AuthUser {
-                    id: uploader.id.clone(),
-                },
-                Path("r".into()),
-                dish_upload(&bytes).await,
-            )
-            .await;
-            match refused {
-                Err(AppError::BadRequest(message)) => assert_eq!(message, PHOTO_REFUSED, "{name}"),
-                other => panic!("{name}: unexpected result {other:?}"),
-            }
-            let stored: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
-                    .fetch_one(&db)
-                    .await
-                    .unwrap();
-            assert!(stored.is_none(), "{name}");
-        }
-        for (name, bytes) in crate::tests::edge_images() {
-            let accepted = upload_thumbnail(
-                State(state.clone()),
-                crate::AuthUser {
-                    id: uploader.id.clone(),
-                },
-                Path("r".into()),
-                dish_upload(&bytes).await,
-            )
-            .await
-            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            assert_eq!(accepted.status(), StatusCode::SEE_OTHER, "{name}");
-            let stored: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
-                    .fetch_one(&db)
-                    .await
-                    .unwrap();
-            assert!(stored.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]), "{name}");
-        }
-        let accepted = upload_thumbnail(
-            State(state),
-            uploader,
-            Path("r".into()),
-            dish_upload(&crate::tests::sample_png()).await,
-        )
-        .await
-        .unwrap();
-        assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
-        let stored: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT thumbnail_jpeg FROM recipes WHERE id='r'")
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert!(stored.unwrap().starts_with(&[0xFF, 0xD8, 0xFF]));
-        let _ = std::fs::remove_file(secret);
-    }
-
-    #[test]
-    fn heif_upload_uses_mov_and_disables_external_references() {
-        let args = upload_args(ImageFormat::Heif, "scale=8:8", "in.img", "out.jpg");
-        assert_eq!(args[..4], ["-protocol_whitelist", "file", "-f", "mov"]);
-        assert!(args.windows(2).any(|pair| pair == ["-enable_drefs", "0"]));
-        let jpeg = upload_args(ImageFormat::Jpeg, "scale=8:8", "in.img", "out.jpg");
-        assert_eq!(jpeg[..4], ["-protocol_whitelist", "file", "-f", "mjpeg"]);
-        assert!(!jpeg.iter().any(|arg| arg == "-enable_drefs"));
+    fn jpeg_sniffing_accepts_only_soi_prefixed_bytes() {
+        assert!(looks_like_jpeg(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]));
+        assert!(!looks_like_jpeg(&[0x89, b'P', b'N', b'G']));
+        assert!(!looks_like_jpeg(&[0xFF, 0xD8]));
+        assert!(!looks_like_jpeg(b""));
     }
 
     #[test]

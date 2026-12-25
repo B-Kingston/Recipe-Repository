@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# The finish gate: every package must pass this before review and before merge.
+# Lint names our own files: the release packages have findings we cannot fix.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tools/bd sh -c 'blood check && blood lint $(find pkg -name "*.blood") && blood test'

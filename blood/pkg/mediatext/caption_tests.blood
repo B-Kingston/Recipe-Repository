@@ -1,0 +1,90 @@
+namespace mediatext;
+
+
+test "reads common meta description attributes" {
+    let html = r#"<TITLE>Reel &amp;amp; more</TITLE><meta name="description" content="A&amp;B"><META Property='og:title' content='Recipe video'>"#
+    assert page_meta(html, "description") == Option.Some { value: "A&amp;B" }
+    assert page_meta(html, "og:title") == Option.Some { value: "Recipe video" }
+    assert page_meta(html, "og:description") == Option.None
+    assert page_title(html) == Option.Some { value: "Reel &amp; more" }
+}
+
+test "decodes numeric html entities in captions" {
+    assert decode_entities("jalape&#xf1;o &#x2019; 15&#32;minutes") == "jalapeño ’ 15 minutes"
+}
+
+test "decodes each entity once and keeps stray ampersands" {
+    assert decode_entities("&amp;lt;b&amp;gt;") == "&lt;b&gt;"
+    assert decode_entities("Fish &amp; chips") == "Fish & chips"
+    assert decode_entities("Salt & pepper &unknown; &#; &#xZZ; &") == "Salt & pepper &unknown; &#; &#xZZ; &"
+    assert decode_entities("&quot;hi&quot; &#39;yo&#39;") == "\"hi\" 'yo'"
+}
+
+test "ytdlp text fields are plain text" {
+    let metadata = jv("{\"description\":\"  Mac &amp; cheese  \"}")
+    assert string_field(metadata, "description") == Option.Some { value: "Mac &amp; cheese" }
+    assert string_field(metadata, "title") == Option.None
+}
+
+test "account title keeps only the account when it names the platform or repeats the caption" {
+    let title = "Sarah | Nutrition Student on Instagram: \"Creamy Miso Protein Pasta 🥣 Easily vegan\n\n- Pasta\n- Silken tofu\""
+    let caption = "Creamy Miso Protein Pasta 🥣 Easily vegan\n\n- Pasta\n- Silken tofu"
+    assert account_title(title, caption) == "Sarah | Nutrition Student on Instagram"
+
+    let title = "Mohammed Moosa on Instagram\u{200e}: \"حمسة عيش مع مشاكيك\n\n#food\"\u{200e}"
+    assert account_title(title, "حمسة عيش مع مشاكيك\n\n#food") == "Mohammed Moosa on Instagram"
+
+    assert account_title("chef.anna on Instagram: \"Quick dinner\"", "Totally other text") == "chef.anna on Instagram"
+    assert account_title("chef.anna on Instagram: \"Quick dinner\"", "") == "chef.anna on Instagram"
+    assert account_title("Chef: Bob on Instagram: \"Pasta night\"", "Pasta night") == "Chef: Bob on Instagram"
+    assert account_title("Chef Bob: \"Quick pasta tonight\"", "Quick pasta tonight\n#food") == "Chef Bob"
+
+    for title in [
+        "Creamy Miso Pasta",
+        "Video by sarah.natural.health.guide",
+        "Gran's \"famous\" pasta",
+        "Dinner: \"Pasta\"",
+        "Recipe: 3 ingredients",
+    ] {
+        assert account_title(title, "Something else entirely") == title
+    }
+    assert account_title("  Creamy Miso Pasta ", "") == "Creamy Miso Pasta"
+}
+
+test "duration helpers" {
+    assert resolve_duration(Option.Some(34), Option.Some(40.2)) == Option.Some { value: 34 }
+    assert resolve_duration(Option.None, Option.Some(33.6)) == Option.Some { value: 34 }
+    assert resolve_duration(Option.None, Option.Some(43.4)) == Option.Some { value: 43 }
+    assert resolve_duration(Option.None, Option.None) == Option.None
+    assert resolve_duration(Option.None, Option.Some(0.0)) == Option.None
+    assert resolve_duration(Option.None, Option.Some(std.f64.NAN)) == Option.None
+    assert metadata_duration(jv("{\"duration\":33.6}")) == Option.Some { value: 34 }
+    assert metadata_duration(jv("{\"duration\":0}")) == Option.None
+    assert metadata_duration(jv("{\"title\":\"no duration\"}")) == Option.None
+    let gap = metadata_duration(jv("{\"duration\":0.0}"))
+    assert resolve_duration(gap, Option.Some(12.4)) == Option.Some { value: 12 }
+}
+
+test "quarter turn rotation swaps the probed size" {
+    assert oriented_dimensions(1920, 1080, -90) == (1080, 1920)
+    assert oriented_dimensions(1920, 1080, 270) == (1080, 1920)
+    assert oriented_dimensions(1920, 1080, 180) == (1920, 1080)
+    assert oriented_dimensions(1920, 1080, 0) == (1920, 1080)
+}
+
+test "rule eleven extremes on durations and rotations" {
+    assert oriented_dimensions(10, 20, std.i64.MIN) == (10, 20)
+    assert oriented_dimensions(10, 20, std.i64.MAX) == (10, 20)
+    assert oriented_dimensions(10, 20, -180) == (10, 20)
+    assert whole_seconds(std.f64.MAX) == Option.Some { value: std.u64.MAX }
+    assert whole_seconds(std.f64.MIN) == Option.None
+    assert whole_seconds(std.f64.INFINITY) == Option.None
+    assert whole_seconds(std.f64.NAN) == Option.None
+    assert resolve_duration(Option.None, Option.Some(std.f64.MAX)) == Option.Some { value: std.u64.MAX }
+    assert metadata_duration(jv("{\"duration\":1e308}")) == Option.Some { value: std.u64.MAX }
+    assert metadata_duration(jv("{\"duration\":-1e308}")) == Option.None
+    assert parse_frame_rate("1/0") == Option.None
+    assert parse_frame_rate("1/-1") == Option.None
+    assert parse_frame_rate("1e308/1e-308") == Option.None
+    assert parse_frame_rate(" 30000/1001 ") == Option.Some { value: 30000.0 / 1001.0 }
+}

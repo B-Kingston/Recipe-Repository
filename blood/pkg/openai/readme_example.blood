@@ -1,0 +1,28 @@
+namespace openai;
+
+/// The OpenRouter example in README.md, compiled as part of this package.
+pub fn openrouter_example(move api_key: str) -> str needs { llm.Model } fails { llm.Error } {
+    let options: openai.Options = openai.Options { spec: "openrouter", api_key: api_key }
+    let request: llm.Request = llm.Request {
+        model: "tencent/hy4.1-flash",
+        system: "Answer in one short sentence.",
+        messages: [llm.Message.user("What can I cook with chickpeas and lemon?")],
+    }
+    let reply: llm.Reply = llm.send(request)?
+    let _ = options
+    reply.text()
+}
+
+/// The Responses example in README.md, compiled as part of this package.
+pub fn responses_example(move api_key: str) -> str needs { llm.Model } fails { llm.Error } {
+    let options: openai.Options = openai.Options { spec: "openai", api_key: api_key }
+    let request: llm.Request = llm.Request {
+        model: "gpt-5.6-luna",
+        messages: [llm.Message.user("What can I cook with chickpeas and lemon?")],
+        search: llm.Search.hosted(),
+        effort: .Low,
+    }
+    let reply: llm.Reply = llm.send(request)?
+    let _ = options
+    reply.text()
+}

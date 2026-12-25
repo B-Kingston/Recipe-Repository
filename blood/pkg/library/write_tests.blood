@@ -1,0 +1,397 @@
+namespace library
+
+// src/tests/recipes.rs: moving_a_block_swaps_positions_without_changing_ids
+test "src/tests/recipes.rs moving_a_block_swaps_positions_without_changing_ids" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First'),('second','r','step',1,'Second')", [])?
+        let changed = move_block("u1", "r", "first", "down", .None)?
+        assert changed
+        let ordered = block_positions("r")?
+        assert ordered[0u64].0 == "second" && ordered[0u64].1 == 0i64
+        assert ordered[1u64].0 == "first" && ordered[1u64].1 == 1i64
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_without_a_neighbour_records_no_version
+test "src/tests/recipes.rs moving_a_block_without_a_neighbour_records_no_version" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('only','r','step',0,'Only')", [])?
+        let changed = move_block("u1", "r", "only", "down", .None)?
+        assert !changed
+        assert recipe_versions("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_saves_the_text_submitted_with_the_move_buttons
+test "src/tests/recipes.rs moving_a_block_saves_the_text_submitted_with_the_move_buttons" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First'),('second','r','step',1,'Second')", [])?
+        let changed = move_block("u1", "r", "first", "down", .Some(edit_step("First, edited", .Some("2 eggs"))))?
+        assert changed
+        let ordered = blocks("r")?
+        assert ordered[0u64].id == "second" && ordered[0u64].position == 0i64 && ordered[0u64].text == "Second"
+        assert ordered[1u64].id == "first" && ordered[1u64].position == 1i64 && ordered[1u64].text == "First, edited"
+        let uses = step_ingredients_by_step("r")?
+        let lines: Vec<str> = uses.get("first") ?? []
+        assert lines.len() == 1u64 && lines[0u64] == "2 eggs"
+        let labels = version_labels("u1", "r")?
+        assert labels.len() == 3u64
+        assert labels[0u64] == "Step reordered"
+        assert labels[1u64] == "Step edited"
+        assert labels[2u64] == "Original recipe"
+    }
+}
+
+// src/tests/recipes.rs: moving_the_top_block_still_saves_its_submitted_text
+test "src/tests/recipes.rs moving_the_top_block_still_saves_its_submitted_text" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First')", [])?
+        let changed = move_block("u1", "r", "first", "up", .Some(edit_text("First, edited")))?
+        assert changed
+        let text: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE id='first'", [])?
+        assert text == "First, edited"
+        let labels = version_labels("u1", "r")?
+        assert labels[0u64] == "Step edited"
+        assert labels[1u64] == "Original recipe"
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_with_an_unchanged_form_records_only_the_move
+test "src/tests/recipes.rs moving_a_block_with_an_unchanged_form_records_only_the_move" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First'),('second','r','step',1,'Second')", [])?
+        let changed = move_block("u1", "r", "first", "down", .Some(edit_text("First")))?
+        assert changed
+        let labels = version_labels("u1", "r")?
+        assert labels[0u64] == "Step reordered"
+        assert labels[1u64] == "Original recipe"
+    }
+}
+
+// src/tests/recipes.rs: deleting_a_block_compacts_the_remaining_positions
+test "src/tests/recipes.rs deleting_a_block_compacts_the_remaining_positions" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','ingredient',0,'A'),('b','r','ingredient',1,'B'),('c','r','ingredient',2,'C')", [])?
+        delete_block("u1", "r", "b")?
+        let ordered = block_positions("r")?
+        assert ordered.len() == 2u64
+        assert ordered[0u64].0 == "a" && ordered[0u64].1 == 0i64
+        assert ordered[1u64].0 == "c" && ordered[1u64].1 == 1i64
+    }
+}
+
+// src/tests/recipes.rs: first_edit_keeps_the_original_recipe_as_version_one
+test "src/tests/recipes.rs first_edit_keeps_the_original_recipe_as_version_one" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let changed = update_block("u1", "r", "i1", "Flour", .Some("2"), .Some("cup"), false, .None)?
+        assert changed
+        let original = find_version("u1", "r", 1i64)?
+        assert original.label == "Original recipe"
+        assert original.snapshot.ingredients[0u64].quantity == "1"
+        let edited = find_version("u1", "r", 2i64)?
+        assert edited.label == "Ingredient edited"
+        assert edited.snapshot.ingredients[0u64].quantity == "2"
+    }
+}
+
+// src/tests/recipes.rs: revisions_store_version_snapshots_and_render_read_only
+test "src/tests/recipes.rs revisions store version snapshots and delete rules" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('b1','r','step',0,'Boil water')", [])?
+        let changed = update_recipe("u1", "r", details_servings("Edited", "", "", .Some(4i64)))?
+        assert changed
+        let original = find_version("u1", "r", 1i64)?
+        assert original.label == "Original recipe"
+        assert original.snapshot.title == "Test"
+        assert original.snapshot.steps[0u64].text == "Boil water"
+        let edited = find_version("u1", "r", 2i64)?
+        assert edited.label == "Details edited"
+        assert edited.snapshot.title == "Edited"
+        assert delete_version("u1", "r", 2i64)? is VersionDeleteOutcome.Newest
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                record_version("u1", "r", "Manual edit")?
+                ()
+            }
+        })?
+        assert delete_version("u1", "r", 2i64)? is VersionDeleteOutcome.Deleted
+        assert (try { find_version("u1", "r", 2i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        let _ = sql.exec("DELETE FROM recipe_versions WHERE recipe_id='r' AND version=3", [])?
+        let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+            provide { sql.InTx(tx.id()) } {
+                record_version("u1", "r", "Another edit")?
+                ()
+            }
+        })?
+        assert find_version("u1", "r", 4i64)?.label == "Another edit"
+        assert delete_version("u1", "r", 99i64)? is VersionDeleteOutcome.NotFound
+        assert delete_version("u2", "r", 1i64)? is VersionDeleteOutcome.NotFound
+    }
+}
+
+// src/tests/recipes.rs: restoring_a_version_makes_it_current_and_keeps_the_history
+test "src/tests/recipes.rs restoring_a_version_makes_it_current_and_keeps_the_history" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('s1','r','step',0,'Mix')", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'Flour')", [])?
+        let _ = update_recipe("u1", "r", details_servings("Edited", "", "", .Some(4i64)))?
+        delete_block("u1", "r", "s1")?
+        assert (try { restore_version("u2", "r", 1i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        let original = find_version("u1", "r", 1i64)?.snapshot
+        let changed = restore_version("u1", "r", 1i64)?
+        assert changed
+        let restored = find_version("u1", "r", 4i64)?
+        assert restored.label == "Restored version 1"
+        assert restored.snapshot == original
+        assert restored.snapshot.title == "Test"
+        assert restored.snapshot.steps[0u64].ingredients == ["Flour"]
+        assert find_version("u1", "r", 3i64)?.snapshot.steps.is_empty()
+        let again = restore_version("u1", "r", 1i64)?
+        assert !again
+        assert recipe_versions("u1", "r")?.len() == 4u64
+    }
+}
+
+// src/tests/recipes.rs: every_block_edit_drops_the_chart_and_stamps_the_recipe
+const OLD_STAMP: str = "2000-01-01T00:00:00+00:00"
+
+test "src/tests/recipes.rs every_block_edit_drops_the_chart_and_stamps_the_recipe" {
+    for edit in ["add", "edit", "move", "delete", "restore"] {
+        provide { SeqClock, SeqRandom, sqlite.Memory } {
+            let _ = sqlite.migrate_embedded()?
+            seed_user("u1")?
+            seed_recipe("r", "u1", "Test")?
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','step',0,'First'),('b','r','step',1,'Second')", [])?
+            if edit == "restore" {
+                let _ = update_block("u1", "r", "a", "First, edited", .None, .None, false, .None)?
+            }
+            let _ = sql.exec("UPDATE recipes SET chart_json='{\"version\":1}',updated_at=? WHERE id='r'", [sql.text(OLD_STAMP)])?
+            if edit == "add" {
+                let _ = add_block("u1", "r", "step", "Third", .None, .None, false, .None)?
+            } else if edit == "edit" {
+                let _ = update_block("u1", "r", "a", "First, edited", .None, .None, false, .None)?
+            } else if edit == "move" {
+                let _ = move_block("u1", "r", "a", "down", .None)?
+            } else if edit == "delete" {
+                delete_block("u1", "r", "b")?
+            } else {
+                let _ = restore_version("u1", "r", 1i64)?
+            }
+            let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
+            let updated: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+            assert chart == ""
+            assert updated != OLD_STAMP
+        }
+    }
+}
+
+// src/tests/recipes.rs: saving_an_unchanged_block_keeps_the_chart_and_records_nothing
+test "src/tests/recipes.rs saving_an_unchanged_block_keeps_the_chart_and_records_nothing" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let _ = sql.exec("UPDATE recipes SET chart_json='{\"version\":1}' WHERE id='r'", [])?
+        let changed = update_block("u1", "r", "i1", "Flour", .Some("1"), .Some("cup"), false, .None)?
+        assert !changed
+        let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
+        assert chart == "{\"version\":1}"
+        assert recipe_versions("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/recipes.rs: inferred_step_ingredients_show_but_an_untouched_form_does_not_save_them
+test "src/tests/recipes.rs inferred_step_ingredients_show_but_an_untouched_form_does_not_save_them" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit)VALUES('flour','r','ingredient',0,'plain flour','200','g'),('mix','r','step',0,'Mix 200 g flour with water.','',''),('rest','r','step',1,'Rest.','','')", [])?
+        let changed = move_block("u1", "r", "mix", "down", .Some(edit_step("Mix 200 g flour with water.", .Some(""))))?
+        assert changed
+        let labels = version_labels("u1", "r")?
+        assert labels[0u64] == "Step reordered"
+        assert labels[1u64] == "Original recipe"
+        let links: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_step_ingredients", [])?
+        assert links == 0i64
+    }
+}
+
+// src/tests/recipes.rs: versions_keep_and_restore_the_plate_name
+test "src/tests/recipes.rs versions_keep_and_restore_the_plate_name" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = update_recipe("u1", "r", details("Test", "Roti"))?
+        assert find_version("u1", "r", 1i64)?.snapshot.plate_name == .Some("")
+        assert find_version("u1", "r", 2i64)?.snapshot.plate_name == .Some("Roti")
+        let _ = restore_version("u1", "r", 1i64)?
+        assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == ""
+        let _ = restore_version("u1", "r", 2i64)?
+        assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == "Roti"
+        for (title, expected) in [("Test", "Roti"), ("Older", "")] {
+            let _ = sql.exec("UPDATE recipe_versions SET snapshot=json_remove(json_set(snapshot,'$.title',?),'$.plateName') WHERE recipe_id='r' AND version=1", [sql.text(title)])?
+            let _ = sql.exec("UPDATE recipes SET title='Test',plate_name='Roti',description='Changed' WHERE id='r'", [])?
+            let _ = restore_version("u1", "r", 1i64)?
+            assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == expected
+        }
+    }
+}
+
+// src/tests/recipes.rs: deleting_a_recipe_takes_its_frame_candidates_along
+test "src/tests/recipes.rs deleting_a_recipe_takes_its_frame_candidates_along" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Test")?
+        seed_recipe("keep", "u1", "Keep")?
+        for recipe in ["r", "keep"] {
+            let _ = sql.exec("INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES(?,0,1,X'FFD8FFD9')", [sql.text(recipe)])?
+        }
+        assert (try { delete_recipe("u2", "r")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        delete_recipe("u1", "r")?
+        let candidates = sql.query_as<CandidateRow>("SELECT recipe_id FROM recipe_thumbnail_candidates", [])?
+        assert candidates.len() == 1u64
+        assert candidates[0u64].recipe_id == "keep"
+    }
+}
+
+@derive(sql.Row)
+priv struct CandidateRow {
+    priv recipe_id: str,
+}
+
+// src/tests/folders.rs: pinning_checks_the_folder_and_the_owner_and_leaves_the_recipe_alone (SQL part)
+test "src/tests/folders.rs pinning leaves the recipe alone and checks the owner" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("soup", "u1", "Tom yum")?
+        seed_recipe("theirs", "u2", "Their pie")?
+        let before: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='soup'", [])?
+        assert (try { set_recipe_pin("u1", "theirs", "soups", "")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        set_recipe_pin("u1", "soup", "soups", "thai")?
+        let after: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='soup'", [])?
+        assert before == after
+        let versions: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_versions WHERE recipe_id='soup'", [])?
+        assert versions == 0i64
+        let pin = recipe_pin("u1", "soup")?
+        assert pin.folder == "soups" && pin.cuisine == "thai"
+        assert (try { recipe_pin("u2", "soup")?; false } catch { sql.Error.NotFound => true, e => fail e })
+        set_recipe_pin("u1", "soup", "", "")?
+        let pin2 = recipe_pin("u1", "soup")?
+        assert pin2.folder == "" && pin2.cuisine == ""
+    }
+}
+
+// AGENTS.md invariant: folder and share changes do not bump updated_at or record a version
+test "share toggle leaves updated_at and history alone" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let before: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+        set_recipe_shared("u1", "r", true)?
+        assert find_recipe("u1", "r")?.shared
+        assert sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])? == before
+        assert recipe_versions("u1", "r")?.is_empty()
+        set_recipe_shared("u1", "r", false)?
+        assert !find_recipe("u1", "r")?.shared
+        assert sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])? == before
+        assert (try { set_recipe_shared("u2", "r", true)?; false } catch { sql.Error.NotFound => true, e => fail e })
+    }
+}
+
+// src/recipes.rs copy_recipe: copies details, blocks, step uses, sources, photo and chart
+test "copy_recipe copies readable content into the viewer library" {
+    provide { SeqClock, SeqRandom, sqlite.Memory, std.Log.Null } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_group("g1", ["u1", "u2"])?
+        seed_recipe("r", "u1", "Shared")?
+        let _ = sql.exec("UPDATE recipes SET description='d',servings=4,serving_choices_json='[2,4]',prep_minutes=5,cook_minutes=10,chart_json='{\"v\":1}',plate_name='Roti',thumbnail_jpeg=X'FFD8FFD9',shared=1 WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i1','r','ingredient',0,'Flour','1','cup',0),('s1','r','step',0,'Mix','','',0)", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'1 cup Flour')", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://example.com/reel')", [])?
+        let new_id = copy_recipe("u2", "r")?
+        assert new_id != "r"
+        let copied = find_recipe("u2", new_id)?
+        assert copied.title == "Shared" && copied.description == "d"
+        assert copied.servings == .Some(4i64) && copied.prep_minutes == .Some(5i64) && copied.cook_minutes == .Some(10i64)
+        assert copied.serving_choices_json == "[2,4]"
+        assert copied.chart_json == "{\"v\":1}" && copied.plate_name == "Roti" && copied.has_photo
+        let copied_blocks = blocks(new_id)?
+        assert copied_blocks.len() == 2u64
+        assert copied_blocks[0u64].id != "i1" && copied_blocks[0u64].text == "Flour"
+        let uses = step_ingredients_by_step(new_id)?
+        let lines: Vec<str> = uses.get(copied_blocks[1u64].id) ?? []
+        assert lines == ["1 cup Flour"]
+        let srcs = sources("u2", new_id)?
+        assert srcs.len() == 1u64 && srcs[0u64].url == "https://example.com/reel"
+        // Notes, chats, versions and step moments stay with the original.
+        assert recipe_versions("u2", new_id)?.is_empty()
+        assert (try { copy_recipe("u3", "r")?; "" } catch { sql.Error.NotFound => "notfound", e => fail e }) == "notfound"
+    }
+}
+
+// BRIEF.md rule: i64 extremes from the database never trap; positions wrap like Rust release
+test "i64 extremes in positions, servings and minutes never trap" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Extremes")?
+        let _ = sql.exec("UPDATE recipes SET servings=?,prep_minutes=?,cook_minutes=? WHERE id='r'", [sql.int(std.i64.MAX), sql.int(std.i64.MAX), sql.int(std.i64.MAX)])?
+        let rec = find_recipe("u1", "r")?
+        assert rec.servings == .Some(std.i64.MAX)
+        assert recipe.total_time(rec.prep_minutes, rec.cook_minutes) == "-2 min"
+        let _ = update_recipe("u1", "r", RecipeDetails { title: "Extremes", plate_name: "", description: "", servings: .Some(std.i64.MIN), prep_minutes: .Some(std.i64.MIN), cook_minutes: .Some(std.i64.MAX) })?
+        let rec2 = find_recipe("u1", "r")?
+        assert rec2.servings == .Some(std.i64.MIN)
+        assert recipe.total_time(rec2.prep_minutes, rec2.cook_minutes) == "153722867280912930 h 7 min"
+        // A block at i64.MAX moved down wraps to i64.MIN and finds no neighbour.
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('max','r','step',?,'Max')", [sql.int(std.i64.MAX)])?
+        let moved = move_block("u1", "r", "max", "down", .None)?
+        assert !moved
+        // A block at i64.MIN moved up wraps to i64.MAX where 'max' sits, so they swap.
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('min','r','step',?,'Min')", [sql.int(std.i64.MIN)])?
+        let moved2 = move_block("u1", "r", "min", "up", .None)?
+        assert moved2
+        assert sql.scalar<i64>("SELECT position FROM recipe_blocks WHERE id='min'", [])? == std.i64.MAX
+        assert sql.scalar<i64>("SELECT position FROM recipe_blocks WHERE id='max'", [])? == std.i64.MIN
+    }
+}

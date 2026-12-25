@@ -1,0 +1,818 @@
+/// Library search: EmbeddingGemma vectors ranked by cosine similarity plus a title bonus,
+/// BM25 over recipe words as the backup, staleness checks and batched index refresh.
+namespace search
+
+/// Longest recipe title that is embedded, in bytes.
+pub const TITLE_LIMIT: u64 = 200u64
+/// Longest recipe body that is embedded, in bytes.
+pub const BODY_LIMIT: u64 = 6000u64
+/// Longest accepted search query, in characters.
+pub const QUERY_LIMIT: u64 = 200u64
+/// Most recipes a search returns.
+pub const MAX_RESULTS: u64 = 24u64
+/// A result must score within this much of the best score.
+pub const RELATIVE_CUTOFF: f32 = 0.10f32
+/// Minimum score for a vector search result.
+pub const MIN_SCORE: f32 = 0.60f32
+/// Added to a recipe whose title contains the query's words in order.
+pub const TITLE_BONUS: f32 = 0.10f32
+/// Stale recipes a search embeds before answering.
+pub const INLINE_REFRESH: u64 = 24u64
+/// Documents embedded and stored per round trip.
+pub const REFRESH_BATCH: u64 = 16u64
+/// A fresh embedding of the newest document within this cosine means the same model.
+pub const SAME_MODEL_MIN_COSINE: f32 = 0.95f32
+pub const BM25_K1: f32 = 1.2f32
+pub const BM25_B: f32 = 0.75f32
+pub const TITLE_WEIGHT: u64 = 3u64
+pub const KEYWORD_CUTOFF: f32 = 0.25f32
+pub const STOPWORDS: [str; 16] = [
+    "a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of", "on", "or", "the", "to",
+    "with",
+]
+
+/// A failed search operation (Rust's error strings).
+@derive(Eq)
+pub struct Error {
+    pub message: str,
+}
+
+pub fn Error.text(e: Error) -> str { e.message.clone() }
+
+/// How many recipes `refresh_index` embedded and how many stale ones it left.
+@derive(Eq)
+pub struct RefreshOutcome {
+    pub refreshed: u64,
+    pub remaining: u64,
+}
+
+/// One indexed recipe as ranked: id, title (for the title bonus) and its unit vector.
+@derive(Eq)
+pub struct Indexed {
+    pub id: str,
+    pub title: str,
+    pub vector: Vec<f32>,
+}
+
+/// What a library search produced.
+@derive(Eq)
+pub struct Outcome {
+    pub ids: Vec<str>,
+    pub notice: str,
+}
+
+/// A recipe whose search vector must be built.
+@derive(Eq)
+pub struct StaleDocument {
+    pub id: str,
+    pub document: str,
+    pub updated_at: str,
+}
+
+/// One ranked result with its score, for tests and the differential run.
+@derive(Eq)
+pub struct Scored {
+    pub score: f32,
+    pub id: str,
+}
+
+/// The current time as Rust's `stamp()` writes it (`to_rfc3339`, UTC).
+pub fn stamp_now() -> str needs { std.sys.Clock } {
+    let dt: std.time.DateTime = std.time.utc(std.sys.Clock.wall())
+    let out: str = std.time.format_date(dt.date)
+    out.push("T")
+    let hour: u64 = dt.time.hour.to_u64()
+    if hour < 10u64 { out.push("0") }
+    out.push_u64(hour)
+    out.push(":")
+    let minute: u64 = dt.time.minute.to_u64()
+    if minute < 10u64 { out.push("0") }
+    out.push_u64(minute)
+    out.push(":")
+    let second: u64 = dt.time.second.to_u64()
+    if second < 10u64 { out.push("0") }
+    out.push_u64(second)
+    let nano: u64 = dt.time.nano.to_u64()
+    if nano > 0u64 {
+        out.push(".")
+        if nano % 1_000_000u64 == 0u64 {
+            let ms: u64 = nano / 1_000_000u64
+            if ms < 100u64 { out.push("0") }
+            if ms < 10u64 { out.push("0") }
+            out.push_u64(ms)
+        } else if nano % 1000u64 == 0u64 {
+            let us: u64 = nano / 1000u64
+            if us < 100_000u64 { out.push("0") }
+            if us < 10_000u64 { out.push("0") }
+            if us < 1_000u64 { out.push("0") }
+            if us < 100u64 { out.push("0") }
+            if us < 10u64 { out.push("0") }
+            out.push_u64(us)
+        } else {
+            out.push_u64(nano)
+        }
+    }
+    out.push("+00:00")
+    out
+}
+
+/// Lexicographic byte comparison, matching Rust `str::cmp`.
+pub fn compare_str(a: str, b: str) -> std.Ordering {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Total order key for an f32 matching Rust's `f32::total_cmp`.
+pub fn total_key(x: f32) -> u32 {
+    let bits: u32 = x.to_bits()
+    if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits ^ 0x8000_0000u32
+    }
+}
+
+/// Rust `f32::total_cmp`: -NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN.
+pub fn total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ka: u32 = total_key(a)
+    let kb: u32 = total_key(b)
+    if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+}
+
+/// Trims a raw `?q=` value and caps it at 200 characters.
+pub fn normalize_query(raw: str) -> str {
+    let trimmed: str = scale.trim_unicode(raw)
+    let cut: str = embed.take_chars(trimmed, QUERY_LIMIT)
+    scale.trim_end_unicode(cut)
+}
+
+/// The note shown while `count` recipes still wait for their vectors.
+pub fn indexing_note(count: u64) -> str {
+    let (noun, verb): (str, str) = if count == 1u64 { ("recipe", "is") } else { ("recipes", "are") }
+    "$count $noun $verb still being indexed, so results may be incomplete."
+}
+
+priv fn is_trim_end_char(b: u8) -> bool {
+    b == '(' || b == '[' || b == ']' || b == '<'
+}
+
+priv fn is_trim_start_char(b: u8) -> bool {
+    b == '(' || b == '['
+}
+
+/// Collapses runs of whitespace and drops web addresses.
+pub fn squash(text: str) -> str {
+    let words: Vec<str> = scale.split_whitespace(text)
+    let kept: Vec<str> = []
+    for word in words {
+        let start_opt: Option<u64> = try {
+            .Some(word.find("http://")?)
+        } catch {
+            std.NotFound { .. } => try {
+                .Some(word.find("https://")?)
+            } catch {
+                std.NotFound { .. } => .None,
+            },
+        }
+        let piece: str = match start_opt {
+            .Some(start) => {
+                let s: str = word[0..start].clone()
+                let end: u64 = s.len()
+                while end > 0u64 && is_trim_end_char(s.byte(end - 1u64)) { end -= 1u64 }
+                if end < s.len() { s = s[0..end].clone() }
+                let begin: u64 = 0u64
+                while begin < s.len() && is_trim_start_char(s.byte(begin)) { begin += 1u64 }
+                if begin > 0u64 { s = s[begin..s.len()].clone() }
+                s
+            },
+            .None => word.clone(),
+        }
+        if piece.len() > 0u64 { kept.push(move piece) }
+    }
+    join_str(kept, " ")
+}
+
+/// Joins strings with `sep`, matching `Vec<String>::join`.
+pub fn join_str(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// The longest prefix of `text`, in bytes, that ends on a character boundary and is at most `limit`.
+pub fn char_floor(text: str, limit: u64) -> u64 {
+    if text.len() <= limit { return text.len() }
+    let end: u64 = limit
+    while end > 0u64 {
+        if text.is_char_boundary(end) { return end }
+        end -= 1u64
+    }
+    0u64
+}
+
+/// The text embedded for one recipe: description, ingredient lines and numbered method steps.
+pub fn recipe_document(title: str, description: str, blocks: Vec<recipe.Block>) -> str {
+    let ordered: Vec<recipe.Block> = blocks.clone()
+    ordered.sort_by_key(|block: recipe.Block| -> i64 { block.position })
+
+    let ingredients: Vec<str> = []
+    for block in ordered {
+        if block.section == "ingredient" {
+            let line: str = squash("${block.quantity} ${block.unit} ${block.text}")
+            if line.len() > 0u64 {
+                if block.optional() {
+                    ingredients.push("$line (optional)")
+                } else {
+                    ingredients.push(move line)
+                }
+            }
+        }
+    }
+    let steps: Vec<str> = []
+    let step_number: u64 = 1u64
+    for block in ordered {
+        if block.section == "step" {
+            let text: str = squash(block.text.clone())
+            if text.len() > 0u64 {
+                steps.push("${step_number}. $text")
+                step_number += 1u64
+            }
+        }
+    }
+
+    let lines: Vec<str> = []
+    let description_text: str = squash(description)
+    if description_text.len() > 0u64 { lines.push(move description_text) }
+    if ingredients.len() > 0u64 { lines.push("Ingredients: ${join_str(ingredients, "; ")}") }
+    if steps.len() > 0u64 { lines.push("Method: ${join_str(steps, " ")}") }
+    let full_body: str = join_str(lines, "\n")
+    let keep: u64 = char_floor(full_body, BODY_LIMIT)
+    let body: str = if keep == 0u64 { "" } else { full_body[0..keep].clone() }
+    if body.len() == 0u64 { body.push("none") }
+    let clean_title: str = scale.trim_unicode(title)
+    let title_end: u64 = char_floor(clean_title, TITLE_LIMIT)
+    let title_part: str = if title_end == 0u64 { "" } else { clean_title[0..title_end].clone() }
+    embed.document(title_part, body)
+}
+
+/// Lowercased words split on anything but letters and digits, stopwords dropped, stemmed.
+pub fn tokens(text: str) -> Vec<str> {
+    let words: Vec<str> = scale.split_alphanumeric_words(text)
+    let out: Vec<str> = []
+    for word in words {
+        if word.len() == 0u64 { continue }
+        let lower: str = scale.lower_unicode(word)
+        if stopword(lower.clone()) { continue }
+        out.push(stem(lower))
+    }
+    out
+}
+
+priv fn stopword(word: str) -> bool {
+    for stop in STOPWORDS {
+        if word == stop { return true }
+    }
+    false
+}
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in text.chars() { n += 1u64 }
+    n
+}
+
+priv fn pop_last_scalar(word: str) -> str {
+    if word.len() == 0u64 { return word.clone() }
+    let n: u64 = word.len()
+    let start: u64 = n - 1u64
+    while start > 0u64 && (word.byte(start) & 0xC0u8) == 0x80u8 {
+        start -= 1u64
+    }
+    if start == 0u64 { "" } else { word[0..start].clone() }
+}
+
+/// Drops a plural "s", then a final "e", then turns a final "y" into "i".
+pub fn stem(word: str) -> str {
+    let current: str = word.clone()
+    if char_count(current) > 3u64 && current.ends_with("s")
+        && !current.ends_with("ss") && !current.ends_with("us") {
+        current = pop_last_scalar(current)
+    }
+    if char_count(current) > 3u64 && current.ends_with("e") {
+        current = pop_last_scalar(current)
+    }
+    if char_count(current) > 3u64 && current.ends_with("y") {
+        current = pop_last_scalar(current)
+        current.push("i")
+    }
+    current
+}
+
+priv fn slice_contains(terms: Vec<str>, word: str) -> bool {
+    for term in terms { if term == word { return true } }
+    false
+}
+
+priv fn string_vec_contains(words: Vec<str>, word: str) -> bool {
+    for item in words { if item == word { return true } }
+    false
+}
+
+/// Whether `words` hold all of `phrase`, consecutive and whole.
+pub fn has_phrase(words: [str], phrase: [str]) -> bool {
+    if phrase.len() == 0u64 || phrase.len() > words.len() { return false }
+    let start: u64 = 0u64
+    while start + phrase.len() <= words.len() {
+        let same: bool = true
+        for j in 0..phrase.len() {
+            if words[start + j] != phrase[j] { same = false; break }
+        }
+        if same { return true }
+        start += 1u64
+    }
+    false
+}
+
+/// Every scored entry for `query` against `entries`, sorted best first (ties by id).
+pub fn vector_scores(query: str, query_vector: [f32], entries: [Indexed]) -> Vec<Scored> {
+    let needle: Vec<str> = tokens(query)
+    let needle_view: [str] = needle.view_of()
+    let scored: Vec<Scored> = Vec.with_capacity<Scored>(entries.len())
+    let qlen: u64 = query_vector.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= entries.len()
+        && entries[i].vector.len() == qlen && entries[i + 1u64].vector.len() == qlen
+        && entries[i + 2u64].vector.len() == qlen && entries[i + 3u64].vector.len() == qlen {
+        let b0: f32 = title_bonus(entries[i].title.clone(), needle_view)
+        let b1: f32 = title_bonus(entries[i + 1u64].title.clone(), needle_view)
+        let b2: f32 = title_bonus(entries[i + 2u64].title.clone(), needle_view)
+        let b3: f32 = title_bonus(entries[i + 3u64].title.clone(), needle_view)
+        let dots: (f32, f32, f32, f32) = embed.dot4(
+            query_vector,
+            entries[i].vector.view_of(),
+            entries[i + 1u64].vector.view_of(),
+            entries[i + 2u64].vector.view_of(),
+            entries[i + 3u64].vector.view_of(),
+        )
+        scored.push(Scored { score: dots.0 + b0, id: entries[i].id.clone() })
+        scored.push(Scored { score: dots.1 + b1, id: entries[i + 1u64].id.clone() })
+        scored.push(Scored { score: dots.2 + b2, id: entries[i + 2u64].id.clone() })
+        scored.push(Scored { score: dots.3 + b3, id: entries[i + 3u64].id.clone() })
+        i += 4u64
+    }
+    while i < entries.len() {
+        let bonus: f32 = title_bonus(entries[i].title.clone(), needle_view)
+        let score: f32 = score_one(query_vector, entries[i].vector.view_of(), bonus)
+        scored.push(Scored { score, id: entries[i].id.clone() })
+        i += 1u64
+    }
+    scored.sort_by(|a: Scored, b: Scored| -> std.Ordering {
+        let by_score: std.Ordering = total_cmp(b.score, a.score)
+        if by_score is .Equal { compare_str(a.id, b.id) } else { by_score }
+    })
+    scored
+}
+
+@inline
+priv fn score_one(query_vector: [f32], vector: [f32], bonus: f32) -> f32 {
+    embed.dot(query_vector, vector) + bonus
+}
+
+@inline
+priv fn title_bonus(title: str, needle: [str]) -> f32 {
+    let words: Vec<str> = tokens(title)
+    if has_phrase(words.view_of(), needle) { TITLE_BONUS } else { 0.0f32 }
+}
+
+/// Ids of the entries to show for a query vector: cosine plus title bonus, floored, cut off.
+pub fn rank(query: str, query_vector: [f32], entries: [Indexed]) -> Vec<str> {
+    let scored: Vec<Scored> = vector_scores(query, query_vector, entries)
+    if scored.len() == 0u64 { return [] }
+    let best: f32 = scored[0u64].score
+    let out: Vec<str> = []
+    for item in scored {
+        if out.len() >= MAX_RESULTS { break }
+        if item.score >= best - RELATIVE_CUTOFF && item.score >= MIN_SCORE {
+            out.push(item.id.clone())
+        }
+    }
+    out
+}
+
+/// Every word of a recipe for BM25: title three times, description, ingredient lines and method.
+pub fn keyword_terms(title: str, description: str, blocks: Vec<recipe.Block>) -> Vec<str> {
+    let title_words: Vec<str> = tokens(title)
+    let terms: Vec<str> = Vec.with_capacity<str>(title_words.len() * TITLE_WEIGHT)
+    for _ in 0..TITLE_WEIGHT {
+        for i in 0..title_words.len() { terms.push(title_words[i].clone()) }
+    }
+    for word in tokens(squash(description)) { terms.push(word.clone()) }
+    for block in blocks {
+        let line: str = squash("${block.quantity} ${block.unit} ${block.text}")
+        for word in tokens(line) { terms.push(word.clone()) }
+    }
+    terms
+}
+
+priv struct TermCount {
+    term: str,
+    count: u64,
+}
+
+priv fn term_count_of(found: Vec<TermCount>, term: str) -> Option<u64> {
+    for item in found { if item.term == term { return .Some(item.count) } }
+    .None
+}
+
+priv fn increment_term(mut found: Vec<TermCount>, term: str) {
+    for i in 0..found.len() {
+        if found[i].term == term {
+            found[i].count += 1u64
+            return
+        }
+    }
+    found.push(TermCount { term: term.clone(), count: 1u64 })
+}
+
+/// Every BM25-scored document for `query`, best first (ties by id).
+pub fn keyword_scores(query: str, documents: Vec<(str, Vec<str>)>) -> Vec<Scored> {
+    let terms: Vec<str> = tokens(query)
+    terms.sort_by(|a: str, b: str| -> std.Ordering { compare_str(a, b) })
+    let sorted_terms: Vec<str> = []
+    for term in terms {
+        if sorted_terms.len() == 0u64 || sorted_terms[sorted_terms.len() - 1u64] != term {
+            sorted_terms.push(term.clone())
+        }
+    }
+    let term_count: u64 = sorted_terms.len()
+    let doc_count: u64 = documents.len()
+    if term_count == 0u64 || doc_count == 0u64 { return [] }
+    let count: f32 = doc_count.to_f32()
+    let total_words: u64 = 0u64
+    for di in 0..doc_count {
+        total_words = total_words.wrapping_add(documents[di].1.len())
+    }
+    let average: f32 = std.f32.max(total_words.to_f32() / count, 1.0f32)
+    let counts: Vec<u64> = Vec.with_capacity<u64>(doc_count * term_count)
+    for _ in 0..doc_count * term_count { counts.push(0u64) }
+    let word_lens: Vec<u64> = Vec.with_capacity<u64>(doc_count)
+    for di in 0..doc_count {
+        let words: Vec<str> = documents[di].1.clone()
+        word_lens.push(words.len())
+        for word in words {
+            for ti in 0..term_count {
+                if sorted_terms[ti] == word {
+                    counts[di * term_count + ti] += 1u64
+                    break
+                }
+            }
+        }
+    }
+    let idfs: Vec<f32> = Vec.with_capacity<f32>(term_count)
+    for ti in 0..term_count {
+        let with: u64 = 0u64
+        for di in 0..doc_count {
+            if counts[di * term_count + ti] > 0u64 { with += 1u64 }
+        }
+        let numerator: f32 = count - with.to_f32() + 0.5f32
+        let denominator: f32 = with.to_f32() + 0.5f32
+        idfs.push((1.0f32 + numerator / denominator).ln())
+    }
+    let scored: Vec<Scored> = Vec.with_capacity<Scored>(doc_count)
+    for di in 0..doc_count {
+        let has_any: bool = false
+        for ti in 0..term_count {
+            if counts[di * term_count + ti] > 0u64 { has_any = true; break }
+        }
+        if !has_any { continue }
+        let words_len: f32 = word_lens[di].to_f32()
+        let norm: f32 = BM25_K1 * (1.0f32 - BM25_B + BM25_B * words_len / average)
+        let score: f32 = -0.0f32
+        for ti in 0..term_count {
+            let tf_count: u64 = counts[di * term_count + ti]
+            if tf_count > 0u64 {
+                let tf: f32 = tf_count.to_f32()
+                let idf: f32 = idfs[ti]
+                score += idf * tf * (BM25_K1 + 1.0f32) / (tf + norm)
+            }
+        }
+        scored.push(Scored { score, id: documents[di].0.clone() })
+    }
+    scored.sort_by(|a: Scored, b: Scored| -> std.Ordering {
+        let by_score: std.Ordering = total_cmp(b.score, a.score)
+        if by_score is .Equal { compare_str(a.id, b.id) } else { by_score }
+    })
+    scored
+}
+
+/// Ids of the recipes matching a query by BM25, best first, within the keyword cutoff.
+pub fn keyword_rank(query: str, documents: Vec<(str, Vec<str>)>) -> Vec<str> {
+    let scored: Vec<Scored> = keyword_scores(query, documents)
+    if scored.len() == 0u64 { return [] }
+    let best: f32 = scored[0u64].score
+    let out: Vec<str> = []
+    for item in scored {
+        if out.len() >= MAX_RESULTS { break }
+        if item.score >= best * KEYWORD_CUTOFF { out.push(item.id.clone()) }
+    }
+    out
+}
+
+/// Staleness check: a recipe whose stored vector does not match its current document.
+pub fn stale_documents(user_id: Option<str>, all: bool) -> Vec<StaleDocument> needs { IndexStore } fails { Error } {
+    let candidates: Vec<library.IndexCandidate> = IndexStore.index_candidates(user_id.clone(), all)?
+    let stale: Vec<StaleDocument> = []
+    for candidate in candidates {
+        let source: library.IndexSource = candidate.source.clone()
+        let document: str = recipe_document(source.title.clone(), source.description.clone(), source.blocks.clone())
+        let stored_matches: bool = match candidate.stored {
+            .Some(text) => text == document,
+            .None => false,
+        }
+        if !stored_matches {
+            stale.push(StaleDocument { id: source.id.clone(), document, updated_at: candidate.updated_at.clone() })
+        } else {
+            let built_matches: bool = match candidate.built_from {
+                .Some(text) => text == candidate.updated_at,
+                .None => false,
+            }
+            if !built_matches {
+                IndexStore.confirm_embedding(source.id.clone(), document, candidate.updated_at.clone())?
+            }
+        }
+    }
+    stale
+}
+
+/// Embeds up to `limit` stale recipes and stores their vectors.
+pub fn refresh_index(embedder: embed.Embedder, user_id: Option<str>, limit: u64) -> RefreshOutcome needs { IndexStore, embed.Embeddings } fails { Error } {
+    let stale: Vec<StaleDocument> = stale_documents(user_id, false)?
+    embed_documents(embedder, mut stale, limit)?
+}
+
+priv fn embed_call(embedder: embed.Embedder, inputs: Vec<embed.Input>) -> Vec<Vec<f32>> needs { embed.Embeddings } fails { Error } {
+    let got: Vec<Vec<f32>> = try {
+        embedder.embed(inputs)?
+    } catch {
+        embed.Error { message } => fail Error { message },
+    }
+    got
+}
+
+pub fn embed_documents(embedder: embed.Embedder, mut stale: Vec<StaleDocument>, limit: u64) -> RefreshOutcome needs { IndexStore, embed.Embeddings } fails { Error } {
+    let take: u64 = std.num.min<u64>(limit, stale.len())
+    let remaining: u64 = stale.len() - take
+    stale.truncate(take)
+    let refreshed: u64 = 0u64
+    let start: u64 = 0u64
+    while start < stale.len() {
+        let end: u64 = std.num.min<u64>(start + REFRESH_BATCH, stale.len())
+        let inputs: Vec<embed.Input> = Vec.with_capacity<embed.Input>(end - start)
+        for i in start..end { inputs.push(embed.Input.Text(stale[i].document.clone())) }
+        let vectors: Vec<Vec<f32>> = embed_call(embedder, inputs)?
+        if vectors.len() != end - start {
+            fail Error { message: "embedding service returned ${vectors.len()} vectors for ${end - start} documents" }
+        }
+        for i in start..end {
+            let vector: Vec<f32> = vectors[i - start].clone()
+            let doc: StaleDocument = stale[i].clone()
+            IndexStore.store_embedding(doc.id, doc.document, vector, doc.updated_at)?
+            refreshed += 1u64
+        }
+        start = end
+    }
+    RefreshOutcome { refreshed, remaining }
+}
+
+/// `refresh_index` with job cancellation checked between batches and before each store.
+pub fn refresh_index_cancelled(cancel_id: str, embedder: embed.Embedder, user_id: Option<str>, limit: u64) -> RefreshOutcome needs { IndexStore, embed.Embeddings, SearchBackground } fails { Error } {
+    let stale: Vec<StaleDocument> = stale_documents(user_id, false)?
+    embed_documents_cancelled(cancel_id, embedder, mut stale, limit)?
+}
+
+pub fn embed_documents_cancelled(cancel_id: str, embedder: embed.Embedder, mut stale: Vec<StaleDocument>, limit: u64) -> RefreshOutcome needs { IndexStore, embed.Embeddings, SearchBackground } fails { Error } {
+    let take: u64 = std.num.min<u64>(limit, stale.len())
+    let remaining: u64 = stale.len() - take
+    stale.truncate(take)
+    let refreshed: u64 = 0u64
+    let start: u64 = 0u64
+    while start < stale.len() {
+        if cancel_id != "" && SearchBackground.cancelled(cancel_id) {
+            fail Error { message: "cancelled" }
+        }
+        let end: u64 = std.num.min<u64>(start + REFRESH_BATCH, stale.len())
+        let inputs: Vec<embed.Input> = Vec.with_capacity<embed.Input>(end - start)
+        for i in start..end { inputs.push(embed.Input.Text(stale[i].document.clone())) }
+        let vectors: Vec<Vec<f32>> = embed_call(embedder, inputs)?
+        if cancel_id != "" && SearchBackground.cancelled(cancel_id) {
+            fail Error { message: "cancelled" }
+        }
+        if vectors.len() != end - start {
+            fail Error { message: "embedding service returned ${vectors.len()} vectors for ${end - start} documents" }
+        }
+        for i in start..end {
+            if cancel_id != "" && SearchBackground.cancelled(cancel_id) {
+                fail Error { message: "cancelled" }
+            }
+            let vector: Vec<f32> = vectors[i - start].clone()
+            let doc: StaleDocument = stale[i].clone()
+            IndexStore.store_embedding(doc.id, doc.document, vector, doc.updated_at)?
+            refreshed += 1u64
+        }
+        start = end
+    }
+    RefreshOutcome { refreshed, remaining }
+}
+
+/// Caps a page request's embedder timeout at `INTERACTIVE_TIMEOUT_NS`, keeping a shorter one.
+pub fn page_embedder(embedder: embed.Embedder) -> embed.Embedder {
+    if embedder.timeout_ns == 0u64 || embedder.timeout_ns > embed.INTERACTIVE_TIMEOUT_NS {
+        embed.Embedder.with_timeout(embedder, embed.INTERACTIVE_TIMEOUT_NS)
+    } else {
+        embedder
+    }
+}
+
+/// Embeds a user's stale recipes, up to `INLINE_REFRESH` now; the rest go to `SearchBackground`.
+pub fn refresh_user(embedder: embed.Embedder, user_id: str) -> u64 needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
+    refresh_user_with(embedder.clone(), embedder, user_id)?
+}
+
+/// As [[refresh_user]], with a page-bounded inline embedder and the full configured embedder for
+/// any work handed to a background job.
+pub fn refresh_user_with(embedder: embed.Embedder, background: embed.Embedder, user_id: str) -> u64 needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
+    if !IndexSlots.claim(user_id.clone()) {
+        let stale: Vec<StaleDocument> = stale_documents(.Some(user_id.clone()), false)?
+        return stale.len()
+    }
+    let interactive: embed.Embedder = page_embedder(embedder.clone())
+    let outcome: RefreshOutcome = try {
+        refresh_index(interactive, .Some(user_id.clone()), INLINE_REFRESH)?
+    } catch {
+        e => {
+            IndexSlots.release(user_id.clone())
+            spawn_background_refresh(background, user_id)
+            fail e
+        },
+    }
+    IndexSlots.release(user_id.clone())
+    if outcome.remaining == 0u64 { return 0u64 }
+    spawn_background_refresh(background, user_id)
+    outcome.remaining
+}
+
+priv fn spawn_background_refresh(embedder: embed.Embedder, user_id: str) needs { IndexSlots, SearchBackground } {
+    if IndexSlots.claim(user_id.clone()) {
+        SearchBackground.spawn_refresh(embedder, user_id)
+    }
+}
+
+priv enum Ranked {
+    Results(Outcome),
+    Unindexed(u64),
+}
+
+/// Searches one user's library with the configured engine, raising an embedding failure so the
+/// caller can mark the sidecar slow and answer BM25 itself. Missing sidecar or a keyword setting
+/// still answers BM25 as [[Outcome]].
+pub fn search_attempt(embedder: Option<embed.Embedder>, user_id: str, query: str) -> Outcome needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
+    let background: Option<embed.Embedder> = embedder.clone()
+    search_attempt_with(embedder, background, user_id, query)?
+}
+
+/// As [[search_attempt]], with `page` bounding the inline embedding work and `background` kept
+/// for any refresh job spawned after a timeout or leftover stale recipes.
+pub fn search_attempt_with(page: Option<embed.Embedder>, background: Option<embed.Embedder>, user_id: str, query: str) -> Outcome needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
+    if IndexStore.keyword_search_selected(user_id.clone())? {
+        return keyword_search(user_id, query)?
+    }
+    let some_page: embed.Embedder = match page {
+        .Some(e) => e,
+        .None => return keyword_search(user_id, query)?,
+    }
+    let some_background: embed.Embedder = match background {
+        .Some(e) => e,
+        .None => some_page.clone(),
+    }
+    match ranked_with(some_page, some_background, user_id.clone(), query.clone())? {
+        .Results(outcome) => outcome,
+        .Unindexed(waiting) => {
+            let out: Outcome = keyword_search(user_id, query)?
+            out.notice = indexing_note(waiting)
+            out
+        },
+    }
+}
+
+/// Searches one user's library with the configured engine and BM25 fallback.
+pub fn search(embedder: Option<embed.Embedder>, user_id: str, query: str) -> Outcome needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground, std.Log } fails { Error } {
+    let checked: Result<Outcome, Error> = try {
+        Result.Ok { value: search_attempt(embedder, user_id.clone(), query.clone())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match checked {
+        .Ok(outcome) => outcome,
+        .Err(err) => {
+            std.Log.warn("Library search failed; falling back to word matches", [std.log.Field.Str("error", err.message.clone())])
+            keyword_search(user_id, query)?
+        },
+    }
+}
+
+/// BM25 over every recipe of the user, read fresh, so it needs no index.
+pub fn keyword_search(user_id: str, query: str) -> Outcome needs { IndexStore } fails { Error } {
+    let sources: Vec<library.IndexSource> = IndexStore.index_sources(.Some(user_id.clone()))?
+    let documents: Vec<(str, Vec<str>)> = Vec.with_capacity<(str, Vec<str>)>(sources.len())
+    for source in sources {
+        let terms: Vec<str> = keyword_terms(source.title.clone(), source.description.clone(), source.blocks.clone())
+        documents.push((source.id.clone(), move terms))
+    }
+    Outcome { ids: keyword_rank(query, documents), notice: "" }
+}
+
+priv fn ranked(embedder: embed.Embedder, user_id: str, query: str) -> Ranked needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
+    ranked_with(embedder.clone(), embedder, user_id, query)?
+}
+
+priv fn ranked_with(embedder: embed.Embedder, background: embed.Embedder, user_id: str, query: str) -> Ranked needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
+    let remaining: u64 = refresh_user_with(embedder.clone(), background, user_id.clone())?
+    let notice: str = if remaining > 0u64 { indexing_note(remaining) } else { "" }
+    let entries: Vec<Indexed> = IndexStore.indexed_recipes(user_id)?
+    if remaining > entries.len() {
+        return Ranked.Unindexed(remaining)
+    }
+    if entries.is_empty() {
+        return Ranked.Results(Outcome { ids: [], notice })
+    }
+    let query_inputs: Vec<embed.Input> = [embed.Input.Text(embed.query(query.clone()))]
+    let vectors: Vec<Vec<f32>> = embed_call(page_embedder(embedder), query_inputs)?
+    if vectors.len() == 0u64 { fail Error { message: "embedding service returned no query vector" } }
+    let vector: Vec<f32> = vectors[0u64].clone()
+    Ranked.Results(Outcome { ids: rank(query, vector, entries.view_of()), notice })
+}
+
+/// Startup task: waits for the sidecar then rechecks every recipe's vector.
+pub fn backfill(embedder: embed.Embedder) needs { IndexStore, embed.Embeddings, IndexSlots, PrototypeCache, std.Log, std.sys.Clock } {
+    if !embedder.wait_until_ready() {
+        std.Log.warn("The embedding service never answered; searches will index recipes on demand", [])
+        return
+    }
+    PrototypeCache.warm(embedder.clone())
+    IndexSlots.set_backfilling(true)
+    defer IndexSlots.set_backfilling(false)
+    let outcome: Result<u64, Error> = try {
+        .Ok(reindex(embedder)?)
+    } catch {
+        e => .Err(e),
+    }
+    match outcome {
+        .Ok(refreshed) => std.Log.info("Library search index is up to date", [std.log.Field.Uint("refreshed", refreshed)]),
+        .Err(error) => std.Log.warn("Library search backfill failed; searches will index recipes on demand", [std.log.Field.Str("error", error.message.clone())]),
+    }
+}
+
+/// Brings every recipe up to date; when the model changed, rebuilds every vector.
+pub fn reindex(embedder: embed.Embedder) -> u64 needs { IndexStore, embed.Embeddings, std.Log } fails { Error } {
+    if model_changed(embedder)? {
+        std.Log.warn("The embedding model changed; every recipe is indexed again", [])
+        IndexStore.clear_embeddings()?
+    }
+    let stale: Vec<StaleDocument> = stale_documents(.None, true)?
+    let outcome: RefreshOutcome = embed_documents(embedder, mut stale, std.u64.MAX)?
+    outcome.refreshed
+}
+
+/// `reindex` for a background job that checks cancellation between batches.
+pub fn reindex_cancelled(cancel_id: str, embedder: embed.Embedder) -> u64 needs { IndexStore, embed.Embeddings, SearchBackground, std.Log } fails { Error } {
+    if model_changed(embedder.clone())? {
+        std.Log.warn("The embedding model changed; every recipe is indexed again", [])
+        IndexStore.clear_embeddings()?
+    }
+    let stale: Vec<StaleDocument> = stale_documents(.None, true)?
+    let outcome: RefreshOutcome = embed_documents_cancelled(cancel_id, embedder, mut stale, std.u64.MAX)?
+    outcome.refreshed
+}
+
+priv fn model_changed(embedder: embed.Embedder) -> bool needs { IndexStore, embed.Embeddings } fails { Error } {
+    let newest: Option<(str, Vec<f32>)> = IndexStore.newest_embedding()?
+    let pair: (str, Vec<f32>) = match newest {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let document: str = pair.0.clone()
+    let stored: Vec<f32> = pair.1.clone()
+    let inputs: Vec<embed.Input> = [embed.Input.Text(document)]
+    let fresh: Vec<Vec<f32>> = embed_call(embedder, inputs)?
+    if fresh.len() == 0u64 { return true }
+    embed.dot(fresh[0u64].clone(), stored) < SAME_MODEL_MIN_COSINE
+}

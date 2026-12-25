@@ -1,0 +1,16 @@
+/// `pages`: renders the typed view models of `pkg/views` into HTTP replies. One
+/// pooled `views.Renderer` per worker slot; fills the shared account menu from
+/// the request session and implements `web.ErrorPage` with Rust's fallback text.
+Package {
+    name: "pages"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "views" }
+        Dep { name: "html_template", source: .Git { url: "https://github.com/grierj/blood-html-template.git", rev: "13947b71301f0e32fea7aa2f626661ea218e3be8" }, caps: [] }
+    ]
+}

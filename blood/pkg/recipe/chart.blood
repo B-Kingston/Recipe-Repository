@@ -1,0 +1,347 @@
+namespace recipe;
+
+pub fn selected_chart_step(requested: Option<u64>, step_count: u64) -> Option<u64> {
+    if step_count == 0u64 { return .None }
+    match requested {
+        .None => .None,
+        .Some(step) => {
+            let base: u64 = if step > 0u64 { step - 1u64 } else { 0u64 }
+            let limit: u64 = step_count - 1u64
+            .Some(if base > limit { limit } else { base })
+        }
+    }
+}
+
+fn ingredient_line(ingredient: Block) -> str {
+    scale.trim_unicode("${ingredient.quantity} ${ingredient.unit} ${ingredient.text}")
+}
+
+/// One ingredient's lowercase fields, prepared once so matching many steps does
+/// not repeat the same Unicode lowering and word splitting for each step.
+pub struct PreparedIngredient {
+    priv quantity_lower: str,
+    priv unit_lower: str,
+    priv keyword: str,
+    priv line: str,
+}
+
+/// Prepared ingredients plus their keyword index. A step can only match an
+/// ingredient whose keyword is one of the step's lowercase words.
+pub struct PreparedIngredients {
+    priv items: Vec<PreparedIngredient>,
+    priv by_keyword: Map<str, Vec<u64>>,
+}
+
+pub fn prepare_ingredients(ingredients: [Block]) -> PreparedIngredients {
+    let items: Vec<PreparedIngredient> = Vec.with_capacity(ingredients.len())
+    let by_keyword: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    for ingredient in ingredients {
+        if ingredient.quantity.is_empty() || ingredient.unit.is_empty() { continue }
+        let unit: str = scale.lower_unicode(ingredient.unit)
+        let text_lower: str = scale.lower_unicode(ingredient.text)
+        let keyword: str = ""
+        for word in scale.split_alphanumeric_words(text_lower) {
+            if word.len() > 2u64 { keyword = word.clone() }
+        }
+        let quantity_lower: str = scale.lower_unicode(ingredient.quantity)
+        let index: u64 = items.len()
+        if !keyword.is_empty() {
+            match by_keyword.lookup(keyword.clone()) {
+                .Some(list) => list.push(index),
+                .None => {
+                    let list: Vec<u64> = [index]
+                    by_keyword.insert(keyword.clone(), list)
+                },
+            }
+        }
+        items.push(PreparedIngredient {
+            quantity_lower,
+            unit_lower: unit,
+            keyword,
+            line: ingredient_line(ingredient),
+        })
+    }
+    PreparedIngredients { items, by_keyword }
+}
+
+pub fn infer_step_ingredients_prepared(step: str, prepared: PreparedIngredients) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower: str = scale.lower_unicode(step)
+    let words: Set<str> = Set.new<str>()
+    for word in scale.split_alphanumeric_words(lower) {
+        let _ = words.insert(word.clone())
+    }
+    let candidates: Vec<u64> = []
+    for word in words.items_view() {
+        match prepared.by_keyword.lookup(word) {
+            .Some(indices) => {
+                for index in indices { candidates.push(index) }
+            }
+            .None => (),
+        }
+    }
+    if candidates.is_empty() { return out }
+    candidates.sort()
+    for index in candidates {
+        if index >= prepared.items.len() { continue }
+        let ingredient = prepared.items[index]
+        if lower.contains(ingredient.quantity_lower)
+            && words.contains(ingredient.unit_lower)
+            && words.contains(ingredient.keyword)
+        {
+            out.push(ingredient.line.clone())
+        }
+    }
+    out
+}
+
+/// Ingredients a step names by explicit quantity, unit and keyword, used when
+/// a step has no saved ingredient links.
+pub fn infer_step_ingredients(step: str, ingredients: [Block]) -> Vec<str> {
+    infer_step_ingredients_prepared(step, prepare_ingredients(ingredients))
+}
+
+@derive(Copy)
+priv struct LayoutFrame {
+    index: u64
+    start: u64
+    next_input: u64
+    phase: u8
+}
+
+priv fn layout_iter(
+    root: u64,
+    flow: [FlowStep],
+    mut leaves: Vec<(str, u64)>,
+    mut ranges: Vec<(u64, u64)>,
+) {
+    let frames: Vec<LayoutFrame> = []
+    frames.push(LayoutFrame { index: root, start: leaves.len(), next_input: 0u64, phase: 0u8 })
+    while !frames.is_empty() {
+        let top: u64 = frames.len() - 1u64
+        let idx: u64 = frames[top].index
+        if frames[top].phase == 0u8 {
+            let next_input: u64 = frames[top].next_input
+            if next_input < flow[idx].inputs.len() {
+                let child: u64 = flow[idx].inputs[next_input]
+                frames[top].next_input = next_input + 1u64
+                frames.push(LayoutFrame { index: child, start: leaves.len(), next_input: 0u64, phase: 0u8 })
+            } else {
+                frames[top].phase = 1u8
+            }
+        } else {
+            let start: u64 = frames[top].start
+            for item in flow[idx].additions {
+                leaves.push((item.clone(), idx))
+            }
+            if flow[idx].inputs.is_empty() && flow[idx].additions.is_empty() {
+                leaves.push(("Preparation", idx))
+            }
+            let end: u64 = leaves.len()
+            let min_end: u64 = start + 1u64
+            ranges[idx] = (start, if end > min_end { end } else { min_end })
+            frames.truncate(top)
+        }
+    }
+}
+
+priv fn add_ancestors(root: u64, flow: [FlowStep], mut active: Set<u64>) {
+    let stack: Vec<u64> = [root]
+    while !stack.is_empty() {
+        let index: u64 = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        if active.insert(index) {
+            for input in flow[index].inputs {
+                stack.push(input)
+            }
+        }
+    }
+}
+
+priv fn any_contains(lines: [str], needle: str) -> bool {
+    for line in lines {
+        if line.contains(needle) { return true }
+    }
+    false
+}
+
+pub fn build_chart(
+    recipe: Recipe,
+    ingredients: [Block],
+    steps: [ViewStep],
+    requested: Option<u64>,
+    sc: scale.Scale,
+) -> ChartView {
+    let rich: Option<ChartRecipe> = .None
+    if !scale.trim_unicode(recipe.chart_json).is_empty() {
+        let parsed: Option<ChartRecipe> = try {
+            .Some(std.json.decode<ChartRecipe>(recipe.chart_json.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(chart) {
+            let c: ChartRecipe = parsed ?? ChartRecipe { version: 0u8, steps: [] }
+            if c.version == 1u8 && c.steps.len() == steps.len() {
+                let candidate_ingredients: Vec<Ingredient> = []
+                for block in ingredients {
+                    candidate_ingredients.push(Ingredient {
+                        name: block.text.clone(),
+                        quantity: block.quantity.clone(),
+                        unit: block.unit.clone(),
+                        optional: block.optional(),
+                    })
+                }
+                let candidate_steps: Vec<GeneratedStep> = []
+                let idx: u64 = 0u64
+                while idx < c.steps.len() {
+                    let cs: ChartStep = c.steps[idx].clone()
+                    candidate_steps.push(GeneratedStep {
+                        text: steps[idx].block.text.clone(),
+                        chart_label: cs.chart_label,
+                        timer_seconds: cs.timer_seconds,
+                        ingredient_uses: cs.ingredient_uses,
+                        input_steps: cs.input_steps,
+                        ingredients: [],
+                    })
+                    idx += 1u64
+                }
+                let candidate: GeneratedRecipe = GeneratedRecipe {
+                    title: recipe.title.clone(),
+                    plate_name: "",
+                    description: "",
+                    prep_minutes: 0i64,
+                    cook_minutes: 0i64,
+                    servings: 0i64,
+                    serving_choices: [],
+                    ingredients: candidate_ingredients,
+                    steps: candidate_steps,
+                }
+                if validate_generated(candidate).is_ok() {
+                    rich = .Some(c)
+                }
+            }
+        }
+    }
+    let using_rich: bool = rich.is_some()
+    let flow: Vec<FlowStep> = []
+    if using_rich {
+        let chart: ChartRecipe = rich ?? ChartRecipe { version: 0u8, steps: [] }
+        for step in chart.steps {
+            let additions: Vec<str> = []
+            for use_ in step.ingredient_uses {
+                if use_.ingredient < ingredients.len() {
+                    let ing_text: str = ingredients[use_.ingredient].text.clone()
+                    additions.push(scale.trim_unicode("${sc.line(use_.amount)} ${ing_text}"))
+                }
+            }
+            flow.push(FlowStep {
+                label: step.chart_label.clone(),
+                timer_seconds: step.timer_seconds,
+                additions,
+                inputs: step.input_steps.clone(),
+            })
+        }
+    } else {
+        let index: u64 = 0u64
+        while index < steps.len() {
+            let words: Vec<str> = scale.split_whitespace(steps[index].block.text)
+            let count: u64 = if words.len() < 5u64 { words.len() } else { 5u64 }
+            let taken: Vec<str> = []
+            let k: u64 = 0u64
+            while k < count { taken.push(words[k].clone()); k += 1u64 }
+            let label: str = std.text.join(taken, " ")
+            let inputs: Vec<u64> = if index == 0u64 { [] } else { [index - 1u64] }
+            flow.push(FlowStep {
+                label,
+                timer_seconds: 0i64,
+                additions: steps[index].ingredients.clone(),
+                inputs,
+            })
+            index += 1u64
+        }
+    }
+    let unlinked: Vec<str> = []
+    if !using_rich {
+        let used: Vec<str> = []
+        for step in steps {
+            for line in step.ingredients {
+                used.push(scale.lower_unicode(line))
+            }
+        }
+        for ingredient in ingredients {
+            let name: str = scale.lower_unicode(ingredient.text)
+            if !any_contains(used, name) {
+                unlinked.push(sc.line(ingredient_line(ingredient)))
+            }
+        }
+    }
+    let selected: Option<u64> = selected_chart_step(requested, flow.len())
+    let raw_leaves: Vec<(str, u64)> = []
+    let ranges: Vec<(u64, u64)> = []
+    for _ in 0..flow.len() { ranges.push((0u64, 0u64)) }
+    if !flow.is_empty() {
+        layout_iter(flow.len() - 1u64, flow.view_of(), mut raw_leaves, mut ranges)
+    }
+    let active_steps: Set<u64> = Set.new<u64>()
+    if selected is .Some(current) {
+        let cur: u64 = selected ?? 0u64
+        add_ancestors(cur, flow.view_of(), mut active_steps)
+    }
+    let is_selected: bool = selected.is_some()
+    let leaves: Vec<ChartLeaf> = []
+    let row: u64 = 0u64
+    while row < raw_leaves.len() {
+        let source: u64 = raw_leaves[row].1
+        let active: bool = active_steps.contains(source)
+        leaves.push(ChartLeaf {
+            label: raw_leaves[row].0.clone(),
+            row,
+            active,
+            dimmed: is_selected && !active,
+        })
+        row += 1u64
+    }
+    let cells: Vec<ChartCell> = []
+    let step: u64 = 0u64
+    while step < flow.len() {
+        let pair: (u64, u64) = ranges[step]
+        let row0: u64 = pair.0
+        let end: u64 = pair.1
+        let span: u64 = end - row0
+        if span < 1u64 { span = 1u64 }
+        let active: bool = selected == .Some(step)
+        cells.push(ChartCell {
+            step: step + 1u64,
+            label: flow[step].label.clone(),
+            row: row0,
+            span,
+            active,
+            dimmed: is_selected && !active_steps.contains(step),
+            href: "/recipes/${recipe.id}?view=chart&step=${step + 1u64}${sc.query}",
+        })
+        step += 1u64
+    }
+    let detail: Option<ChartDetail> = .None
+    if selected is .Some(chosen) {
+        let step: u64 = selected ?? 0u64
+        let moment: Option<MomentView> = steps[step].moment.clone()
+        detail = .Some(ChartDetail {
+            step: step + 1u64,
+            text: steps[step].block.text.clone(),
+            additions: flow[step].additions.clone(),
+            timer_seconds: flow[step].timer_seconds,
+            previous_href: "/recipes/${recipe.id}?view=chart&step=${step}${sc.query}",
+            next_href: "/recipes/${recipe.id}?view=chart&step=${step + 2u64}${sc.query}",
+            has_previous: step > 0u64,
+            has_next: step + 1u64 < flow.len(),
+            moment,
+        })
+    }
+    ChartView {
+        cells,
+        leaves,
+        unlinked,
+        detail,
+        step_count: flow.len(),
+    }
+}

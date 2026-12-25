@@ -1,0 +1,315 @@
+/// I/O tests for `src/tests/media_pipeline.rs`: yt-dlp fake calls, process-group cleanup,
+/// output deadlines and the frame byte budget, against real /bin/sh and the real filesystem.
+namespace media;
+
+priv fn temp_root(token: str) -> str needs { std.sys.Env } {
+    std.path.join(proc.system_temp_dir(), "kr-media-${token}")
+}
+
+priv fn setup_fake(token: str, mode: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = temp_root(token)
+    match create_private_dir(root.clone()) {
+        std.Result.Ok { value: _ } => (),
+        std.Result.Err { error: _ } => (),
+    }
+    std.sys.write_text(std.path.join(root.clone(), "mode"), mode)?
+    root
+}
+
+priv fn cleanup_fake(token: str) needs { std.sys.Env, std.sys.Fs } {
+    let root: str = temp_root(token)
+    let exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn fake_ytdlp() -> str needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists("pkg/media/testdata/fake-ytdlp.sh")? } catch { std.sys.IoError { .. } => false }
+    if exists { "pkg/media/testdata/fake-ytdlp.sh" } else { "testdata/fake-ytdlp.sh" }
+}
+
+priv fn token_url(token: str) -> str { "https://www.instagram.com/p/${token}/" }
+
+priv fn ytdlp_calls(token: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = std.path.join(temp_root(token), "calls.log")
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let out: Vec<str> = Vec.new()
+    for line in mediatext.uni_lines(text) {
+        let trimmed: str = mediatext.uni_trim(line)
+        if trimmed.len() > 0u64 { out.push(trimmed) }
+    }
+    out
+}
+
+priv fn title_is(meta: std.json.Value, want: str) -> bool {
+    match jstr(meta, "title") {
+        Option.Some { value: v } => v == want,
+        Option.None => false,
+    }
+}
+
+priv fn deadline_after(seconds: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), seconds * 1_000_000_000u64)
+}
+
+// src/tests/media_pipeline.rs: one_ytdlp_call_fetches_metadata_and_video_together
+test "one_ytdlp_call_fetches_metadata_and_video_together" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None,
+    } {
+        let token: str = "PIELINE_OK"
+        let root: str = setup_fake(token, "ok")?
+        defer cleanup_fake(token)
+        let script: str = fake_ytdlp()
+        let work: str = std.path.join(root, "work")
+        match create_private_dir(work.clone()) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => fail error,
+        }
+        let warnings: Vec<str> = Vec.new()
+        let fetched = fetch_video_and_metadata(
+            script, token_url(token), work.clone(), [], mut warnings, deadline_after(30u64),
+        )
+        let calls: Vec<str> = ytdlp_calls(token)
+        assert calls.len() == 1u64
+        assert calls[0].contains("--dump-single-json") && calls[0].contains("--no-simulate")
+        assert !calls[0].contains("--skip-download")
+        assert calls[0].contains("--max-filesize") && calls[0].contains("60M")
+        match fetched.0 {
+            Option.Some { value: meta } => assert title_is(meta, "Combined"),
+            Option.None => assert false,
+        }
+        match fetched.1 {
+            Option.Some { value: video } => assert std.path.join(work.clone(), "video.mp4") == video,
+            Option.None => assert false,
+        }
+        assert warnings.is_empty()
+    }
+}
+
+// src/tests/media_pipeline.rs: a_failed_combined_call_falls_back_to_the_metadata_only_call
+test "a_failed_combined_call_falls_back_to_the_metadata_only_call" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None,
+    } {
+        let token: str = "PIELINE_FAIL"
+        let root: str = setup_fake(token, "fail")?
+        defer cleanup_fake(token)
+        let script: str = fake_ytdlp()
+        let work: str = std.path.join(root, "work")
+        match create_private_dir(work.clone()) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => fail error,
+        }
+        let warnings: Vec<str> = Vec.new()
+        let fetched = fetch_video_and_metadata(
+            script, token_url(token), work, [], mut warnings, deadline_after(30u64),
+        )
+        let calls: Vec<str> = ytdlp_calls(token)
+        assert calls.len() == 2u64
+        assert calls[1].contains("--skip-download")
+        match fetched.0 {
+            Option.Some { value: meta } => assert title_is(meta, "Meta only"),
+            Option.None => assert false,
+        }
+        assert fetched.1 is Option.None
+        let has_warning: bool = false
+        for w in warnings { if w.contains("Video download failed") { has_warning = true } }
+        assert has_warning
+    }
+}
+
+// src/tests/media_pipeline.rs: unreadable_combined_output_keeps_the_video_and_fetches_metadata_separately
+test "unreadable_combined_output_keeps_the_video_and_fetches_metadata_separately" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None,
+    } {
+        let token: str = "PIELINE_GARBAGE"
+        let root: str = setup_fake(token, "garbage")?
+        defer cleanup_fake(token)
+        let script: str = fake_ytdlp()
+        let work: str = std.path.join(root, "work")
+        match create_private_dir(work.clone()) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => fail error,
+        }
+        std.sys.Fs.write(std.path.join(work.clone(), "video.mp4"), std.bytes.of_str("video"))?
+        let warnings: Vec<str> = Vec.new()
+        let fetched = fetch_video_and_metadata(
+            script, token_url(token), work, [], mut warnings, deadline_after(30u64),
+        )
+        assert ytdlp_calls(token).len() == 2u64
+        match fetched.0 {
+            Option.Some { value: meta } => assert title_is(meta, "Meta only"),
+            Option.None => assert false,
+        }
+        let kept_video: bool = match fetched.1 {
+            Option.Some { value: _ } => true,
+            Option.None => false,
+        }
+        assert kept_video
+    }
+}
+
+// src/tests/media_pipeline.rs: a_description_only_import_uses_only_the_metadata_call
+test "a_description_only_import_uses_only_the_metadata_call" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None,
+    } {
+        let token: str = "PIELINE_META"
+        setup_fake(token, "ok")?
+        defer cleanup_fake(token)
+        let script: str = fake_ytdlp()
+        let warnings: Vec<str> = Vec.new()
+        let metadata = fetch_metadata(
+            script, token_url(token), [], mut warnings, deadline_after(30u64),
+        )
+        let calls: Vec<str> = ytdlp_calls(token)
+        assert calls.len() == 1u64 && calls[0].contains("--skip-download")
+        match metadata {
+            Option.Some { value: meta } => assert title_is(meta, "Meta only"),
+            Option.None => assert false,
+        }
+    }
+}
+
+// src/tests/media_pipeline.rs: the_metadata_fallback_respects_the_job_deadline
+test "the_metadata_fallback_respects_the_job_deadline" {
+    provide {
+        std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
+        web.Jobs.Memory, web.JobHooks.None,
+    } {
+        let token: str = "PIELINE_LATE"
+        let root: str = setup_fake(token, "fail")?
+        defer cleanup_fake(token)
+        let script: str = fake_ytdlp()
+        let work: str = std.path.join(root, "work")
+        match create_private_dir(work.clone()) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => fail error,
+        }
+        let warnings: Vec<str> = Vec.new()
+        let now: u64 = std.sys.Clock.now()
+        let fetched = fetch_video_and_metadata(script, token_url(token), work, [], mut warnings, now)
+        assert fetched.0 is Option.None && fetched.1 is Option.None
+        assert ytdlp_calls(token).is_empty()
+        let before_meta: bool = false
+        for w in warnings { if w.contains("before the metadata lookup") { before_meta = true } }
+        assert before_meta
+    }
+}
+
+// src/tests/media_pipeline.rs: a_tool_never_reads_the_app_stdin
+test "a_tool_never_reads_the_app_stdin" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let args: Vec<str> = ["-c", "cat; echo done"]
+        let out = match run_tool("sh", args.view_of(), 10_000_000_000u64, 1024u64) {
+            std.Result.Ok { value: o } => o,
+            std.Result.Err { error: _ } => { assert false; CommandOutput { stdout: [] } },
+        }
+        assert std.text.from_utf8_lossy(out.stdout.view_of()) == "done\n"
+    }
+}
+
+// src/tests/media_pipeline.rs: helpers_left_behind_by_a_tool_are_killed_with_it
+test "helpers_left_behind_by_a_tool_are_killed_with_it" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let started: u64 = std.sys.Clock.now()
+        let args: Vec<str> = ["-c", "sleep 30 & echo started"]
+        let out = match run_tool("sh", args.view_of(), 20_000_000_000u64, 1024u64) {
+            std.Result.Ok { value: o } => o,
+            std.Result.Err { error: _ } => { assert false; CommandOutput { stdout: [] } },
+        }
+        assert std.text.from_utf8_lossy(out.stdout.view_of()) == "started\n"
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+    }
+}
+
+// src/tests/media_pipeline.rs: a_tool_that_overruns_its_timeout_is_stopped
+test "a_tool_that_overruns_its_timeout_is_stopped" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let started: u64 = std.sys.Clock.now()
+        let args: Vec<str> = ["-c", "sleep 30"]
+        let result = run_tool("sh", args.view_of(), 300_000_000u64, 1024u64)
+        let message: str = match result {
+            std.Result.Ok { value: _ } => "unexpected success",
+            std.Result.Err { error } => error,
+        }
+        assert message.contains("timed out")
+        assert std.sys.Clock.now() - started < 10_000_000_000u64
+    }
+}
+
+// src/tests/media_pipeline.rs: the_frame_budget_counts_only_the_frames
+test "the_frame_budget_counts_only_the_frames" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let root: str = temp_root("PIELINE_BUDGET")
+        defer {
+            let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+        }
+        let frames: str = std.path.join(std.path.join(root.clone(), "work"), "frames")
+        let work: str = std.path.join(root.clone(), "work")
+        match create_private_dir(frames.clone()) {
+            std.Result.Ok { value: _ } => (),
+            std.Result.Err { error } => fail error,
+        }
+        let big: Vec<u8> = Vec.with_capacity(4096u64)
+        for _ in 0..4096u64 { big.push(0u8) }
+        std.sys.Fs.write(std.path.join(work.clone(), "video.mp4"), big.clone())?
+        let small: Vec<u8> = Vec.with_capacity(1024u64)
+        for _ in 0..1024u64 { small.push(0u8) }
+        std.sys.Fs.write(std.path.join(frames.clone(), "frame-0001.jpg"), small)?
+        let warnings: Vec<str> = Vec.new()
+        assert within_budget(frames, 2048u64, "the OCR frame sample", mut warnings)
+        assert warnings.is_empty()
+        assert !within_budget(work, 2048u64, "the downloaded video", mut warnings)
+        assert warnings.len() == 1u64 && warnings[0].contains("skipped the downloaded video")
+    }
+}
+
+
+// A configured but missing cookie file warns with the exact text and adds no flag.
+test "missing media cookies file adds the exact warning and no flag" {
+    let env: MediaEnvValues = MediaEnvValues {
+        temp_dir: "/tmp".clone(), cookies_file: Option.Some { value: "/tmp/kr-no-such-cookies-file".clone() },
+        whisper_model: "base".clone(), whisper_task: "transcribe".clone(),
+        thumbnails_enabled: true, ytdlp: "yt-dlp".clone(),
+    }
+    provide { std.sys.Host, MediaEnv.Fixed(env) } {
+        let args: Vec<str> = Vec.new()
+        let warnings: Vec<str> = Vec.new()
+        append_cookie_args(mut args, mut warnings)
+        assert args.is_empty()
+        assert warnings.len() == 1u64
+        assert warnings[0] == "MEDIA_COOKIES_FILE was configured but the cookie file does not exist."
+    }
+}
+
+// H9: a zero timeout means immediate timeout, matching Rust's elapsed >= 0.
+test "run_tool with a zero timeout times out immediately" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
+        let started: u64 = std.sys.Clock.now()
+        let args: Vec<str> = ["-c", "sleep 30"]
+        let message: str = match run_tool("sh", args.view_of(), 0u64, 1024u64) {
+            std.Result.Ok { value: _ } => "unexpected success",
+            std.Result.Err { error } => error,
+        }
+        assert message.contains("timed out after 0 seconds")
+        assert std.sys.Clock.now() - started < 5_000_000_000u64
+    }
+}
+
+// H8: an exit by signal prints the Rust ExitStatus wording with the signal name.
+test "signal exit status text includes the signal name" {
+    assert exit_status_text(std.sys.Exit.Signal { number: 9u8 }) == "signal: 9 (SIGKILL)"
+    assert exit_status_text(std.sys.Exit.Signal { number: 15u8 }) == "signal: 15 (SIGTERM)"
+    assert exit_status_text(std.sys.Exit.Code { code: 2u8 }) == "exit status: 2"
+}

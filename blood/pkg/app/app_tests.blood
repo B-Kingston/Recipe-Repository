@@ -1,0 +1,670 @@
+/// Ported `src/tests/config.rs` (env_bool) plus configuration helpers and the hourly prune loop.
+namespace app
+
+priv layer FixedEnv(move value: Option<str>): std.sys.Env {
+    fn var(_name: str) -> Option<str> { value.clone() }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str { "" }
+}
+
+/// From `src/tests/config.rs`: env_bool_reads_the_usual_spellings_and_keeps_the_default_otherwise.
+test "env_bool reads the usual spellings and keeps the default otherwise" {
+    let name: str = "KINDLE_RECIPES_TEST_BOOL"
+    for off in ["false", "0", "no", "off", " OFF ", "False"] {
+        let got: bool = provide { FixedEnv(.Some(off.clone())) } { base.env_bool(name, true) }
+        assert !got
+    }
+    for on in ["true", "1", "yes", "on", " Yes ", "TRUE"] {
+        let got: bool = provide { FixedEnv(.Some(on.clone())) } { base.env_bool(name, false) }
+        assert got
+    }
+    for unknown in ["", "maybe", "2", "enabled"] {
+        assert provide { FixedEnv(.Some(unknown.clone())) } { base.env_bool(name, true) }
+        assert !provide { FixedEnv(.Some(unknown.clone())) } { base.env_bool(name, false) }
+    }
+    assert provide { FixedEnv(.None) } { base.env_bool(name, true) }
+    assert !provide { FixedEnv(.None) } { base.env_bool(name, false) }
+}
+
+test "DATABASE_URL accepts sqlx sqlite forms and drops query options" {
+    assert database_path("sqlite:recipes.sqlite3") == "recipes.sqlite3"
+    assert database_path("sqlite:/data/recipes.sqlite3") == "/data/recipes.sqlite3"
+    assert database_path("sqlite:///data/recipes.sqlite3") == "/data/recipes.sqlite3"
+    assert database_path("sqlite://data/recipes.sqlite3") == "data/recipes.sqlite3"
+    assert database_path("sqlite:recipes.sqlite3?mode=rwc") == "recipes.sqlite3"
+    assert database_path("recipes.sqlite3") == "recipes.sqlite3"
+}
+
+test "RUST_LOG levels and APP_BIND parsing match Rust defaults" {
+    assert log_level_from("kindle_recipes=info") is .Info
+    assert log_level_from("") is .Info
+    assert log_level_from("debug") is .Debug
+    assert log_level_from("kindle_recipes=warn,tower_http=debug") is .Debug
+    assert log_level_from("kindle_recipes=error,tower_http=info") is .Info
+    assert log_level_from("nonsense") is .Info
+    assert bind_port("0.0.0.0:3000") == .Some(3000u16)
+    assert bind_port("127.0.0.1:18080") == .Some(18080u16)
+    assert bind_port("localhost") == .Some(3000u16)
+    assert bind_port("127.0.0.1:nope") is .None
+    assert parse_bind("0.0.0.0:3000") == .Some((server.Ip.V4(0u32), 3000u16))
+    assert parse_bind("127.0.0.1:18080") == .Some((server.Ip.V4(0x7f00_0001u32), 18080u16))
+    assert parse_bind("localhost:3000") is .None
+    assert parse_bind("[::]:3000") == .Some((server.Ip.V6([0u16; 8]), 3000u16))
+    assert parse_bind("[::1]:3000") == .Some((server.Ip.V6([0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]), 3000u16))
+    assert parse_bind("[2001:db8::1]:80") == .Some((server.Ip.V6([0x2001u16, 0x0db8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]), 80u16))
+    assert parse_bind("::1:3000") is .None
+    assert parse_bind("[127.0.0.1]:3000") is .None
+    assert embedding_url_of(.None) is .None
+    assert embedding_url_of(.Some("  ")) is .None
+    assert embedding_url_of(.Some(" http://embeddings:8080 ")) == .Some("http://embeddings:8080")
+}
+
+priv shareable service Counter {
+    fn bump();
+    fn count() -> u64;
+}
+priv layer Counter.Memory: Counter {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn bump() { let _ = n.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn count() -> u64 { n.load(std.sync.Ordering.Acquire) }
+}
+priv layer CountingStopHook: PruneHooks needs { PruneHooks, Counter, Stop } {
+    fn run() {
+        Counter.bump()
+        Stop.request()
+        PruneHooks.run()
+    }
+}
+
+test "binding [::] accepts IPv6 and IPv4 on dual-stack systems like Rust" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs } {
+        let host: server.Ip = server.Ip.V6([0u16; 8])
+        let cfg: http.ServerConfig = http.ServerConfig {
+            port: 0u16, config: http.Config {}, max_conns: 1u64, drain_ms: 0u64,
+        }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_http(host, 0u16, cfg)?
+        defer handle.release()
+        defer http.BoundServer.close(move srv)
+        let port: u16 = handle.port()
+        let v6_err: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, port), .None)?
+            std.sys.Net.close_quiet(move fd)
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        assert v6_err is .None
+        let raw_bindv6only: str = std.sys.Fs.read_text("/proc/sys/net/ipv6/bindv6only") catch {
+            std.sys.IoError { .. } => "0",
+            std.Malformed { .. } => "0",
+        }
+        let v6only: bool = scale.trim_unicode(raw_bindv6only) == "1"
+        let v4_err: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+            std.sys.Net.close_quiet(move fd)
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        if !v6only { assert v4_err is .None }
+    }
+}
+
+test "the hourly loop runs the hook chain once at start and stops when asked" {
+    provide { std.sys.Clock.Live, Counter.Memory, PruneHooks.None, CountingStopHook, Stop.Memory } {
+        prune_loop()
+        assert Counter.count() == 1u64
+        assert Stop.requested()
+    }
+    provide { std.sys.Clock.Live, PruneHooks.None, Stop.None } { prune_loop() }
+}
+
+test "backup health exposes status and last good date only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, BackupState.Memory, BackupHealth } {
+        assert site.HealthDetail.health().backup == "ok"
+        BackupState.set("warning", "2026-12-24")
+        let h = site.HealthDetail.health()
+        assert h.backup == "warning" && h.backup_at == "2026-12-24"
+    }
+}
+
+priv fn find_repo_root() -> Option<str> needs { std.sys.Fs } {
+    for candidate in [".", "..", "../..", "../../..", "../../../.."] {
+        let path: str = "${candidate}/pi/backup_restore_test.py"
+        match (try std.sys.Fs.exists(path)) {
+            .Ok(true) => return .Some(candidate.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+test "README restore steps recover an older snapshot, warn, and --backup-accept clears it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let root: str = match find_repo_root() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("backup-restore")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let cmd: std.sys.Command = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, "${root}/pi/backup_restore_test.py")
+        std.sys.arg(mut cmd, root)
+        std.sys.arg(mut cmd, dir)
+        let out: std.sys.Output = std.sys.Process.run(cmd)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "a crash between copy and rotation is reconciled at startup and before rotation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let root: str = match find_repo_root() {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            }
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("backup-crash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let cmd: std.sys.Command = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, "${root}/pi/backup_crash_test.py")
+        std.sys.arg(mut cmd, root)
+        std.sys.arg(mut cmd, dir)
+        let out: std.sys.Output = std.sys.Process.run(cmd)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "backup state file carries only health status and last good date" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("backup-state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = "${dir}/.state"
+        std.sys.Fs.write_atomic(path, "status=warning\nbackup_at=2026-12-24\npin=recipes-000000000001.sqlite\nwarning=secret content\nfailed=\n")?
+        match read_backup_state(dir) {
+            .Some(v) => {
+                assert v.0 == "warning" && v.1 == "2026-12-24"
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "load_config reads TMPDIR as the scratch directory" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", "/chosen-tmp")
+        let cfg: base.Config = load_config()
+        assert cfg.temp_dir == "/chosen-tmp"
+        std.sys.Env.Test.unset("TMPDIR")
+        assert load_config().temp_dir == "/tmp"
+    }
+}
+
+test "RESEND_API_KEY refuses startup in this no-mail build" {
+    assert mail_refusal(Option.None) is .None
+    assert mail_refusal(Option.Some("")) is .None
+    assert mail_refusal(Option.Some("  \t")) is .None
+    let why: Option<str> = mail_refusal(Option.Some("re_abc"))
+    match why {
+        .Some(message) => {
+            assert message.contains("RESEND_API_KEY") && !message.contains("re_abc")
+            assert message.contains("Blood no-mail build refuses to start")
+            assert message.contains("unset RESEND_API_KEY")
+        },
+        .None => assert false,
+    }
+}
+
+test "GroupsPrune removes expired email tokens and keeps live ones" {
+    provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory, PruneHooks.None, GroupsPrune } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec(
+            "INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','','2020-01-01T00:00:00+00:00')",
+            [],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO email_tokens(token_hash,user_id,purpose,email,created_at,expires_at)
+             VALUES('dead','u1','reset',NULL,'2020-01-01T00:00:00+00:00','2020-01-02T00:00:00+00:00')",
+            [],
+        )?
+        let _ = sql.exec(
+            "INSERT INTO email_tokens(token_hash,user_id,purpose,email,created_at,expires_at)
+             VALUES('live','u1','reset',NULL,'2026-01-01T00:00:00+00:00','2099-01-01T00:00:00+00:00')",
+            [],
+        )?
+        PruneHooks.run()
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE token_hash='dead'", [])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE token_hash='live'", [])? == 1i64
+    }
+}
+
+test "app.main has no switch for missing hooks; app_preview is the loud parity entry" {
+    provide { std.sys.SystemFs } {
+        let prod: str = std.sys.Fs.read_text("pkg/app/main.blood")?
+        assert !prod.contains("ALLOW_MISSING_HOOKS")
+        assert prod.contains("run(false)")
+        assert prod.contains("required hooks are not ready")
+        let state: str = std.sys.Fs.read_text("pkg/app/state.blood")?
+        assert state.contains("setup.missing_hooks()")
+        assert prod.contains("aiworker.EndpointModels.Live")
+        assert prod.contains("syncapi.DevicesPanel")
+        assert !prod.contains("setup.DevicesPanel.Unavailable")
+        assert !prod.contains("setup.DevicesPanel.Store")
+        let preview: str = std.sys.Fs.read_text("pkg/app_preview/main.blood")?
+        assert preview.contains("app.run(true)")
+        assert preview.contains("WARNING")
+        assert preview.contains("never ship it")
+    }
+}
+
+priv fn bind_probe_server() -> (http.WorkerPool, http.BoundServer, http.ServerHandle) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig {
+        addr: http.LOOPBACK, port: 0u16, config: web.http_config(), max_conns: 1u64, drain_ms: 0u64,
+    })?
+    let made: Result<http.WorkerPool, http.WorkerLimitExceeded> = try { http.WorkerPool.new(web.worker_config(2u64, 8u64))? }
+    let pool: http.WorkerPool = match move made {
+        .Ok(p) => p,
+        .Err(e) => {
+            http.BoundServer.close(move srv)
+            handle.release()
+            fail e
+        },
+    }
+    (pool, srv, handle)
+}
+
+priv fn run_probe(cfg: base.Config, move reqs: Vec<http.TestReq>, allow_missing_hooks: bool) -> WiredOutcome needs {
+    std.Log, std.sys.Stdio, sql.Db, sqlite.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    proc.Runner, proc.Observer, BackupState, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
+    std.sys.Process, std.sys.ProcSys,
+} fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let (pool, srv, handle): (http.WorkerPool, http.BoundServer, http.ServerHandle) = bind_probe_server()?
+    defer pool.release()
+    defer handle.release()
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try { std.sys.Signals.open([])? }
+    let watcher: std.sys.SignalWatcher = match move opened {
+        .Ok(w) => w,
+        .Err(e) => {
+            http.BoundServer.close(move srv)
+            fail e
+        },
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let hub_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7u8; 16])
+    run_wired(cfg, pool, srv, handle, watcher, hub_key, allow_missing_hooks, move WiredMode.Probe { reqs })
+}
+
+priv fn probe_responses(cfg: base.Config, move reqs: Vec<http.TestReq>) -> Vec<http.TestRes> needs {
+    std.Log, std.sys.Stdio, sql.Db, sqlite.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    proc.Runner, proc.Observer, BackupState, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
+    std.sys.Process, std.sys.ProcSys,
+} fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    match run_probe(cfg, move reqs, true)? {
+        .Probed { responses } => responses,
+        _ => { assert false; [] },
+    }
+}
+
+priv const PROBE_TOKEN: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn seed_probe_account() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now: str = base.stamp()
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x',?1)", [sql.text(now.clone())])?
+    let _ = sql.exec(
+        "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,'u1',?2,'2099-01-01T00:00:00+00:00')",
+        [sql.text(web.token_hash(PROBE_TOKEN)), sql.text(now)],
+    )?
+}
+
+priv fn new_account_request(token: str, xff: str) -> http.TestReq {
+    http.TestReq.post("/accounts/new")
+        .header("Cookie", "recipe_session=${token}")
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("X-Forwarded-For", xff)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text("username=alice&password=password-1&confirm_password=password-1")
+}
+
+test "wired app ignores X-Forwarded-For by default and uses it with TRUST_PROXY_HEADERS" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+        std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Signals.Test, std.sys.Env.Test, proc.Runner.Test, proc.Observer.Silent,
+        BackupState.Memory, BackupHealth, std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.sys.ProcSys, sqlite.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_probe_account()?
+        let reqs: Vec<http.TestReq> = Vec.with_capacity(11u64)
+        for n in 0u64..11u64 {
+            reqs.push(new_account_request(PROBE_TOKEN, "198.51.100.${n + 1u64}"))
+        }
+        let off_cfg: base.Config = base.Config {}
+        off_cfg.trust_proxy = false
+        let ignored: Vec<http.TestRes> = probe_responses(off_cfg, reqs.clone())?
+        assert ignored.len() == 11u64
+        for n in 0u64..10u64 { assert ignored[n].status == 200u16 }
+        assert ignored[10u64].status == 429u16
+        let on_cfg: base.Config = base.Config {}
+        on_cfg.trust_proxy = true
+        let used: Vec<http.TestRes> = probe_responses(on_cfg, move reqs)?
+        assert used.len() == 11u64
+        for n in 0u64..11u64 { assert used[n].status == 200u16 }
+    }
+}
+
+test "wired app loads sessions before serving so one made before a restart is accepted" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+        std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Signals.Test, std.sys.Env.Test, proc.Runner.Test, proc.Observer.Silent,
+        BackupState.Memory, BackupHealth, std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.sys.ProcSys, sqlite.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_probe_account()?
+        // A large-upload gate check (Expect: 100-continue) consults the loaded live tokens.
+        let req: http.TestReq = http.TestReq.get("/settings/password")
+            .header("Cookie", "recipe_session=${PROBE_TOKEN}")
+            .expect_continue()
+        let res: Vec<http.TestRes> = probe_responses(base.Config {}, [req])?
+        assert res.len() == 1u64 && res[0u64].status == 200u16
+    }
+}
+
+test "wired startup accepts every required hook without the preview switch" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+        std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Signals.Test, std.sys.Env.Test, proc.Runner.Test, proc.Observer.Silent,
+        BackupState.Memory, BackupHealth, std.sys.TlsRoots.Empty, std.sys.Dns.Live, std.sys.ProcSys, sqlite.Memory,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        match run_probe(base.Config {}, [], false)? {
+            .Probed { responses } => assert responses.len() == 0u64,
+            .Refused { message: _ } => assert false,
+            _ => assert false,
+        }
+    }
+}
+
+test "missing_hooks reports every unready required hook" {
+    provide {
+        base.Settings.Fixed(base.Config {}),
+        accounts.GroupLeave.Missing, accounts.GroupInfo.Missing, accounts.OnboardingCheck.Missing,
+        accounts.DeviceSessions.Missing, accounts.AccountCleanup.Missing,
+        groups.SettingsPage.Unavailable, setup.EndpointModels.Unavailable, setup.DevicesPanel.Unavailable,
+        photos.PhotoJobs.None, search.SearchRuntime.Missing, recipes.RecipeHooks.Unavailable,
+    } {
+        let names: Vec<str> = missing_hooks()
+        assert names.len() == 11u64
+        for expected in ["GroupLeave", "GroupInfo", "OnboardingCheck", "DeviceSessions", "AccountCleanup",
+            "SettingsPage", "EndpointModels", "DevicesPanel", "PhotoJobs", "SearchRuntime", "RecipeHooks"] {
+            assert names.contains(expected.clone())
+        }
+    }
+}
+
+priv fn test_rank_embed(inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
+    for _ in 0..inputs.len() { out.push([0.0f32]) }
+    std.Result.Ok { value: out }
+}
+
+priv layer TestRanker: media.Ranker {
+    fn configured() -> bool { true }
+    fn embed_cancelled(move inputs: Vec<media.EmbedInput>, _cancel: std.tasks.CancelToken, _deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> {
+        test_rank_embed(inputs)
+    }
+    fn embed(move inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
+        test_rank_embed(inputs)
+    }
+}
+
+test "MediaRanker reads the embedding url and converts media inputs" {
+    let cfg_on: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9".clone() } }
+    provide {
+        std.tasks.PoolTasks,
+        base.Settings.Fixed(cfg_on), std.sys.Clock.Fixed, embed.Embeddings.Test, MediaRanker,
+    } {
+        assert media.Ranker.configured()
+        let inputs: Vec<media.EmbedInput> = [
+            media.EmbedInput.Text("task: search result | query: soup".clone()),
+            media.EmbedInput.Image([0xFFu8, 0xD8u8, 0xFFu8]),
+        ]
+        match media.Ranker.embed(inputs) {
+            std.Result.Ok { value: vectors } => assert vectors.len() == 2u64 && vectors[0].len() == embed.DIMENSIONS,
+            std.Result.Err { error: _ } => assert false,
+        }
+    }
+    let cfg_off: base.Config = base.Config {}
+    provide {
+        std.tasks.PoolTasks,
+        base.Settings.Fixed(cfg_off), std.sys.Clock.Fixed, embed.Embeddings.Test, MediaRanker,
+    } {
+        assert !media.Ranker.configured()
+        let inputs: Vec<media.EmbedInput> = [media.EmbedInput.Text("x".clone())]
+        match media.Ranker.embed(inputs) {
+            std.Result.Ok { value: _ } => assert false,
+            std.Result.Err { error } => assert error.contains("not configured"),
+        }
+    }
+}
+
+priv layer MarkerWork: web.JobWork needs { web.JobWork } {
+    fn run(job: web.Job) -> web.JobState {
+        if job.kind != "marker" { return web.JobWork.run(job) }
+        web.JobState.Done("ok")
+    }
+}
+
+// R2 regression: with the embedding service unreachable and both background schedules
+// waiting, an Upkeep job (where photo recompute runs) still starts and finishes promptly.
+test "background schedules do not hold Upkeep runners when embeddings are down" {
+    let cfg: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9".clone() } }
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null,
+        sqlite.Memory, base.Settings.Fixed(cfg),
+        https.Https.Stub(https.StubConfig.empty()), embed.Embeddings.Test,
+        web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        model_updates.UpdateWork, search.SearchWork, MarkerWork,
+        search.IndexStore.Memory, search.IndexSlots.Memory,
+        search.SearchBackground.Jobs, search.SidecarHealth.Memory, search.PrototypeCache.Live,
+    } {
+        embed.TestCtrl.reset()
+        embed.TestCtrl.set_fail(500u16, "embedding exploded")
+        scope {
+            let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64, background: 2u64 }) }
+            model_updates.start()
+            search.start_backfill()
+            let marker: web.Start = web.Jobs.start(web.NewJob {
+                id: "marker-1", owner: "", kind: "marker", lane: .Upkeep, payload: "", key: "",
+            })
+            assert marker is web.Start.Started
+            let state: Option<web.JobState> = web.Jobs.wait("marker-1", 3_000_000_000u64)
+            assert state is .Some(web.JobState.Done(_))
+            web.Jobs.stop()
+            runners.join_ok()
+        }
+    }
+}
+
+// R1 regression: an embedding call in active media work ends promptly on cancel and deadline.
+test "media embedding calls end promptly on work cancel and deadline" {
+    let cfg_on: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9".clone() } }
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Live, proc.Observer.Silent,
+        base.Settings.Fixed(cfg_on), embed.Embeddings.Test, MediaRanker,
+    } {
+        embed.TestCtrl.reset()
+        embed.TestCtrl.set_slow("slow", 5_000_000_000u64)
+        proc.Observer.work_begin("job-cancel")
+        scope {
+            let canceller = fork {
+                std.sys.Clock.sleep(std.time.millis(150i64))
+                proc.Observer.work_cancel("job-cancel")
+            }
+            let started: u64 = std.sys.Clock.now()
+            let outcomes: Vec<media.EmbedInput> = [media.EmbedInput.Text("slow".clone())]
+            let result: std.Result<Vec<Vec<f32>>, str> = media.embed_cancellable(outcomes, 0u64)
+            let _ = canceller.join_ok()
+            let elapsed: u64 = std.sys.Clock.now() - started
+            assert elapsed < 1_000_000_000u64
+            match result {
+                std.Result.Ok { value: _ } => assert false,
+                std.Result.Err { error } => assert error.contains("cancelled"),
+            }
+        }
+        proc.Observer.work_finish("job-cancel")
+
+        proc.Observer.work_begin("job-deadline")
+        let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 200_000_000u64)
+        let started2: u64 = std.sys.Clock.now()
+        let inputs: Vec<media.EmbedInput> = [media.EmbedInput.Text("slow".clone())]
+        let result2: std.Result<Vec<Vec<f32>>, str> = media.embed_cancellable(inputs, deadline)
+        let elapsed2: u64 = std.sys.Clock.now() - started2
+        proc.Observer.work_finish("job-deadline")
+        assert elapsed2 < 1_000_000_000u64
+        match result2 {
+            std.Result.Ok { value: _ } => assert false,
+            std.Result.Err { error } => assert error.contains("timed out"),
+        }
+    }
+}
+
+test "MediaPhotoJobs starts the photo jobs and maps the canonical source" {
+    provide {
+        std.sys.Host, web.Jobs.Memory, web.JobHooks.None, mediapages.RunStore.Memory,
+        media.Ranker.None, media.MediaEnv.Default, MediaPhotoJobs,
+    } {
+        assert photos.PhotoJobs.thumbs_enabled()
+        assert !photos.PhotoJobs.embedder_available()
+        let sources: Vec<recipe.Source> = [
+            recipe.Source { title: "Other", url: "https://example.com/x".clone() },
+            recipe.Source { title: "Reel", url: "https://www.instagram.com/p/ABC123/".clone() },
+        ]
+        match photos.PhotoJobs.social_source(sources) {
+            Option.Some { value: u } => assert u == "https://www.instagram.com/p/ABC123/",
+            Option.None => assert false,
+        }
+        assert photos.PhotoJobs.start_recompute("u1", "r1", "Stew", "https://www.instagram.com/p/ABC123/")
+        assert web.Jobs.busy("thumbnails/r1")
+        assert !photos.PhotoJobs.start_recompute("u1", "r1", "Stew", "https://www.instagram.com/p/ABC123/")
+        assert photos.PhotoJobs.start_moments("u1", "r1", "https://www.instagram.com/p/ABC123/")
+        assert web.Jobs.busy("moments/r1")
+        assert !photos.PhotoJobs.start_moments("u1", "r1", "https://www.instagram.com/p/ABC123/")
+        mediapages.forget_owner("u1")
+    }
+}
+
+test "MediaRecipeHooks exposes media state and spawns refresh jobs" {
+    provide {
+        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory, TestRanker,
+        base.Settings.Fixed(base.Config { embedding_url: Option.Some { value: "http://sidecar:8080".clone() } }),
+        home.Search.None, recipes.RecipeHooks.Library, web.Jobs.Memory, web.JobHooks.None,
+        mediapages.RunStore.Memory, mediapages.MediaRecipeHooks,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        assert recipes.RecipeHooks.embedder_configured()?
+        assert !recipes.RecipeHooks.moment_pool_present("r")?
+        assert !recipes.RecipeHooks.moments_pending("r")?
+        assert !recipes.RecipeHooks.thumbnail_pending("r")?
+        assert recipes.RecipeHooks.still_seconds("r")?.is_empty()
+        recipes.RecipeHooks.refresh_moments("u1", "r")?
+        let jobs: Vec<web.Job> = web.Jobs.list("u1", "moment-refresh")
+        assert jobs.len() == 1u64
+        web.Jobs.forget_owner("u1")
+    }
+}
+
+priv layer ImportCleaner: media.Cleaner {
+    fn cleaner_configured(_user_id: str) -> bool { true }
+    fn ensure_cleaner(_user_id: str) -> () fails { web.Error } { () }
+    fn ensure_ai(_user_id: str) -> () fails { web.Error } { () }
+    fn clean(_user_id: str, _evidence: mediatext.MediaEvidence) -> str fails { web.Error } { "Cleaned" }
+}
+
+test "MediaVideoImport starts a media import run" {
+    provide {
+        std.sys.Host, web.Jobs.Memory, web.JobHooks.None,
+        mediapages.RunStore.Memory, media.MediaEnv.Default, ImportCleaner, MediaVideoImport,
+    } {
+        let id: str = drafts.VideoImport.start(
+            "u1", "https://www.instagram.com/p/ABC123/", "note",
+            mediatext.MediaChannels { description: true, audio: false, ocr: false },
+        )?
+        assert id.len() > 0u64
+        match mediapages.RunStore.get_owned("u1", "import", id.clone()) {
+            Option.Some { value: snap } => assert snap.meta.urls[0] == "https://www.instagram.com/p/ABC123/",
+            Option.None => assert false,
+        }
+        mediapages.forget_owner("u1")
+        assert mediapages.RunStore.count() == 0u64
+    }
+}
+
+priv shareable service ForgotKeys {
+    fn record(key: str);
+    fn keys() -> Vec<str>;
+}
+priv layer ForgotKeys.Memory: ForgotKeys {
+    let saved: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
+    fn record(key: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(saved, |mut v: Vec<str>| { v.push(key.clone()) })
+    }
+    fn keys() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(saved, |mut v: Vec<str>| -> Vec<str> { v.clone() })
+    }
+}
+priv layer ForgettingWorker: aiworker.Worker needs { ForgotKeys } {
+    fn generate(_input: aiworker.GenerateInput) -> aiworker.GenerateReply fails { web.Error } { fail web.Error.Ai }
+    fn chat(_input: aiworker.ChatInput) -> aiwire.ChatReply fails { web.Error } { fail web.Error.Ai }
+    fn clean(_input: aiworker.CleanInput) -> str fails { web.Error } { fail web.Error.Ai }
+    fn list_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> fails { web.Error } { fail web.Error.Ai }
+    fn check_subscription(_user_id: str, _pi_provider: str, _job: str) -> aiwire.LoginCheck fails { web.Error } { fail web.Error.Ai }
+    fn check_endpoint(_endpoint: settings.Endpoint, _job: str) -> aiwire.LoginCheck fails { web.Error } { fail web.Error.Ai }
+    fn cached_models(_key: str) -> Vec<str> { [] }
+    fn discover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
+    fn rediscover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
+    fn forget_models(key: str) { ForgotKeys.record(key) }
+}
+
+test "account cleanup chains media runs and AI model catalogues" {
+    provide {
+        std.sys.Host, web.Jobs.Memory, web.JobHooks.None,
+        mediapages.RunStore.Memory, AccountCleanup.Live, MediaAccountCleanup,
+        setup.ModelStore.Memory, ForgotKeys.Memory, ForgettingWorker, AiAccountCleanup,
+    } {
+        let urls: Vec<str> = ["https://www.instagram.com/p/A/".clone()]
+        let meta: mediapages.RunMeta = mediapages.RunMeta {
+            id: "550e8400-e29b-41d4-a716-446655440020".clone(), owner: "u1".clone(), purpose: "debug".clone(),
+            urls, dir: "/tmp/kr-cleanup-chain-missing".clone(), channels: mediatext.MediaChannels.default(),
+            notes: "".clone(), created_ns: std.sys.Clock.now(),
+        }
+        match mediapages.RunStore.add("550e8400-e29b-41d4-a716-446655440020".clone(), meta, std.sys.Clock.now()) {
+            mediapages.AddOutcome.Added { evicted: _ } => (),
+            _ => assert false,
+        }
+        assert mediapages.RunStore.count() == 1u64
+        accounts.AccountCleanup.forget_account("u1")
+        assert mediapages.RunStore.count() == 0u64
+        setup.ModelStore.store_at("endpoint-1", ["cached-model"], 1u64)
+        assert setup.ModelStore.cached("endpoint-1") == ["cached-model"]
+        accounts.AccountCleanup.forget_recipes(["endpoint-1".clone()], ["recipe-1".clone()])
+        let keys: Vec<str> = ForgotKeys.keys()
+        assert keys.len() == 1u64 && keys[0] == "endpoint-1"
+        assert setup.ModelStore.cached("endpoint-1").len() == 0u64
+    }
+}

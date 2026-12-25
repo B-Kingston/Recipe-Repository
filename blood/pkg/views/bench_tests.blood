@@ -1,0 +1,160 @@
+namespace views
+
+priv fn bench_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+@overflow(wrap)
+priv fn checksum(s: str) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Single-thread timings/allocations per page, reusable buffers, next to Askama
+/// (`s5-oracle bench` measures the Rust side).
+test "bench: blood per-page timing and allocations (reusable buffers)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let iters: u64 = 2000u64
+        for page in [0u64, 1u64] {
+            let out = std.bytes.Bytes.with_capacity(65_536u64)
+            let r = Renderer.new()?
+            let len: u64 = 0u64
+            let h: u64 = 0u64
+            if page == 0u64 {
+                let json: str = bench_read("pkg/views/testdata/recipe_0000.json")?
+                let view: RecipeView = std.json.decode<RecipeView>(json)?
+                for _ in 0u64..100u64 { out.clear(); r.render_recipe(view.clone(), mut out)? }
+                let a0: u64 = std.perf.heap_allocs()
+                let t0: u64 = std.perf.now_ns()
+                for _ in 0u64..iters {
+                    out.clear()
+                    r.render_recipe(view.clone(), mut out)?
+                    len = out.len()
+                }
+                let t1: u64 = std.perf.now_ns()
+                let a1: u64 = std.perf.heap_allocs()
+                h = checksum(out.to_str()?)
+                let ns: u64 = t1 - t0
+                let allocs: u64 = a1 - a0
+                let line: str = "blood recipe: iters=$iters bytes=$len total_ms=${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2u64)} ns_per_render=${std.text.fmt_f64_fixed(ns.to_f64() / iters.to_f64(), 1u64)} allocs_per_render=${std.text.fmt_f64_fixed(allocs.to_f64() / iters.to_f64(), 1u64)} checksum=$h"
+                std.sys.Stdio.eprintln(line)
+            } else {
+                let json: str = bench_read("pkg/views/testdata/settings_0000.json")?
+                let view: SettingsView = std.json.decode<SettingsView>(json)?
+                for _ in 0u64..100u64 { out.clear(); r.render_settings(view.clone(), mut out)? }
+                let a0: u64 = std.perf.heap_allocs()
+                let t0: u64 = std.perf.now_ns()
+                for _ in 0u64..iters {
+                    out.clear()
+                    r.render_settings(view.clone(), mut out)?
+                    len = out.len()
+                }
+                let t1: u64 = std.perf.now_ns()
+                let a1: u64 = std.perf.heap_allocs()
+                h = checksum(out.to_str()?)
+                let ns: u64 = t1 - t0
+                let allocs: u64 = a1 - a0
+                let line: str = "blood settings: iters=$iters bytes=$len total_ms=${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2u64)} ns_per_render=${std.text.fmt_f64_fixed(ns.to_f64() / iters.to_f64(), 1u64)} allocs_per_render=${std.text.fmt_f64_fixed(allocs.to_f64() / iters.to_f64(), 1u64)} checksum=$h"
+                std.sys.Stdio.eprintln(line)
+            }
+            assert len > 10_000u64 && h != 0u64
+        }
+    }
+}
+
+priv fn bench_worker_recipe(iters: u64) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let json: str = std.sys.Fs.read_text("pkg/views/testdata/recipe_0000.json")?
+    let view: RecipeView = std.json.decode<RecipeView>(json)?
+    let r = Renderer.new()?
+    let out = std.bytes.Bytes.with_capacity(65_536u64)
+    for _ in 0u64..50u64 { out.clear(); r.render_recipe(view.clone(), mut out)? }
+    let a0: u64 = std.perf.heap_allocs()
+    let t0: u64 = std.perf.now_ns()
+    let len: u64 = 0u64
+    for _ in 0u64..iters {
+        out.clear()
+        r.render_recipe(view.clone(), mut out)?
+        len = out.len()
+    }
+    let t1: u64 = std.perf.now_ns()
+    let a1: u64 = std.perf.heap_allocs()
+    assert len > 10_000u64
+    (t1 - t0, a1 - a0, checksum(out.to_str()?))
+}
+
+/// Rendering from 8 threads at once: each worker seals once, then renders the same
+/// recipe fixture `iters` times into its own reusable scratch and Bytes buffer.
+test "bench: render recipe from 8 threads at once" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let iters: u64 = 2000u64
+        let t0: u64 = std.perf.now_ns()
+        let sums: (u64, u64, u64) = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let f1 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f2 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f3 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f4 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f5 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f6 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f7 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let f8 = fork { bench_worker_recipe(iters) ?? (0u64, 0u64, 0u64) }
+                let r1 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f1).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r2 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f2).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r3 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f3).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r4 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f4).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r5 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f5).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r6 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f6).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r7 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f7).ok().unwrap_or((0u64, 0u64, 0u64))
+                let r8 = std.tasks.Task.join<(u64, u64, u64), std.tasks.NoError>(move f8).ok().unwrap_or((0u64, 0u64, 0u64))
+                let ns: u64 = r1.0 + r2.0 + r3.0 + r4.0 + r5.0 + r6.0 + r7.0 + r8.0
+                let allocs: u64 = r1.1 + r2.1 + r3.1 + r4.1 + r5.1 + r6.1 + r7.1 + r8.1
+                let h1: u64 = r1.2
+                assert h1 != 0u64
+                assert r2.2 == h1 && r3.2 == h1 && r4.2 == h1 && r5.2 == h1 && r6.2 == h1 && r7.2 == h1 && r8.2 == h1
+                assert r1.0 > 0u64 && r8.0 > 0u64 && allocs > 0u64
+                (ns, allocs, h1)
+            }
+        }
+        let wall: u64 = std.perf.now_ns() - t0
+        let total_renders: u64 = iters * 8u64
+        let line: str = "blood recipe 8 threads: renders=$total_renders wall_ms=${std.text.fmt_f64_fixed(wall.to_f64() / 1_000_000.0, 2u64)} per_render_us=${std.text.fmt_f64_fixed(wall.to_f64() / total_renders.to_f64() / 1000.0, 2u64)} worker_sum_ms=${std.text.fmt_f64_fixed(sums.0.to_f64() / 1_000_000.0, 2u64)} allocs_per_render=${std.text.fmt_f64_fixed(sums.1.to_f64() / total_renders.to_f64(), 1u64)} checksum=${sums.2}"
+        std.sys.Stdio.eprintln(line)
+        assert wall > 0u64
+    }
+}
+
+/// The `/login` page through the `TemplateCache` API used by `pages.Pages.Pool`.
+/// Upstream `Sealed` holds function pointers and cannot cross workers, so this
+/// seals the page template per render. Prints ns per render.
+test "bench: /login page through TemplateCache (per-request seal)" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let iters: u64 = 5000u64
+        let cache: TemplateCache = TemplateCache.new()
+        defer TemplateCache.close(move cache)
+        let view: LoginView = LoginView {
+            error: "", username: "", next: "/", adding: false, forgot: false, notice: "",
+        }
+        let out = std.bytes.Bytes.with_capacity(65_536u64)
+        for _ in 0u64..200u64 {
+            out.clear()
+            render_login_page(cache, view.clone(), mut out)?
+        }
+        let a0: u64 = std.perf.heap_allocs()
+        let t0: u64 = std.perf.now_ns()
+        let len: u64 = 0u64
+        for _ in 0u64..iters {
+            out.clear()
+            render_login_page(cache, view.clone(), mut out)?
+            len = out.len()
+        }
+        let t1: u64 = std.perf.now_ns()
+        let a1: u64 = std.perf.heap_allocs()
+        let ns: u64 = t1 - t0
+        let allocs: u64 = a1 - a0
+        let line: str = "blood /login: iters=$iters bytes=$len ns_per_render=${std.text.fmt_f64_fixed(ns.to_f64() / iters.to_f64(), 1u64)} allocs_per_render=${std.text.fmt_f64_fixed(allocs.to_f64() / iters.to_f64(), 1u64)}"
+        std.sys.Stdio.eprintln(line)
+        assert len > 1000u64
+    }
+}

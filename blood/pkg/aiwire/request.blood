@@ -1,0 +1,378 @@
+/// Request builders for the Node worker, byte-equal to serde_json::to_vec on Rust's Values, plus
+/// the log form and chat library shapes.
+namespace aiwire;
+
+@derive(Eq)
+pub struct ChatNote {
+    pub version: Option<i64>
+    pub created_at: str
+    pub text: str
+    pub has_photo: bool
+    pub photo: Option<str>
+}
+
+@derive(Eq)
+pub struct ChatVersion {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub recipe: recipe.Snapshot
+}
+
+@derive(Eq)
+pub struct ChatLibrary {
+    pub notes: Vec<ChatNote>
+    pub versions: Vec<ChatVersion>
+    pub current_version: Option<i64>
+}
+
+priv fn opt_i64_json(v: Option<i64>) -> std.json.Value {
+    match v { .Some(n) => j_i64(n), .None => .Null }
+}
+
+priv fn opt_u64_json(v: Option<u64>) -> std.json.Value {
+    match v { .Some(n) => j_u64(n), .None => .Null }
+}
+
+priv fn opt_str_json(v: Option<str>) -> std.json.Value {
+    match v { .Some(s) => j_str(s), .None => .Null }
+}
+
+pub fn snapshot_to_value(s: recipe.Snapshot) -> std.json.Value {
+    let ings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ing in s.ingredients {
+        ings.push(json_obj([
+            ("name", j_str(ing.name)),
+            ("quantity", j_str(ing.quantity)),
+            ("unit", j_str(ing.unit)),
+            ("optional", j_bool(ing.optional)),
+        ]))
+    }
+    let steps: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for step in s.steps {
+        let lines: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for line in step.ingredients { lines.push(j_str(line)) }
+        steps.push(json_obj([
+            ("text", j_str(step.text)),
+            ("ingredients", .List { items: move lines }),
+        ]))
+    }
+    let entries: Vec<(str, std.json.Value)> = [
+        ("schemaVersion", j_u64(s.schema_version.to_u64())),
+        ("title", j_str(s.title)),
+        ("description", j_str(s.description)),
+        ("servings", opt_i64_json(s.servings)),
+        ("prepMinutes", opt_i64_json(s.prep_minutes)),
+        ("cookMinutes", opt_i64_json(s.cook_minutes)),
+        ("ingredients", .List { items: move ings }),
+        ("steps", .List { items: move steps }),
+    ]
+    match s.plate_name {
+        .Some(p) => {
+            entries.push(("plateName", j_str(p)))
+        }
+        .None => (),
+    }
+    canonical_value(json_obj(entries))
+}
+
+pub fn proposal_to_value(p: recipe.Proposal) -> std.json.Value {
+    let ings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ing in p.ingredients {
+        ings.push(json_obj([
+            ("from", opt_u64_json(ing.from)),
+            ("name", j_str(ing.name)),
+            ("quantity", j_str(ing.quantity)),
+            ("unit", j_str(ing.unit)),
+            ("optional", j_bool(ing.optional)),
+        ]))
+    }
+    let steps: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for step in p.steps {
+        let lines: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for line in step.ingredients { lines.push(j_str(line)) }
+        steps.push(json_obj([
+            ("from", opt_u64_json(step.from)),
+            ("text", j_str(step.text)),
+            ("ingredients", .List { items: move lines }),
+        ]))
+    }
+    canonical_value(json_obj([
+        ("title", j_str(p.title)),
+        ("description", j_str(p.description)),
+        ("servings", opt_i64_json(p.servings)),
+        ("prepMinutes", opt_i64_json(p.prep_minutes)),
+        ("cookMinutes", opt_i64_json(p.cook_minutes)),
+        ("ingredients", .List { items: move ings }),
+        ("steps", .List { items: move steps }),
+    ]))
+}
+
+pub fn chat_library_to_value(lib: ChatLibrary) -> std.json.Value {
+    let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for n in lib.notes {
+        notes.push(json_obj([
+            ("version", opt_i64_json(n.version)),
+            ("createdAt", j_str(n.created_at)),
+            ("text", j_str(n.text)),
+            ("hasPhoto", j_bool(n.has_photo)),
+            ("photo", opt_str_json(n.photo)),
+        ]))
+    }
+    let versions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in lib.versions {
+        versions.push(json_obj([
+            ("version", j_i64(v.version)),
+            ("label", j_str(v.label)),
+            ("createdAt", j_str(v.created_at)),
+            ("recipe", snapshot_to_value(v.recipe)),
+        ]))
+    }
+    canonical_value(json_obj([
+        ("notes", .List { items: move notes }),
+        ("versions", .List { items: move versions }),
+        ("currentVersion", opt_i64_json(lib.current_version)),
+    ]))
+}
+
+priv fn backend_entry(backend: RecipeBackend, auth_path: str) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match backend {
+        .Subscription { pi_provider, .. } => {
+            out.push(("authPath", j_str(auth_path)))
+            out.push(("piProvider", j_str(pi_provider)))
+        }
+        .Endpoint(ep) => {
+            out.push(("provider", j_str(ep.spec)))
+            out.push(("apiBaseUrl", j_str(ep.base_url)))
+            out.push(("apiKey", j_str(ep.api_key)))
+        }
+    }
+    out
+}
+
+priv fn encode_request(base: Vec<(str, std.json.Value)>, backend: RecipeBackend, auth_path: str) -> str {
+    let all: Vec<(str, std.json.Value)> = base.clone()
+    let extra: Vec<(str, std.json.Value)> = backend_entry(backend, auth_path)
+    for e in move extra { all.push(e) }
+    canonical_json(json_obj(all))
+}
+
+/// Recipe generation request (command absent).
+pub fn generate_request(
+    prompt: str,
+    system_prompt: str,
+    model: str,
+    reasoning_effort: str,
+    search_mode: prompts.SearchMode,
+    backend: RecipeBackend,
+    auth_path: str,
+) -> str {
+    let base: Vec<(str, std.json.Value)> = [
+        ("prompt", j_str(prompt)),
+        ("systemPrompt", j_str(system_prompt)),
+        ("model", j_str(model)),
+        ("reasoningEffort", j_str(reasoning_effort)),
+        ("searchMode", j_str(prompts.SearchMode.as_str(search_mode))),
+    ]
+    encode_request(base, backend, auth_path)
+}
+
+/// Recipe chat request.
+pub fn chat_request(
+    prompt: str,
+    system_prompt: str,
+    model: str,
+    reasoning_effort: str,
+    search_mode: prompts.SearchMode,
+    web_search: std.json.Value,
+    hosted_search: bool,
+    library: ChatLibrary,
+    recipe_snapshot: recipe.Snapshot,
+    backend: RecipeBackend,
+    auth_path: str,
+) -> str {
+    chat_request_value(prompt, system_prompt, model, reasoning_effort, search_mode, web_search, hosted_search, chat_library_to_value(library), recipe_snapshot, backend, auth_path)
+}
+
+/// Recipe chat request with the library already as the JSON shape Rust's chat_library builds.
+pub fn chat_request_value(
+    prompt: str,
+    system_prompt: str,
+    model: str,
+    reasoning_effort: str,
+    search_mode: prompts.SearchMode,
+    web_search: std.json.Value,
+    hosted_search: bool,
+    library: std.json.Value,
+    recipe_snapshot: recipe.Snapshot,
+    backend: RecipeBackend,
+    auth_path: str,
+) -> str {
+    let base: Vec<(str, std.json.Value)> = [
+        ("command", j_str("chat")),
+        ("prompt", j_str(prompt)),
+        ("systemPrompt", j_str(system_prompt)),
+        ("model", j_str(model)),
+        ("reasoningEffort", j_str(reasoning_effort)),
+        ("searchMode", j_str(prompts.SearchMode.as_str(search_mode))),
+        ("webSearch", web_search.clone()),
+        ("hostedSearch", j_bool(hosted_search)),
+        ("library", library.clone()),
+        ("recipe", snapshot_to_value(recipe_snapshot)),
+    ]
+    encode_request(base, backend, auth_path)
+}
+
+/// Video evidence cleaner request; always reasoning effort "low" and no searchMode.
+pub fn clean_request(
+    evidence: mediatext.MediaEvidence,
+    model: str,
+    backend: RecipeBackend,
+    auth_path: str,
+) -> str {
+    let prompt_text: str = prompts.cleaner_prompt(evidence)
+    let base: Vec<(str, std.json.Value)> = [
+        ("command", j_str("cleanMedia")),
+        ("model", j_str(model)),
+        ("systemPrompt", j_str(prompts.MEDIA_CLEANER_SYSTEM_PROMPT)),
+        ("prompt", j_str(prompt_text)),
+        ("reasoningEffort", j_str("low")),
+    ]
+    encode_request(base, backend, auth_path)
+}
+
+/// Model discovery request.
+pub fn list_models_request(backend: RecipeBackend, auth_path: str) -> str {
+    let base: Vec<(str, std.json.Value)> = [("command", j_str("listModels"))]
+    encode_request(base, backend, auth_path)
+}
+
+/// Login check request for a subscription (checkLogin).
+pub fn check_login_request(pi_provider: str, auth_path: str) -> str {
+    let base: Vec<(str, std.json.Value)> = [
+        ("command", j_str("checkLogin")),
+        ("authPath", j_str(auth_path)),
+        ("piProvider", j_str(pi_provider)),
+    ]
+    canonical_json(json_obj(base))
+}
+
+/// The login-check request as the Rust handlers send it: subscriptions run checkLogin; an
+/// endpoint runs listModels with its key.
+pub fn check_request(backend: RecipeBackend, auth_path: str) -> str {
+    match backend {
+        .Subscription { pi_provider, .. } => check_login_request(pi_provider, auth_path),
+        .Endpoint(_) => list_models_request(backend, auth_path),
+    }
+}
+
+/// The chat's search posture and webSearch field: GapFill when enabled, Off + Null otherwise.
+pub fn chat_web_search(enabled: bool, key: Option<SearchKey>) -> (prompts.SearchMode, std.json.Value) {
+    if !enabled {
+        return (prompts.SearchMode.Off, .Null)
+    }
+    match key {
+        .None => (prompts.SearchMode.GapFill, .Null),
+        .Some(k) => {
+            let v: std.json.Value = canonical_value(json_obj([
+                ("provider", j_str(k.provider)),
+                ("apiKey", j_str(k.api_key)),
+            ]))
+            (prompts.SearchMode.GapFill, v)
+        }
+    }
+}
+
+/// The chat library as the log shows it: note text and whether a photo was sent, never bytes.
+pub fn chat_library_log(library: std.json.Value) -> std.json.Value {
+    let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match json_field(library, "notes") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let note: std.json.Value = items.get(i).clone()
+                let photo: std.json.Value = json_field_or_null(note, "photo")
+                notes.push(json_obj([
+                    ("version", json_field_or_null(note, "version")),
+                    ("createdAt", json_field_or_null(note, "createdAt")),
+                    ("text", json_field_or_null(note, "text")),
+                    ("hasPhoto", json_field_or_null(note, "hasPhoto")),
+                    ("photoSent", j_bool(json_is_string(photo))),
+                ]))
+            }
+        }
+        _ => (),
+    }
+    let versions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match json_field(library, "versions") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let version: std.json.Value = items.get(i).clone()
+                versions.push(json_field_or_null(version, "version"))
+            }
+        }
+        _ => (),
+    }
+    let current: std.json.Value = json_field_or_null(library, "currentVersion")
+    canonical_value(json_obj([
+        ("notes", .List { items: move notes }),
+        ("versions", .List { items: move versions }),
+        ("currentVersion", current),
+    ]))
+}
+
+/// The chat system prompt with the cook's measurement rule appended, as Rust builds it.
+pub fn chat_system_prompt(rule: Option<str>) -> str {
+    match rule {
+        .Some(r) => {
+            let out: str = prompts.CHAT_SYSTEM_PROMPT.clone()
+            out.push("\n\n")
+            out.push(r)
+            out.push(" Apply this to amounts you add or change; convert existing ones only when asked.")
+            out
+        }
+        .None => prompts.CHAT_SYSTEM_PROMPT.clone(),
+    }
+}
+
+priv fn is_secret_key(k: str) -> bool {
+    k == "apiKey" || k == "authPath"
+}
+
+priv fn strip_secrets(move v: std.json.Value) -> std.json.Value {
+    let canon: std.json.Value = canonical_value(v)
+    match move canon {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(strip_secrets(items.get(i).clone()))
+            }
+            .List { items: move out }
+        }
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let out: std.json.ObjectBuilder = std.json.object()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if !is_secret_key(k) {
+                    out.push(k, strip_secrets(values.get(i).clone()))
+                }
+            }
+            out.finish()
+        }
+        other => other,
+    }
+}
+
+/// The request as it may be logged: canonical JSON without apiKey or authPath anywhere.
+pub fn log_request_value(request: std.json.Value) -> std.json.Value {
+    strip_secrets(request.clone())
+}
+
+/// The request as it may be logged, from its serialized JSON; "" when not valid JSON.
+pub fn log_request_json(request_json: str) -> str {
+    match parse_json(request_json) {
+        .Some(v) => canonical_json(log_request_value(v)),
+        .None => "",
+    }
+}

@@ -1,0 +1,219 @@
+/// The one child-shutdown sequence used by one-shot runs and line workers: kill the process
+/// group while the leader is still unreaped, drain both pipes until end of file (or the backstop),
+/// then reap the leader with `IoChild.wait`.
+namespace proc;
+
+/// After the process group is killed, the drain stops when no byte has arrived for this long.
+/// Any byte read from either pipe resets the wait; an escaped `setsid` helper holding a pipe
+/// open is the only reason the drain cannot reach end of file.
+pub const SHUTDOWN_IDLE_NS: u64 = 2_000_000_000u64;
+
+/// One short blocking read slice while draining; bytes already in a pipe return immediately.
+priv const DRAIN_SLICE_NS: u64 = 5_000_000u64;
+
+pub struct ShutdownCapture {
+    pub status: std.sys.Exit
+    pub stdout: std.bytes.Bytes
+    pub stderr: std.bytes.Bytes
+    pub truncated: bool
+    /// The drain hit a backstop, a read error, cancellation or stop before end of file: the
+    /// captured output may be incomplete.
+    pub incomplete: bool
+    /// Cancellation (explicit or enclosing task scope) or a stop request reached the drain.
+    pub cancelled: bool
+    /// A process of the leader's process group was still present after the group kill and wait.
+    pub group_alive: bool
+}
+
+/// What one pipe read means. A stream is complete only when the read returns `0` (`Eof`); every
+/// other outcome is data, a harmless idle timeout, cancellation, or a failure that leaves the
+/// stream incomplete.
+@derive(std.Eq, std.Show, Copy)
+priv enum StreamStep {
+    Eof,
+    Data,
+    Idle,
+    Cancelled,
+    Failed,
+}
+
+/// The one stream rule shared by `run`, the line worker and the shutdown drain: only `Ok(0)` is
+/// end of file. `TimedOut`/`WouldBlock` are idle; any error while the task scope is cancelled is
+/// `Cancelled`; every other error is `Failed` (never complete).
+priv fn classify_stream_read(
+    result: std.Result<u64, std.sys.IoError>,
+    scope_cancelled: bool,
+) -> StreamStep {
+    match result {
+        std.Result.Ok { value } => if value == 0u64 { StreamStep.Eof } else { StreamStep.Data },
+        std.Result.Err { error } => if scope_cancelled {
+            StreamStep.Cancelled
+        } else if error.kind is std.sys.IoKind.TimedOut || error.kind is std.sys.IoKind.WouldBlock {
+            StreamStep.Idle
+        } else {
+            StreamStep.Failed
+        },
+    }
+}
+
+/// Sends SIGKILL to the child's process group (`-pid`). The caller must not have reaped `pid`
+/// yet, so the PID/PGID cannot have been reused. A `setsid` helper leaves the group and cannot be
+/// killed by this signal.
+pub fn kill_group_while_unreaped(pid: i32) needs { std.sys.ProcSys } {
+    if pid > 0i32 {
+        let _ = std.sys.ProcSys.kill(0i32 - pid, std.sys.SIGKILL)
+    }
+}
+
+priv fn apply_cap(mut data: std.bytes.Bytes, cap: u64, keep_tail: bool) -> bool {
+    if cap > 0u64 && data.len() > cap {
+        if keep_tail {
+            let excess: u64 = data.len() - cap
+            data.consume(excess)
+        } else {
+            data.truncate(cap)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn drain_slice(abs_end: u64, idle_ns: u64, now: u64, last_progress: u64) -> u64 {
+    if now >= abs_end { return 0u64 }
+    let idle_elapsed: u64 = if now >= last_progress { now - last_progress } else { 0u64 }
+    if idle_elapsed >= idle_ns { return 0u64 }
+    let rem_abs: u64 = abs_end - now
+    let rem_idle: u64 = idle_ns - idle_elapsed
+    let rem: u64 = if rem_abs < rem_idle { rem_abs } else { rem_idle }
+    if rem < DRAIN_SLICE_NS { rem } else { DRAIN_SLICE_NS }
+}
+
+/// Kills the group while `child`'s leader is unreaped, drains stdout and stderr to end of file
+/// keeping at most `out_cap`/`err_cap` bytes, and reaps with `IoChild.wait`. `keep_tail_err`
+/// keeps the last `err_cap` stderr bytes (for a worker's stderr tail); otherwise the first
+/// `err_cap` bytes are kept.
+///
+/// The drain never stops on cancellation/stop: Rust kills the group and joins its drain threads
+/// to EOF, so bytes already written are returned after a timeout or cancellation too. The only
+/// backstops for an escaped descendant that still holds a pipe are the caller's request deadline
+/// (when still in the future), a fresh `idle_ns` grace when that deadline already passed, and
+/// `idle_ns` (2 s) without any new byte. Bytes flowing always reset the idle wait. If a backstop
+/// ends the drain, `incomplete` is true.
+priv fn shutdown_and_capture(
+    move child: std.sys.IoChild,
+    pid: i32,
+    move out: std.bytes.Bytes,
+    move err: std.bytes.Bytes,
+    out_cap: u64,
+    err_cap: u64,
+    keep_tail_err: bool,
+    mut out_open: bool,
+    mut err_open: bool,
+    idle_ns: u64,
+    request_deadline_ns: u64,
+    cancel_requested: || -> bool,
+    cleanup_label: str,
+) -> ShutdownCapture needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, Observer } {
+    kill_group_while_unreaped(pid)
+    let started: u64 = std.sys.Clock.now()
+    // A request deadline still ahead bounds a normal-exit drain. For a run that already hit its
+    // deadline (timeout/cancel), give the buffered bytes the same short idle grace to reach EOF.
+    let abs_end: u64 = if request_deadline_ns > started {
+        request_deadline_ns
+    } else {
+        std.u64.saturating_add(started, idle_ns)
+    };
+    let last_progress: u64 = started
+    let truncated: bool = false
+    let incomplete: bool = false
+    let cancelled: bool = false
+    // This loop ends only at real EOF of both pipes, or at a non-EOF way out (scope cancellation,
+    // read error, deadline, idle backstop); caps set truncated and keep draining. Every non-EOF
+    // exit sets at least one of incomplete/truncated/cancelled.
+    loop {
+        if !out_open && !err_open { break }
+        if std.tasks.scope_cancelled() {
+            cancelled = true
+            incomplete = true
+            break
+        }
+        if cancel_requested() { cancelled = true }
+        let now: u64 = std.sys.Clock.now()
+        let slice: u64 = drain_slice(abs_end, idle_ns, now, last_progress)
+        if slice == 0u64 {
+            incomplete = true
+            break
+        }
+        let moved: bool = false
+        if out_open {
+            let r: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut out, slice)?)
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            match classify_stream_read(r, std.tasks.scope_cancelled()) {
+                StreamStep.Eof => out_open = false,
+                StreamStep.Data => moved = true,
+                StreamStep.Idle => (),
+                StreamStep.Cancelled => {
+                    cancelled = true
+                    incomplete = true
+                    out_open = false
+                },
+                StreamStep.Failed => {
+                    incomplete = true
+                    out_open = false
+                },
+            }
+            if apply_cap(mut out, out_cap, false) { truncated = true }
+        }
+        if err_open {
+            let err_slice: u64 = if out_open {
+                0u64
+            } else {
+                let now2: u64 = std.sys.Clock.now()
+                drain_slice(abs_end, idle_ns, now2, last_progress)
+            }
+            let r: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut err, err_slice)?)
+            } catch {
+                e => std.Result.Err { error: e },
+            }
+            match classify_stream_read(r, std.tasks.scope_cancelled()) {
+                StreamStep.Eof => err_open = false,
+                StreamStep.Data => moved = true,
+                StreamStep.Idle => (),
+                StreamStep.Cancelled => {
+                    cancelled = true
+                    incomplete = true
+                    err_open = false
+                },
+                StreamStep.Failed => {
+                    incomplete = true
+                    err_open = false
+                },
+            }
+            if apply_cap(mut err, err_cap, keep_tail_err) { truncated = true }
+        }
+        if moved {
+            last_progress = std.sys.Clock.now()
+        }
+    }
+    if apply_cap(mut out, out_cap, false) { truncated = true }
+    if apply_cap(mut err, err_cap, keep_tail_err) { truncated = true }
+    // Leader is still unreaped (killed above); wait reaps it without another kill unless a
+    // cancelled caller scope makes wait fail EINTR after its own cleanup.
+    let status: std.sys.Exit = try {
+        std.sys.IoChild.wait(move child)?
+    } catch {
+        e => {
+            Observer.cleanup_failed(cleanup_label, "", e.kind)
+            incomplete = true
+            if std.tasks.scope_cancelled() { cancelled = true }
+            std.sys.Exit.Signal { number: 9 }
+        },
+    }
+    let group_alive: bool = std.sys.ProcSys.kill(0i32 - pid, 0i32) == 0i32
+    ShutdownCapture { status, stdout: out, stderr: err, truncated, incomplete, cancelled, group_alive }
+}

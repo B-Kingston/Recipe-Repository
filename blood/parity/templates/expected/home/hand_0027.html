@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#e6eaef">
+  <title>Recipes · Recipe Repository</title>
+  
+  <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":false,"scrollBehavior":"auto","allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+  
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/display.css">
+  <script src="/static/htmx.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-boost="true" hx-indicator="body">
+  <header class="utility-bar">
+    <div class="utility-inner">
+      <span class="utility-glass" aria-hidden="true"></span>
+      <span class="utility-rim" aria-hidden="true"></span>
+      <a class="brand" href="/" aria-label="Recipe Repository home">
+        
+<svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>
+        <span class="brand-text">Recipe Repository</span>
+      </a>
+      
+      <div class="utility-end has-account">
+        <nav class="top-nav" aria-label="Main navigation">
+          <a href="/" aria-current="page">Library</a>
+          <a href="/recipes/new">Add recipe</a>
+          <a class="nav-settings" href="/settings">Settings</a>
+        </nav>
+        
+        
+        <details class="account-menu" data-account-menu hx-boost="false">
+          <summary class="account-button" title="Account: alice">
+            <span class="account-avatar" aria-hidden="true">A</span>
+            <span class="account-compact" aria-hidden="true">Settings</span>
+            <span class="visually-hidden">Account: alice</span>
+          </summary>
+          <div class="account-panel">
+            <div class="account-card">
+              <a class="account-row account-action account-settings" href="/settings" hx-boost="true">Settings</a>
+              <div class="account-head">
+                <span class="account-avatar" aria-hidden="true">A</span>
+                <p><span class="account-name">alice</span><span class="account-state">Signed in</span></p>
+              </div>
+              
+              
+              <p class="account-label">Switch account</p>
+              <ul class="account-list">
+                
+                <li>
+                  <form method="post" action="/accounts/switch">
+                    <input type="hidden" name="user_id" value="u2">
+                    <button class="account-row" type="submit">
+                      <span class="account-avatar" aria-hidden="true">B</span>
+                      <span class="account-name">bob</span>
+                    </button>
+                  </form>
+                </li>
+                
+              </ul>
+              
+              <div class="account-actions">
+                <a class="account-row account-action" href="/login">Sign in to another account</a>
+                <a class="account-row account-action" href="/accounts/new">
+                  <span class="account-avatar account-avatar-add" aria-hidden="true">+</span>
+                  <span class="account-name">Create account</span>
+                </a>
+                <form method="post" action="/logout">
+                  <button class="account-row account-action" type="submit">Sign out of alice</button>
+                </form>
+                
+                <form method="post" action="/logout/all">
+                  <button class="account-row account-action" type="submit">Sign out of all accounts</button>
+                </form>
+                
+              </div>
+            </div>
+          </div>
+        </details>
+        
+      </div>
+    </div>
+  </header>
+  <main class="app-shell">
+    <div class="paper">
+      
+<section id="all-recipes">
+  <div class="library-sign">
+    <div class="library-sign-copy">
+    <div id="search-title">
+      
+      <h1>Recipes</h1>
+      <p class="library-count">3 tickets, filed A to Z</p>
+      
+    </div>
+    
+    
+    <form class="view-toggle library-toggle" method="post" action="/library/view" aria-label="Library view" hx-target="#all-recipes" hx-select="#all-recipes" hx-swap="outerHTML show:none" hx-replace-url="/">
+      <button class="view-tab is-active" name="view" value="az" aria-pressed="true">A–Z</button>
+      <button class="view-tab" name="view" value="folders" aria-pressed="false"><svg class="toggle-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>Folders</button>
+      <button class="view-tab" name="view" value="cuisines" aria-pressed="false">Cuisines</button>
+      <button class="view-tab" name="view" value="group" aria-pressed="false">Group</button>
+    </form>
+    
+    </div>
+    
+    <form class="search-form" method="get" action="/" role="search" data-live-search hx-get="/" hx-trigger="submit" hx-target="#search-results" hx-select="#search-results" hx-select-oob="#search-title" hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:replace">
+      <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+      <label class="visually-hidden" for="search-q">Search recipes</label>
+      <input id="search-q" type="text" name="q" value="pasta" maxlength="200" placeholder="Dish, ingredient or cuisine" hx-get="/" hx-trigger="input changed delay:350ms" hx-sync="closest form:replace">
+      <button class="primary" type="submit">Search</button>
+    </form>
+  </div>
+
+  
+  <div id="search-results">
+  
+  
+  
+  
+
+  
+  
+
+  
+  
+  
+
+  
+  
+  <div class="ticket-board">
+  
+    <article class="ticket">
+      <div class="ticket-paper">
+        <div class="ticket-bars">
+          <h2 class="ticket-bar ticket-head"><a class="ticket-link" href="/recipes/r1">Lemon Pancakes</a><button type="button" class="ticket-thumb-toggle" data-ticket-photo aria-expanded="false" aria-label="Show dish photo"><img class="ticket-thumb" src="/recipes/r1/thumbnail" alt=""></button></h2>
+          
+          
+          
+        </div>
+        <img class="ticket-photo" src="/recipes/r1/thumbnail" alt="" data-ticket-photo>
+        
+        
+        <p class="ticket-label">Ingredients:</p>
+        <ul class="ticket-items">
+          
+          <li><b class="ticket-qty">1 g</b> <span class="ticket-item">item 0</span></li>
+          
+          <li><b class="ticket-qty">1</b> <span class="ticket-item">item 1 <em>(optional)</em></span></li>
+          
+          
+        </ul>
+        
+        <p class="ticket-added"><time datetime="2026-01-01T00:00:00Z">1 Jan 2026</time></p>
+      </div>
+    </article>
+  
+  </div>
+  
+  </div>
+</section>
+
+    </div>
+  </main>
+</body>
+</html>

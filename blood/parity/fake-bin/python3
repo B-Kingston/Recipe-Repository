@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+// Stands in for `python3 pi/local-media.py serve`: the same JSON lines, with
+// fixed speech and on-screen text. The request is echoed in the answer, so a
+// port that asks differently is seen.
+const readline = require("node:readline");
+const fs = require("node:fs");
+if (process.argv[2] === "-I" && /(^|\/)pi\/check-db\.py$/.test(process.argv[3] ?? "")) {
+  process.stdout.write("ok\n");
+  process.exit(0);
+}
+if (process.argv[2] === "-I" && /(^|\/)pi\/backup-db\.py$/.test(process.argv[3] ?? "")) {
+  const command = process.argv[4];
+  if (command === "pending" || command === "due") process.stdout.write("no\n");
+  else if (command === "delay") process.stdout.write("86400\n");
+  else if (command === "newest") process.stdout.write("0\n");
+  else if (command === "backup" || command === "accept" || command === "reconcile") process.stdout.write("ok\n");
+  else {
+    process.stderr.write(`fake python3: unexpected backup command ${process.argv.slice(4).join(" ")}\n`);
+    process.exit(2);
+  }
+  process.exit(0);
+}
+if (process.argv[2] !== "pi/local-media.py" || process.argv[3] !== "serve") {
+  process.stderr.write(`fake python3: unexpected arguments ${process.argv.slice(2).join(" ")}\n`);
+  process.exit(2);
+}
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, command, ...request } = JSON.parse(line);
+  let result;
+  if (command === "transcribe") {
+    const bytes = fs.readFileSync(request.audio).length;
+    const keys = Object.keys(request).sort().join(",");
+    const segments = [
+      { start: 0.5, end: 3, text: "Toast the bread until golden." },
+      { start: 5, end: 9, text: "Butter it and serve." },
+      { start: 9.5, end: 11, text: `Asked with ${keys}, ${request.model}, ${request.task}, ${bytes} bytes of sound.` },
+    ];
+    result = { text: segments.map((s) => s.text).join(" "), language: "en", segments };
+  } else {
+    result = {
+      engine: "rapidocr", model: "small", model_size: "small", lang: "en",
+      frames: request.frames.map((file, i) => {
+        if (!fs.existsSync(file)) throw new Error(`no frame ${file}`);
+        const text = i < request.frames.length / 2 ? "2 slices bread" : "1 tbsp butter";
+        return { text, score: 0.99, lines: [{ text, score: 0.99 }], skipped: false };
+      }),
+    };
+  }
+  process.stdout.write(JSON.stringify({ id, ok: true, result }) + "\n");
+});

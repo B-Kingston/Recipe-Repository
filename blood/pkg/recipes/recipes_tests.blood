@@ -1,0 +1,1429 @@
+/// Ported tests for the recipe and version routes, page view building and view-keeping middleware.
+namespace recipes
+
+priv layer TestGate: web.Gate {
+    fn admit(ctx: server.Ctx) -> web.Admit fails { web.Error } {
+        match ctx.cookie("recipe_session") {
+            .Some(user) if user != "" => web.Admit.Pass(web.Session { user_id: user, menu: .None, cookies: [] }),
+            _ => {
+                let path: str = ctx.path()
+                let query: str = ctx.raw_query()
+                let target: str = if query != "" { "${path}?${query}" } else { path }
+                let safe: bool = ctx.method() is http.Method.Get | http.Method.Head
+                let to: str = if safe && target != "/" { "/login?next=${encode_query_value(target)}" } else { "/login" }
+                web.Admit.Answer(server.full_page_redirect(ctx, to))
+            }
+        }
+    }
+    fn finish(call: web.Call, move res: http.Response) -> http.Response {
+        web.keep_recipe_view_response(call, move res)
+    }
+}
+
+/// Calls to `refresh_moments`, readable by table tests that check edit work.
+priv shareable service RefreshLog { fn count() -> u64; fn reset(); }
+
+/// Test hooks: bits 1 moments pending, 2 thumbnail pending, 4 embedder, 8 in a group,
+/// 32 notes from the database.
+/// `refresh_moments` records its calls.
+priv layer TestHooks(flags: u64): RecipeHooks, RefreshLog needs { sqlite.Db } {
+    let refreshes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
+    fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        if (flags & 32u64) == 0u64 { return [] }
+        try { library.recipe_notes(user_id, recipe_id)? } catch { e => fail db_error(e) }
+
+        }}
+    fn filing(_user_id: str, _recipe_id: str) -> Option<views.Filing> fails { web.Error } { provide { sqlite.SqlDb } { .None  }}
+    fn in_group(_user_id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { (flags & 8u64) != 0u64  }}
+    fn embedder_configured() -> bool fails { web.Error } { provide { sqlite.SqlDb } { (flags & 4u64) != 0u64  }}
+    fn moment_pool_present(_recipe_id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
+    fn step_moments(_recipe_id: str) -> Vec<StepMomentEntry> fails { web.Error } { provide { sqlite.SqlDb } { []  }}
+    fn still_seconds(_recipe_id: str) -> Vec<u64> fails { web.Error } { provide { sqlite.SqlDb } { []  }}
+    fn moments_pending(_recipe_id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { (flags & 1u64) != 0u64  }}
+    fn thumbnail_pending(_recipe_id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { (flags & 2u64) != 0u64  }}
+    fn refresh_moments(_user_id: str, _recipe_id: str) -> () fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let _ = refreshes.fetch_add(1u64, std.sync.Ordering.AcqRel)
+
+        }}
+    fn count() -> u64 { provide { sqlite.SqlDb } { refreshes.load(std.sync.Ordering.Acquire)  }}
+    fn reset() { provide { sqlite.SqlDb } { refreshes.store(0u64, std.sync.Ordering.Release)  }}
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.bytes.to_str(r.body) ?? "" }
+
+priv fn count_of(haystack: str, needle: str) -> u64 {
+    let n: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= haystack.len() {
+        let rest: str = haystack[at..haystack.len()].clone()
+        let found: Option<u64> = try { .Some(rest.find(needle)?) } catch { std.NotFound { .. } => .None }
+        let .Some(i) = found else { return n }
+        n += 1u64
+        at += i + needle.len()
+        if needle.len() == 0u64 { return n }
+    }
+    n
+}
+
+priv fn header_of(r: http.TestRes, name: str) -> str {
+    for h in r.headers {
+        if h.0.eq_ignore_ascii_case(name) { return h.1.clone() }
+    }
+    ""
+}
+
+priv fn req_get(path: str, user: str) -> http.TestReq {
+    http.TestReq.get(path).header("Cookie", "recipe_session=$user")
+}
+
+priv fn req_post(path: str, user: str, body: str) -> http.TestReq {
+    http.TestReq.post(path)
+        .header("Cookie", "recipe_session=$user")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+}
+
+priv fn seed_user(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO users(id,username,password_hash,created_at) VALUES(?,?,?,?)",
+        [sql.text(id), sql.text(id), sql.text("x"), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+    ()
+}
+
+priv fn seed_recipe(id: str, user_id: str, title: str) needs { sql.Db } fails { sql.Error } {
+    let now: str = "2026-01-01T00:00:00+00:00"
+    let _ = sql.exec(
+        "INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES(?,?,?,?,?)",
+        [sql.text(id), sql.text(title), sql.text(user_id), sql.text(now), sql.text(now)],
+    )?
+    ()
+}
+
+priv fn seed_group(group_id: str, users: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO account_groups(id,created_at) VALUES(?,?)",
+        [sql.text(group_id), sql.text("2026-01-01T00:00:00+00:00")],
+    )?
+    for user_id in users {
+        let _ = sql.exec(
+            "INSERT INTO group_members(user_id,group_id,joined_at) VALUES(?,?,?)",
+            [sql.text(user_id), sql.text(group_id), sql.text("2026-01-01T00:00:00+00:00")],
+        )?
+    }
+    ()
+}
+
+priv fn plate_of(version: i64) -> Option<str> needs { sql.Db, std.Log } {
+    let detail: Option<library.VersionDetail> = try {
+        .Some(library.find_version("u1", "r", version)?)
+    } catch {
+        sql.Error.NotFound => .None,
+        e => {
+            std.Log.warn("unexpected version error", [std.log.Field.Str("error", std.text.show(e))])
+            .None
+        }
+    }
+    match detail {
+        .Some(d) => d.snapshot.plate_name,
+        .None => .None,
+    }
+}
+
+priv fn version_missing(user_id: str, id: str, version: i64) -> bool needs { sql.Db, std.Log } {
+    let got: Option<library.VersionDetail> = try {
+        .Some(library.find_version(user_id, id, version)?)
+    } catch {
+        sql.Error.NotFound => .None,
+        e => {
+            std.Log.warn("unexpected version error", [std.log.Field.Str("error", std.text.show(e))])
+            .None
+        }
+    }
+    got is .None
+}
+
+priv fn version_labels(user_id: str, id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = library.recipe_versions(user_id, id)?
+    let out: Vec<str> = []
+    for row in rows { out.push(row.label.clone()) }
+    out
+}
+
+// src/tests/recipes.rs: recipe_plate_rim_carries_a_short_title_and_the_timings
+test "src/tests/recipes.rs recipe_plate_rim_carries_a_short_title_and_the_timings" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        seed_recipe("long", "u1", "Brown butter gnocchi with crispy sage")?
+        let _ = sql.exec("UPDATE recipes SET title='Dal makhani',servings=6,prep_minutes=20,cook_minutes=80 WHERE id='r'", [])?
+        let dal: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert dal.contains(r##"startOffset="50%" text-anchor="middle">DAL MAKHANI</textPath>"##)
+        assert dal.contains("SERVES 6  ★  1 H 40 MIN</textPath>")
+        assert dal.contains(r#"<span class="plate-initial" aria-hidden="true" style="font-size: 1.00em">D</span>"#)
+        assert !dal.contains("plate-photo")
+        assert dal.contains(r#"href="/recipes/r#dish-photo" data-photo-trigger"#)
+        assert dal.contains(r#"id="dish-photo""#)
+        assert dal.contains(r#"data-photo-prompt role="dialog" aria-modal="true" aria-labelledby="photo-prompt-title" hidden>"#)
+        assert dal.contains(r#"accept="image/*" capture="environment""#)
+        let long: str = text_of(http.call_exchange(req_get("/recipes/long", "u1")))
+        assert !long.contains("BROWN BUTTER")
+        assert !long.contains("plate-rim-text")
+    }
+}
+
+// src/tests/recipes.rs: recipe_page_scales_amounts_to_the_chosen_servings
+test "src/tests/recipes.rs recipe_page_scales_amounts_to_the_chosen_servings" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("UPDATE recipes SET servings=4,serving_choices_json='[2,4,6]' WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit)VALUES('flour','r','ingredient',0,'plain flour','200','g'),('salt','r','ingredient',1,'salt to taste','',''),('mix','r','step',0,'Mix the flour.','','')", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text)VALUES('u','mix',0,'200 g plain flour')", [])?
+        let written: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert written.contains(r#"<span class="ingredient-qty">200 g</span>"#)
+        assert !written.contains("Amounts scaled")
+        let serves_2 = written.find("serves=2\"") ?? 0u64
+        let serves_4 = written.find("serves=4\"") ?? 0u64
+        let serves_6 = written.find("serves=6\"") ?? 0u64
+        assert serves_2 < serves_4 && serves_4 < serves_6
+        assert written[serves_4..written.len()].starts_with("serves=4\" aria-current=\"true\" title=\"As written\"")
+        assert !written.contains("serves=1\"")
+        let halved: str = text_of(http.call_exchange(req_get("/recipes/r?serves=2", "u1")))
+        assert halved.contains(r#"<span class="ingredient-qty">100 g</span>"#)
+        assert halved.contains(r#"<span class="step-ingredient">100 g plain flour</span>"#)
+        assert halved.contains(r#"<a class="serves-choice is-active" href="/recipes/r?serves=2" aria-current="true">2</a>"#)
+        assert halved.contains("Amounts scaled from 4 servings")
+        assert halved.contains(r#"name="quantity" value="200""#)
+        assert halved.contains(">200 g plain flour</textarea>")
+        assert halved.contains("step=1&amp;serves=2")
+    }
+}
+
+// src/tests/recipes.rs: first_edit_keeps_the_original_recipe_as_version_one
+test "src/tests/recipes.rs first_edit_keeps_the_original_recipe_as_version_one" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/i1", "u1", "text=Flour&quantity=2&unit=cup"))
+        assert res.status == 303u16 && header_of(res, "Location") == "/recipes/r"
+        let original = library.find_version("u1", "r", 1i64)?
+        assert original.label == "Original recipe"
+        assert original.snapshot.ingredients[0u64].quantity == "1"
+        let edited = library.find_version("u1", "r", 2i64)?
+        assert edited.label == "Ingredient edited"
+        assert edited.snapshot.ingredients[0u64].quantity == "2"
+    }
+}
+
+// src/tests/recipes.rs: every_block_edit_drops_the_chart_and_stamps_the_recipe
+test "src/tests/recipes.rs every_block_edit_drops_the_chart_and_stamps_the_recipe" {
+    for edit in ["add", "edit", "move", "delete", "restore"] {
+        provide {
+            std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+            server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+            pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+            TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+        } {
+            let old: str = "2000-01-01T00:00:00+00:00"
+            let _ = sqlite.migrate_embedded()?
+            seed_user("u1")?
+            seed_recipe("r", "u1", "Test")?
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','step',0,'First'),('b','r','step',1,'Second')", [])?
+            if edit == "restore" {
+                let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/a", "u1", "text=First%2C+edited"))
+                assert res.status == 303u16
+            }
+            let _ = sql.exec("UPDATE recipes SET chart_json='{\"version\":1}',updated_at=? WHERE id='r'", [sql.text(old)])?
+            let res: http.TestRes = match edit {
+                "add" => http.call_exchange(req_post("/recipes/r/blocks", "u1", "section=step&text=Third")),
+                "edit" => http.call_exchange(req_post("/recipes/r/blocks/a", "u1", "text=First%2C+edited")),
+                "move" => http.call_exchange(req_post("/recipes/r/blocks/a/move/down", "u1", "")),
+                "delete" => http.call_exchange(req_post("/recipes/r/blocks/b/delete", "u1", "")),
+                _ => http.call_exchange(req_post("/recipes/r/versions/1/restore", "u1", "")),
+            }
+            assert res.status == 303u16
+            let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
+            let updated: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
+            assert chart == "" && updated != old
+        }
+    }
+}
+
+// src/tests/recipes.rs: saving_an_unchanged_block_keeps_the_chart_and_records_nothing
+test "src/tests/recipes.rs saving_an_unchanged_block_keeps_the_chart_and_records_nothing" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let _ = sql.exec("UPDATE recipes SET chart_json='{\"version\":1}' WHERE id='r'", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/i1", "u1", "text=Flour&quantity=1&unit=cup"))
+        assert res.status == 303u16
+        let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
+        assert chart == "{\"version\":1}"
+        assert version_labels("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/recipes.rs: inferred_step_ingredients_show_but_an_untouched_form_does_not_save_them
+test "src/tests/recipes.rs inferred_step_ingredients_show_but_an_untouched_form_does_not_save_them" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit)VALUES('flour','r','ingredient',0,'plain flour','200','g'),('mix','r','step',0,'Mix 200 g flour with water.','',''),('rest','r','step',1,'Rest.','','')", [])?
+        let page: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert page.contains(r#"<span class="step-ingredient">200 g plain flour</span>"#)
+        assert !page.contains(">200 g plain flour</textarea>")
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/mix/move/down", "u1", "text=Mix+200+g+flour+with+water.&step_ingredients="))
+        assert res.status == 303u16
+        assert version_labels("u1", "r")? == ["Step reordered", "Original recipe"]
+        let links: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_step_ingredients", [])?
+        assert links == 0i64
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_saves_the_text_submitted_with_the_move_buttons
+test "src/tests/recipes.rs moving_a_block_saves_the_text_submitted_with_the_move_buttons" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First'),('second','r','step',1,'Second')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/first/move/down", "u1", "text=First%2C+edited&step_ingredients=2+eggs"))
+        assert res.status == 303u16
+        let ordered = library.blocks("r")?
+        assert ordered[0u64].id == "second" && ordered[0u64].position == 0i64
+        assert ordered[1u64].id == "first" && ordered[1u64].position == 1i64 && ordered[1u64].text == "First, edited"
+        let uses = library.step_ingredients_by_step("r")?
+        let lines: Vec<str> = uses.get("first") ?? []
+        assert lines.len() == 1u64 && lines[0u64] == "2 eggs"
+        assert version_labels("u1", "r")? == ["Step reordered", "Step edited", "Original recipe"]
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_swaps_positions_without_changing_ids
+test "src/tests/recipes.rs moving_a_block_swaps_positions_without_changing_ids" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First'),('second','r','step',1,'Second')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/first/move/down", "u1", ""))
+        assert res.status == 303u16
+        let ordered = library.blocks("r")?
+        assert ordered[0u64].id == "second" && ordered[0u64].position == 0i64
+        assert ordered[1u64].id == "first" && ordered[1u64].position == 1i64
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_without_a_neighbour_records_no_version
+test "src/tests/recipes.rs moving_a_block_without_a_neighbour_records_no_version" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('only','r','step',0,'Only')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/only/move/down", "u1", ""))
+        assert res.status == 303u16
+        assert version_labels("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/recipes.rs: moving_the_top_block_still_saves_its_submitted_text
+test "src/tests/recipes.rs moving_the_top_block_still_saves_its_submitted_text" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/first/move/up", "u1", "text=First%2C+edited"))
+        assert res.status == 303u16
+        let text: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE id='first'", [])?
+        assert text == "First, edited"
+        assert version_labels("u1", "r")? == ["Step edited", "Original recipe"]
+    }
+}
+
+// src/tests/recipes.rs: moving_a_block_with_an_unchanged_form_records_only_the_move
+test "src/tests/recipes.rs moving_a_block_with_an_unchanged_form_records_only_the_move" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('first','r','step',0,'First'),('second','r','step',1,'Second')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/first/move/down", "u1", "text=First"))
+        assert res.status == 303u16
+        assert version_labels("u1", "r")? == ["Step reordered", "Original recipe"]
+    }
+}
+
+// src/tests/recipes.rs: deleting_a_block_compacts_the_remaining_positions
+test "src/tests/recipes.rs deleting_a_block_compacts_the_remaining_positions" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','ingredient',0,'A'),('b','r','ingredient',1,'B'),('c','r','ingredient',2,'C')", [])?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/b/delete", "u1", ""))
+        assert res.status == 303u16
+        let ordered = library.blocks("r")?
+        assert ordered.len() == 2u64
+        assert ordered[0u64].id == "a" && ordered[0u64].position == 0i64
+        assert ordered[1u64].id == "c" && ordered[1u64].position == 1i64
+    }
+}
+
+// src/tests/recipes.rs: the_page_keeps_the_servings_on_its_forms_and_links
+test "src/tests/recipes.rs the_page_keeps_the_servings_on_its_forms_and_links" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(1u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("UPDATE recipes SET servings=4 WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','step',0,'First'),('b','r','step',1,'Second')", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://www.instagram.com/reel/AbCdEf123/')", [])?
+        let card: str = text_of(http.call_exchange(req_get("/recipes/r?serves=2", "u1")))
+        let back_count = count_of(card.clone(), r#"name="back" value="/recipes/r?serves=2""#)
+        assert back_count == 2u64
+        assert card.contains(r#"hx-get="/recipes/r?serves=2" hx-trigger="every 3s""#)
+        assert card.contains(r#"href="/recipes/r?serves=2">Check again</a>"#)
+        assert card.contains(r#"href="/recipes/r?edit_meta=1&amp;serves=2#recipe-details""#)
+        assert card.contains(r#"data-recipe-view="standard" href="/recipes/r?serves=2""#)
+        let chart: str = text_of(http.call_exchange(req_get("/recipes/r?view=chart&step=2&serves=2", "u1")))
+        assert chart.contains(r#"name="back" value="/recipes/r?view=chart&amp;step=2&amp;serves=2""#)
+        assert chart.contains(r#"href="/recipes/r?view=chart&step=2&serves=4""#)
+        let written: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert written.contains(r#"name="back" value="/recipes/r""#)
+        assert written.contains(r#"data-recipe-view="standard" href="/recipes/r""#)
+    }
+}
+
+// src/tests/recipes.rs: a_bad_servings_or_step_shows_the_page_as_written
+test "src/tests/recipes.rs a_bad_servings_or_step_shows_the_page_as_written" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("UPDATE recipes SET servings=4 WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('a','r','ingredient',0,'Flour','200','g'),('s','r','step',0,'Mix','','')", [])?
+        let bad: http.TestRes = http.call_exchange(req_get("/recipes/r?serves=abc&step=", "u1"))
+        assert bad.status == 200u16
+        assert text_of(bad).contains(r#"<span class="ingredient-qty">200 g</span>"#)
+        let good: http.TestRes = http.call_exchange(req_get("/recipes/r?view=chart&step=3&serves=2", "u1"))
+        assert good.status == 200u16
+        assert text_of(good).contains("Cooking flow") && text_of(good).contains("100 g")
+    }
+}
+
+
+// src/tests/recipes.rs: revisions_store_version_snapshots_and_render_read_only
+test "src/tests/recipes.rs revisions_store_version_snapshots_and_render_read_only" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('b1','r','step',0,'Boil water')", [])?
+        let updated: http.TestRes = http.call_exchange(req_post("/recipes/r", "u1", "title=Edited&plate_name=&description=&servings=4&prep_minutes=&cook_minutes="))
+        assert updated.status == 303u16 && header_of(updated, "Location") == "/recipes/r"
+        let original = library.find_version("u1", "r", 1i64)?
+        assert original.label == "Original recipe" && original.snapshot.title == "Test"
+        assert original.snapshot.steps[0u64].text == "Boil water"
+        let edited = library.find_version("u1", "r", 2i64)?
+        assert edited.label == "Details edited" && edited.snapshot.title == "Edited"
+        assert version_missing("u1", "r", 3i64)
+        assert version_missing("other", "r", 1i64)
+        let page: str = text_of(http.call_exchange(req_get("/recipes/r/versions/1", "u1")))
+        assert page.contains("Boil water") && page.contains("Delete version")
+        let newest: str = text_of(http.call_exchange(req_get("/recipes/r/versions/2", "u1")))
+        assert !newest.contains("Delete version")
+        let refused: http.TestRes = http.call_exchange(req_post("/recipes/r/versions/2/delete", "u1", ""))
+        assert refused.status == 400u16
+        assert text_of(refused).contains("The newest version is the recipe as it is now, so it stays in the history.")
+        library.record_version("u1", "r", "Manual edit")?
+        let deleted: http.TestRes = http.call_exchange(req_post("/recipes/r/versions/2/delete", "u1", ""))
+        assert deleted.status == 303u16 && header_of(deleted, "Location") == "/recipes/r"
+        assert version_missing("u1", "r", 2i64)
+        let _ = sql.exec("DELETE FROM recipe_versions WHERE recipe_id='r' AND version=3", [])?
+        library.record_version("u1", "r", "Another edit")?
+        assert library.find_version("u1", "r", 4i64)?.label == "Another edit"
+    }
+}
+
+// src/tests/recipes.rs: restoring_a_version_makes_it_current_and_keeps_the_history
+test "src/tests/recipes.rs restoring_a_version_makes_it_current_and_keeps_the_history" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("other")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('s1','r','step',0,'Mix')", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('use1','s1',0,'Flour')", [])?
+        let updated: http.TestRes = http.call_exchange(req_post("/recipes/r", "u1", "title=Edited&plate_name=&description=&servings=4&prep_minutes=&cook_minutes="))
+        assert updated.status == 303u16
+        let deleted: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/s1/delete", "u1", ""))
+        assert deleted.status == 303u16
+        let other: http.TestRes = http.call_exchange(req_post("/recipes/r/versions/1/restore", "other", ""))
+        assert other.status == 404u16
+        let original = library.find_version("u1", "r", 1i64)?.snapshot
+        let restored: http.TestRes = http.call_exchange(req_post("/recipes/r/versions/1/restore", "u1", ""))
+        assert restored.status == 303u16 && header_of(restored, "Location") == "/recipes/r"
+        let got = library.find_version("u1", "r", 4i64)?
+        assert got.label == "Restored version 1"
+        assert got.snapshot == original
+        assert got.snapshot.title == "Test"
+        assert got.snapshot.steps[0u64].ingredients == ["Flour"]
+        assert library.find_version("u1", "r", 3i64)?.snapshot.steps.len() == 0u64
+        let again: http.TestRes = http.call_exchange(req_post("/recipes/r/versions/1/restore", "u1", ""))
+        assert again.status == 303u16
+        assert library.recipe_versions("u1", "r")?.len() == 4u64
+    }
+}
+
+// src/tests/recipes.rs: versions_keep_and_restore_the_plate_name
+test "src/tests/recipes.rs versions_keep_and_restore_the_plate_name" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r", "u1", "title=Test&plate_name=Roti&description=&servings=&prep_minutes=&cook_minutes="))
+        assert res.status == 303u16
+        assert plate_of(1i64) == .Some("")
+        assert plate_of(2i64) == .Some("Roti")
+        let _ = http.call_exchange(req_post("/recipes/r/versions/1/restore", "u1", ""))
+        let plate1: str = sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])?
+        assert plate1 == ""
+        let _ = http.call_exchange(req_post("/recipes/r/versions/2/restore", "u1", ""))
+        let plate2: str = sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])?
+        assert plate2 == "Roti"
+        for (title, expected) in [("Test", "Roti"), ("Older", "")] {
+            let original = library.find_version("u1", "r", 1i64)?
+            let snapshot = original.snapshot.clone()
+            snapshot.title = title.clone()
+            snapshot.plate_name = .None
+            let _ = sql.exec(
+                "UPDATE recipe_versions SET snapshot=? WHERE recipe_id='r' AND version=1",
+                [sql.text(std.json.encode(snapshot))],
+            )?
+            let _ = sql.exec("UPDATE recipes SET title='Test',plate_name='Roti',description='Changed' WHERE id='r'", [])?
+            let res2: http.TestRes = http.call_exchange(req_post("/recipes/r/versions/1/restore", "u1", ""))
+            assert res2.status == 303u16
+            let got: str = sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])?
+            assert got == expected
+        }
+    }
+}
+
+// src/tests/recipes.rs: deleting_a_recipe_takes_its_frame_candidates_along
+test "src/tests/recipes.rs deleting_a_recipe_takes_its_frame_candidates_along" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Test")?
+        seed_recipe("keep", "u1", "Keep")?
+        for recipe in ["r", "keep"] {
+            let _ = sql.exec(
+                "INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES(?,0,1,X'FFD8FFD9')",
+                [sql.text(recipe.clone())],
+            )?
+        }
+        let other: http.TestRes = http.call_exchange(req_post("/recipes/r/delete", "u2", ""))
+        assert other.status == 404u16
+        let res: http.TestRes = http.call_exchange(req_post("/recipes/r/delete", "u1", ""))
+        assert res.status == 303u16 && header_of(res, "Location") == "/"
+        let rows = sql.query_as<IdRow>("SELECT recipe_id AS id FROM recipe_thumbnail_candidates", [])?
+        assert rows.len() == 1u64 && rows[0u64].id == "keep"
+    }
+}
+
+// src/tests/recipes.rs: an_edit_returns_to_the_view_and_servings_it_was_made_from
+test "src/tests/recipes.rs an_edit_returns_to_the_view_and_servings_it_was_made_from" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let from_htmx: http.TestRes = http.call_exchange(
+            req_post("/recipes/r/blocks", "u1", "section=ingredient&text=Salt")
+                .header("HX-Current-URL", "http://box:3000/recipes/r?edit=x&serves=2"),
+        )
+        assert from_htmx.status == 303u16 && header_of(from_htmx, "Location") == "/recipes/r?serves=2"
+        let from_chart: http.TestRes = http.call_exchange(
+            req_post("/recipes/r/blocks", "u1", "section=ingredient&text=Pepper")
+                .header("Referer", "http://box:3000/recipes/r?serves=3&step=4&view=chart#notes"),
+        )
+        assert from_chart.status == 303u16 && header_of(from_chart, "Location") == "/recipes/r?view=chart&step=4&serves=3"
+        for (name, value) in [
+            ("HX-Current-URL", "http://box:3000/recipes/other?serves=2"),
+            ("HX-Current-URL", "http://box:3000/recipes/r/versions/1?serves=2"),
+            ("Referer", "http://box:3000/recipes/r?serves=999&step=2"),
+            ("", ""),
+        ] {
+            let req = req_post("/recipes/r/blocks", "u1", "section=ingredient&text=Salt");
+            if name != "" { req = req.header(name, value) }
+            let res: http.TestRes = http.call_exchange(req)
+            assert res.status == 303u16 && header_of(res, "Location") == "/recipes/r"
+        }
+    }
+}
+
+// src/tests/groups.rs: a_member_saves_a_copy_of_a_shared_recipe_to_their_library
+test "src/tests/groups.rs a_member_saves_a_copy_of_a_shared_recipe_to_their_library" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id")?
+        seed_user("bob-id")?
+        seed_user("mallory")?
+        seed_group("g", ["alice-id", "bob-id"])?
+        let now: str = "2026-05-01T00:00:00+00:00"
+        let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at,thumbnail_jpeg,chart_json,plate_name,servings,shared) VALUES('soup','Soup soup','alice-id',?,?,X'FFD8FF01','soup-chart','Bowl',2,1)", [sql.text(now.clone()), sql.text(now.clone())])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('soup-salt','soup','ingredient',0,'salt','1','tsp')", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('soup-stir','soup','step',0,'Stir in the salt')", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('soup-use','soup-stir',0,'1 tsp salt')", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('soup-src','soup',0,'Blog','https://example.com/soup')", [])?
+        let _ = sql.exec("INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) VALUES('soup',4,X'FFD8FF02')", [])?
+        let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES('soup-note','alice-id','soup','Private note',?,?)", [sql.text(now.clone()), sql.text(now.clone())])?
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('soup-v1','soup',1,'Original recipe','{}',?)", [sql.text(now.clone())])?
+        let refused: http.TestRes = http.call_exchange(req_post("/recipes/soup/copy", "mallory", ""))
+        assert refused.status == 404u16
+        let copied: http.TestRes = http.call_exchange(req_post("/recipes/soup/copy", "bob-id", ""))
+        assert copied.status == 303u16
+        let loc = header_of(copied, "Location")
+        assert loc.starts_with("/recipes/")
+        let copy: str = loc[9u64..loc.len()].clone()
+        let row = sql.query_one<CopyRow>("SELECT user_id,title,chart_json,plate_name,thumbnail_jpeg,shared FROM recipes WHERE id=?", [sql.text(copy.clone())])?
+        assert row.user_id == "bob-id" && row.title == "Soup soup" && row.chart_json == "soup-chart"
+        assert row.plate_name == "Bowl" && row.shared == 0i64
+        assert row.thumbnail_jpeg == [0xffu8, 0xd8u8, 0xffu8, 0x01u8]
+        let uses = sql.query_as<IdRow>("SELECT s.text AS id FROM recipe_step_ingredients s JOIN recipe_blocks b ON b.id=s.step_id WHERE b.recipe_id=?", [sql.text(copy.clone())])?
+        assert uses.len() == 1u64 && uses[0u64].id == "1 tsp salt"
+        for (table, expected) in [("recipe_blocks", 2i64), ("recipe_sources", 1i64), ("recipe_notes", 0i64), ("recipe_versions", 0i64), ("recipe_moment_stills", 0i64)] {
+            let n: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM $table WHERE recipe_id=?", [sql.text(copy)])?
+            assert n == expected
+        }
+        let page: str = text_of(http.call_exchange(req_get("/recipes/$copy?edit_meta=1", "bob-id")))
+        assert page.contains("edit_meta=1") && !page.contains("Shared by")
+        let n: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE user_id='alice-id'", [])?
+        assert n == 1i64
+    }
+}
+
+// src/tests/groups.rs: members_read_a_shared_recipe_and_nobody_else_does
+test "src/tests/groups.rs members_read_a_shared_recipe_and_nobody_else_does" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('alice-id','alice','x','2026-01-01T00:00:00+00:00'),('bob-id','bob','x','2026-01-01T00:00:00+00:00'),('mallory','mallory','x','2026-01-01T00:00:00+00:00')", [])?
+        seed_group("g", ["alice-id", "bob-id"])?
+        let now: str = "2026-05-01T00:00:00+00:00"
+        for (id, shared) in [("soup", 1i64), ("secret", 0i64)] {
+            let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at,thumbnail_jpeg,chart_json,plate_name,servings,shared) VALUES(?1,'Soup '||?1,'alice-id',?2,?2,X'FFD8FF01',?1||'-chart','Bowl',2,?3)", [sql.text(id), sql.text(now), sql.int(shared)])?
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES(?1||'-salt',?1,'ingredient',0,'salt','1','tsp')", [sql.text(id)])?
+            let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES(?1||'-stir',?1,'step',0,'Stir in the salt')", [sql.text(id)])?
+            let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES(?1||'-use',?1||'-stir',0,'1 tsp salt')", [sql.text(id)])?
+            let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES(?1||'-src',?1,0,'Blog','https://example.com/'||?1)", [sql.text(id)])?
+            let _ = sql.exec("INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) VALUES(?1,4,X'FFD8FF02')", [sql.text(id)])?
+            let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES(?1||'-note','alice-id',?1,'Private note',?2,?2)", [sql.text(id), sql.text(now)])?
+            let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES(?1||'-v1',?1,1,'Original recipe','{}',?2)", [sql.text(id), sql.text(now)])?
+        }
+        let page: str = text_of(http.call_exchange(req_get("/recipes/soup?serves=4", "bob-id")))
+        assert page.contains("Shared by alice")
+        assert page.contains("Stir in the salt")
+        assert page.contains("2 tsp")
+        assert page.contains("Save a copy to my library")
+        for owner_only in [
+            "edit_meta=1", "/recipes/soup/delete", "/recipes/soup/blocks", "/recipes/soup/chat",
+            "/recipes/soup/notes", "/recipes/soup/filing", "/recipes/soup/thumbnail/upload",
+            "/recipes/soup/share", "Private note", "version-tabs",
+        ] {
+            assert !page.contains(owner_only)
+        }
+        let chart: http.TestRes = http.call_exchange(req_get("/recipes/soup?view=chart&step=1", "bob-id"))
+        assert chart.status == 200u16 && text_of(chart).contains("Cooking flow")
+        for (path, form) in [
+            ("/recipes/soup", "title=Mine&description=&servings=&prep_minutes=&cook_minutes="),
+            ("/recipes/soup/delete", ""),
+            ("/recipes/soup/blocks", "section=step&text=More"),
+            ("/recipes/soup/blocks/soup-stir/delete", ""),
+            ("/recipes/soup/versions/1/restore", ""),
+        ] {
+            let res: http.TestRes = http.call_exchange(req_post(path, "bob-id", form))
+            assert res.status == 404u16
+        }
+        let kept: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id='soup' AND title='Soup soup'", [])?
+        assert kept == 1i64
+        let blocks: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_blocks WHERE recipe_id='soup'", [])?
+        assert blocks == 2i64
+        assert http.call_exchange(req_get("/recipes/secret", "bob-id")).status == 404u16
+        assert http.call_exchange(req_get("/recipes/soup", "mallory")).status == 404u16
+    }
+}
+
+// helper rows for direct SQL assertions above
+@derive(sql.Row)
+priv struct IdRow { priv id: str }
+
+@derive(sql.Row)
+priv struct CopyRow {
+    priv user_id: str,
+    priv title: str,
+    priv chart_json: str,
+    priv plate_name: str,
+    priv thumbnail_jpeg: Vec<u8>,
+    priv shared: i64,
+}
+
+// src/tests/htmx.rs: signed_out_htmx_requests_load_the_sign_in_page_whole (recipe routes)
+test "src/tests/htmx.rs signed_out_htmx_requests_load_the_sign_in_page_whole recipe route" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let plain: http.TestRes = http.call_exchange(http.TestReq.get("/recipes/new"))
+        assert plain.status == 303u16 && header_of(plain, "Location") == "/login?next=/recipes/new"
+        let htmx: http.TestRes = http.call_exchange(http.TestReq.get("/recipes/new").header("HX-Request", "true"))
+        assert htmx.status == 200u16 && header_of(htmx, "hx-redirect") == "/login?next=/recipes/new"
+        assert header_of(htmx, "Location") == ""
+    }
+}
+
+// src/tests/htmx.rs: htmx_errors_land_in_the_main_column (recipe page)
+test "src/tests/htmx.rs htmx_errors_land_in_the_main_column recipe page" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        let missing: http.TestRes = http.call_exchange(
+            req_get("/recipes/no-such-recipe", "u1").header("HX-Request", "true"),
+        )
+        assert missing.status == 404u16
+        assert header_of(missing, "hx-retarget") == ".app-shell"
+        assert header_of(missing, "hx-reselect") == ".app-shell"
+        assert header_of(missing, "hx-reswap") == "outerHTML show:top"
+        assert header_of(missing, "hx-push-url") == ""
+        let plain: http.TestRes = http.call_exchange(req_get("/recipes/no-such-recipe", "u1"))
+        assert plain.status == 404u16 && header_of(plain, "hx-retarget") == ""
+    }
+}
+
+// differential: the version path parse refusal text matches axum's Path<i64>.
+test "version path parse refusal matches axum" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let bad: http.TestRes = http.call_exchange(req_get("/recipes/r/versions/notnum", "u1"))
+        assert bad.status == 400u16
+        assert text_of(bad) == "Invalid URL: Cannot parse value at index 1 with value `notnum` to a `i64`"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table tests covering the review's missed mutation breaks (REPORT.md §8).
+
+priv fn req_post_type(path: str, user: str, ctype: str, body: str) -> http.TestReq {
+    let r: http.TestReq = http.TestReq.post(path).header("Cookie", "recipe_session=$user")
+    if ctype != "" { r = r.header("Content-Type", ctype) }
+    r.body_text(body)
+}
+
+priv fn req_of_raw(raw: str) -> Option<http.Request> {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 20_000_000u64) {
+        http.Parsed.Whole { req: wire } => .Some(http.Request.from_wire(wire, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn call_of_raw(raw: str) -> web.Call {
+    match req_of_raw(raw) {
+        .Some(req) => web.Call {
+            ctx: server.Ctx.new(http.RequestMeta {}, req, .None, false),
+            session: web.Session {},
+        },
+        .None => {
+            assert false
+            web.Call { ctx: server.Ctx.probe(), session: web.Session {} }
+        },
+    }
+}
+
+priv fn kept_location(call: web.Call, status: u16, loc: str) -> str {
+    let res: http.Response = http.Response.empty(status).with_header("Location", loc)
+    let got: http.Response = web.keep_recipe_view_response(call, res)
+    got.header("Location") ?? ""
+}
+
+priv fn page_query() -> RecipeQuery {
+    RecipeQuery {
+        edit: Option.None,
+        edit_meta: Option.None,
+        view: Option.None,
+        step: Option.None,
+        serves: Option.None,
+    }
+}
+
+// Missed breaks: forms_plus, forms_trim, forms_qdup, forms_fdup, forms_plate_default,
+// forms_desc_optional, forms_movetype, forms_movdup, forms_version0.
+test "table: recipe forms, queries and move bodies match serde and axum" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        web.LiveTokens.add(.Session, web.token_hash("u1"))
+        let _ = sql.exec("UPDATE recipes SET description='old',plate_name='Roti',servings=2 WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','200','g'),('s1','r','step',0,'First step','',''),('s2','r','step',1,'Second step','',''),('s3','r','step',2,'Third step','','')", [])?
+        // Query numbers accept leading + and are trimmed; duplicate known fields follow wire order.
+        let active4: str = r#"<a class="serves-choice is-active" href="/recipes/r?serves=4" aria-current="true">4</a>"#
+        for (q, status, needle) in [
+            ("serves=+4", 200u16, active4.clone()),
+            ("serves=%20+4%20", 200u16, active4.clone()),
+            ("view=chart&step=+2&serves=+4", 200u16, "<p class=\"eyebrow\">Step 2</p>"),
+            ("serves=1&edit=a&serves=2&edit=b", 400u16, "Failed to deserialize query string: duplicate field `serves`"),
+            ("step=1&view=a&step=2&view=b", 400u16, "Failed to deserialize query string: duplicate field `step`"),
+            ("edit=a&serves=1&edit=b&serves=2", 400u16, "Failed to deserialize query string: duplicate field `edit`"),
+            ("view=chart&view=map", 400u16, "Failed to deserialize query string: duplicate field `view`"),
+            ("zz=1&zz=2", 200u16, "Test"),
+        ] {
+            let res: http.TestRes = http.call_exchange(req_get("/recipes/r?$q", "u1"))
+            assert res.status == status
+            assert text_of(res).contains(needle)
+        }
+        // Content-Type matching is Axum's exact lowercase prefix (case-sensitive, suffix/comma accepted).
+        let same: str = "title=Test&plate_name=Roti&description=old&servings=2&prep_minutes=&cook_minutes="
+        for (ctype, status) in [
+            ("application/x-www-form-urlencoded", 303u16),
+            ("application/x-www-form-urlencoded; charset=utf-8", 303u16),
+            ("application/x-www-form-urlencodedXYZ", 303u16),
+            ("application/x-www-form-urlencoded, text/plain", 303u16),
+            ("application/x-www-form-urlencoded ; charset=utf-8", 303u16),
+            ("application/x-www-form-urlencoded;Charset=UTF-8", 303u16),
+            (" application/x-www-form-urlencoded ", 303u16),
+            ("APPLICATION/X-WWW-FORM-URLENCODED", 415u16),
+            ("Application/X-Www-Form-Urlencoded", 415u16),
+            ("text/plain", 415u16),
+            (" ", 415u16),
+        ] {
+            let res: http.TestRes = http.call_exchange(req_post_type("/recipes/r", "u1", ctype, same))
+            assert res.status == status
+            if status == 415u16 {
+                assert text_of(res).contains("Form requests must have")
+            }
+        }
+        let absent: http.TestRes = http.call_exchange(
+            http.TestReq.post("/recipes/r").header("Cookie", "recipe_session=u1").body_text(same),
+        )
+        assert absent.status == 415u16
+        // Duplicate and missing fields follow serde's stream order, unknown fields are ignored.
+        for (body, status, needle) in [
+            ("description=a&description=b&servings=4&prep_minutes=1&cook_minutes=1", 422u16, "Failed to deserialize form body: duplicate field `description`"),
+            ("description=a&title=x&description=b&title=y&servings=4&prep_minutes=1&cook_minutes=1", 422u16, "Failed to deserialize form body: duplicate field `description`"),
+            ("title=A&title=B&description=&servings=4&prep_minutes=1&cook_minutes=1", 422u16, "Failed to deserialize form body: duplicate field `title`"),
+            ("title=x", 422u16, "Failed to deserialize form body: missing field `description`"),
+            ("description=&servings=4&prep_minutes=1&cook_minutes=1", 422u16, "Failed to deserialize form body: missing field `title`"),
+            ("title=Test&plate_name=Roti&description=old&servings=2&prep_minutes=&cook_minutes=&zz=1&zz=2", 303u16, ""),
+        ] {
+            let res: http.TestRes = http.call_exchange(req_post_type("/recipes/r", "u1", "application/x-www-form-urlencoded", body))
+            assert res.status == status
+            if needle != "" { assert text_of(res) == needle }
+        }
+        for (body, needle) in [
+            ("text=a&step_ingredients=u1&text=b&step_ingredients=u2", "Failed to deserialize form body: duplicate field `text`"),
+            ("optional=1&optional=2&quantity=1&quantity=2&text=x", "Failed to deserialize form body: duplicate field `optional`"),
+            ("section=step&section=step&text=x", "Failed to deserialize form body: duplicate field `section`"),
+        ] {
+            let res: http.TestRes = http.call_exchange(req_post_type("/recipes/r/blocks", "u1", "application/x-www-form-urlencoded", body))
+            assert res.status == 422u16 && text_of(res) == needle
+        }
+        let unknown_dup: http.TestRes = http.call_exchange(req_post_type("/recipes/r/blocks", "u1", "application/x-www-form-urlencoded", "zz=1&zz=2&section=step&text=Unknown"))
+        assert unknown_dup.status == 303u16
+        // Missing plate_name defaults empty (and differs from the stored Roti).
+        let no_plate: http.TestRes = http.call_exchange(req_post_type("/recipes/r", "u1", "application/x-www-form-urlencoded", "title=Test&description=old&servings=2&prep_minutes=&cook_minutes="))
+        assert no_plate.status == 303u16
+        assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == ""
+        let missing_desc: http.TestRes = http.call_exchange(req_post_type("/recipes/r", "u1", "application/x-www-form-urlencoded", "title=Test&plate_name=Roti&servings=2&prep_minutes=&cook_minutes="))
+        assert missing_desc.status == 422u16 && text_of(missing_desc) == "Failed to deserialize form body: missing field `description`"
+        // Version 0 is parsed as 0 (missing), and a leading + still reaches version 1.
+        let v0: http.TestRes = http.call_exchange(req_get("/recipes/r/versions/0", "u1"))
+        assert v0.status == 404u16
+        let vplus: http.TestRes = http.call_exchange(req_get("/recipes/r/versions/+1", "u1"))
+        assert vplus.status == 200u16
+        // Move route ignores a rejected form (wrong type, repeated field, oversized body) but moves.
+        let _ = sql.exec("DELETE FROM recipe_step_ingredients", [])?
+        let _ = sql.exec("DELETE FROM recipe_blocks WHERE recipe_id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','step',0,'A'),('b','r','step',1,'B')", [])?
+        for (ctype, body, edited) in [
+            ("text/plain", "text=New", false),
+            ("APPLICATION/X-WWW-FORM-URLENCODED", "text=New", false),
+            ("application/x-www-form-urlencoded", "text=x&text=y", false),
+            ("application/x-www-form-urlencoded, text/plain", "text=New", true),
+        ] {
+            let _ = sql.exec("UPDATE recipe_blocks SET position=10 WHERE id='b'", [])?
+            let _ = sql.exec("UPDATE recipe_blocks SET position=0,text='A' WHERE id='a'", [])?
+            let _ = sql.exec("UPDATE recipe_blocks SET position=1 WHERE id='b'", [])?
+            let res: http.TestRes = http.call_exchange(req_post_type("/recipes/r/blocks/a/move/down", "u1", ctype, body))
+            assert res.status == 303u16
+            let a = library.blocks("r")?
+            assert a[0u64].id == "b" && a[1u64].id == "a"
+            assert a[1u64].text == (if edited { "New" } else { "A" })
+        }
+        let _ = sql.exec("UPDATE recipe_blocks SET position=10 WHERE id='b'", [])?
+        let _ = sql.exec("UPDATE recipe_blocks SET position=0,text='A' WHERE id='a'", [])?
+        let _ = sql.exec("UPDATE recipe_blocks SET position=1 WHERE id='b'", [])?
+        let oversized: str = "text=${"z".repeat(2_100_000u64)}"
+        let big_move: http.TestRes = http.call_exchange(
+            req_post_type("/recipes/r/blocks/a/move/down", "u1", "application/x-www-form-urlencoded", oversized),
+            web.http_config(),
+        )
+        assert big_move.status == 303u16
+        assert header_of(big_move, "Location") == "/recipes/r"
+        let ordered = library.blocks("r")?
+        assert ordered.len() == 2u64
+        assert ordered[0u64].id == "b" && ordered[1u64].id == "a" && ordered[1u64].text == "A"
+        // Over-limit forms on ordinary routes are 413 before the handler, with upstream
+        // pkg/http's plain text (accepted wire-only difference from Axum's wording).
+        let big_form: http.TestRes = http.call_exchange(
+            req_post_type("/recipes/r", "u1", "application/x-www-form-urlencoded", oversized),
+            web.http_config(),
+        )
+        assert big_form.status == 413u16
+        assert header_of(big_form, "Content-Type") == "text/plain"
+        assert text_of(big_form) == "Content Too Large\n"
+    }
+}
+
+// Missed breaks: feature_kv_status, feature_kv_prefer_referer, feature_kv_no_abs_nopath,
+// feature_kv_versions_skip, feature_viewquery_max54, plus the http::Uri parser cases from §4.
+test "table: keep recipe view matches http::Uri and every version route" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        // URI parser acceptance/reduction (http 1.4.2 Uri::parse).
+        for (raw, path, query) in [
+            ("http://box:3000/recipes/r?serves=2", "/recipes/r", "serves=2"),
+            ("http://box:3000", "/", ""),
+            ("http://box:3000?serves=2", "/", "serves=2"),
+            ("://x/recipes/r?serves=2", "/recipes/r", "serves=2"),
+            ("1://x/recipes/r", "/recipes/r", ""),
+            ("*", "*", ""),
+            ("/recipes/r", "/recipes/r", ""),
+            ("/recipes/r?serves=2#frag", "/recipes/r", "serves=2"),
+        ] {
+            match web.page_uri_parts(raw) {
+                .Some((got_path, got_query)) => {
+                    assert got_path == path && got_query == query
+                },
+                .None => assert false,
+            }
+        }
+        for raw in ["", "http://?serves=2", "http://a]b/recipes/r", "http://[x/recipes/r", "A://" ] {
+            assert web.page_uri_parts(raw) is .None
+        }
+
+        // A redirect is rewritten only for 3xx statuses, the chosen header's path, and view parts.
+        let hx2: str = "HX-Current-URL: http://box:3000/recipes/r?serves=2\r\n"
+        for status in [299u16, 300u16, 303u16, 304u16, 399u16, 400u16] {
+            let raw: str = "POST /recipes/r/blocks HTTP/1.1\r\nHost: box\r\n${hx2}Content-Length: 0\r\n\r\n"
+            let want: str = if status >= 300u16 && status < 400u16 { "/recipes/r?serves=2" } else { "/recipes/r" }
+            assert kept_location(call_of_raw(raw), status, "/recipes/r") == want
+        }
+        for (headers, loc, want) in [
+            ("HX-Current-URL: http://box:3000/recipes/r?serves=2\r\nReferer: http://box:3000/recipes/r?serves=3\r\n", "/recipes/r", "/recipes/r?serves=2"),
+            ("Referer: http://box:3000/recipes/r?view=chart&step=4&serves=3#notes\r\n", "/recipes/r", "/recipes/r?view=chart&step=4&serves=3"),
+            ("HX-Current-URL: ://x/recipes/r?serves=2\r\n", "/recipes/r", "/recipes/r?serves=2"),
+            ("HX-Current-URL: http://a]b/recipes/r?serves=2\r\n", "/recipes/r", "/recipes/r"),
+            ("HX-Current-URL: http://box:3000/recipes/é?serves=2\r\nReferer: http://box:3000/recipes/r?serves=3\r\n", "/recipes/r", "/recipes/r"),
+            ("HX-Current-URL: \r\nReferer: http://box:3000/recipes/r?serves=3\r\n", "/recipes/r", "/recipes/r"),
+            ("HX-Current-URL: http://box:3000/recipes/r?serves=48&view=chart\r\n", "/recipes/r", "/recipes/r?view=chart&serves=48"),
+            ("HX-Current-URL: http://box:3000/recipes/r?serves=49&view=chart\r\n", "/recipes/r", "/recipes/r?view=chart"),
+            ("HX-Current-URL: http://box:3000/recipes/r?serves=%32\r\n", "/recipes/r", "/recipes/r"),
+            ("HX-Current-URL: http://box:3000/recipes/r/versions/1?serves=2\r\n", "/recipes/r/versions/1", "/recipes/r/versions/1"),
+        ] {
+            let raw: str = "POST /recipes/r/blocks HTTP/1.1\r\nHost: box\r\n${headers}Content-Length: 0\r\n\r\n"
+            assert kept_location(call_of_raw(raw), 303u16, loc) == want
+        }
+
+        // The gate applies the middleware to the version routes too (not only the recipe routes).
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        library.record_version("u1", "r", "Original recipe")?
+        let res: http.TestRes = http.call_exchange(
+            http.TestReq.post("/recipes/r/versions/1/restore")
+                .header("Cookie", "recipe_session=u1")
+                .header("HX-Current-URL", "http://box:3000/recipes/r?view=chart&step=2&serves=4"),
+        )
+        assert res.status == 303u16
+        assert header_of(res, "Location") == "/recipes/r?view=chart&step=2&serves=4"
+    }
+}
+
+// Missed breaks: feature_unchanged_desc, feature_plate_guard, feature_section_default,
+// feature_accept_stepcase, feature_move_case, feature_refresh_direct_all,
+// feature_refresh_conditional_restore.
+test "table: recipe mutation handlers and moment refresh calls" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("d", "u1", "Test")?
+        let _ = sql.exec("UPDATE recipes SET description='old',plate_name='Roti',servings=2 WHERE id='d'", [])?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('a','r','step',0,'A','',''),('b','r','step',1,'B','','')", [])?
+
+        // Only the description changed: it must be saved and recorded as a version.
+        let desc_edit: http.TestRes = http.call_exchange(req_post("/recipes/d", "u1", "title=Test&plate_name=Roti&description=new&servings=2&prep_minutes=&cook_minutes="))
+        assert desc_edit.status == 303u16
+        assert sql.scalar<str>("SELECT description FROM recipes WHERE id='d'", [])? == "new"
+        assert version_labels("u1", "d")? == ["Details edited", "Original recipe"]
+        assert RefreshLog.count() == 0u64
+
+        // A nonempty plate name that normalizes empty is refused.
+        let bad_plate: http.TestRes = http.call_exchange(req_post("/recipes/d", "u1", "title=Test&plate_name=three+word+name&description=new&servings=2&prep_minutes=&cook_minutes="))
+        assert bad_plate.status == 400u16
+        assert text_of(bad_plate).contains("Plate name must be one or two words, at most 16 characters.")
+        assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='d'", [])? == "Roti"
+
+        // Restoring refreshes moments only when the snapshot changes the live recipe.
+        RefreshLog.reset()
+        let restore: http.TestRes = http.call_exchange(req_post("/recipes/d/versions/1/restore", "u1", ""))
+        assert restore.status == 303u16 && RefreshLog.count() == 1u64
+        RefreshLog.reset()
+        let restore_again: http.TestRes = http.call_exchange(req_post("/recipes/d/versions/1/restore", "u1", ""))
+        assert restore_again.status == 303u16 && RefreshLog.count() == 0u64
+
+        // Block section rules: missing and non-lowercase sections are refused.
+        let missing_section: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks", "u1", "text=New"))
+        assert missing_section.status == 400u16 && text_of(missing_section).contains("Block section is required.")
+        for section in ["", "Step", "bad"] {
+            let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks", "u1", "section=$section&text=New"))
+            assert res.status == 400u16 && text_of(res).contains("Invalid block section.")
+        }
+
+        // Movement directions are lowercase; uppercase is refused before any change.
+        for dir in ["UP", "DOWN", "Up", "sideways"] {
+            let res: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/a/move/$dir", "u1", ""))
+            assert res.status == 400u16 && text_of(res).contains("Invalid movement.")
+        }
+
+        // Direct add/delete/update/move edits call refresh_moments, changed edits only.
+        RefreshLog.reset()
+        let added: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks", "u1", "section=step&text=C"))
+        assert added.status == 303u16 && RefreshLog.count() == 1u64
+        let added_id: str = sql.scalar<str>("SELECT id FROM recipe_blocks WHERE recipe_id='r' AND text='C'", [])?
+        RefreshLog.reset()
+        let deleted: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/$added_id/delete", "u1", ""))
+        assert deleted.status == 303u16 && RefreshLog.count() == 1u64
+        RefreshLog.reset()
+        let edited: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/a", "u1", "text=A2"))
+        assert edited.status == 303u16 && RefreshLog.count() == 1u64
+        RefreshLog.reset()
+        let unchanged: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/a", "u1", "text=A2"))
+        assert unchanged.status == 303u16 && RefreshLog.count() == 0u64
+        RefreshLog.reset()
+        let moved: http.TestRes = http.call_exchange(req_post("/recipes/r/blocks/a/move/down", "u1", ""))
+        assert moved.status == 303u16 && RefreshLog.count() == 1u64
+        let ordered = library.blocks("r")?
+        assert ordered[0u64].id == "b" && ordered[1u64].id == "a" && ordered[1u64].text == "A2"
+    }
+}
+
+// Missed breaks: build_chat_enabled_invert, build_drawer_default_true,
+// build_poll_state_all, build_thumb_pending_state, build_can_find_ignore_pending,
+// build_version_notes_whole_recipe.
+test "table: recipe page settings, pending hooks and version notes" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(39u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("UPDATE recipes SET servings=2 WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://www.instagram.com/reel/AbCdEf123/')", [])?
+        library.record_version("u1", "r", "Original recipe")?
+        library.insert_note("u1", "r", .Some(1i64), "Version one note", .None, .None)?
+        library.insert_note("u1", "r", .None, "Whole recipe note", .None, .None)?
+        let _ = sql.exec(
+            "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,created_at) VALUES('p1','u1','r','assistant','one','pending','2026-01-01T00:00:00+00:00'),('d1','u1','r','assistant','two','done','2026-01-01T00:00:00+00:00'),('u1','u1','r','user','asked','done','2026-01-01T00:00:00+00:00'),('p2','u1','r','assistant','three','pending','2026-01-01T00:00:00+00:00'),('e1','u1','r','assistant','four','done','2026-01-01T00:00:00+00:00')",
+            [],
+        )?
+
+        let page: views.RecipeView = build_recipe_page("u1", "r", page_query(), "")?
+        assert page.moments_pending
+        assert !page.can_find_moments
+        assert page.thumb_state == "pending"
+        assert page.can_pick_video_frames
+        let .Some(chat) = page.chat else { assert false; return }
+        // The thread is read even while the drawer is closed.
+        assert !chat.open && chat.poll_state == "p1,p2" && chat.messages.len() == 5u64
+
+        // The open drawer includes every pending assistant answer in poll_state.
+        settings.set_app_setting("u1", "recipe_chat_drawer", "on")?
+        let open_page: views.RecipeView = build_recipe_page("u1", "r", page_query(), "")?
+        let .Some(open_chat) = open_page.chat else { assert false; return }
+        assert open_chat.open && open_chat.poll_state == "p1,p2" && open_chat.messages.len() == 5u64
+
+        // recipe_chat=off hides the drawer; on (and unset) shows it.
+        for (value, shown) in [("off", false), ("on", true)] {
+            settings.set_app_setting("u1", "recipe_chat", value)?
+            let view: views.RecipeView = build_recipe_page("u1", "r", page_query(), "")?
+            assert (view.chat is .Some(_)) == shown
+        }
+        settings.set_app_setting("u1", "recipe_chat", "on")?
+        for (key, notice) in [
+            ("change_undone", "Change undone."),
+            ("undo_stale", "The recipe changed since, so it was not undone."),
+        ] {
+            let view: views.RecipeView = build_recipe_page("u1", "r", page_query(), key)?
+            let .Some(panel) = view.chat else { assert false; return }
+            assert panel.notice == notice
+        }
+
+        // A version page shows notes about that version, not whole-recipe notes.
+        let ver: views.VersionView = build_version_page("u1", "r", 1i64, "")?
+        assert ver.notes.notes.len() == 1u64
+        assert ver.notes.notes[0u64].body == "Version one note"
+    }
+}
+
+// Missed breaks: build_guidance_false, build_can_pick_ignores_thumb_setting.
+test "table: add guidance and thumbnails setting" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        base.Settings.Fixed(base.Config { search_grounding: false, thumbnails: false }),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://www.instagram.com/reel/AbCdEf123/')", [])?
+        let add: views.AddRecipeView = build_add_recipe_page("u1", "")
+        assert add.guidance == "An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved."
+        let page: views.RecipeView = build_recipe_page("u1", "r", page_query(), "")?
+        assert !page.can_pick_video_frames
+    }
+}
+
+// Missed break: build_sources_owner_id.
+test "table: shared recipe page loads the owner's sources" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("alice-id")?
+        seed_user("bob-id")?
+        seed_group("g", ["alice-id", "bob-id"])?
+        seed_recipe("soup", "alice-id", "Soup")?
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='soup'", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('owner-src','soup',0,'Owner Source','https://example.com/soup')", [])?
+        let page: views.RecipeView = build_recipe_page("bob-id", "soup", page_query(), "")?
+        assert page.sources.len() == 1u64
+        assert page.sources[0u64].title == "Owner Source"
+    }
+}
+
+// Missed breaks: view_still_offsets, view_moment_clock_pad, feature_viewquery_max54.
+test "table: still offsets, moment clock and checked view query" {
+    let audio: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 0u64, source: .Audio }
+    assert recipes.stills_around([2u64, 6u64, 10u64, 11u64], audio) == [2u64, 6u64, 10u64]
+    let frame: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 6u64, source: .Frame }
+    assert recipes.stills_around([1u64, 4u64, 6u64, 8u64, 11u64], frame) == [4u64, 6u64, 8u64]
+    for (seconds, text) in [
+        (0u64, "0:00"), (5u64, "0:05"), (9u64, "0:09"), (10u64, "0:10"),
+        (59u64, "0:59"), (60u64, "1:00"), (65u64, "1:05"), (125u64, "2:05"),
+    ] {
+        assert recipes.moment_clock(seconds) == text
+    }
+    for (query, expected) in [
+        ("view=chart&step=2&serves=4", "?view=chart&step=2&serves=4"),
+        ("view=chart&step=+2&serves=+4", "?view=chart&step=2&serves=4"),
+        ("view=chart&step=%2B2&serves=%2B4", "?view=chart"),
+        ("view=chart&serves=48", "?view=chart&serves=48"),
+        ("view=chart&serves=49", "?view=chart"),
+        ("serves=0", ""),
+        ("serves=-1", ""),
+        ("view=chart&step=999999999999999999999999", "?view=chart"),
+        ("view=map&step=2&serves=3", "?serves=3"),
+    ] {
+        assert recipes.recipe_view_query(query) == expected
+    }
+}
+
+priv shareable service TestLog { fn has(part: str) -> bool; }
+priv layer TestLogWriter: std.Log, TestLog {
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.sync.Mutex.with<str, ()>(lines, |mut l: str| {
+            l.push("${level.as_str()} $msg")
+            for f in fields {
+                match f {
+                    .Str(k, v) => l.push(" $k=$v"),
+                    .Uint(k, v) => l.push(" $k=$v"),
+                    _ => (),
+                }
+            }
+            l.push("\n")
+        })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn has(part: str) -> bool { std.sync.Mutex.with<str, bool>(lines, |mut l: str| -> bool { l.contains(part) }) }
+}
+
+// Review item 5: find_version failure detail, step-moments SQL propagation and copy log.
+test "table: stored version errors, step moment errors and copy log line" {
+    provide {
+        std.sys.SystemFs, TestLogWriter, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        assert recipes.version_error(library.VersionError.InvalidJson("bad json")).detail() == "Stored recipe version is invalid: bad json"
+        assert recipes.version_error(library.VersionError.UnsupportedSchema(9i64)).detail() == "Stored recipe version uses unsupported schema 9."
+        match recipes.version_error(library.VersionError.Db(sql.Error.NotFound)) {
+            .NotFound => (),
+            _ => assert false,
+        }
+
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('bad','r',1,'Bad','{nope','2026-01-01T00:00:00+00:00')", [])?
+        let bad_json: Option<library.VersionError> = try {
+            let _ = library.find_version_detail("u1", "r", 1i64)?
+            .None
+        } catch {
+            library.VersionError.Db(e) => fail e,
+            library.VersionError.InvalidJson(detail) => .Some(.InvalidJson(detail)),
+            library.VersionError.UnsupportedSchema(v) => .Some(.UnsupportedSchema(v)),
+        }
+        match bad_json {
+            .Some(library.VersionError.InvalidJson(_)) => (),
+            _ => assert false,
+        }
+        let snap = library.recipe_snapshot("u1", "r")?
+        snap.schema_version = 99u8
+        let _ = sql.exec(
+            "INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('future','r',2,'Future',?,'2026-01-01T00:00:00+00:00')",
+            [sql.text(std.json.encode(snap))],
+        )?
+        let future: Option<library.VersionError> = try {
+            let _ = library.find_version_detail("u1", "r", 2i64)?
+            .None
+        } catch {
+            library.VersionError.Db(e) => fail e,
+            library.VersionError.InvalidJson(detail) => .Some(.InvalidJson(detail)),
+            library.VersionError.UnsupportedSchema(v) => .Some(.UnsupportedSchema(v)),
+        }
+        match future {
+            .Some(library.VersionError.UnsupportedSchema(99i64)) => (),
+            _ => assert false,
+        }
+        let wrapper_decode: Option<sql.Error> = try {
+            let _ = library.find_version("u1", "r", 1i64)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match wrapper_decode {
+            .Some(sql.Error.Decode) => (),
+            _ => assert false,
+        }
+
+        let copy: http.TestRes = http.call_exchange(req_post("/recipes/r/copy", "u1", ""))
+        assert copy.status == 303u16
+        assert TestLog.has("Recipe copied to library")
+        assert TestLog.has("user_id=u1")
+
+        let _ = sql.exec("DROP TABLE app_settings", [])?
+        let moments_failed: Option<web.Error> = try {
+            let _ = recipes.step_moments_enabled("u1")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        match moments_failed {
+            .Some(web.Error.Internal(_)) => (),
+            _ => assert false,
+        }
+    }
+}
+
+// F5: the API-key notice with a direct link on add recipe and recipe chat.
+test "add recipe and chat show the API key notice until an API-key provider is configured" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Soup")?
+        // A stored legacy subscription credential is not configured for AI use.
+        let _ = sql.exec(
+            "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','openai-codex','{\"type\":\"oauth\"}','2026-01-01T00:00:00+00:00')",
+            [],
+        )?
+        let _ = sql.exec("INSERT INTO app_settings(user_id,key,value,updated_at) VALUES('u1','ai_provider','pi','2026-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO app_settings(user_id,key,value,updated_at) VALUES('u1','recipe_chat_drawer','on','2026-01-01T00:00:00+00:00')", [])?
+        let add_page: str = text_of(http.call_exchange(req_get("/recipes/new", "u1")))
+        assert add_page.contains("An API key is needed.")
+        assert add_page.contains("href=\"/onboarding/api-key\"")
+        assert !add_page.contains("Reading a video needs a connected AI provider")
+        let recipe_page: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert recipe_page.contains("An API key is needed.")
+        assert recipe_page.contains("href=\"/onboarding/api-key\"")
+        // Adding a keyed endpoint makes both notices go away.
+        let ep: str = settings.insert_endpoint("u1", "OpenAI", "openai", "https://api.openai.com/v1", "sk-test", "")?
+        settings.set_app_setting("u1", "ai_provider", ep)?
+        let add_ready: str = text_of(http.call_exchange(req_get("/recipes/new", "u1")))
+        assert !add_ready.contains("An API key is needed.")
+        let recipe_ready: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert !recipe_ready.contains("An API key is needed.")
+    }
+}

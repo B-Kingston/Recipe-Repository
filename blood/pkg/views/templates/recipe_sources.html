@@ -1,0 +1,11 @@
+
+{{if (gt (len $.sources) 0)}}
+<details class="source-disclosure">
+  <summary>{{(len $.sources)}} source{{if (ne (len $.sources) 1)}}s{{end}}</summary>
+  <ol class="source-popover">
+    {{range $.sources}}
+    <li><a href="{{.url_href}}" target="_blank" rel="noopener noreferrer">{{if (ne .title "")}}{{.title}}{{else}}{{.url}}{{end}}</a></li>
+    {{end}}
+  </ol>
+</details>
+{{end}}

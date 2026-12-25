@@ -1,0 +1,501 @@
+namespace search
+
+/// Database seam for the search index rows. `pkg/library` owns the SQL accessors
+/// (`index_sources`, `index_candidates`, `store_embedding`, `confirm_embedding`,
+/// `newest_embedding`, `clear_embeddings`, `indexed_recipes`, `recipe_vector`) and
+/// `keyword_search_selected`; this service keeps the search logic testable until they exist.
+pub shareable service IndexStore {
+    fn index_sources(user_id: Option<str>) -> Vec<library.IndexSource> fails { Error };
+    fn index_candidates(user_id: Option<str>, all: bool) -> Vec<library.IndexCandidate> fails { Error };
+    fn store_embedding(recipe_id: str, document: str, vector: Vec<f32>, built_from: str) fails { Error };
+    fn confirm_embedding(recipe_id: str, document: str, built_from: str) fails { Error };
+    fn newest_embedding() -> Option<(str, Vec<f32>)> fails { Error };
+    fn clear_embeddings() fails { Error };
+    fn indexed_recipes(user_id: str) -> Vec<Indexed> fails { Error };
+    fn recipe_vector(recipe_id: str) -> Option<Vec<f32>> fails { Error };
+    fn keyword_search_selected(user_id: str) -> bool fails { Error };
+}
+
+/// Test-only control over the in-memory index store.
+pub shareable service TestIndexCtrl {
+    fn reset();
+    fn add_recipe(id: str, user_id: str, title: str, description: str, updated_at: str);
+    fn set_recipe_text(id: str, title: str, description: str, updated_at: str);
+    fn set_recipe_updated_at(id: str, updated_at: str);
+    fn add_block(id: str, recipe_id: str, section: str, position: i64, text: str, quantity: str, unit: str, optional: i64);
+    fn set_block_text(block_id: str, text: str);
+    fn set_embedding_document(recipe_id: str, document: str);
+    fn set_embedding_raw_len(recipe_id: str, len: u64);
+    fn embedding_count() -> u64;
+    fn embedding_updated_at(recipe_id: str) -> Option<str>;
+    fn embedding_document(recipe_id: str) -> Option<str>;
+    fn recipe_updated_at(recipe_id: str) -> Option<str>;
+    fn set_keyword_selected(user_id: str, selected: bool);
+}
+
+priv struct StoredRecipe {
+    id: str,
+    user_id: str,
+    title: str,
+    description: str,
+    updated_at: str,
+}
+
+priv struct StoredBlock {
+    id: str,
+    recipe_id: str,
+    section: str,
+    position: i64,
+    text: str,
+    quantity: str,
+    unit: str,
+    optional: i64,
+}
+
+priv struct StoredEmbedding {
+    recipe_id: str,
+    document: str,
+    vector: Vec<f32>,
+    vector_len: u64,
+    updated_at: str,
+}
+
+priv struct StoreState {
+    recipes: Vec<StoredRecipe>,
+    blocks: Vec<StoredBlock>,
+    embeddings: Vec<StoredEmbedding>,
+    keyword_users: Vec<str>,
+}
+
+priv fn store_state_new() -> std.sync.Shared<std.sync.Mutex<StoreState>> {
+    std.sync.Shared.new_mutex<StoreState>(StoreState {
+        recipes: [],
+        blocks: [],
+        embeddings: [],
+        keyword_users: [],
+    })
+}
+
+priv fn clone_f32s(values: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(values.len())
+    for value in values { out.push(value) }
+    out
+}
+
+priv fn recipe_index(st: StoreState, id: str) -> Option<u64> {
+    for i in 0..st.recipes.len() {
+        if st.recipes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn embedding_index(st: StoreState, recipe_id: str) -> Option<u64> {
+    for i in 0..st.embeddings.len() {
+        if st.embeddings[i].recipe_id == recipe_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn blocks_for(st: StoreState, recipe_id: str) -> Vec<recipe.Block> {
+    let out: Vec<recipe.Block> = []
+    for block in st.blocks {
+        if block.recipe_id == recipe_id {
+            out.push(recipe.Block {
+                id: block.id.clone(),
+                section: block.section.clone(),
+                position: block.position,
+                text: block.text.clone(),
+                quantity: block.quantity.clone(),
+                unit: block.unit.clone(),
+                optional: block.optional,
+            })
+        }
+    }
+    out.sort_by(|a: recipe.Block, b: recipe.Block| -> std.Ordering {
+        let by_section: std.Ordering = compare_str(a.section, b.section)
+        if by_section is .Equal { std.Ord.cmp(a.position, b.position) } else { by_section }
+    })
+    out
+}
+
+priv fn sorted_recipes(st: StoreState, user_id: Option<str>) -> Vec<StoredRecipe> {
+    let out: Vec<StoredRecipe> = []
+    for r in st.recipes {
+        let keep: bool = match user_id {
+            .Some(uid) => r.user_id == uid,
+            .None => true,
+        }
+        if keep { out.push(r.clone()) }
+    }
+    out.sort_by(|a: StoredRecipe, b: StoredRecipe| -> std.Ordering {
+        let by_updated: std.Ordering = compare_str(b.updated_at, a.updated_at)
+        if by_updated is .Equal { compare_str(a.id, b.id) } else { by_updated }
+    })
+    out
+}
+
+priv fn candidate_matches(st: StoreState, recipe: StoredRecipe, all: bool) -> bool {
+    if all { return true }
+    match embedding_index(st, recipe.id.clone()) {
+        .None => true,
+        .Some(i) => {
+            let emb: StoredEmbedding = st.embeddings[i].clone()
+            emb.updated_at != recipe.updated_at || emb.vector_len != embed.DIMENSIONS * 4u64
+        },
+    }
+}
+
+priv fn memory_index_sources(st: StoreState, user_id: Option<str>) -> Vec<library.IndexSource> {
+    let out: Vec<library.IndexSource> = []
+    for r in sorted_recipes(st, user_id) {
+        out.push(library.IndexSource {
+            id: r.id.clone(),
+            title: r.title.clone(),
+            description: r.description.clone(),
+            blocks: blocks_for(st, r.id.clone()),
+        })
+    }
+    out
+}
+
+priv fn memory_index_candidates(st: StoreState, user_id: Option<str>, all: bool) -> Vec<library.IndexCandidate> {
+    let out: Vec<library.IndexCandidate> = []
+    for r in sorted_recipes(st, user_id) {
+        if !candidate_matches(st, r.clone(), all) { continue }
+        let stored: Option<str> = match embedding_index(st, r.id.clone()) {
+            .Some(i) => {
+                let emb: StoredEmbedding = st.embeddings[i].clone()
+                if emb.vector_len == embed.DIMENSIONS * 4u64 { .Some(emb.document) } else { .None }
+            },
+            .None => .None,
+        }
+        let built_from: Option<str> = match embedding_index(st, r.id.clone()) {
+            .Some(i) => .Some(st.embeddings[i].updated_at.clone()),
+            .None => .None,
+        }
+        out.push(library.IndexCandidate {
+            source: library.IndexSource {
+                id: r.id.clone(),
+                title: r.title.clone(),
+                description: r.description.clone(),
+                blocks: blocks_for(st, r.id.clone()),
+            },
+            updated_at: r.updated_at.clone(),
+            stored,
+            built_from,
+        })
+    }
+    out
+}
+
+/// In-memory index store with the same staleness and embedding rules as the Rust SQL accessors.
+pub layer IndexStore.Memory: IndexStore, TestIndexCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<StoreState>> = store_state_new()
+
+    fn index_sources(user_id: Option<str>) -> Vec<library.IndexSource> fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, Vec<library.IndexSource>>(state, |mut st: StoreState| -> Vec<library.IndexSource> {
+            memory_index_sources(st, user_id)
+        })
+    }
+
+    fn index_candidates(user_id: Option<str>, all: bool) -> Vec<library.IndexCandidate> fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, Vec<library.IndexCandidate>>(state, |mut st: StoreState| -> Vec<library.IndexCandidate> {
+            memory_index_candidates(st, user_id, all)
+        })
+    }
+
+    fn store_embedding(recipe_id: str, document: str, vector: Vec<f32>, built_from: str) fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            let r_index: Option<u64> = recipe_index(st, recipe_id.clone())
+            if r_index is .None { return }
+            let recipe: StoredRecipe = st.recipes[r_index ?? 0u64].clone()
+            if recipe.updated_at != built_from { return }
+            match embedding_index(st, recipe_id.clone()) {
+                .Some(i) => {
+                    st.embeddings[i].document = document.clone()
+                    st.embeddings[i].vector = vector.clone()
+                    st.embeddings[i].vector_len = vector.len() * 4u64
+                    st.embeddings[i].updated_at = built_from.clone()
+                },
+                .None => {
+                    st.embeddings.push(StoredEmbedding {
+                        recipe_id: recipe_id.clone(),
+                        document: document.clone(),
+                        vector: vector.clone(),
+                        vector_len: 0u64,
+                        updated_at: built_from.clone(),
+                    })
+                    let last: u64 = st.embeddings.len() - 1u64
+                    st.embeddings[last].vector_len = st.embeddings[last].vector.len() * 4u64
+                },
+            }
+        })
+    }
+
+    fn confirm_embedding(recipe_id: str, document: str, built_from: str) fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            if embedding_index(st, recipe_id.clone()) is .Some(i) {
+                if st.embeddings[i].document == document {
+                    st.embeddings[i].updated_at = built_from.clone()
+                }
+            }
+        })
+    }
+
+    fn newest_embedding() -> Option<(str, Vec<f32>)> fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, Option<(str, Vec<f32>)>>(state, |mut st: StoreState| -> Option<(str, Vec<f32>)> {
+            let valid: Vec<StoredEmbedding> = []
+            for emb in st.embeddings {
+                if emb.vector_len == embed.DIMENSIONS * 4u64 { valid.push(emb.clone()) }
+            }
+            valid.sort_by(|a: StoredEmbedding, b: StoredEmbedding| -> std.Ordering {
+                let by_updated: std.Ordering = compare_str(b.updated_at, a.updated_at)
+                if by_updated is .Equal { compare_str(a.recipe_id, b.recipe_id) } else { by_updated }
+            })
+            if valid.len() == 0u64 { return .None }
+            let first: StoredEmbedding = valid[0u64].clone()
+            .Some((first.document, first.vector))
+        })
+    }
+
+    fn clear_embeddings() fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| { st.embeddings.clear() })
+    }
+
+    fn indexed_recipes(user_id: str) -> Vec<Indexed> fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, Vec<Indexed>>(state, |mut st: StoreState| -> Vec<Indexed> {
+            let out: Vec<Indexed> = []
+            for emb in st.embeddings {
+                if emb.vector_len != embed.DIMENSIONS * 4u64 { continue }
+                match recipe_index(st, emb.recipe_id.clone()) {
+                    .Some(ri) => {
+                        let recipe: StoredRecipe = st.recipes[ri].clone()
+                        if recipe.user_id == user_id {
+                            out.push(Indexed { id: recipe.id.clone(), title: recipe.title.clone(), vector: emb.vector.clone() })
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            out
+        })
+    }
+
+    fn recipe_vector(recipe_id: str) -> Option<Vec<f32>> fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, Option<Vec<f32>>>(state, |mut st: StoreState| -> Option<Vec<f32>> {
+            match embedding_index(st, recipe_id) {
+                .Some(i) => if st.embeddings[i].vector_len == embed.DIMENSIONS * 4u64 { .Some(st.embeddings[i].vector.clone()) } else { .None },
+                .None => .None,
+            }
+        })
+    }
+
+    fn keyword_search_selected(user_id: str) -> bool fails { Error } {
+        std.sync.Shared.with_mutex<StoreState, bool>(state, |mut st: StoreState| -> bool {
+            string_vec_contains(st.keyword_users.clone(), user_id)
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            st.recipes.clear()
+            st.blocks.clear()
+            st.embeddings.clear()
+            st.keyword_users.clear()
+        })
+    }
+
+    fn add_recipe(id: str, user_id: str, title: str, description: str, updated_at: str) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            st.recipes.push(StoredRecipe { id: id.clone(), user_id: user_id.clone(), title: title.clone(), description: description.clone(), updated_at: updated_at.clone() })
+        })
+    }
+
+    fn set_recipe_text(id: str, title: str, description: str, updated_at: str) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            if recipe_index(st, id.clone()) is .Some(i) {
+                st.recipes[i].title = title.clone()
+                st.recipes[i].description = description.clone()
+                st.recipes[i].updated_at = updated_at.clone()
+            }
+        })
+    }
+
+    fn set_recipe_updated_at(id: str, updated_at: str) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            if recipe_index(st, id.clone()) is .Some(i) { st.recipes[i].updated_at = updated_at.clone() }
+        })
+    }
+
+    fn add_block(id: str, recipe_id: str, section: str, position: i64, text: str, quantity: str, unit: str, optional: i64) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            st.blocks.push(StoredBlock {
+                id: id.clone(), recipe_id: recipe_id.clone(), section: section.clone(), position,
+                text: text.clone(), quantity: quantity.clone(), unit: unit.clone(), optional,
+            })
+        })
+    }
+
+    fn set_block_text(block_id: str, text: str) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            for i in 0..st.blocks.len() {
+                if st.blocks[i].id == block_id { st.blocks[i].text = text.clone() }
+            }
+        })
+    }
+
+    fn set_embedding_document(recipe_id: str, document: str) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            if embedding_index(st, recipe_id.clone()) is .Some(i) { st.embeddings[i].document = document.clone() }
+        })
+    }
+
+    fn set_embedding_raw_len(recipe_id: str, len: u64) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            if embedding_index(st, recipe_id.clone()) is .Some(i) {
+                st.embeddings[i].vector = []
+                st.embeddings[i].vector_len = len
+            }
+        })
+    }
+
+    fn embedding_count() -> u64 {
+        std.sync.Shared.with_mutex<StoreState, u64>(state, |mut st: StoreState| -> u64 { st.embeddings.len() })
+    }
+
+    fn embedding_updated_at(recipe_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex<StoreState, Option<str>>(state, |mut st: StoreState| -> Option<str> {
+            match embedding_index(st, recipe_id) {
+                .Some(i) => .Some(st.embeddings[i].updated_at.clone()),
+                .None => .None,
+            }
+        })
+    }
+
+    fn embedding_document(recipe_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex<StoreState, Option<str>>(state, |mut st: StoreState| -> Option<str> {
+            match embedding_index(st, recipe_id) {
+                .Some(i) => .Some(st.embeddings[i].document.clone()),
+                .None => .None,
+            }
+        })
+    }
+
+    fn recipe_updated_at(recipe_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex<StoreState, Option<str>>(state, |mut st: StoreState| -> Option<str> {
+            match recipe_index(st, recipe_id) {
+                .Some(i) => .Some(st.recipes[i].updated_at.clone()),
+                .None => .None,
+            }
+        })
+    }
+
+    fn set_keyword_selected(user_id: str, selected: bool) {
+        std.sync.Shared.with_mutex<StoreState, ()>(state, |mut st: StoreState| {
+            let kept: Vec<str> = []
+            for u in st.keyword_users.clone() {
+                if u != user_id { kept.push(u.clone()) }
+            }
+            st.keyword_users = move kept
+            if selected { st.keyword_users.push(user_id.clone()) }
+        })
+    }
+}
+
+priv struct SlotsState {
+    users: Vec<str>,
+    backfilling: bool,
+}
+
+/// Per-user indexing claims and the startup backfill flag, like Rust's `IndexingSlot` and
+/// `BACKFILLING`.
+pub shareable service IndexSlots {
+    fn claim(user_id: str) -> bool;
+    fn release(user_id: str);
+    fn backfilling() -> bool;
+    fn set_backfilling(value: bool);
+}
+
+pub layer IndexSlots.Memory: IndexSlots {
+    let state: std.sync.Shared<std.sync.Mutex<SlotsState>> =
+        std.sync.Shared.new_mutex<SlotsState>(SlotsState { users: [], backfilling: false })
+
+    fn claim(user_id: str) -> bool {
+        std.sync.Shared.with_mutex<SlotsState, bool>(state, |mut st: SlotsState| -> bool {
+            if st.backfilling { return false }
+            if string_vec_contains(st.users.clone(), user_id.clone()) { return false }
+            st.users.push(user_id.clone())
+            true
+        })
+    }
+
+    fn release(user_id: str) {
+        std.sync.Shared.with_mutex<SlotsState, ()>(state, |mut st: SlotsState| {
+            let kept: Vec<str> = []
+            for u in st.users.clone() {
+                if u != user_id { kept.push(u.clone()) }
+            }
+            st.users = move kept
+        })
+    }
+
+    fn backfilling() -> bool {
+        std.sync.Shared.with_mutex<SlotsState, bool>(state, |mut st: SlotsState| -> bool { st.backfilling })
+    }
+
+    fn set_backfilling(value: bool) {
+        std.sync.Shared.with_mutex<SlotsState, ()>(state, |mut st: SlotsState| { st.backfilling = value })
+    }
+}
+
+/// Background refresh seam: the caller has already claimed the user's `IndexSlots` entry.
+pub shareable service SearchBackground {
+    fn spawn_refresh(embedder: embed.Embedder, user_id: str);
+    /// Whether the running job `id` was cancelled; always false for the inline layer.
+    fn cancelled(id: str) -> bool;
+}
+
+/// Runs the background refresh in place (deterministic tests and threadless callers).
+pub layer SearchBackground.Inline: SearchBackground needs { IndexStore, embed.Embeddings, IndexSlots, std.Log } {
+    fn spawn_refresh(embedder: embed.Embedder, user_id: str) {
+        defer IndexSlots.release(user_id.clone())
+        let result: Result<RefreshOutcome, Error> = try {
+            .Ok(refresh_index(embedder, .Some(user_id.clone()), std.u64.MAX)?)
+        } catch {
+            e => .Err(e),
+        }
+        match result {
+            .Ok(outcome) => std.Log.info("Library search index refreshed", [std.log.Field.Uint("refreshed", outcome.refreshed)]),
+            .Err(error) => std.Log.warn("Background library index refresh failed", [std.log.Field.Str("error", error.message.clone())]),
+        }
+    }
+    fn cancelled(_id: str) -> bool { false }
+}
+
+/// Real background refresh through the server's job lanes. The job's `SearchWork` link does
+/// the work (and releases the claimed `IndexSlots` entry when it ends or is cancelled).
+pub layer SearchBackground.Jobs: SearchBackground needs { web.Jobs, IndexSlots, std.sys.Clock } {
+    let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn spawn_refresh(embedder: embed.Embedder, user_id: str) {
+        let payload: str = std.json.encode<RefreshPayload>(RefreshPayload {
+            base_url: embedder.base_url.clone(),
+            timeout_ns: embedder.timeout_ns,
+            user_id: user_id.clone(),
+        })
+        let n: u64 = std.sync.Atomic.fetch_add<u64>(seq, 1u64, std.sync.Ordering.Relaxed)
+        let id: str = "search-refresh-${user_id}-${std.sys.Clock.now()}-$n"
+        let outcome: web.Start = web.Jobs.start(web.NewJob {
+            id,
+            owner: user_id.clone(),
+            kind: "search_refresh",
+            lane: .Background,
+            payload,
+            key: "search/$user_id",
+        })
+        match outcome {
+            .Started => (),
+            _ => IndexSlots.release(user_id.clone()),
+        }
+    }
+    fn cancelled(id: str) -> bool { web.Jobs.cancelled(id) }
+}

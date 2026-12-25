@@ -1,0 +1,20 @@
+/// The Settings and onboarding page service: one sealed renderer per request, like
+/// `pages.Pages` today (C2 is adding a shared renderer cache for every page).
+namespace setup
+
+pub shareable service SetupPages {
+    fn settings(call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error };
+    fn onboarding(call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error };
+}
+
+pub layer SetupPages.Render: SetupPages {
+    fn settings(call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error } {
+        let r: SetupRenderer = setup_renderer_new()?
+        render_settings(mut r, call, move view, status)?
+    }
+
+    fn onboarding(call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error } {
+        let r: SetupRenderer = setup_renderer_new()?
+        render_onboarding(mut r, call, move view, status)?
+    }
+}

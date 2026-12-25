@@ -1,0 +1,226 @@
+namespace library
+
+@derive(sql.Row)
+priv struct OwnerOnlyRow { priv user_id: str }
+@derive(sql.Row)
+priv struct ExistingVersionRow { priv recipe_id: str, priv user_id: str }
+@derive(sql.Row)
+priv struct ExistingNoteRow { priv user_id: str, priv recipe_id: str }
+
+/// Writes a recipe document; Invalid carries the /v1 refusal message.
+pub fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        apply_synced_recipe_body(user_id, synced)?
+    }
+}
+
+priv fn apply_synced_recipe_body(user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let owner: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT user_id FROM recipes WHERE id=?", [sql.text(synced.id)])?
+    if owner is .Some(row) && row.user_id != user_id {
+        return SyncApplyOutcome.Invalid("That recipe belongs to another account.")
+    }
+    for i in 0u64..synced.ingredient_ids.len() {
+        let other: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT recipe_id AS user_id FROM recipe_blocks WHERE id=?", [sql.text(synced.ingredient_ids[i])])?
+        if other is .Some(row) && row.user_id != synced.id {
+            return SyncApplyOutcome.Invalid("A block id belongs to another recipe.")
+        }
+    }
+    for i in 0u64..synced.step_ids.len() {
+        let other: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT recipe_id AS user_id FROM recipe_blocks WHERE id=?", [sql.text(synced.step_ids[i])])?
+        if other is .Some(row) && row.user_id != synced.id {
+            return SyncApplyOutcome.Invalid("A block id belongs to another recipe.")
+        }
+    }
+    let choices: str = scale.encode_choices(synced.content.serving_choices.view_of())
+    let photo_val: sql.Val = match synced.photo { .Some(v) => sql.bytes(v.view_of()), .None => sql.null() }
+    let _ = sql.exec(
+        "INSERT INTO recipes(id,title,plate_name,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,folder,cuisine,user_id,created_at,updated_at,thumbnail_jpeg) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,plate_name=excluded.plate_name,description=excluded.description,servings=excluded.servings,serving_choices_json=excluded.serving_choices_json,prep_minutes=excluded.prep_minutes,cook_minutes=excluded.cook_minutes,chart_json=excluded.chart_json,folder=excluded.folder,cuisine=excluded.cuisine,created_at=excluded.created_at,updated_at=excluded.updated_at,thumbnail_jpeg=excluded.thumbnail_jpeg",
+        [sql.text(synced.id), sql.text(synced.content.title), sql.text(synced.content.plate_name), sql.text(synced.content.description), opt_int(synced.content.servings), sql.text(choices), opt_int(synced.content.prep_minutes), opt_int(synced.content.cook_minutes), sql.text(synced.chart_json), sql.text(synced.content.folder), sql.text(synced.content.cuisine), sql.text(user_id), sql.text(synced.created_at), sql.text(synced.updated_at), photo_val],
+    )?
+    if synced.chart_json.is_empty() { invalidate_chart(synced.id)? }
+    let _ = sql.exec("DELETE FROM recipe_blocks WHERE recipe_id=?", [sql.text(synced.id)])?
+    let ing_n: u64 = if synced.content.ingredients.len() < synced.ingredient_ids.len() { synced.content.ingredients.len() } else { synced.ingredient_ids.len() }
+    for i in 0u64..ing_n {
+        let ing = synced.content.ingredients[i].clone()
+        let bid: str = synced.ingredient_ids[i].clone()
+        let _ = sql.exec(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES(?,?,'ingredient',?,?,?,?,?)",
+            [sql.text(bid), sql.text(synced.id), sql.int(i.to_i64()), sql.text(ing.name), sql.text(ing.quantity), sql.text(ing.unit), sql.bool(ing.optional)],
+        )?
+    }
+    let step_n: u64 = if synced.content.steps.len() < synced.step_ids.len() { synced.content.steps.len() } else { synced.step_ids.len() }
+    for i in 0u64..step_n {
+        let step = synced.content.steps[i].clone()
+        let bid: str = synced.step_ids[i].clone()
+        let _ = sql.exec(
+            "INSERT INTO recipe_blocks(id,recipe_id,section,position,text)VALUES(?,?,'step',?,?)",
+            [sql.text(bid), sql.text(synced.id), sql.int(i.to_i64()), sql.text(step.text)],
+        )?
+        let lpos: i64 = 0i64
+        for line in step.ingredients {
+            let lid: str = fresh_id()?
+            let _ = sql.exec(
+                "INSERT INTO recipe_step_ingredients(id,step_id,position,text)VALUES(?,?,?,?)",
+                [sql.text(lid), sql.text(bid), sql.int(lpos), sql.text(line)],
+            )?
+            lpos += 1i64
+        }
+    }
+    let _ = sql.exec("DELETE FROM recipe_sources WHERE recipe_id=?", [sql.text(synced.id)])?
+    let spos: i64 = 0i64
+    let seen_urls: Vec<str> = []
+    for source in synced.content.sources {
+        if seen_urls.contains(source.url) { continue }
+        seen_urls.push(source.url.clone())
+        let sid: str = fresh_id()?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)", [sql.text(sid), sql.text(synced.id), sql.int(spos), sql.text(source.title), sql.text(source.url)])?
+        spos += 1i64
+    }
+    SyncApplyOutcome.Applied
+}
+
+/// Deletes one of the user's recipes, returning whether it existed.
+pub fn delete_synced_recipe(tx: sql.Tx, user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        delete_synced_recipe_body(user_id, id)?
+    }
+}
+
+priv fn delete_synced_recipe_body(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=? AND EXISTS (SELECT 1 FROM recipes WHERE id=? AND user_id=?)",
+        [sql.text(id), sql.text(id), sql.text(user_id)],
+    )?
+    let removed: i64 = sql.exec("DELETE FROM recipes WHERE id=? AND user_id=?", [sql.text(id), sql.text(user_id)])?
+    removed > 0i64
+}
+
+/// Writes one saved version document and raises the recipe's counter.
+pub fn apply_synced_version(tx: sql.Tx, user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        apply_synced_version_body(user_id, id, recipe_id, number, label, snapshot_json, created_at)?
+    }
+}
+
+priv fn apply_synced_version_body(user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let owner: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT user_id FROM recipes WHERE id=?", [sql.text(recipe_id)])?
+    if owner is .None { return SyncApplyOutcome.Invalid("A version must belong to one of your recipes.") }
+    let o = owner ?? OwnerOnlyRow { user_id: "" }
+    if o.user_id != user_id { return SyncApplyOutcome.Invalid("A version must belong to one of your recipes.") }
+    let existing: Option<ExistingVersionRow> = sql.query_opt<ExistingVersionRow>(
+        "SELECT v.recipe_id AS recipe_id, r.user_id AS user_id FROM recipe_versions v JOIN recipes r ON r.id=v.recipe_id WHERE v.id=?",
+        [sql.text(id)],
+    )?
+    if existing is .Some(old) && (old.user_id != user_id || old.recipe_id != recipe_id) {
+        return SyncApplyOutcome.Invalid("That version belongs to another recipe.")
+    }
+    let clash: Option<IdOnlyRow> = sql.query_opt<IdOnlyRow>(
+        "SELECT id FROM recipe_versions WHERE recipe_id=? AND version=? AND id<>?",
+        [sql.text(recipe_id), sql.int(number), sql.text(id)],
+    )?
+    if clash is .Some(_) { return SyncApplyOutcome.Invalid("Version $number is already used by another version of this recipe.") }
+    let _ = sql.exec(
+        "INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET recipe_id=excluded.recipe_id,version=excluded.version,label=excluded.label,snapshot=excluded.snapshot,created_at=excluded.created_at",
+        [sql.text(id), sql.text(recipe_id), sql.int(number), sql.text(label), sql.text(snapshot_json), sql.text(created_at)],
+    )?
+    let _ = sql.exec(
+        "INSERT INTO recipe_version_counters(recipe_id,last_version) VALUES(?,?) ON CONFLICT(recipe_id) DO UPDATE SET last_version=MAX(last_version,excluded.last_version)",
+        [sql.text(recipe_id), sql.int(number)],
+    )?
+    SyncApplyOutcome.Applied
+}
+
+/// Deletes one of the user's recipe versions (a tombstone).
+pub fn delete_synced_version(tx: sql.Tx, user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        delete_synced_version_body(user_id, id)?
+    }
+}
+
+priv fn delete_synced_version_body(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let removed: i64 = sql.exec(
+        "DELETE FROM recipe_versions WHERE id=? AND recipe_id IN (SELECT id FROM recipes WHERE user_id=?)",
+        [sql.text(id), sql.text(user_id)],
+    )?
+    removed > 0i64
+}
+
+/// Writes a note document, keeping the timestamps it carries.
+pub fn apply_synced_note(tx: sql.Tx, user_id: str, synced: SyncedNote) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        apply_synced_note_body(user_id, synced)?
+    }
+}
+
+priv fn apply_synced_note_body(user_id: str, synced: SyncedNote) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let owner: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT user_id FROM recipes WHERE id=?", [sql.text(synced.recipe_id)])?
+    if owner is .None { return SyncApplyOutcome.Invalid("A note must belong to one of your recipes.") }
+    let o = owner ?? OwnerOnlyRow { user_id: "" }
+    if o.user_id != user_id { return SyncApplyOutcome.Invalid("A note must belong to one of your recipes.") }
+    let existing: Option<ExistingNoteRow> = sql.query_opt<ExistingNoteRow>("SELECT user_id,recipe_id FROM recipe_notes WHERE id=?", [sql.text(synced.id)])?
+    if existing is .Some(old) && (old.user_id != user_id || old.recipe_id != synced.recipe_id) {
+        return SyncApplyOutcome.Invalid("That note belongs to another recipe.")
+    }
+    if synced.chat_message_id is .Some(chat_id) {
+        let exists: bool = sql.scalar<bool>(
+            "SELECT EXISTS(SELECT 1 FROM recipe_chat_messages WHERE id=? AND user_id=? AND recipe_id=?)",
+            [sql.text(chat_id), sql.text(user_id), sql.text(synced.recipe_id)],
+        )?
+        if !exists { return SyncApplyOutcome.Invalid("A note points at a chat message that is not there.") }
+    }
+    let photo_val: sql.Val = match synced.photo { .Some(v) => sql.bytes(v.view_of()), .None => sql.null() }
+    let chat_val: sql.Val = match synced.chat_message_id.clone() { .Some(v) => sql.text(v), .None => sql.null() }
+    let _ = sql.exec(
+        "INSERT INTO recipe_notes(id,user_id,recipe_id,version,body,photo_jpeg,chat_message_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET recipe_id=excluded.recipe_id,version=excluded.version,body=excluded.body,photo_jpeg=excluded.photo_jpeg,chat_message_id=excluded.chat_message_id,created_at=excluded.created_at,updated_at=excluded.updated_at",
+        [sql.text(synced.id), sql.text(user_id), sql.text(synced.recipe_id), opt_int(synced.version), sql.text(synced.body), photo_val, chat_val, sql.text(synced.created_at), sql.text(synced.updated_at)],
+    )?
+    SyncApplyOutcome.Applied
+}
+
+/// Deletes one of the user's notes (a tombstone).
+pub fn delete_synced_note(tx: sql.Tx, user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        delete_synced_note_body(user_id, id)?
+    }
+}
+
+priv fn delete_synced_note_body(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let removed: i64 = sql.exec("DELETE FROM recipe_notes WHERE id=? AND user_id=?", [sql.text(id), sql.text(user_id)])?
+    removed > 0i64
+}
+
+/// Writes a chat message document.
+pub fn apply_synced_chat(tx: sql.Tx, user_id: str, synced: SyncedChat) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        apply_synced_chat_body(user_id, synced)?
+    }
+}
+
+priv fn apply_synced_chat_body(user_id: str, synced: SyncedChat) -> SyncApplyOutcome needs { sql.Db } fails { sql.Error } {
+    let owner: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT user_id FROM recipes WHERE id=?", [sql.text(synced.recipe_id)])?
+    if owner is .None { return SyncApplyOutcome.Invalid("A chat message must belong to one of your recipes.") }
+    let o = owner ?? OwnerOnlyRow { user_id: "" }
+    if o.user_id != user_id { return SyncApplyOutcome.Invalid("A chat message must belong to one of your recipes.") }
+    let existing: Option<ExistingNoteRow> = sql.query_opt<ExistingNoteRow>("SELECT user_id,recipe_id FROM recipe_chat_messages WHERE id=?", [sql.text(synced.id)])?
+    if existing is .Some(old) && (old.user_id != user_id || old.recipe_id != synced.recipe_id) {
+        return SyncApplyOutcome.Invalid("That chat message belongs to another recipe.")
+    }
+    let sources_text: str = sources_json(synced.sources.view_of())
+    let _ = sql.exec(
+        "INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,content,status,change_label,change_state,proposal_json,proposal_base,sources_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET recipe_id=excluded.recipe_id,role=excluded.role,content=excluded.content,status=excluded.status,change_label=excluded.change_label,change_state=excluded.change_state,proposal_json=excluded.proposal_json,proposal_base=excluded.proposal_base,sources_json=excluded.sources_json,created_at=excluded.created_at",
+        [sql.text(synced.id), sql.text(user_id), sql.text(synced.recipe_id), sql.text(synced.role), sql.text(synced.content), sql.text(synced.status), sql.text(synced.change_label), sql.text(synced.change_state), sql.text(synced.proposal_json), sql.text(synced.proposal_base), sql.text(sources_text), sql.text(synced.created_at)],
+    )?
+    SyncApplyOutcome.Applied
+}
+
+/// Deletes one of the user's chat messages (a tombstone).
+pub fn delete_synced_chat(tx: sql.Tx, user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } {
+        delete_synced_chat_body(user_id, id)?
+    }
+}
+
+priv fn delete_synced_chat_body(user_id: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let removed: i64 = sql.exec("DELETE FROM recipe_chat_messages WHERE id=? AND user_id=?", [sql.text(id), sql.text(user_id)])?
+    removed > 0i64
+}

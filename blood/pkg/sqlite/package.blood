@@ -1,0 +1,13 @@
+/// SQLite database layer, migrations and driver checks over `pkg/bsqlite`.
+Package {
+    name: "sqlite"
+    src: "."
+    caps: [.Clock, .Fs, .Env, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["waitpid", "posix_spawnp"] }
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    batches: [
+        Batch { name: "sqlite", include: ["pkg/sqlite/*.blood"], exclude: ["pkg/sqlite/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/sqlite/*.blood"] }
+    ]
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "proc", caps: [.Process, .Fs, .Random, .Clock, .Env, .Scheduler], allow_ffi: true }]
+}

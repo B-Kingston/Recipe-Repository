@@ -1,0 +1,166 @@
+/// Environment configuration, matching `src/main.rs`'s reads and defaults.
+namespace app
+
+/// Reads the environment once, at start. Names and defaults follow `src/main.rs`:
+/// `DATABASE_URL` (sqlx `sqlite:path` form), `APP_BIND`, `PI_MODEL`,
+/// `PI_SEARCH_ENABLED`, `TRUST_PROXY_HEADERS`, `THUMBNAILS_ENABLED`,
+/// `EMBEDDING_URL`, `RESEND_API_KEY`, `RESEND_FROM`, `PUBLIC_BASE_URL`,
+/// `CLOUD_SYNC_URL`.
+pub fn load_config() -> base.Config needs { std.sys.Env } {
+    let cfg: base.Config = base.Config {}
+    cfg.database_url = std.sys.Env.var("DATABASE_URL") ?? "sqlite:recipes.sqlite3"
+    cfg.bind = std.sys.Env.var("APP_BIND") ?? "0.0.0.0:3000"
+    cfg.model = std.sys.Env.var("PI_MODEL") ?? "gpt-6-luna"
+    cfg.search_grounding = base.env_bool("PI_SEARCH_ENABLED", true)
+    cfg.trust_proxy = base.env_bool("TRUST_PROXY_HEADERS", false)
+    cfg.thumbnails = base.env_bool("THUMBNAILS_ENABLED", true)
+    cfg.embedding_url = embedding_url_of(std.sys.Env.var("EMBEDDING_URL"))
+    cfg.resend_api_key = std.sys.Env.var("RESEND_API_KEY")
+    cfg.resend_from = std.sys.Env.var("RESEND_FROM")
+    cfg.public_base_url = std.sys.Env.var("PUBLIC_BASE_URL")
+    cfg.cloud_sync_url = std.sys.Env.var("CLOUD_SYNC_URL")
+    cfg.temp_dir = std.sys.temp_dir_for(std.path.host_flavor())
+    cfg.parity_allow_private_ai_hosts = base.env_bool("PARITY_ALLOW_PRIVATE_AI_HOSTS", false)
+    cfg
+}
+
+/// Rust `embeddings::Embedder::from_env`: trim, and a blank value turns the sidecar off.
+pub fn embedding_url_of(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(text) => {
+            let trimmed: str = scale.trim_unicode(text).clone()
+            if trimmed == "" { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+/// Converts `DATABASE_URL` from sqlx's `sqlite:path` form to the path `sqlite.Open` takes:
+/// `sqlite:recipes.sqlite3` -> `recipes.sqlite3`, `sqlite:/data/x` -> `/data/x`,
+/// `sqlite:///data/x` -> `/data/x` (sqlx trims leading `//`), and any `?query` is dropped.
+pub fn database_path(url: str) -> str {
+    let rest: str = if url.starts_with("sqlite:") { url[7u64..url.len()].clone() } else { url.clone() }
+    let path: str = rest
+    while path.starts_with("//") { path = path[2u64..path.len()].clone() }
+    let q: u64 = try { path.find("?")? } catch { std.NotFound { .. } => path.len() }
+    if q < path.len() { path = path[0u64..q].clone() }
+    path
+}
+
+/// RUST_LOG-like level: parse comma directives `target=level` or a bare `level`,
+/// keep the most verbose level named; default `info` (Rust's `kindle_recipes=info`).
+pub fn log_level_from(raw: str) -> std.log.Level {
+    let chosen: std.log.Level = .Info
+    let seen: bool = false
+    for part in raw.split(",") {
+        let directive: str = scale.trim_unicode(part).clone()
+        if directive == "" { continue }
+        let eq: u64 = try { directive.find("=")? } catch { std.NotFound { .. } => directive.len() }
+        let value: str = if eq < directive.len() { directive[eq + 1u64..directive.len()].clone() } else { directive.clone() }
+        let level: Option<std.log.Level> = match std.text.ascii_lower_str(scale.trim_unicode(value)) {
+            "error" => .Some(.Error),
+            "warn" => .Some(.Warn),
+            "info" => .Some(.Info),
+            "debug" => .Some(.Debug),
+            "trace" => .Some(.Trace),
+            _ => .None,
+        }
+        match level {
+            .Some(l) => {
+                if !seen || rank(l) > rank(chosen) { chosen = l }
+                seen = true
+            },
+            .None => (),
+        }
+    }
+    if seen { chosen } else { .Info }
+}
+
+priv fn rank(level: std.log.Level) -> u8 {
+    match level {
+        .Error => 0u8,
+        .Warn => 1u8,
+        .Info => 2u8,
+        .Debug => 3u8,
+        .Trace => 4u8,
+    }
+}
+
+/// The last `:` in `text`, matching Rust's `rsplit_once(':')`.
+priv fn last_colon(text: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0u64..text.len() {
+        if text.byte(i) == ':' { at = .Some(i) }
+    }
+    at
+}
+
+/// The port from Rust's healthcheck: `APP_BIND.rsplit_once(':')` port, else `3000`.
+pub fn bind_port(bind: str) -> Option<u16> {
+    match last_colon(bind) {
+        .Some(i) => {
+            let text: str = bind[i + 1u64..bind.len()].clone()
+            let n: u64 = try { std.num.parse_u64(text)? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if n > 65535u64 { .None } else { .Some(n.to_u16()) }
+        },
+        .None => .Some(3000u16),
+    }
+}
+
+/// The bind address as `(host, port)`, as Rust's `APP_BIND.parse::<SocketAddr>()` accepts:
+/// an IPv4 literal, or a bracketed IPv6 literal (including `[::]` for every interface).
+pub fn parse_bind(bind: str) -> Option<(server.Ip, u16)> {
+    let i: u64 = match last_colon(bind) { .Some(i) => i, .None => return .None }
+    let host: str = bind[0u64..i].clone()
+    let port_text: str = bind[i + 1u64..bind.len()].clone()
+    let port: u64 = try { std.num.parse_u64(port_text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port > 65535u64 { return .None }
+    let bracketed: bool = host.starts_with("[") && host.ends_with("]")
+    if host.starts_with("[") != host.ends_with("]") { return .None }
+    let host_text: str = if bracketed {
+        host[1u64..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    match server.parse_ip(host_text) {
+        .Some(.V4(bits)) => if bracketed { .None } else { .Some((server.Ip.V4(bits), port.to_u16())) },
+        .Some(.V6(g)) => if bracketed { .Some((server.Ip.V6(g), port.to_u16())) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The socket address for `host` and `port` (host byte order; `[::]` stays IPv6 so the
+/// listener's dual-stack default accepts IPv4 where the system allows it, as Rust does).
+pub fn socket_addr_of(host: server.Ip, port: u16) -> std.sys.SocketAddr {
+    match host {
+        .V4(bits) => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), port),
+        .V6(g) => {
+            let octets: [u8; 16] = [0u8; 16]
+            for i in 0u64..8u64 {
+                octets[i * 2u64] = (g[i] >> 8u16).to_u8()
+                octets[i * 2u64 + 1u64] = (g[i] & 0xffu16).to_u8()
+            }
+            std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+        },
+    }
+}
+
+/// Why this no-mail build refuses `RESEND_API_KEY`, or `None` when unset/blank.
+pub fn mail_refusal(api_key: Option<str>) -> Option<str> {
+    match api_key {
+        .Some(key) => {
+            if std.text.trim(key).len > 0u64 {
+                Option.Some("RESEND_API_KEY is set, but this Blood no-mail build refuses to start; unset RESEND_API_KEY to run.")
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}

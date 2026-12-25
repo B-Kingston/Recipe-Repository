@@ -1,0 +1,716 @@
+namespace views
+
+priv fn dt_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Askama emits decimal entities and raw NUL; the engine emits named entities
+/// and U+FFFD. Browsers treat both spellings/NUL the same, and a raw `&` that
+/// is not an entity is the same as `&amp;` in HTML. Compare after these
+/// browser-equivalent canonicalisations; `<`, `>`, `"`, `'` and real
+/// entities still differ when unescaped.
+priv fn dt_norm(s: str) -> str {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    let out: str = ""
+    let i: u64 = 0u64
+    let at: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if b != 0u8 && b != 38u8 {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push(s[at..i]) }
+        if b == 0u8 {
+            out.push("\u{FFFD}")
+            i += 1u64
+            at = i
+            continue
+        }
+        let rest: view str = s[i..]
+        if rest.starts_with("&amp;") || rest.starts_with("&#38;") {
+            out.push("&amp;")
+            i += 5u64
+        } else if rest.starts_with("&#60;") {
+            out.push("&lt;")
+            i += 5u64
+        } else if rest.starts_with("&lt;") {
+            out.push("&lt;")
+            i += 4u64
+        } else if rest.starts_with("&#62;") {
+            out.push("&gt;")
+            i += 5u64
+        } else if rest.starts_with("&gt;") {
+            out.push("&gt;")
+            i += 4u64
+        } else if rest.starts_with("&#34;") {
+            out.push("&quot;")
+            i += 5u64
+        } else if rest.starts_with("&quot;") {
+            out.push("&quot;")
+            i += 6u64
+        } else if rest.starts_with("&#39;") {
+            out.push("&#39;")
+            i += 5u64
+        } else if rest.starts_with("&apos;") {
+            out.push("&#39;")
+            i += 6u64
+        } else if dt_generic_entity(rest) {
+            out.push("&")
+            i += 1u64
+        } else {
+            out.push("&amp;")
+            i += 1u64
+        }
+        at = i
+    }
+    if at < n { out.push(s[at..n]) }
+    out
+}
+
+priv fn dt_generic_entity(rest: view str) -> bool {
+    if rest.len() < 3u64 || rest.byte(0u64) != 38u8 { return false }
+    let k: u64 = 1u64
+    if k < rest.len() && rest.byte(k) == 35u8 {
+        k += 1u64
+        if k < rest.len() && (rest.byte(k) == 120u8 || rest.byte(k) == 88u8) { k += 1u64 }
+    }
+    let start: u64 = k
+    while k < rest.len() && k <= 32u64 {
+        let c: u8 = rest.byte(k)
+        if c == 59u8 { return k > start }
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
+        if !ok { return false }
+        k += 1u64
+    }
+    false
+}
+
+priv fn dt_page_recipe(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/recipe")? }
+    for entry in std.sys.Fs.list("$root/fixtures/recipe")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/recipe/$name")?
+        let view: RecipeView = std.json.decode<RecipeView>(src)?
+        out.clear()
+        r.render_recipe(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/recipe/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/recipe/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_settings(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/settings")? }
+    for entry in std.sys.Fs.list("$root/fixtures/settings")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/settings/$name")?
+        let view: SettingsView = std.json.decode<SettingsView>(src)?
+        out.clear()
+        r.render_settings(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/settings/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/settings/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_recipe_chat_fragment(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/recipe_chat_fragment")? }
+    for entry in std.sys.Fs.list("$root/fixtures/recipe_chat_fragment")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/recipe_chat_fragment/$name")?
+        let view: RecipeChatFragmentView = std.json.decode<RecipeChatFragmentView>(src)?
+        out.clear()
+        r.render_recipe_chat_fragment(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/recipe_chat_fragment/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/recipe_chat_fragment/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_home(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/home")? }
+    for entry in std.sys.Fs.list("$root/fixtures/home")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/home/$name")?
+        let view: HomeView = std.json.decode<HomeView>(src)?
+        out.clear()
+        r.render_home(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/home/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/home/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_draft(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/draft")? }
+    for entry in std.sys.Fs.list("$root/fixtures/draft")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/draft/$name")?
+        let view: DraftView = std.json.decode<DraftView>(src)?
+        out.clear()
+        r.render_draft(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/draft/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/draft/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_version(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/version")? }
+    for entry in std.sys.Fs.list("$root/fixtures/version")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/version/$name")?
+        let view: VersionView = std.json.decode<VersionView>(src)?
+        out.clear()
+        r.render_version(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/version/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/version/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_media_debug(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/media_debug")? }
+    for entry in std.sys.Fs.list("$root/fixtures/media_debug")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/media_debug/$name")?
+        let view: MediaDebugView = std.json.decode<MediaDebugView>(src)?
+        out.clear()
+        r.render_media_debug(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/media_debug/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/media_debug/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_media_debug_run(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/media_debug_run")? }
+    for entry in std.sys.Fs.list("$root/fixtures/media_debug_run")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/media_debug_run/$name")?
+        let view: MediaDebugRunView = std.json.decode<MediaDebugRunView>(src)?
+        out.clear()
+        r.render_media_debug_run(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/media_debug_run/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/media_debug_run/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_media_import_run(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/media_import_run")? }
+    for entry in std.sys.Fs.list("$root/fixtures/media_import_run")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/media_import_run/$name")?
+        let view: MediaImportRunView = std.json.decode<MediaImportRunView>(src)?
+        out.clear()
+        r.render_media_import_run(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/media_import_run/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/media_import_run/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_onboarding(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/onboarding")? }
+    for entry in std.sys.Fs.list("$root/fixtures/onboarding")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/onboarding/$name")?
+        let view: OnboardingView = std.json.decode<OnboardingView>(src)?
+        out.clear()
+        r.render_onboarding(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/onboarding/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/onboarding/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_account_delete(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/account_delete")? }
+    for entry in std.sys.Fs.list("$root/fixtures/account_delete")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/account_delete/$name")?
+        let view: AccountDeleteView = std.json.decode<AccountDeleteView>(src)?
+        out.clear()
+        r.render_account_delete(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/account_delete/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/account_delete/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_account_new(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/account_new")? }
+    for entry in std.sys.Fs.list("$root/fixtures/account_new")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/account_new/$name")?
+        let view: AccountNewView = std.json.decode<AccountNewView>(src)?
+        out.clear()
+        r.render_account_new(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/account_new/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/account_new/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_add_recipe(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/add_recipe")? }
+    for entry in std.sys.Fs.list("$root/fixtures/add_recipe")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/add_recipe/$name")?
+        let view: AddRecipeView = std.json.decode<AddRecipeView>(src)?
+        out.clear()
+        r.render_add_recipe(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/add_recipe/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/add_recipe/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_claude_authorise(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/claude_authorise")? }
+    for entry in std.sys.Fs.list("$root/fixtures/claude_authorise")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/claude_authorise/$name")?
+        let view: ClaudeAuthoriseView = std.json.decode<ClaudeAuthoriseView>(src)?
+        out.clear()
+        r.render_claude_authorise(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/claude_authorise/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/claude_authorise/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_codex_authorise(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/codex_authorise")? }
+    for entry in std.sys.Fs.list("$root/fixtures/codex_authorise")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/codex_authorise/$name")?
+        let view: CodexAuthoriseView = std.json.decode<CodexAuthoriseView>(src)?
+        out.clear()
+        r.render_codex_authorise(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/codex_authorise/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/codex_authorise/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_delete(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/delete")? }
+    for entry in std.sys.Fs.list("$root/fixtures/delete")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/delete/$name")?
+        let view: DeleteView = std.json.decode<DeleteView>(src)?
+        out.clear()
+        r.render_delete(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/delete/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/delete/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_display(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/display")? }
+    for entry in std.sys.Fs.list("$root/fixtures/display")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/display/$name")?
+        let view: DisplayView = std.json.decode<DisplayView>(src)?
+        out.clear()
+        r.render_display(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/display/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/display/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_draft_expired(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/draft_expired")? }
+    for entry in std.sys.Fs.list("$root/fixtures/draft_expired")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/draft_expired/$name")?
+        let view: DraftExpiredView = std.json.decode<DraftExpiredView>(src)?
+        out.clear()
+        r.render_draft_expired(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/draft_expired/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/draft_expired/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_email(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/email")? }
+    for entry in std.sys.Fs.list("$root/fixtures/email")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/email/$name")?
+        let view: EmailView = std.json.decode<EmailView>(src)?
+        out.clear()
+        r.render_email(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/email/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/email/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_error(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/error")? }
+    for entry in std.sys.Fs.list("$root/fixtures/error")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/error/$name")?
+        let view: ErrorView = std.json.decode<ErrorView>(src)?
+        out.clear()
+        r.render_error(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/error/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/error/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_invite(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/invite")? }
+    for entry in std.sys.Fs.list("$root/fixtures/invite")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/invite/$name")?
+        let view: InviteView = std.json.decode<InviteView>(src)?
+        out.clear()
+        r.render_invite(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/invite/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/invite/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_library_data(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/library_data")? }
+    for entry in std.sys.Fs.list("$root/fixtures/library_data")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/library_data/$name")?
+        let view: LibraryDataView = std.json.decode<LibraryDataView>(src)?
+        out.clear()
+        r.render_library_data(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/library_data/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/library_data/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_login(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/login")? }
+    for entry in std.sys.Fs.list("$root/fixtures/login")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/login/$name")?
+        let view: LoginView = std.json.decode<LoginView>(src)?
+        out.clear()
+        r.render_login(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/login/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/login/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_password_reset(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/password_reset")? }
+    for entry in std.sys.Fs.list("$root/fixtures/password_reset")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/password_reset/$name")?
+        let view: PasswordResetView = std.json.decode<PasswordResetView>(src)?
+        out.clear()
+        r.render_password_reset(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/password_reset/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/password_reset/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_recovery(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/recovery")? }
+    for entry in std.sys.Fs.list("$root/fixtures/recovery")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/recovery/$name")?
+        let view: RecoveryView = std.json.decode<RecoveryView>(src)?
+        out.clear()
+        r.render_recovery(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/recovery/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/recovery/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+priv fn dt_page_setup(root: str, mut r: Renderer, mut out: std.bytes.Bytes, write: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error, std.json.Bad } {
+    let count: u64 = 0u64
+    if write { std.sys.Fs.make_dir_all("/proof_out/blood/setup")? }
+    for entry in std.sys.Fs.list("$root/fixtures/setup")? {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let src: str = dt_read("$root/fixtures/setup/$name")?
+        let view: SetupView = std.json.decode<SetupView>(src)?
+        out.clear()
+        r.render_setup(view, mut out)?
+        let got: str = out.to_str()?
+        let expected: str = dt_read("$root/expected/setup/$name".replace(".json", ".html"))?
+        assert dt_norm(got) == dt_norm(expected)
+        if write { std.sys.write_text("/proof_out/blood/setup/$name".replace(".json", ".html"), got)? }
+        count += 1u64
+    }
+    count
+}
+
+test "differential: every fixture matches Askama byte for byte" {
+    provide { std.sys.SystemFs } {
+        // The gate checks the small committed set. run.sh mounts a large
+        // generated one at /parity_in and runs the same test again.
+        let large: bool = std.sys.Fs.exists("/parity_in/fixtures")?
+        let root: str = if large { "/parity_in" } else { "parity/templates" }
+        let write: bool = std.sys.Fs.exists("/proof_out")?
+        let r = Renderer.new()?
+        let out = std.bytes.Bytes.with_capacity(65_536u64)
+        let total: u64 = 0u64
+        let n_recipe: u64 = dt_page_recipe(root, mut r, mut out, write)?
+        assert n_recipe > 0u64
+        total += n_recipe
+        let n_settings: u64 = dt_page_settings(root, mut r, mut out, write)?
+        assert n_settings > 0u64
+        total += n_settings
+        let n_recipe_chat_fragment: u64 = dt_page_recipe_chat_fragment(root, mut r, mut out, write)?
+        assert n_recipe_chat_fragment > 0u64
+        total += n_recipe_chat_fragment
+        let n_home: u64 = dt_page_home(root, mut r, mut out, write)?
+        assert n_home > 0u64
+        total += n_home
+        let n_draft: u64 = dt_page_draft(root, mut r, mut out, write)?
+        assert n_draft > 0u64
+        total += n_draft
+        let n_version: u64 = dt_page_version(root, mut r, mut out, write)?
+        assert n_version > 0u64
+        total += n_version
+        let n_media_debug: u64 = dt_page_media_debug(root, mut r, mut out, write)?
+        assert n_media_debug > 0u64
+        total += n_media_debug
+        let n_media_debug_run: u64 = dt_page_media_debug_run(root, mut r, mut out, write)?
+        assert n_media_debug_run > 0u64
+        total += n_media_debug_run
+        let n_media_import_run: u64 = dt_page_media_import_run(root, mut r, mut out, write)?
+        assert n_media_import_run > 0u64
+        total += n_media_import_run
+        let n_onboarding: u64 = dt_page_onboarding(root, mut r, mut out, write)?
+        assert n_onboarding > 0u64
+        total += n_onboarding
+        let n_account_delete: u64 = dt_page_account_delete(root, mut r, mut out, write)?
+        assert n_account_delete > 0u64
+        total += n_account_delete
+        let n_account_new: u64 = dt_page_account_new(root, mut r, mut out, write)?
+        assert n_account_new > 0u64
+        total += n_account_new
+        let n_add_recipe: u64 = dt_page_add_recipe(root, mut r, mut out, write)?
+        assert n_add_recipe > 0u64
+        total += n_add_recipe
+        let n_claude_authorise: u64 = dt_page_claude_authorise(root, mut r, mut out, write)?
+        assert n_claude_authorise > 0u64
+        total += n_claude_authorise
+        let n_codex_authorise: u64 = dt_page_codex_authorise(root, mut r, mut out, write)?
+        assert n_codex_authorise > 0u64
+        total += n_codex_authorise
+        let n_delete: u64 = dt_page_delete(root, mut r, mut out, write)?
+        assert n_delete > 0u64
+        total += n_delete
+        let n_display: u64 = dt_page_display(root, mut r, mut out, write)?
+        assert n_display > 0u64
+        total += n_display
+        let n_draft_expired: u64 = dt_page_draft_expired(root, mut r, mut out, write)?
+        assert n_draft_expired > 0u64
+        total += n_draft_expired
+        let n_email: u64 = dt_page_email(root, mut r, mut out, write)?
+        assert n_email > 0u64
+        total += n_email
+        let n_error: u64 = dt_page_error(root, mut r, mut out, write)?
+        assert n_error > 0u64
+        total += n_error
+        let n_invite: u64 = dt_page_invite(root, mut r, mut out, write)?
+        assert n_invite > 0u64
+        total += n_invite
+        let n_library_data: u64 = dt_page_library_data(root, mut r, mut out, write)?
+        assert n_library_data > 0u64
+        total += n_library_data
+        let n_login: u64 = dt_page_login(root, mut r, mut out, write)?
+        assert n_login > 0u64
+        total += n_login
+        let n_password_reset: u64 = dt_page_password_reset(root, mut r, mut out, write)?
+        assert n_password_reset > 0u64
+        total += n_password_reset
+        let n_recovery: u64 = dt_page_recovery(root, mut r, mut out, write)?
+        assert n_recovery > 0u64
+        total += n_recovery
+        let n_setup: u64 = dt_page_setup(root, mut r, mut out, write)?
+        assert n_setup > 0u64
+        total += n_setup
+        assert total >= (if large { 6000u64 } else { 100u64 })
+    }
+}
+
+/// An edited template that was not embedded again would otherwise be ignored.
+test "templates_gen.blood holds the current templates" {
+    provide { std.sys.SystemFs } {
+        assert dt_read("pkg/views/templates/base.html")? == BASE_HTML
+        assert dt_read("pkg/views/templates/recipe.html")? == RECIPE_HTML
+        assert dt_read("pkg/views/templates/settings.html")? == SETTINGS_HTML
+        assert dt_read("pkg/views/templates/brand_mark.html")? == BRAND_MARK_HTML
+        assert dt_read("pkg/views/templates/version_tabs.html")? == VERSION_TABS_HTML
+        assert dt_read("pkg/views/templates/recipe_sources.html")? == RECIPE_SOURCES_HTML
+        assert dt_read("pkg/views/templates/recipe_chat.html")? == RECIPE_CHAT_HTML
+        assert dt_read("pkg/views/templates/recipe_chat_change.html")? == RECIPE_CHAT_CHANGE_HTML
+        assert dt_read("pkg/views/templates/step_ingredients.html")? == STEP_INGREDIENTS_HTML
+        assert dt_read("pkg/views/templates/step_moment.html")? == STEP_MOMENT_HTML
+        assert dt_read("pkg/views/templates/recipe_notes.html")? == RECIPE_NOTES_HTML
+        assert dt_read("pkg/views/templates/ingredient_row.html")? == INGREDIENT_ROW_HTML
+        assert dt_read("pkg/views/templates/account_delete.html")? == ACCOUNT_DELETE_HTML
+        assert dt_read("pkg/views/templates/account_new.html")? == ACCOUNT_NEW_HTML
+        assert dt_read("pkg/views/templates/add_recipe.html")? == ADD_RECIPE_HTML
+        assert dt_read("pkg/views/templates/claude_authorise.html")? == CLAUDE_AUTHORISE_HTML
+        assert dt_read("pkg/views/templates/codex_authorise.html")? == CODEX_AUTHORISE_HTML
+        assert dt_read("pkg/views/templates/delete.html")? == DELETE_HTML
+        assert dt_read("pkg/views/templates/display.html")? == DISPLAY_HTML
+        assert dt_read("pkg/views/templates/draft.html")? == DRAFT_HTML
+        assert dt_read("pkg/views/templates/draft_expired.html")? == DRAFT_EXPIRED_HTML
+        assert dt_read("pkg/views/templates/email.html")? == EMAIL_HTML
+        assert dt_read("pkg/views/templates/error.html")? == ERROR_HTML
+        assert dt_read("pkg/views/templates/home.html")? == HOME_HTML
+        assert dt_read("pkg/views/templates/invite.html")? == INVITE_HTML
+        assert dt_read("pkg/views/templates/library_data.html")? == LIBRARY_DATA_HTML
+        assert dt_read("pkg/views/templates/login.html")? == LOGIN_HTML
+        assert dt_read("pkg/views/templates/media_debug.html")? == MEDIA_DEBUG_HTML
+        assert dt_read("pkg/views/templates/media_debug_run.html")? == MEDIA_DEBUG_RUN_HTML
+        assert dt_read("pkg/views/templates/media_import_run.html")? == MEDIA_IMPORT_RUN_HTML
+        assert dt_read("pkg/views/templates/onboarding.html")? == ONBOARDING_HTML
+        assert dt_read("pkg/views/templates/password_reset.html")? == PASSWORD_RESET_HTML
+        assert dt_read("pkg/views/templates/recipe_chat_fragment.html")? == RECIPE_CHAT_FRAGMENT_HTML
+        assert dt_read("pkg/views/templates/recovery.html")? == RECOVERY_HTML
+        assert dt_read("pkg/views/templates/setup.html")? == SETUP_HTML
+        assert dt_read("pkg/views/templates/version.html")? == VERSION_HTML
+    }
+}

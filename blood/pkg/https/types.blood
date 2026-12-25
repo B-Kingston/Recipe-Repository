@@ -1,0 +1,201 @@
+namespace https;
+
+/// HTTP methods accepted by the outgoing HTTPS client.
+@derive(Copy, std.Eq, std.Show)
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Options,
+    Trace,
+}
+
+/// One header field. Request values must be UTF-8; response values keep raw bytes.
+pub struct Header {
+    pub name: str,
+    pub value: Vec<u8>,
+}
+
+pub fn Header.text(name: str, value: str) -> Header {
+    let bytes: Vec<u8> = []
+    bytes.push_str(value)
+    Header { name: name.clone(), value: bytes }
+}
+
+/// Neutral default User-Agent used when the caller supplies none.
+pub const DEFAULT_USER_AGENT: str = "Recipe Repository/1.0";
+/// User-Agent the Rust media page-metadata fetch sets explicitly (`src/media.rs`).
+pub const MEDIA_USER_AGENT: str = "Recipe Repository/1.0 (recipe video importer)";
+
+/// Default response-body cap (8 MiB), enforced while reading. Callers that need another limit
+/// must set it per request with `with_max_response_bytes`.
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 8_388_608u64;
+
+/// Per-request transport policy. Certificate verification is always on; there is no option to
+/// disable it. `max_response_bytes` is enforced while the body is read.
+pub struct Request {
+    pub method: Method = Method.Get,
+    pub url: str
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub connect_timeout_ms: u64 = 10_000u64
+    pub total_timeout_ms: u64 = 60_000u64
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    /// Refuse non-global (private, loopback, link-local, multicast, documentation, ULA) addresses
+    /// after DNS resolution. Local sidecars and the loopback health check opt in explicitly.
+    pub allow_private_ips: bool = false,
+}
+
+pub fn Request.get(move url: str) -> Request { Request { url } }
+pub fn Request.post(move url: str, move body: Vec<u8>) -> Request { Request { method: Method.Post, url, body } }
+pub fn Request.put(move url: str, move body: Vec<u8>) -> Request { Request { method: Method.Put, url, body } }
+pub fn Request.delete(move url: str) -> Request { Request { method: Method.Delete, url } }
+pub fn Request.patch(move url: str, move body: Vec<u8>) -> Request { Request { method: Method.Patch, url, body } }
+pub fn Request.head(move url: str) -> Request { Request { method: Method.Head, url } }
+pub fn Request.options(move url: str) -> Request { Request { method: Method.Options, url } }
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    r.headers.push(Header.text(name, value))
+    r
+}
+
+pub fn Request.with_body(move r: Request, move body: Vec<u8>) -> Request {
+    r.body = move body
+    r
+}
+
+pub fn Request.with_text_body(move r: Request, text: str) -> Request {
+    r.body = []
+    r.body.push_str(text)
+    r
+}
+
+pub fn Request.with_timeouts(move r: Request, connect_ms: u64, total_ms: u64) -> Request {
+    r.connect_timeout_ms = connect_ms
+    r.total_timeout_ms = total_ms
+    r
+}
+
+pub fn Request.with_max_response_bytes(move r: Request, limit: u64) -> Request {
+    r.max_response_bytes = limit
+    r
+}
+
+/// Allow dialing non-global addresses for this request (local sidecar, loopback health check).
+pub fn Request.allow_private(move r: Request) -> Request {
+    r.allow_private_ips = true
+    r
+}
+
+/// One buffered response. `url` is the URL of the final hop.
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+    pub url: str = ""
+}
+
+/// First header value matching `name` ASCII case-insensitively, decoded as UTF-8.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    for i in 0..r.headers.len() {
+        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
+            return try {
+                Option.Some(std.text.from_utf8_slice(r.headers[i].value.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+/// Raw bytes of the first matching header value.
+pub fn Response.header_bytes(r: Response, name: str) -> Option<[u8]> from { r } {
+    for i in 0..r.headers.len() {
+        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
+            return Option.Some(r.headers[i].value.view_of())
+        }
+    }
+    Option.None
+}
+
+/// All matching header values in order, decoded as UTF-8 (non-UTF-8 values are skipped).
+pub fn Response.header_all(r: Response, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.headers.len() {
+        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
+            let value: Option<str> = try {
+                Option.Some(std.text.from_utf8_slice(r.headers[i].value.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            if value is .Some(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Decoded body text (validates UTF-8).
+pub fn Response.text(r: Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(r.body.view_of())?
+}
+
+/// Timeout phase that expired.
+@derive(Copy, std.Eq, std.Show)
+pub enum TimeoutPhase {
+    Connect,
+    Headers,
+    Idle,
+    Total,
+}
+
+/// Transport-independent TLS failure category.
+@derive(Copy, std.Eq, std.Show)
+pub enum TlsFailure {
+    Disabled,
+    Handshake,
+    BadCert,
+    UnknownCa,
+    HostnameMismatch,
+    Expired,
+    Protocol,
+    Closed,
+    NoRoots,
+}
+
+/// Safe request failure. No variant carries a URL, header, body, key or other secret.
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    InvalidUrl,
+    InvalidHeader,
+    UnsupportedScheme,
+    InsecureHttp,
+    Downgrade,
+    BadRedirect,
+    TooManyRedirects { max: u32 },
+    PrivateAddress,
+    Dns,
+    Connect,
+    Tls { kind: TlsFailure },
+    Timeout { phase: TimeoutPhase },
+    Cancelled,
+    Transport,
+    BodyRead,
+    BodyTooLarge { seen: u64, max: u64 },
+    MalformedResponse,
+    HttpStatus { status: u16 },
+    NoStubReply,
+}
+
+/// One prospective redirect hop offered to an approval callback, before any follow-up request.
+/// `previous` is the redirect-chain length including this hop, matching reqwest's
+/// `attempt.previous().len()` (1 on the first redirect).
+pub struct RedirectHop {
+    pub previous: u32,
+    pub from_url: str,
+    pub to_url: str,
+    pub status: u16,
+}
