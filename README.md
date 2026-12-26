@@ -1,6 +1,6 @@
 # Recipe Repository
 
-A deliberately small recipe library for Kindle browsers and ordinary desktop browsers. It is a single server written in [Blood](blood/): it renders every page, SQLite holds the data, and htmx swaps pages in place so navigation and saves feel instant without a client-side app. The browser scripts (htmx and `static/app.js`, both ES5 for Kindle browsers) are optional: with JavaScript off, every page is plain HTML.
+A deliberately small recipe library for Kindle browsers and ordinary desktop browsers. It is a single server written in Blood (`pkg/`): it renders every page, SQLite holds the data, and htmx swaps pages in place so navigation and saves feel instant without a client-side app. The browser scripts (htmx and `static/app.js`, both ES5 for Kindle browsers) are optional: with JavaScript off, every page is plain HTML.
 
 ## Start it
 
@@ -106,12 +106,12 @@ Third-party code in this repository and the production Blood image — including
 
 ## Verification
 
-Builds and tests run in Docker, from `blood/`:
+Builds and tests run in Docker, from the repository root:
 
 ```sh
 tools/bd blood check
 tools/bd blood test
-# Browser code, from the repository root.
+# Browser code.
 docker run --rm -v "$PWD":/app -w /app node:22.23.4-bookworm-slim sh -c 'npm ci && npm run typecheck && npm run build:web'
 ```
 

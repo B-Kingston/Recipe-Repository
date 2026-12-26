@@ -89,7 +89,7 @@ test "display_css is served without signing in, and healthz and static work" {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
         pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
-        web.Feature.End, Site("../static"), TestGate, HealthDetail.None,
+        web.Feature.End, Site("static"), TestGate, HealthDetail.None,
         web.Web.Exchange(false),
     } {
         let res: http.TestRes = http.call_exchange(http.TestReq.get("/display.css").header("User-Agent", KINDLE))
@@ -121,7 +121,7 @@ test "saving a mode sets or clears the cookie" {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
         pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
-        web.Feature.End, Site("../static"), TestGate, HealthDetail.None,
+        web.Feature.End, Site("static"), TestGate, HealthDetail.None,
         web.Web.Exchange(false),
     } {
         let saved: http.TestRes = http.call_exchange(post_form("/settings/display", "recipe_session=tok", "mode=eink"))
@@ -154,7 +154,7 @@ test "display page checks the saved mode" {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
         pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
-        web.Feature.End, Site("../static"), TestGate, HealthDetail.None,
+        web.Feature.End, Site("static"), TestGate, HealthDetail.None,
         web.Web.Exchange(false),
     } {
         let page: http.TestRes = http.call_exchange(
@@ -184,7 +184,7 @@ test "healthz answers ok and /healthz/backup shows the backup state only" {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
         pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
-        web.Feature.End, Site("../static"), TestGate, FailingHealth,
+        web.Feature.End, Site("static"), TestGate, FailingHealth,
         web.Web.Exchange(false),
     } {
         let health: http.TestRes = http.call_exchange(http.TestReq.get("/healthz"))

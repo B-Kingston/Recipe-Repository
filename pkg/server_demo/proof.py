@@ -2,7 +2,7 @@
 """End-to-end proof for the Blood HTTP server spike (S2).
 
 Runs the Blood demo binary in this container on loopback and prints measured answers for every
-point in the brief. Uses no external packages. Run from the `blood/` directory with a raised
+point in the brief. Uses no external packages. Run from the repository root with a raised
 file-descriptor limit:
 
     ulimit -n 8192; python3 pkg/server_demo/proof.py

@@ -192,7 +192,7 @@ keeps the two hubs the same.
   `updated_at` now agrees.
 
 The merge rules live in Kotlin (`domain/sync/Merge.kt`) and Blood
-(`blood/pkg/syncmerge`). Both test suites run the same **fixtures** in
+(`pkg/syncmerge`). Both test suites run the same **fixtures** in
 `sync/fixtures/*.json`: base, local, remote, expected. They're pure functions with
 no I/O.
 
@@ -246,11 +246,11 @@ someone cuts off a lost phone.
 
 ### Code layout
 
-- `blood/pkg/syncapi`: `/v1` routes with bearer device tokens, pairing, and the
+- `pkg/syncapi`: `/v1` routes with bearer device tokens, pairing, and the
   devices section of Settings.
-- `blood/pkg/syncstore`: the queries on `sync_*`, building documents from tables
+- `pkg/syncstore`: the queries on `sync_*`, building documents from tables
   and applying them.
-- `blood/pkg/syncmerge`: pure merge functions, checked against
+- `pkg/syncmerge`: pure merge functions, checked against
   `sync/fixtures/merge/`.
 - `/v1` errors are JSON, not the HTML error page.
 

@@ -2,7 +2,7 @@
 
 `RecipeHooks` is the seam between the recipe page (features 20/21) and the
 features that own their data. It is a `shareable service` in
-`blood/pkg/recipes/hooks.blood`.
+`pkg/recipes/hooks.blood`.
 
 ## Layers and start-up
 

@@ -31,7 +31,7 @@ fingerprint() {
     find $part -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -c1-16
   done
 }
-server_parts() { fingerprint blood migrations pi "Dockerfile.blood compose.yaml package.json package-lock.json"; }
+server_parts() { fingerprint pkg migrations pi "Dockerfile compose.yaml package.json package-lock.json workspace.blood package.lock blood-lint.json"; }
 web_parts() { fingerprint web; }
 
 wait_healthy() {

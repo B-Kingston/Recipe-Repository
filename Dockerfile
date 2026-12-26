@@ -31,8 +31,9 @@ RUN set -eu; case "${TARGETARCH:-amd64}" in \
 ENV PATH=/opt/blood:$PATH \
     BLOOD_CC=clang-16
 WORKDIR /src
-COPY blood ./blood
-RUN cd blood && blood pkg fetch && blood build app.main -o /src/kindle-recipes
+COPY workspace.blood package.lock blood-lint.json ./
+COPY pkg ./pkg
+RUN blood pkg fetch && blood build app.main -o /src/kindle-recipes
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 # The bundled small/cls OCR models are unused by the tiny pair, and pip/setuptools

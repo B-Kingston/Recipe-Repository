@@ -2,34 +2,46 @@
 
 ## Project Overview
 
-Kindle Recipes (Recipe Repository) is a deliberately small recipe library for Kindle and desktop browsers. One server written in Blood 0.0.22 (`blood/`) renders every page, SQLite holds all data, htmx 1.9 makes navigation feel like an app, and AI providers are reached with API keys. A Python helper (`pi/local-media.py`) transcribes and OCRs social videos locally, and an EmbeddingGemma 2 sidecar (llama.cpp, compose service `embeddings`) powers search, step moments, folders, and dish-photo ranking.
+Kindle Recipes (Recipe Repository) is a deliberately small recipe library for Kindle and desktop browsers. One server written in Blood 0.0.22 (`pkg/`) renders every page, SQLite holds all data, htmx 1.9 makes navigation feel like an app, and AI providers are reached with API keys. A Python helper (`pi/local-media.py`) transcribes and OCRs social videos locally, and an EmbeddingGemma 2 sidecar (llama.cpp, compose service `embeddings`) powers search, step moments, folders, and dish-photo ranking.
 
 Accounts use a native password sign-in: the first visit goes to `/setup`, which creates the first account; after that every library route needs a session. Each account has its own library, drafts, settings, and AI keys. Accounts can form a **group** (household) through invite links: members share chosen recipes read-only and may let each other generate with their AI keys.
 
 Not built: sending mail, password recovery by mail, cloud sync from the server, and ChatGPT or Claude subscription sign-in. The server it replaced (Rust, with a Node AI worker) is in Git history before the commit that removed `src/`.
 
-Read `blood/AGENTS.md` before changing server code; `blood/ROUTES.md`, `blood/ENV.md` and `blood/HOOKS.md` cover routes, variables and wiring.
+`docs/ROUTES.md`, `docs/ENV.md` and `docs/HOOKS.md` cover routes, variables and wiring.
 
 ## Layout
 
 | Path | What lives there |
 |---|---|
-| `blood/pkg/app`, `base`, `server`, `web`, `site`, `proc` | Entry point and the one `provide` chain, config, routing, sign-in gate and htmx layer, `/static` and `/healthz`, child processes, backups. |
-| `blood/pkg/accounts`, `secure`, `groups`, `settings`, `setup` | Accounts and cookie sessions, hashing, groups and AI grants, per-account AI settings and keys, the Settings and onboarding pages. |
-| `blood/pkg/library`, `sqlite` | Recipe tables and most SQL; the database layer and migrations. |
-| `blood/pkg/recipes`, `home`, `notes`, `chat`, `drafts`, `photos`, `transfer` | Recipe pages and versions, library page and folders, notes, recipe chat, Add recipe and drafts, photos, export and import. |
-| `blood/pkg/aiworker`, `aiclient`, `aiwire`, `llm`, `openai`, `claude`, `prompts`, `model_updates` | Generation, chat and cleaner calls, provider formats, prompts, newer-model notices. |
-| `blood/pkg/media`, `mediapages`, `mediatext`, `search`, `embed` | Video import, the media debugger, search and folders, the embedding sidecar client. |
-| `blood/pkg/syncapi`, `syncstore`, `syncmerge` | The `/v1` sync hub for the Android app (`SYNC.md`, `sync/SCHEMA.md`, fixtures in `sync/fixtures/merge/`). |
-| `blood/pkg/views`, `pages` | Page templates (`views/templates/`, more in `setup/templates/`), their typed view models and the render pool. |
+| `pkg/app`, `base`, `server`, `web`, `site`, `proc` | Entry point and the one `provide` chain, config, routing, sign-in gate and htmx layer, `/static` and `/healthz`, child processes, backups. |
+| `pkg/accounts`, `secure`, `groups`, `settings`, `setup` | Accounts and cookie sessions, hashing, groups and AI grants, per-account AI settings and keys, the Settings and onboarding pages. |
+| `pkg/library`, `sqlite` | Recipe tables and most SQL; the database layer and migrations. |
+| `pkg/recipes`, `home`, `notes`, `chat`, `drafts`, `photos`, `transfer` | Recipe pages and versions, library page and folders, notes, recipe chat, Add recipe and drafts, photos, export and import. |
+| `pkg/aiworker`, `aiclient`, `aiwire`, `llm`, `openai`, `claude`, `prompts`, `model_updates` | Generation, chat and cleaner calls, provider formats, prompts, newer-model notices. |
+| `pkg/media`, `mediapages`, `mediatext`, `search`, `embed` | Video import, the media debugger, search and folders, the embedding sidecar client. |
+| `pkg/syncapi`, `syncstore`, `syncmerge` | The `/v1` sync hub for the Android app (`SYNC.md`, `sync/SCHEMA.md`, fixtures in `sync/fixtures/merge/`). |
+| `pkg/views`, `pages` | Page templates (`views/templates/`, more in `setup/templates/`), their typed view models and the render pool. |
 | `web/src/` | Browser TypeScript compiled to one ES5 `static/app.js` (order: `files` in `web/tsconfig.json`, `main.ts` last). |
 | `static/` | `app.css` (Enamelware look), `eink.css` (e-ink overrides), SVGs, self-hosted fonts. `app.js` and `htmx.js` are build outputs (gitignored). |
-| `migrations/` | SQL migrations, `NNNN_name.sql`, embedded into the binary by `blood/pkg/sqlite/gen.py`. |
+| `migrations/` | SQL migrations, `NNNN_name.sql`, embedded into the binary by `pkg/sqlite/gen.py`. |
 | `pi/` | Python run by the server: `local-media.py`, `check-db.py`, `backup-db.py`, and the backup tests. |
 | `android/`, `cloud/`, `sync/` | The Android app, the cloud hub (Cloudflare Worker with its own `package.json`), the shared sync schema. |
 | `bench/ocr/`, `e2e/ask/` | OCR benchmark; a manual end-to-end run of the recipe chat against a deployment. |
 
-Every page is rendered from the templates in `blood/pkg/views/templates/` and `blood/pkg/setup/templates/` (`html_template` syntax). After editing one, run that package's `gen_templates.py` to embed it again.
+Every page is rendered from the templates in `pkg/views/templates/` and `pkg/setup/templates/` (`html_template` syntax). After editing one, run that package's `gen_templates.py` to embed it again.
+
+## Server code (load-bearing)
+
+- Packages live in `pkg/<name>/`, one `package.blood` each, with the smallest `caps`; `workspace.blood` and `package.lock` sit at the root.
+- Load the `blood` skill before writing Blood. Look signatures up; do not guess them.
+- A runtime trap ends the whole server. On anything a request, a file, a child process or the database can influence, use the forms that fail: `get_view`, `checked_*`, `?`.
+- Failures are typed and carry enough to log. Secrets never reach a log, an error or argv.
+- Crypto and TLS are Blood's own (`std.crypto`, `pkg/tls`, `pkg/http`); SQLite is Blood's `bsqlite`.
+- Native code goes through one small FFI package with a Blood `service` in front of it.
+- Never touch the live database, the live containers or `~/recipe-backups`.
+- Log problems in Blood itself in `docs/blood-bugs.md`, with a minimal reproduction.
+- Never weaken, skip or delete a test to get a pass. Never report a stub as done.
 
 ## Front end (load-bearing)
 
@@ -77,16 +89,16 @@ Every page is rendered from the templates in `blood/pkg/views/templates/` and `b
 All builds, tests, and installs run in Docker, never on the host.
 
 ```sh
-# Server, from blood/. BD_IMAGE names the toolchain image (default blood-dev:0.0.22).
+# Server. BD_IMAGE names the toolchain image (default blood-dev:0.0.22).
 tools/bd blood check
 tools/bd blood test
-# Browser code, from the repository root.
+# Browser code.
 docker run --rm -v "$PWD":/app -w /app node:22.23.4-bookworm-slim \
   sh -c 'npm ci && npm run typecheck && npm run build:web'
-docker build -f Dockerfile.blood .
+docker build .
 ```
 
-`blood/tools/gate` runs check, lint and tests, but lint currently reports warnings and stops it before the tests, so run `check` and `test` yourself.
+`tools/gate` runs check, lint and tests, but lint currently reports warnings and stops it before the tests, so run `check` and `test` yourself.
 
 Do not start the stack by hand. Deploy with `./deploy.sh [target]` (gitignored, host-specific: builds, backs up the live database, `docker compose up -d`, waits for `/healthz`). `AGENTS.local.md`, when present, has this machine's rules.
 

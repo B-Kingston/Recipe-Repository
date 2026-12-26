@@ -1,7 +1,7 @@
 # OCR benchmark
 
 `benchmark.py` measures the production RapidOCR ONNX-tiny pipeline on JPEG
-screenshots. It uses the same 160-frame cap as `blood/pkg/media`. When a larger
+screenshots. It uses the same 160-frame cap as `pkg/media`. When a larger
 uniform frame set is supplied, it selects exactly 160 evenly spaced frames
 rather than losing almost half the set to a ceil stride. Both raw engine
 readings and the final production `clean_ocr_reading`/`collapse_ocr_readings`
