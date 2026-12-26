@@ -26,7 +26,7 @@ app on minibuntu:
 
 - `static`: CSS/SVG/fonts copied into the running container, under a second.
 - `web`: `web/src` rebuilt in a node container and copied in, a few seconds.
-- `full`: image rebuilt and container recreated (Rust, templates,
+- `full`: image rebuilt and container recreated (Blood, templates,
   migrations, pi), several minutes. Run it with `run_in_background`, then
   load and call `mcp__t3-code__t3_background_wait` with its task id before
   you go on. Never poll with sleep or Monitor.

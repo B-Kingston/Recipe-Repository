@@ -1,6 +1,6 @@
 # Environment variables
 
-The Blood server reads its environment in the same places as the Rust reference.
+What the server reads from its environment.
 User-visible configuration is read once at startup (`app/config.blood:load_config`)
 and carried in `base.Settings`; the remaining startup/process values are read at
 the point named below. Environment variables are never logged.
@@ -22,7 +22,6 @@ the point named below. Environment variables are never logged.
 | `RUST_LOG` | `kindle_recipes=info` | `app/main.blood:run_inner` via `log_level_from` | Comma-separated `target=level` or bare level directives; the most verbose recognized level wins, default `info`. |
 | `BACKUP_DIR` | `/data/backups` | `app/backup.blood:backup_directory` | Directory for startup/pre-migration/manual backups and the backup health state; also accepts `--backup-now PATH` and `--backup-accept`. |
 | `TMPDIR` / `TEMP` / `TMP` | `/tmp` | `app/config.blood` via `std.sys.temp_dir_for`; `proc/temp.blood:system_temp_dir` | Scratch directory for uploads, media work directories and temporary auth files. Startup sweeps stale `kindle-recipes-*` entries. |
-| `PARITY_ALLOW_PRIVATE_AI_HOSTS` | `false` | `app/config.blood:load_config` | Internal parity-harness only: permits provider hostnames to resolve to the harness private TLS stub. Unset in production; explicit private endpoint URLs are allowed without it. |
 | `MEDIA_COOKIES_FILE` | unset | `media/types.blood:MediaEnvValues.from_process` | Cookie jar passed to `yt-dlp`; a missing file produces a warning, not a failure. |
 | `MEDIA_WHISPER_MODEL` | `base` | `media/types.blood:MediaEnvValues.from_process` | faster-whisper model size for local transcription. |
 | `MEDIA_WHISPER_TASK` | `transcribe` | `media/types.blood:MediaEnvValues.from_process` | faster-whisper task (`transcribe` or `translate`). |
@@ -31,12 +30,12 @@ the point named below. Environment variables are never logged.
 
 `base.env_bool` accepts case-insensitive `1`, `true`, `yes`, `on` as true and
 `0`, `false`, `no`, `off` as false after trimming whitespace; an unset or
-unrecognized value keeps the default, matching Rust's `env_bool`.
+unrecognized value keeps the default.
 
 ## Not read by the production Blood image
 
 `MEDIA_MODEL_CACHE`, `HF_HOME` and `XDG_CACHE_HOME` are set in the production
 Dockerfile for the Python media helper's model cache; the Blood server itself
-does not read them. `NODE_EXTRA_CA_CERTS` belongs only to the parity Node side;
-Blood uses its own TLS roots. The dropped mail and cloud features do not read
-`RESEND_BASE_URL`, SMTP settings or cloud credentials.
+does not read them. Blood uses its own TLS
+roots. There is no mail or cloud sync, so no SMTP settings or cloud
+credentials are read.

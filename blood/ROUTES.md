@@ -1,23 +1,9 @@
 # Routes
 
-The routing contract is the Rust source oracle (`src/main.rs::routes` and
-`src/sync.rs::v1_router`). `blood/parity/routes-src.ts` parses those
-tables; `blood/parity/routes-table.test.ts` compares this file and the
-Blood registrations against them.
-
-The Rust source declares **146** method+path routes:
-
-- **130** Blood registrations cover every **127** non-dropped route:
-  `/static/{*rest}` is served as `/static` and `/static/*path`, Axum's
-  implicit `HEAD` on `GET /v1/blobs/{id}` is registered explicitly, and the
-  Blood-only public backup status route `GET /healthz/backup` is added.
-- **19** routes are dropped by design: **12** cloud sync settings routes and
-  **7** ChatGPT/Claude subscription auth routes (API-key providers only).
-
-Mail is parked rather than routed away: `/forgot`, `/reset/{token}`,
-`/email/verify/{token}` and `/settings/email` are registered by the no-mail
-recovery layer and answer 404/expired exactly as Rust does without a Resend
-key. Starting with a non-blank `RESEND_API_KEY` is refused (see `ENV.md`).
+Mail and cloud sync are not built: `/forgot`, `/reset/{token}`,
+`/email/verify/{token}` and `/settings/email` answer 404 or "expired", and a
+non-blank `RESEND_API_KEY` stops the server from starting (see `ENV.md`). AI
+providers take API keys only.
 
 ## Wired routes (130 registrations)
 

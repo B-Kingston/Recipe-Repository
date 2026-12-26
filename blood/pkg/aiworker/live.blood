@@ -132,7 +132,6 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
         .Some(c) => Option.Some { value: aiclient.WebSearchConfig {
             provider: c.provider,
             api_key: c.api_key,
-            allow_private: base.Settings.config().parity_allow_private_ai_hosts,
         } },
         .None => Option.None,
     }
@@ -595,9 +594,9 @@ priv fn base_url_is_private(base_url: str) -> bool {
     }
 }
 
-priv fn claude_options(ep: settings.Endpoint) -> claude.ApiOptions needs { base.Settings } {
+priv fn claude_options(ep: settings.Endpoint) -> claude.ApiOptions {
     let options: claude.ApiOptions = claude.ApiOptions.new(ep.api_key.clone()).at(ep.base_url.clone()).attempts(1u64)
-    if base.Settings.config().parity_allow_private_ai_hosts || base_url_is_private(ep.base_url.clone()) {
+    if base_url_is_private(ep.base_url.clone()) {
         return options.allow_private()
     }
     options
@@ -606,7 +605,6 @@ priv fn claude_options(ep: settings.Endpoint) -> claude.ApiOptions needs { base.
 priv fn openai_options(ep: settings.Endpoint) -> openai.Options needs { base.Settings } {
     let options: openai.Options = aiclient.openai_options(endpoint_info(ep))
     options.retry = llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: options.retry.base_delay_ms, max_delay_ms: options.retry.max_delay_ms }
-    options.allow_private = base.Settings.config().parity_allow_private_ai_hosts
     options
 }
 
@@ -685,8 +683,7 @@ priv fn check_openrouter_key(endpoint: settings.Endpoint) -> setup.LoginCheck ne
     let initial: https.Request = https.Request.get("https://openrouter.ai/api/v1/key")
         .with_timeouts(10_000u64, 20_000u64)
         .with_max_response_bytes(1_048_576u64)
-    let with_key: https.Request = if key == "" { initial.clone() } else { initial.clone().with_header("Authorization", "Bearer ${key}") }
-    let req: https.Request = if base.Settings.config().parity_allow_private_ai_hosts { with_key.allow_private() } else { with_key }
+    let req: https.Request = if key == "" { initial.clone() } else { initial.clone().with_header("Authorization", "Bearer ${key}") }
     let sent: Result<https.Response, https.Error> = try {
         .Ok { value: https.Https.send(req, Option.None)? }
     } catch {

@@ -128,7 +128,6 @@ pub fn web_search(config: WebSearchConfig, query: str) -> Vec<SearchResult> need
     }
     // Fixed provider hosts: refuse private DNS/addresses like every other outbound call.
     let req: https.Request = search_request(config.clone(), query)
-    let req: https.Request = if config.allow_private { req.allow_private() } else { req }
     let sent: Result<https.Response, https.Error> = try {
         .Ok(https.Https.send(req, Option.None)?)
     } catch {

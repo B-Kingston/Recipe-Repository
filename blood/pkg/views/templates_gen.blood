@@ -1,7 +1,7 @@
-/// Translated Askama templates embedded in the binary; kept in sync with templates/*.html by gen_templates.py.
+/// The page templates, embedded in the binary from templates/*.html by gen_templates.py.
 namespace views
 
-/// Translated base.html (Askama source in templates/).
+/// templates/base.html
 pub const BASE_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -95,7 +95,7 @@ pub const BASE_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
-/// Translated recipe.html (Askama source in templates/).
+/// templates/recipe.html
 pub const RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.recipe.title}} · Recipe Repository{{end}}{{define "content"}}
 <a class="back-link" href="/"><span aria-hidden="true">←</span> Recipes</a>
 {{template "version_tabs" .}}
@@ -447,7 +447,7 @@ pub const RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.reci
 {{end}}
 {{end}}"##
 
-/// Translated settings.html (Askama source in templates/).
+/// templates/settings.html
 pub const SETTINGS_HTML: str = r##"{{template "base" .}}{{define "title"}}Settings · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
 <div class="form-intro settings-intro">
   <h1>Settings</h1>
@@ -1026,11 +1026,11 @@ pub const SETTINGS_HTML: str = r##"{{template "base" .}}{{define "title"}}Settin
 </div>
 {{end}}"##
 
-/// Translated brand_mark.html (Askama source in templates/).
+/// templates/brand_mark.html
 pub const BRAND_MARK_HTML: str = r##"
 <svg class="brand-mark" width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" focusable="false"><circle class="brand-mark-rim" cx="15" cy="15" r="12.5"/><circle class="brand-mark-well" cx="15" cy="15" r="7"/><path class="brand-mark-chip" d="M22.3 5.3c1.2-.9 2.9-.6 3.4.5-.6 1.1-2.3 1.6-3.5.9z"/></svg>"##
 
-/// Translated version_tabs.html (Askama source in templates/).
+/// templates/version_tabs.html
 pub const VERSION_TABS_HTML: str = r##"{{if (gt (len $.versions) 0)}}
 <nav class="version-tabs" id="version-history" aria-label="Recipe versions">
   {{if (eq $.active_version 0)}}<span class="version-tab is-current" aria-current="page">Current</span>{{else}}<a class="version-tab" href="{{link "/recipes/" $.recipe.id}}">Current</a>{{end}}
@@ -1040,7 +1040,7 @@ pub const VERSION_TABS_HTML: str = r##"{{if (gt (len $.versions) 0)}}
 </nav>
 {{end}}"##
 
-/// Translated recipe_sources.html (Askama source in templates/).
+/// templates/recipe_sources.html
 pub const RECIPE_SOURCES_HTML: str = r##"
 {{if (gt (len $.sources) 0)}}
 <details class="source-disclosure">
@@ -1053,7 +1053,7 @@ pub const RECIPE_SOURCES_HTML: str = r##"
 </details>
 {{end}}"##
 
-/// Translated recipe_chat.html (Askama source in templates/).
+/// templates/recipe_chat.html
 pub const RECIPE_CHAT_HTML: str = r##"
 <section id="recipe-chat" class="recipe-chat" aria-labelledby="recipe-chat-title" data-chat-recipe="{{$.recipe.id}}" hx-indicator="this">{{if $.chat.needs_api_key}}
   <p class="error chat-needs-key" role="alert">An API key is needed. <a href="/onboarding/api-key">Add an API key</a>.</p>{{end}}
@@ -1208,7 +1208,7 @@ pub const RECIPE_CHAT_HTML: str = r##"
   </details>
 </section>"##
 
-/// Translated recipe_chat_change.html (Askama source in templates/).
+/// templates/recipe_chat_change.html
 pub const RECIPE_CHAT_CHANGE_HTML: str = r##"
 <li class="chat-diff-item is-{{$.kind}}">
   <span class="chat-diff-mark" aria-hidden="true">{{if (eq $.kind "added")}}+{{else if (eq $.kind "removed")}}−{{else if (eq $.kind "moved")}}↕{{else}}~{{end}}</span>
@@ -1222,7 +1222,7 @@ pub const RECIPE_CHAT_CHANGE_HTML: str = r##"
   </span>
 </li>"##
 
-/// Translated step_ingredients.html (Askama source in templates/).
+/// templates/step_ingredients.html
 pub const STEP_INGREDIENTS_HTML: str = r##"
 {{if (gt (len $.ingredients) 0)}}
 <div class="step-ingredients" role="group" aria-label="Ingredients used in step {{$.step_number}}">
@@ -1231,13 +1231,13 @@ pub const STEP_INGREDIENTS_HTML: str = r##"
 </div>
 {{end}}"##
 
-/// Translated step_moment.html (Askama source in templates/).
+/// templates/step_moment.html
 pub const STEP_MOMENT_HTML: str = r##"<div class="step-moment">
   <span class="step-moment-source" title="{{$.source}}">{{$.label}} in the video</span>
   {{if (gt (len $.stills) 0)}}<span class="step-moment-stills">{{range $.stills}}<a href="{{.}}" data-still-viewer hx-boost="false"><img src="{{.}}" alt="Video frame near {{$.label}}" loading="lazy"></a>{{end}}</span>{{end}}
 </div>"##
 
-/// Translated recipe_notes.html (Askama source in templates/).
+/// templates/recipe_notes.html
 pub const RECIPE_NOTES_HTML: str = r##"
 <section class="recipe-notes" id="notes" aria-labelledby="notes-title">
   <h2 class="section-label" id="notes-title">{{if (ne $.fixed_version nil)}}Notes about this version{{else}}Notes{{end}}</h2>
@@ -1279,11 +1279,11 @@ pub const RECIPE_NOTES_HTML: str = r##"
   </details>
 </section>"##
 
-/// Translated ingredient_row.html (Askama source in templates/).
+/// templates/ingredient_row.html
 pub const INGREDIENT_ROW_HTML: str = r##"
 <li class="ingredient-row"><span class="ingredient-qty">{{$.quantity}}{{if (ne $.unit "")}} {{$.unit}}{{end}}</span><span class="block-text">{{$.name}}{{if $.optional}} <em>(optional)</em>{{end}}</span></li>"##
 
-/// Translated account_delete.html (Askama source in templates/).
+/// templates/account_delete.html
 pub const ACCOUNT_DELETE_HTML: str = r##"{{template "base" .}}{{define "title"}}Delete account · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Account</p>
@@ -1307,7 +1307,7 @@ pub const ACCOUNT_DELETE_HTML: str = r##"{{template "base" .}}{{define "title"}}
 </div>
 {{end}}"##
 
-/// Translated account_new.html (Askama source in templates/).
+/// templates/account_new.html
 pub const ACCOUNT_NEW_HTML: str = r##"{{template "base" .}}{{define "title"}}Create account · Recipe Repository{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Accounts</p>
@@ -1334,7 +1334,7 @@ pub const ACCOUNT_NEW_HTML: str = r##"{{template "base" .}}{{define "title"}}Cre
 </div>
 {{end}}"##
 
-/// Translated add_recipe.html (Askama source in templates/).
+/// templates/add_recipe.html
 pub const ADD_RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}Add recipe · Recipe Repository{{end}}{{define "nav_add"}} aria-current="page"{{end}}{{define "content"}}
 <section class="add-recipe" data-add-recipe>
   <form class="recipe-sheet add-card" method="post" action="/ai/generate" data-busy-label="Researching…" data-video-busy-label="Starting…">
@@ -1372,7 +1372,7 @@ pub const ADD_RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}Add 
 </section>
 {{end}}"##
 
-/// Translated claude_authorise.html (Askama source in templates/).
+/// templates/claude_authorise.html
 pub const CLAUDE_AUTHORISE_HTML: str = r##"{{template "base" .}}{{define "title"}}Authorise Claude · Recipe Repository{{end}}{{define "content"}}
 
 <div class="auth-flow" id="auth-flow">
@@ -1406,7 +1406,7 @@ pub const CLAUDE_AUTHORISE_HTML: str = r##"{{template "base" .}}{{define "title"
 </div>
 {{end}}"##
 
-/// Translated codex_authorise.html (Askama source in templates/).
+/// templates/codex_authorise.html
 pub const CODEX_AUTHORISE_HTML: str = r##"{{template "base" .}}{{define "title"}}Authorise Codex · Recipe Repository{{end}}{{define "content"}}
 
 <div class="auth-flow" id="auth-flow">
@@ -1449,7 +1449,7 @@ pub const CODEX_AUTHORISE_HTML: str = r##"{{template "base" .}}{{define "title"}
 </div>
 {{end}}"##
 
-/// Translated delete.html (Askama source in templates/).
+/// templates/delete.html
 pub const DELETE_HTML: str = r##"{{template "base" .}}{{define "title"}}Delete {{$.recipe.title}}{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Cookbook / Remove card</p>
@@ -1462,7 +1462,7 @@ pub const DELETE_HTML: str = r##"{{template "base" .}}{{define "title"}}Delete {
 </form>
 {{end}}"##
 
-/// Translated display.html (Askama source in templates/).
+/// templates/display.html
 pub const DISPLAY_HTML: str = r##"{{template "base" .}}{{define "title"}}Display · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
 <div class="form-intro compact-panel">
   <p class="breadcrumb"><a href="/settings">Settings</a> / Display</p>
@@ -1485,7 +1485,7 @@ pub const DISPLAY_HTML: str = r##"{{template "base" .}}{{define "title"}}Display
 </div>
 {{end}}"##
 
-/// Translated draft.html (Askama source in templates/).
+/// templates/draft.html
 pub const DRAFT_HTML: str = r##"{{template "base" .}}{{define "title"}}AI Draft · Recipe Repository{{end}}{{define "content"}}
 {{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
 <article class="recipe-sheet">
@@ -1566,7 +1566,7 @@ pub const DRAFT_HTML: str = r##"{{template "base" .}}{{define "title"}}AI Draft 
 </form>
 {{end}}"##
 
-/// Translated draft_expired.html (Askama source in templates/).
+/// templates/draft_expired.html
 pub const DRAFT_EXPIRED_HTML: str = r##"{{template "base" .}}{{define "title"}}Draft unavailable · Recipe Repository{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Recipe research</p>
@@ -1576,7 +1576,7 @@ pub const DRAFT_EXPIRED_HTML: str = r##"{{template "base" .}}{{define "title"}}D
 <p class="actions"><a class="button primary" href="/recipes/new">Research a new recipe</a><a class="button" href="/">Back to library</a></p>
 {{end}}"##
 
-/// Translated email.html (Askama source in templates/).
+/// templates/email.html
 pub const EMAIL_HTML: str = r##"{{template "base" .}}{{define "title"}}Recovery email · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Account</p>
@@ -1601,7 +1601,7 @@ pub const EMAIL_HTML: str = r##"{{template "base" .}}{{define "title"}}Recovery 
 </div>
 {{end}}"##
 
-/// Translated error.html (Askama source in templates/).
+/// templates/error.html
 pub const ERROR_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.heading}} · Recipe Repository{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Recipe Repository</p>
@@ -1611,7 +1611,7 @@ pub const ERROR_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.headi
 <p class="actions">{{if $.settings_link}}<a class="button primary" href="/settings">Open Settings</a>{{end}}<a class="button" href="/">Back to library</a></p>
 {{end}}"##
 
-/// Translated home.html (Askama source in templates/).
+/// templates/home.html
 pub const HOME_HTML: str = r##"{{template "base" .}}{{define "title"}}Recipes · Recipe Repository{{end}}{{define "nav_library"}} aria-current="page"{{end}}{{define "content"}}
 <section id="all-recipes">
   <div class="library-sign">
@@ -1748,7 +1748,7 @@ pub const HOME_HTML: str = r##"{{template "base" .}}{{define "title"}}Recipes ·
 </section>
 {{end}}"##
 
-/// Translated invite.html (Askama source in templates/).
+/// templates/invite.html
 pub const INVITE_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -1830,7 +1830,7 @@ pub const INVITE_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
-/// Translated library_data.html (Askama source in templates/).
+/// templates/library_data.html
 pub const LIBRARY_DATA_HTML: str = r##"{{template "base" .}}{{define "title"}}Library data · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="breadcrumb"><a href="/settings">Settings</a> / Library data</p>
@@ -1866,7 +1866,7 @@ pub const LIBRARY_DATA_HTML: str = r##"{{template "base" .}}{{define "title"}}Li
 </div>
 {{end}}"##
 
-/// Translated login.html (Askama source in templates/).
+/// templates/login.html
 pub const LOGIN_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -1903,7 +1903,7 @@ pub const LOGIN_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
-/// Translated media_debug.html (Askama source in templates/).
+/// templates/media_debug.html
 pub const MEDIA_DEBUG_HTML: str = r##"{{template "base" .}}{{define "title"}}Media extraction debugger · Recipe Repository{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Settings / Developer tools</p>
@@ -1937,7 +1937,7 @@ pub const MEDIA_DEBUG_HTML: str = r##"{{template "base" .}}{{define "title"}}Med
 {{end}}
 {{end}}"##
 
-/// Translated media_debug_run.html (Askama source in templates/).
+/// templates/media_debug_run.html
 pub const MEDIA_DEBUG_RUN_HTML: str = r##"{{template "base" .}}{{define "title"}}Debug run · Recipe Repository{{end}}{{define "head"}}{{if (not $.finished)}}<noscript><meta http-equiv="refresh" content="3"></noscript>{{end}}{{end}}{{define "content"}}
 
 <div id="debug-run">
@@ -2005,7 +2005,7 @@ pub const MEDIA_DEBUG_RUN_HTML: str = r##"{{template "base" .}}{{define "title"}
 </div>
 {{end}}"##
 
-/// Translated media_import_run.html (Askama source in templates/).
+/// templates/media_import_run.html
 pub const MEDIA_IMPORT_RUN_HTML: str = r##"{{template "base" .}}{{define "title"}}Importing video · Recipe Repository{{end}}{{define "content"}}
 <div class="media-import-progress" data-import-root data-import-finished="{{if $.finished}}1{{else}}0{{end}}" data-import-progress-state="{{$.evidence.status}}" data-import-progress-complete="{{if (ne $.draft_url nil)}}1{{else}}0{{end}}" data-events-url="/ai/import/{{$.run_id}}/events" data-frames-base="/ai/import/{{$.run_id}}/frames">
   <div class="form-intro">
@@ -2086,7 +2086,7 @@ pub const MEDIA_IMPORT_RUN_HTML: str = r##"{{template "base" .}}{{define "title"
 </div>
 {{end}}"##
 
-/// Translated onboarding.html (Askama source in templates/).
+/// templates/onboarding.html
 pub const ONBOARDING_HTML: str = r##"{{template "base" .}}{{define "title"}}Connect your AI · Recipe Repository{{end}}{{define "content"}}
 <section class="onboarding" aria-labelledby="onboarding-title">
   <header class="onboarding-hero">
@@ -2263,7 +2263,7 @@ pub const ONBOARDING_HTML: str = r##"{{template "base" .}}{{define "title"}}Conn
 </div>
 {{end}}"##
 
-/// Translated password_reset.html (Askama source in templates/).
+/// templates/password_reset.html
 pub const PASSWORD_RESET_HTML: str = r##"{{template "base" .}}{{define "title"}}Reset password · Recipe Repository{{end}}{{define "nav_settings"}} aria-current="page"{{end}}{{define "content"}}
 <div class="form-intro">
   <p class="eyebrow">Account</p>
@@ -2289,11 +2289,11 @@ pub const PASSWORD_RESET_HTML: str = r##"{{template "base" .}}{{define "title"}}
 </div>
 {{end}}"##
 
-/// Translated recipe_chat_fragment.html (Askama source in templates/).
+/// templates/recipe_chat_fragment.html
 pub const RECIPE_CHAT_FRAGMENT_HTML: str = r##"
 {{template "recipe_chat" .}}"##
 
-/// Translated recovery.html (Askama source in templates/).
+/// templates/recovery.html
 pub const RECOVERY_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -2373,7 +2373,7 @@ pub const RECOVERY_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
-/// Translated setup.html (Askama source in templates/).
+/// templates/setup.html
 pub const SETUP_HTML: str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -2411,7 +2411,7 @@ pub const SETUP_HTML: str = r##"<!doctype html>
 </body>
 </html>"##
 
-/// Translated version.html (Askama source in templates/).
+/// templates/version.html
 pub const VERSION_HTML: str = r##"{{template "base" .}}{{define "title"}}{{$.snapshot.title}} · Version {{$.version}} · Recipe Repository{{end}}{{define "content"}}
 <a class="back-link" href="{{link "/recipes/" $.recipe.id}}"><span aria-hidden="true">←</span> {{$.recipe.title}}</a>
 {{template "version_tabs" .}}

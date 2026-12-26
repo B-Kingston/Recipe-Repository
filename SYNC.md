@@ -191,8 +191,8 @@ keeps the two hubs the same.
   on a second device is refused by the existing stale check because
   `updated_at` now agrees.
 
-The merge rules live in Kotlin (`domain/sync/Merge.kt`) and Rust
-(`src/sync/merge.rs`). Both test suites run the same **fixtures** in
+The merge rules live in Kotlin (`domain/sync/Merge.kt`) and Blood
+(`blood/pkg/syncmerge`). Both test suites run the same **fixtures** in
 `sync/fixtures/*.json`: base, local, remote, expected. They're pure functions with
 no I/O.
 
@@ -246,15 +246,13 @@ someone cuts off a lost phone.
 
 ### Code layout
 
-- `src/sync.rs`: `/v1` routes, the bearer middleware, building documents from
-  tables and applying them, pairing, the devices section of Settings. Its queries
-  live here because it owns `sync_*`. Recipe-table writes go through accessors in
-  `recipes.rs`.
-- `src/sync/merge.rs`: pure merge functions, used only by the cloud client.
-- `AppError` gains `SyncConflict(Vec<…>)` (409 JSON), `SyncUnauthorized` (401),
-  `SyncReset`. There is still one enum and one `IntoResponse`. `/v1` errors are
-  JSON, not the HTML error page.
-- Templates: one Settings block, `#devices`, flashes via `flash_redirect`.
+- `blood/pkg/syncapi`: `/v1` routes with bearer device tokens, pairing, and the
+  devices section of Settings.
+- `blood/pkg/syncstore`: the queries on `sync_*`, building documents from tables
+  and applying them.
+- `blood/pkg/syncmerge`: pure merge functions, checked against
+  `sync/fixtures/merge/`.
+- `/v1` errors are JSON, not the HTML error page.
 
 ### Reaching it away from home
 

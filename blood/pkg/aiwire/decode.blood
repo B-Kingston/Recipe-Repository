@@ -1,4 +1,4 @@
-/// Decoding worker replies, errors, chat and generation results, and retry decisions.
+/// Error codes, login checks, and decoding generation and chat results.
 namespace aiwire;
 
 pub const CODE_AUTH: str = "auth";
@@ -6,96 +6,6 @@ pub const CODE_CONFIGURATION: str = "configuration";
 pub const CODE_INPUT: str = "input";
 pub const CODE_OUTPUT: str = "output";
 pub const CODE_WORKER: str = "worker";
-pub const MAX_CLEANED_RECIPE_CHARS: u64 = 24_000u64;
-
-/// The worker's failure line fields, with Rust's defaults for missing or non-string fields.
-@derive(Eq)
-pub struct WorkerFailure {
-    pub error: str
-    pub code: str
-    pub retryable: bool
-}
-
-/// Parses stdout as serde_json::from_slice::<Value>().ok() does.
-pub fn decode_reply(stdout: [u8]) -> Option<std.json.Value> {
-    parse_json_bytes(stdout)
-}
-
-/// Decodes a worker failure line: code defaults "worker", error defaults "no readable reply",
-/// retryable defaults to (code == "output").
-pub fn decode_worker_failure(stdout: [u8]) -> WorkerFailure {
-    let value: std.json.Value = parse_json_bytes(stdout) ?? .Null
-    let code: str = match json_field(value, "code") {
-        .Some(v) => json_string(v) ?? "worker",
-        .None => "worker",
-    }
-    let error: str = match json_field(value, "error") {
-        .Some(v) => json_string(v) ?? "no readable reply",
-        .None => "no readable reply",
-    }
-    let default_retryable: bool = code == CODE_OUTPUT
-    let retryable: bool = match json_field(value, "retryable") {
-        .Some(v) => json_bool(v) ?? default_retryable,
-        .None => default_retryable,
-    }
-    WorkerFailure { error, code, retryable }
-}
-
-/// What run_with_retry does after a worker process returns.
-@derive(Eq)
-pub enum AttemptAction {
-    /// Success with a readable JSON reply: hand `value` to accept.
-    Dispatch {
-        value: std.json.Value
-    }
-    /// A retryable worker failure on the first attempt.
-    Retry {
-        failure: WorkerFailure
-    }
-    /// code "configuration": missing login, never retried.
-    NotConfigured {
-        failure: WorkerFailure
-    }
-    /// Not retryable, or the last attempt.
-    Fail {
-        failure: WorkerFailure
-    }
-}
-
-/// Pure retry decision for one worker run in run_with_retry.
-pub fn classify_attempt(attempt: u64, success: bool, stdout: [u8]) -> AttemptAction {
-    if success {
-        match parse_json_bytes(stdout) {
-            .Some(value) => return .Dispatch { value }
-            .None => {
-                return .Fail { failure: WorkerFailure { error: "no readable reply", code: CODE_WORKER, retryable: false } }
-            }
-        }
-    }
-    let failure: WorkerFailure = decode_worker_failure(stdout)
-    if failure.code == CODE_CONFIGURATION {
-        return .NotConfigured { failure }
-    }
-    if attempt < 1u64 && failure.retryable {
-        return .Retry { failure }
-    }
-    .Fail { failure }
-}
-
-/// What run_with_retry does after accept(value) runs.
-@derive(Copy, Eq)
-pub enum AcceptAction {
-    Done
-    Retry
-    Fail
-}
-
-pub fn accept_decision(attempt: u64, accepted: bool) -> AcceptAction {
-    if accepted { .Done }
-    else if attempt < 1u64 { .Retry }
-    else { .Fail }
-}
-
 /// What a Settings login check found.
 @derive(Eq)
 pub enum LoginCheck {
@@ -108,73 +18,6 @@ pub enum LoginCheck {
         code: str
         message: str
     }
-}
-
-/// Decodes one login check result (checkLogin or endpoint listModels). On failure, code defaults
-/// "worker" and message defaults "no message"; code "auth" is Refused.
-pub fn decode_login_check(success: bool, stdout: [u8]) -> LoginCheck {
-    if success { return .Works }
-    let value: std.json.Value = parse_json_bytes(stdout) ?? .Null
-    let code: str = match json_field(value, "code") {
-        .Some(v) => json_string(v) ?? "worker",
-        .None => "worker",
-    }
-    let message: str = match json_field(value, "error") {
-        .Some(v) => json_string(v) ?? "no message",
-        .None => "no message",
-    }
-    if code == CODE_AUTH {
-        .Refused { code, message }
-    } else {
-        .Failed { code, message }
-    }
-}
-
-/// Pure decision from track_login: clear a refusal on a proven success, pass other output
-/// through, or stamp a refusal and report the reader's message.
-@derive(Eq)
-pub enum LoginVerdict {
-    /// success && proves_login: clear any refusal, return output.
-    Clear
-    /// Other success or non-auth failure: return output unchanged.
-    Pass
-    /// Failure with code "auth": mark refused and return AiLoginRefused(message).
-    Refused {
-        provider_message: str
-        message: str
-    }
-}
-
-pub fn login_refused_message(is_subscription: bool, name: str) -> str {
-    if is_subscription {
-        "Your $name sign-in has expired or was revoked. Reconnect $name in Settings, then try again."
-    } else {
-        "$name rejected its API key. Remove it in Settings and add it again with a working key, then try again."
-    }
-}
-
-pub fn track_login_verdict(
-    success: bool,
-    proves_login: bool,
-    stdout: [u8],
-    is_subscription: bool,
-    name: str,
-) -> LoginVerdict {
-    if success {
-        if proves_login { return .Clear }
-        return .Pass
-    }
-    let value: std.json.Value = parse_json_bytes(stdout) ?? .Null
-    let code: str = match json_field(value, "code") {
-        .Some(v) => json_string(v) ?? "worker",
-        .None => "worker",
-    }
-    if code != CODE_AUTH { return .Pass }
-    let provider_message: str = match json_field(value, "error") {
-        .Some(v) => json_string(v) ?? "no message",
-        .None => "no message",
-    }
-    .Refused { provider_message, message: login_refused_message(is_subscription, name) }
 }
 
 /// The parsed recipe-generation reply after normalization.
@@ -196,15 +39,6 @@ pub fn dedupe_sources(sources: Vec<recipe.Source>) -> Vec<recipe.Source> {
         }
     }
     out
-}
-
-priv fn decode_recipe_source(v: std.json.Value) -> Result<recipe.Source, AiError> {
-    try {
-        let s: recipe.Source = std.json.decode<recipe.Source>(canonical_json(v))?
-        .Ok(s)
-    } catch {
-        std.json.Bad { .. } => .Err(AiError.Ai),
-    }
 }
 
 /// Why a generated recipe was refused, with only metadata safe to log.
@@ -277,104 +111,4 @@ pub struct ChatReply {
     pub offer: str
     pub proposal: Option<recipe.Proposal>
     pub sources: Vec<recipe.Source>
-}
-
-/// Decodes a chat reply the way serde_json::from_value::<ChatReply> does.
-pub fn decode_chat_reply(value: std.json.Value) -> Result<ChatReply, AiError> {
-    match value {
-        .Object { .. } => (),
-        _ => return .Err(AiError.Ai),
-    }
-    let reply: str = match json_field(value, "reply") {
-        .Some(v) => match json_string(v) { .Some(s) => s, .None => return .Err(AiError.Ai) },
-        .None => return .Err(AiError.Ai),
-    }
-    let label: str = match json_field(value, "label") {
-        .Some(v) => match json_string(v) { .Some(s) => s, .None => return .Err(AiError.Ai) },
-        .None => "",
-    }
-    let offer: str = match json_field(value.clone(), "offer") {
-        .Some(v) => match json_string(v) { .Some(s) => s, .None => return .Err(AiError.Ai) },
-        .None => "",
-    }
-    let proposal: Option<recipe.Proposal> = match json_field(value.clone(), "proposal") {
-        .Some(.Null) | .None => .None,
-        .Some(v) => {
-            let decoded: Result<recipe.Proposal, std.json.Bad> = try {
-                std.json.decode<recipe.Proposal>(canonical_json(v))?
-            }
-            match decoded {
-                .Ok(p) => .Some(p),
-                .Err(_) => return .Err(AiError.Ai),
-            }
-        }
-    }
-    let sources: Vec<recipe.Source> = match json_field(value, "sources") {
-        .None => [],
-        .Some(.List { items }) => {
-            let out: Vec<recipe.Source> = Vec.with_capacity(items.len())
-            for i in 0..items.len() {
-                match decode_recipe_source(items.get(i).clone()) {
-                    .Ok(s) => out.push(s),
-                    .Err(e) => return .Err(e),
-                }
-            }
-            out
-        }
-        .Some(_) => return .Err(AiError.Ai),
-    }
-    .Ok(ChatReply { reply, label, offer, proposal, sources })
-}
-
-/// Accepts a cleanMedia reply's cleanedText: trimmed, non-empty, at most 24000 characters.
-pub fn decode_cleaned_text(value: std.json.Value) -> Result<str, AiError> {
-    let raw: str = match json_field(value, "cleanedText") {
-        .Some(v) => match json_string(v) { .Some(s) => s, .None => return .Err(AiError.Ai) },
-        .None => return .Err(AiError.Ai),
-    }
-    let text: str = mediatext.uni_trim(raw)
-    if text.is_empty() { return .Err(AiError.Ai) }
-    let chars: u64 = 0
-    for _c: u32 in text.chars() { chars += 1u64 }
-    if chars > MAX_CLEANED_RECIPE_CHARS { return .Err(AiError.Ai) }
-    .Ok(text)
-}
-
-/// What decoding a model discovery run produced.
-@derive(Eq)
-pub enum ModelsOutcome {
-    Models {
-        models: Vec<str>
-    }
-    /// Non-success status: code and message for the log; caller uses an empty list.
-    Failed {
-        failure: WorkerFailure
-    }
-    /// Success status but stdout is not JSON: caller fails with Ai.
-    BadReply
-}
-
-/// Decodes a listModels run: non-success is Failed, unreadable success is BadReply, and models
-/// keeps only string entries in array order (empty for a missing/non-array field).
-pub fn decode_models_reply(success: bool, stdout: [u8]) -> ModelsOutcome {
-    if !success {
-        return .Failed { failure: decode_worker_failure(stdout) }
-    }
-    let value: std.json.Value = match parse_json_bytes(stdout) {
-        .Some(v) => v,
-        .None => return .BadReply,
-    }
-    let out: Vec<str> = []
-    match json_field(value, "models") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() {
-                match json_string(items.get(i).clone()) {
-                    .Some(s) => out.push(s),
-                    .None => (),
-                }
-            }
-        }
-        _ => (),
-    }
-    .Models { models: out }
 }

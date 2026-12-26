@@ -18,11 +18,9 @@ features stay independent of `app` and of each other.
 - `photos.PhotoJobs`
 - `recipes.RecipeHooks`
 
-`app.main` (`app.run(false)`) logs the list and exits with status 1 **before
+`app.main` logs the list and exits with status 1 **before
 serving** while any name is missing or not ready. There is no environment switch
-to skip this check. `app_preview.main` calls `app.run(true)` for partial-join
-parity builds only: it prints a loud warning on stderr and continues, and its
-package is never copied into the production image.
+to skip this check.
 
 ## Required hooks and their production layers
 
@@ -46,7 +44,7 @@ Every layer below has `ready() == true`; the default/missing/test layers return
 ## Other production seams (feature interfaces, not readiness-checked)
 
 These are `shareable service` or `web.Feature` layers in the same chain that
-have no `ready()` requirement and are checked by tests/parity instead:
+have no `ready()` requirement and are checked by tests instead:
 
 - **Transport/session:** `web.Feature.End`, `site.Site`, `accounts.Accounts`,
   `accounts.CookieGate`, `web.Web.Exchange`, `web.Web.Worker`,

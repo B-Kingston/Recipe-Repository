@@ -248,7 +248,6 @@ pub fn run_wired(
     handle: http.ServerHandle,
     signals: std.sys.SignalWatcher,
     hub_key: std.crypto.SipKey,
-    accept_missing_hooks: bool,
     move mode: WiredMode,
 ) -> WiredOutcome needs {
     sql.Db, sqlite.Db, std.Log, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
@@ -351,7 +350,7 @@ pub fn run_wired(
         http.PipeLane.None,
     } {
         let missing: Vec<str> = missing_hooks()
-        if missing.len() > 0u64 && !accept_missing_hooks {
+        if missing.len() > 0u64 {
             let names: str = ""
             for name in missing.clone() {
                 if names.len() > 0u64 { names.push(", ") }
@@ -360,14 +359,6 @@ pub fn run_wired(
             std.Log.error("required hooks are not ready", [std.log.Field.Str("hooks", names.clone())])
             http.BoundServer.close(move srv)
             return WiredOutcome.Refused { message: "required hooks are not ready: $names" }
-        }
-        if missing.len() > 0u64 {
-            let names: str = ""
-            for name in missing.clone() {
-                if names.len() > 0u64 { names.push(", ") }
-                names.push(name.clone())
-            }
-            std.sys.Stdio.eprintln("WARNING: app_preview accepts missing required hooks: $names")
         }
         let loaded_err: str = match (try { accounts.load_live_tokens()? }) {
             .Ok(n) => {
@@ -438,19 +429,18 @@ pub fn run_wired(
 
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Stdio } {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MallocTuning } {
-        run(false)
+        run()
     }
 }
 
-/// The shared entry used by `main` (strict) and `pkg/app_preview` (parity preview only).
-pub fn run(accept_missing_hooks: bool) -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, MallocTuning } {
+priv fn run() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, MallocTuning } {
     provide { std.sys.ProcSys, proc.Runner.Live, proc.Observer.Silent, BackupState.Memory, BackupHealth } {
         tune_allocator()
-        run_inner(accept_missing_hooks)
+        run_inner()
     }
 }
 
-priv fn run_inner(accept_missing_hooks: bool) -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, proc.Runner, proc.Observer, BackupState, site.HealthDetail } {
+priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.ProcSys, proc.Runner, proc.Observer, BackupState, site.HealthDetail } {
         let args: Vec<str> = std.os.args()
         for i in 0u64..args.len() {
             if args[i] == "--backup-accept" {
@@ -667,7 +657,7 @@ priv fn run_inner(accept_missing_hooks: bool) -> u8 needs { std.sys.Host, std.sy
                     scope {
                         let backup_bg = fork { backup_loop(db_path.clone(), backup_dir.clone()) }
                         let outcome: WiredOutcome = run_wired(
-                            cfg.clone(), pool, srv, handle, signals, hub_key, accept_missing_hooks, WiredMode.Serve,
+                            cfg.clone(), pool, srv, handle, signals, hub_key, WiredMode.Serve,
                         )
                         Stop.request()
                         backup_bg.join_ok()

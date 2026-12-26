@@ -137,9 +137,7 @@ pub shareable service DevicesPanel default DevicesPanel.Unavailable {
 
 pub layer DevicesPanel.Unavailable: DevicesPanel {
     fn ready() -> bool { false }
-    /// Production refuses to start while this layer is installed; `app_preview` still
-    /// renders the Settings page with an empty Devices block until `pkg/syncapi` provides
-    /// the real layer.
+    /// Production refuses to start while this layer is installed.
     fn panel(_user_id: str, _flash: str, _extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
         views.DevicesPanel { devices: [], pairing: .None, notice: "", error: "" }
     }

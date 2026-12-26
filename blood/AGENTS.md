@@ -1,10 +1,9 @@
 # Blood backend
 
-The Rust backend in `../src`, being rewritten in Blood 0.0.22. Plan and decisions:
-`../docs/blood-plan.md`. The Rust code is the specification and is not changed.
+The whole server, in Blood 0.0.22. See `../AGENTS.md` for the behaviour it must keep.
 
 - Packages live in `pkg/<name>/`, one `package.blood` each, with the smallest `caps`.
-- Builds and tests run in Docker through `tools/bd CMD`; `tools/gate` is the finish gate.
+- Builds and tests run in Docker through `tools/bd CMD`.
 - Load the `blood` skill before writing Blood. Look signatures up; do not guess them.
   Blood's source is at `/tmp/opencode/ref/blood-src` (read only, tag v0.0.22).
 - A runtime trap ends the whole server. On anything a request, a file, a child process or

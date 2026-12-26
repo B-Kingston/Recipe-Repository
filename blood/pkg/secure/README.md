@@ -52,11 +52,8 @@ password slices supplied by callers are borrowed, not mutated.
 
 ## Proof fixtures
 
-- `testdata/rust_fixtures.txt` was produced by
-  `pkg/secure/tools/rust_oracle` (Rust 1.88, exact crates from the repo `Cargo.lock`, including the
-  real `src/cloud_sync/crypto.rs` and the `auth.rs` password hashing code).
-- `testdata/blood_fixtures.txt` was produced by the Blood implementation and verified by the same
-  Rust oracle (`cargo run --release -- verify-blood path/to/blood_fixtures.txt`).
+- `testdata/rust_fixtures.txt` holds hashes and ciphertexts made by the Rust app this server
+  replaced. Stored passwords are in that format, so it must keep verifying.
 - `cross_tests.blood` opens/verifies the Rust fixtures in Blood; `crypto_tests.blood` holds RFC
   9106, NIST SP 800-38D, RFC 4231, RFC 5869 and FIPS 180 vectors plus rejection tests,
   timing/memory tests for constant-time compare and tag wipes, sign-in queue and key-pool

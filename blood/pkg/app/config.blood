@@ -20,7 +20,6 @@ pub fn load_config() -> base.Config needs { std.sys.Env } {
     cfg.public_base_url = std.sys.Env.var("PUBLIC_BASE_URL")
     cfg.cloud_sync_url = std.sys.Env.var("CLOUD_SYNC_URL")
     cfg.temp_dir = std.sys.temp_dir_for(std.path.host_flavor())
-    cfg.parity_allow_private_ai_hosts = base.env_bool("PARITY_ALLOW_PRIVATE_AI_HOSTS", false)
     cfg
 }
 

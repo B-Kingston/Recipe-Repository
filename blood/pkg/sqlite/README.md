@@ -9,8 +9,4 @@ never says `ok`.
 
 Migration `0100_portable_sync_triggers.sql` also adds `sync_deletions`, `sync_changes`
 and `sync_photo_index_doc` for backup verification and sync lookup, plus the per-device
-`sync_devices.ignored_recipes` count used by the Settings Devices notice. The planned cutover order is first Rust with 0100, then Blood: take a checked backup,
-confirm the live database is still at migration 34, start a Rust build containing the same
-0100 once, stop it, then start Blood. After 0100 has been applied, only a Rust build that
-knows migration 0100 can open the database again (older builds stop with
-`VersionMissing(100)`).
+`sync_devices.ignored_recipes` count used by the Settings Devices notice.

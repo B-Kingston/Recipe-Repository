@@ -49,14 +49,14 @@ NAMES = {
 
 def main():
     lines = [
-        "/// Translated Askama templates embedded in the binary; kept in sync with templates/*.html by gen_templates.py.",
+        "/// The page templates, embedded in the binary from templates/*.html by gen_templates.py.",
         "namespace views",
         "",
     ]
     for fname, const in NAMES.items():
         text = (TPL / fname).read_text()
         assert '"##' not in text, fname
-        lines.append(f"/// Translated {fname} (Askama source in templates/).")
+        lines.append(f"/// templates/{fname}")
         lines.append(f'pub const {const}: str = r##"{text}"##')
         lines.append("")
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "templates_gen.blood"

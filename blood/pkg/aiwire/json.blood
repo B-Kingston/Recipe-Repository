@@ -178,28 +178,6 @@ pub fn json_i64(v: std.json.Value) -> Option<i64> {
     }
 }
 
-pub fn json_u64(v: std.json.Value) -> Option<u64> {
-    match v {
-        .Number { value } => {
-            let text: str = value.text
-            if text.len() == 0 || text.starts_with("-") { return .None }
-            for i in 0..text.len() {
-                let c: u8 = text.byte(i)
-                if c == '.' || c == 'e' || c == 'E' { return .None }
-            }
-            try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
-        }
-        _ => .None,
-    }
-}
-
-pub fn json_array(v: std.json.Value) -> Option<buf<std.json.Value>> {
-    match v {
-        .List { items } => .Some(items.clone()),
-        _ => .None,
-    }
-}
-
 pub fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     let ob: std.json.ObjectBuilder = std.json.object()
     for e in entries { ob.push(e.0, e.1) }

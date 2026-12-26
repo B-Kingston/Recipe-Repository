@@ -12,8 +12,7 @@ priv fn checksum(s: str) -> u64 {
     h
 }
 
-/// Single-thread timings/allocations per page, reusable buffers, next to Askama
-/// (`s5-oracle bench` measures the Rust side).
+/// Single-thread timings/allocations per page, reusable buffers.
 test "bench: blood per-page timing and allocations (reusable buffers)" {
     provide { std.sys.SystemFs, std.sys.SystemStdio } {
         let iters: u64 = 2000u64

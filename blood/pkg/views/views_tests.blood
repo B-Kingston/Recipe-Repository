@@ -4,114 +4,6 @@ priv fn read_test(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.read_text(path)?
 }
 
-/// Askama emits decimal entities and raw NUL; the engine emits named entities
-/// and U+FFFD. Browsers treat both spellings/NUL the same, and a raw `&` that
-/// is not an entity is the same as `&amp;` in HTML. Compare after these
-/// browser-equivalent canonicalisations; `<`, `>`, `"`, `'` and real
-/// entities still differ when unescaped.
-priv fn norm_html(s: str) -> str {
-    let sb: [u8] = s
-    let n: u64 = sb.len()
-    let out: str = ""
-    let i: u64 = 0u64
-    let at: u64 = 0u64
-    while i < n {
-        let b: u8 = sb[i]
-        if b != 0u8 && b != 38u8 {
-            i += 1u64
-            continue
-        }
-        if at < i { out.push(s[at..i]) }
-        if b == 0u8 {
-            out.push("\u{FFFD}")
-            i += 1u64
-            at = i
-            continue
-        }
-        let rest: view str = s[i..]
-        if rest.starts_with("&amp;") || rest.starts_with("&#38;") {
-            out.push("&amp;")
-            i += 5u64
-        } else if rest.starts_with("&#60;") {
-            out.push("&lt;")
-            i += 5u64
-        } else if rest.starts_with("&lt;") {
-            out.push("&lt;")
-            i += 4u64
-        } else if rest.starts_with("&#62;") {
-            out.push("&gt;")
-            i += 5u64
-        } else if rest.starts_with("&gt;") {
-            out.push("&gt;")
-            i += 4u64
-        } else if rest.starts_with("&#34;") {
-            out.push("&quot;")
-            i += 5u64
-        } else if rest.starts_with("&quot;") {
-            out.push("&quot;")
-            i += 6u64
-        } else if rest.starts_with("&#39;") {
-            out.push("&#39;")
-            i += 5u64
-        } else if rest.starts_with("&apos;") {
-            out.push("&#39;")
-            i += 6u64
-        } else if generic_entity(rest) {
-            out.push("&")
-            i += 1u64
-        } else {
-            out.push("&amp;")
-            i += 1u64
-        }
-        at = i
-    }
-    if at < n { out.push(s[at..n]) }
-    out
-}
-
-priv fn generic_entity(rest: view str) -> bool {
-    if rest.len() < 3u64 || rest.byte(0u64) != 38u8 { return false }
-    let k: u64 = 1u64
-    if k < rest.len() && rest.byte(k) == 35u8 {
-        k += 1u64
-        if k < rest.len() && (rest.byte(k) == 120u8 || rest.byte(k) == 88u8) { k += 1u64 }
-    }
-    let start: u64 = k
-    while k < rest.len() && k <= 32u64 {
-        let c: u8 = rest.byte(k)
-        if c == 59u8 { return k > start }
-        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)
-        if !ok { return false }
-        k += 1u64
-    }
-    false
-}
-
-test "recipe fixture 0000 matches Askama after entity and NUL normalization" {
-    provide { std.sys.SystemFs } {
-        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
-        let view: RecipeView = std.json.decode<RecipeView>(json)?
-        let expected: str = read_test("pkg/views/testdata/recipe_0000.askama.html")?
-        let r = Renderer.new()?
-        let out = std.bytes.Bytes.with_capacity(4096u64)
-        r.render_recipe(view.clone(), mut out)?
-        let got: str = out.to_str()?
-        assert norm_html(got) == norm_html(expected)
-    }
-}
-
-test "settings fixture 0000 matches Askama after entity and NUL normalization" {
-    provide { std.sys.SystemFs } {
-        let json: str = read_test("pkg/views/testdata/settings_0000.json")?
-        let view: SettingsView = std.json.decode<SettingsView>(json)?
-        let expected: str = read_test("pkg/views/testdata/settings_0000.askama.html")?
-        let r = Renderer.new()?
-        let out = std.bytes.Bytes.with_capacity(4096u64)
-        r.render_settings(view.clone(), mut out)?
-        assert norm_html(out.to_str()?) == norm_html(expected)
-    }
-}
-
 test "renderer reuses a cleared output buffer and produces identical bytes" {
     provide { std.sys.SystemFs } {
         let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
@@ -372,7 +264,7 @@ test "computed: sharing join, short run id, scale links and filing summary match
 
 test "computed: version newest, step numbers, group flags, urls not SafeHtml" {
     provide { std.sys.SystemFs } {
-        let vjson: str = read_test("parity/templates/fixtures/version/hand_0000.json")?
+        let vjson: str = read_test("pkg/views/testdata/pages/version.json")?
         let vv: VersionView = std.json.decode<VersionView>(vjson)?
         let vvv: html_template.Value = vv.clone().to_value()
         assert as_bool(field(vvv, "is_newest")) == true
@@ -384,13 +276,13 @@ test "computed: version newest, step numbers, group flags, urls not SafeHtml" {
         vv.versions = [VersionListRow { version: 1, label: "Old", created_at: "", created_display: "" }]
         assert as_bool(field(vv.to_value(), "is_newest")) == false
 
-        let mjson: str = read_test("parity/templates/fixtures/media_debug_run/hand_0000.json")?
+        let mjson: str = read_test("pkg/views/testdata/pages/media_debug_run.json")?
         let mv: MediaDebugRunView = std.json.decode<MediaDebugRunView>(mjson)?
         let mr = mv.to_value()
         assert as_str(field(mr, "short_run_id")) == "abc123"
         assert as_str(field(mr, "run_id")) == "abc123-def456"
 
-        let djson: str = read_test("parity/templates/fixtures/draft/hand_0000.json")?
+        let djson: str = read_test("pkg/views/testdata/pages/draft.json")?
         let dv: DraftView = std.json.decode<DraftView>(djson)?
         let dv_value: html_template.Value = dv.to_value()
         let steps = field(field(dv_value, "recipe"), "steps")

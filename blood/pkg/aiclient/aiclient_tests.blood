@@ -1292,13 +1292,3 @@ test "chat clears label when no edit was applied and keeps search errors redacte
         assert !seen[1].last_texts[0].contains("Exa")
     }
 }
-
-test "web search allows private parity stub hosts only when configured" {
-    provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()) } {
-        https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" },
-            stub_json("{\"results\":[{\"title\":\"Toast\",\"url\":\"https://example.com/toast\",\"content\":\"Butter.\"}]}"))
-        let results: Vec<SearchResult> = web_search(WebSearchConfig { provider: "tavily", api_key: "k", allow_private: true }, "toast")?
-        let seen: Vec<https.Request> = https.StubCtrl.requests()
-        assert seen.len() == 1u64 && seen[0].allow_private_ips && results.len() == 1u64
-    }
-}
