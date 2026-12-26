@@ -528,6 +528,38 @@ test "src/tests/recipes.rs revisions_store_version_snapshots_and_render_read_onl
     }
 }
 
+test "version tabs mark the open version and a saved version lists its ingredients" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Test")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('i1','r','ingredient',0,'Flour','1','cup')", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,optional) VALUES('i2','r','ingredient',1,'Salt',1)", [])?
+        let before: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert !before.contains("Recipe versions")
+        let updated: http.TestRes = http.call_exchange(req_post("/recipes/r", "u1", "title=Edited&plate_name=&description=&servings=4&prep_minutes=&cook_minutes="))
+        assert updated.status == 303u16
+
+        let current: str = text_of(http.call_exchange(req_get("/recipes/r", "u1")))
+        assert current.contains(r#"aria-label="Recipe versions""#)
+        assert current.contains(r#"<span class="version-tab is-current" aria-current="page">Current</span>"#)
+        assert current.contains(r#"<a class="version-tab" href="/recipes/r/versions/1""#)
+        assert current.contains("v1 · Original recipe") && current.contains("v2 · Details edited")
+
+        let saved: str = text_of(http.call_exchange(req_get("/recipes/r/versions/1", "u1")))
+        assert saved.contains(r#"<a class="version-tab" href="/recipes/r">Current</a>"#)
+        assert !saved.contains(r#"href="/recipes/r/versions/1" title="#)
+        assert saved.contains(r#"href="/recipes/r/versions/2""#)
+        assert saved.contains(r#"<span class="ingredient-qty">1 cup</span><span class="block-text">Flour</span>"#)
+        assert saved.contains(r#"<span class="block-text">Salt <em>(optional)</em></span>"#)
+    }
+}
+
 // src/tests/recipes.rs: restoring_a_version_makes_it_current_and_keeps_the_history
 test "src/tests/recipes.rs restoring_a_version_makes_it_current_and_keeps_the_history" {
     provide {
@@ -628,6 +660,30 @@ test "src/tests/recipes.rs deleting_a_recipe_takes_its_frame_candidates_along" {
         assert res.status == 303u16 && header_of(res, "Location") == "/"
         let rows = sql.query_as<IdRow>("SELECT recipe_id AS id FROM recipe_thumbnail_candidates", [])?
         assert rows.len() == 1u64 && rows[0u64].id == "keep"
+    }
+}
+
+test "the delete page names the recipe, offers both ways out and is the owner's only" {
+    provide {
+        std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
+        server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
+        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
+    } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Dal & rice")?
+        let res: http.TestRes = http.call_exchange(req_get("/recipes/r/delete", "u1"))
+        assert res.status == 200u16
+        let page: str = text_of(res)
+        assert page.contains("Delete this recipe?")
+        assert page.contains("“Dal &amp; rice” and every ingredient, step, and source will be removed.")
+        assert page.contains(r#"method="post" action="/recipes/r/delete""#)
+        assert page.contains(r#"href="/recipes/r">Keep recipe</a>"#)
+        assert page.contains(">Delete permanently</button>")
+        let other: http.TestRes = http.call_exchange(req_get("/recipes/r/delete", "u2"))
+        assert other.status == 404u16
     }
 }
 

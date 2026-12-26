@@ -29,23 +29,18 @@ pub fn menu_of(menu: Option<web.AccountMenu>) -> Option<views.AccountMenu> {
 pub shareable service Pages default Pages.Unavailable {
 
     fn recipe(call: web.Call, move view: views.RecipeView, status: u16) -> server.Reply fails { web.Error };
-    fn settings(call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error };
     fn home(call: web.Call, move view: views.HomeView, status: u16) -> server.Reply fails { web.Error };
     fn draft(call: web.Call, move view: views.DraftView, status: u16) -> server.Reply fails { web.Error };
     fn version(call: web.Call, move view: views.VersionView, status: u16) -> server.Reply fails { web.Error };
     fn media_debug(call: web.Call, move view: views.MediaDebugView, status: u16) -> server.Reply fails { web.Error };
     fn media_debug_run(call: web.Call, move view: views.MediaDebugRunView, status: u16) -> server.Reply fails { web.Error };
     fn media_import_run(call: web.Call, move view: views.MediaImportRunView, status: u16) -> server.Reply fails { web.Error };
-    fn onboarding(call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error };
     fn account_delete(call: web.Call, move view: views.AccountDeleteView, status: u16) -> server.Reply fails { web.Error };
     fn account_new(call: web.Call, move view: views.AccountNewView, status: u16) -> server.Reply fails { web.Error };
     fn add_recipe(call: web.Call, move view: views.AddRecipeView, status: u16) -> server.Reply fails { web.Error };
-    fn claude_authorise(call: web.Call, move view: views.ClaudeAuthoriseView, status: u16) -> server.Reply fails { web.Error };
-    fn codex_authorise(call: web.Call, move view: views.CodexAuthoriseView, status: u16) -> server.Reply fails { web.Error };
     fn delete_page(call: web.Call, move view: views.DeleteView, status: u16) -> server.Reply fails { web.Error };
     fn display(call: web.Call, move view: views.DisplayView, status: u16) -> server.Reply fails { web.Error };
     fn draft_expired(call: web.Call, move view: views.DraftExpiredView, status: u16) -> server.Reply fails { web.Error };
-    fn email(call: web.Call, move view: views.EmailView, status: u16) -> server.Reply fails { web.Error };
     fn library_data(call: web.Call, move view: views.LibraryDataView, status: u16) -> server.Reply fails { web.Error };
     fn password_reset(call: web.Call, move view: views.PasswordResetView, status: u16) -> server.Reply fails { web.Error };
     fn setup(call: web.Call, move view: views.SetupView, status: u16) -> server.Reply fails { web.Error };
@@ -75,23 +70,18 @@ priv fn fallback(status: u16) -> http.Response {
 pub layer Pages.Unavailable: Pages {
 
     fn recipe(_call: web.Call, move view: views.RecipeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn settings(_call: web.Call, move view: views.SettingsView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn home(_call: web.Call, move view: views.HomeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn draft(_call: web.Call, move view: views.DraftView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn version(_call: web.Call, move view: views.VersionView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn media_debug(_call: web.Call, move view: views.MediaDebugView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn media_debug_run(_call: web.Call, move view: views.MediaDebugRunView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn media_import_run(_call: web.Call, move view: views.MediaImportRunView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn onboarding(_call: web.Call, move view: views.OnboardingView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn account_delete(_call: web.Call, move view: views.AccountDeleteView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn account_new(_call: web.Call, move view: views.AccountNewView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn add_recipe(_call: web.Call, move view: views.AddRecipeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn claude_authorise(_call: web.Call, move view: views.ClaudeAuthoriseView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn codex_authorise(_call: web.Call, move view: views.CodexAuthoriseView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn delete_page(_call: web.Call, move view: views.DeleteView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn display(_call: web.Call, move view: views.DisplayView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn draft_expired(_call: web.Call, move view: views.DraftExpiredView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn email(_call: web.Call, move view: views.EmailView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn library_data(_call: web.Call, move view: views.LibraryDataView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn password_reset(_call: web.Call, move view: views.PasswordResetView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
     fn setup(_call: web.Call, move view: views.SetupView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
@@ -341,13 +331,6 @@ pub layer Pages.Pool(max_slots: u64): Pages {
         server.Reply.html(status, move html)
     }
 
-    fn settings(call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error } {
-        view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.SettingsView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "settings", move data)?
-        server.Reply.html(status, move html)
-    }
-
     fn home(call: web.Call, move view: views.HomeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.HomeView.to_value(move view)
@@ -390,13 +373,6 @@ pub layer Pages.Pool(max_slots: u64): Pages {
         server.Reply.html(status, move html)
     }
 
-    fn onboarding(call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error } {
-        view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.OnboardingView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "onboarding", move data)?
-        server.Reply.html(status, move html)
-    }
-
     fn account_delete(call: web.Call, move view: views.AccountDeleteView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.AccountDeleteView.to_value(move view)
@@ -418,20 +394,6 @@ pub layer Pages.Pool(max_slots: u64): Pages {
         server.Reply.html(status, move html)
     }
 
-    fn claude_authorise(call: web.Call, move view: views.ClaudeAuthoriseView, status: u16) -> server.Reply fails { web.Error } {
-        view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.ClaudeAuthoriseView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "claude_authorise", move data)?
-        server.Reply.html(status, move html)
-    }
-
-    fn codex_authorise(call: web.Call, move view: views.CodexAuthoriseView, status: u16) -> server.Reply fails { web.Error } {
-        view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.CodexAuthoriseView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "codex_authorise", move data)?
-        server.Reply.html(status, move html)
-    }
-
     fn delete_page(call: web.Call, move view: views.DeleteView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.DeleteView.to_value(move view)
@@ -450,13 +412,6 @@ pub layer Pages.Pool(max_slots: u64): Pages {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.DraftExpiredView.to_value(move view)
         let html: str = render_page(table, bell, active, next_id, cache, "draft_expired", move data)?
-        server.Reply.html(status, move html)
-    }
-
-    fn email(call: web.Call, move view: views.EmailView, status: u16) -> server.Reply fails { web.Error } {
-        view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.EmailView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "email", move data)?
         server.Reply.html(status, move html)
     }
 

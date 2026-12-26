@@ -12,54 +12,13 @@ priv fn checksum(s: str) -> u64 {
     h
 }
 
-/// Single-thread timings/allocations per page, reusable buffers.
-test "bench: blood per-page timing and allocations (reusable buffers)" {
+/// Single-thread timings and allocations for the recipe page, reusing one buffer.
+test "bench: recipe page timing and allocations (reusable buffers)" {
     provide { std.sys.SystemFs, std.sys.SystemStdio } {
         let iters: u64 = 2000u64
-        for page in [0u64, 1u64] {
-            let out = std.bytes.Bytes.with_capacity(65_536u64)
-            let r = Renderer.new()?
-            let len: u64 = 0u64
-            let h: u64 = 0u64
-            if page == 0u64 {
-                let json: str = bench_read("pkg/views/testdata/recipe_0000.json")?
-                let view: RecipeView = std.json.decode<RecipeView>(json)?
-                for _ in 0u64..100u64 { out.clear(); r.render_recipe(view.clone(), mut out)? }
-                let a0: u64 = std.perf.heap_allocs()
-                let t0: u64 = std.perf.now_ns()
-                for _ in 0u64..iters {
-                    out.clear()
-                    r.render_recipe(view.clone(), mut out)?
-                    len = out.len()
-                }
-                let t1: u64 = std.perf.now_ns()
-                let a1: u64 = std.perf.heap_allocs()
-                h = checksum(out.to_str()?)
-                let ns: u64 = t1 - t0
-                let allocs: u64 = a1 - a0
-                let line: str = "blood recipe: iters=$iters bytes=$len total_ms=${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2u64)} ns_per_render=${std.text.fmt_f64_fixed(ns.to_f64() / iters.to_f64(), 1u64)} allocs_per_render=${std.text.fmt_f64_fixed(allocs.to_f64() / iters.to_f64(), 1u64)} checksum=$h"
-                std.sys.Stdio.eprintln(line)
-            } else {
-                let json: str = bench_read("pkg/views/testdata/settings_0000.json")?
-                let view: SettingsView = std.json.decode<SettingsView>(json)?
-                for _ in 0u64..100u64 { out.clear(); r.render_settings(view.clone(), mut out)? }
-                let a0: u64 = std.perf.heap_allocs()
-                let t0: u64 = std.perf.now_ns()
-                for _ in 0u64..iters {
-                    out.clear()
-                    r.render_settings(view.clone(), mut out)?
-                    len = out.len()
-                }
-                let t1: u64 = std.perf.now_ns()
-                let a1: u64 = std.perf.heap_allocs()
-                h = checksum(out.to_str()?)
-                let ns: u64 = t1 - t0
-                let allocs: u64 = a1 - a0
-                let line: str = "blood settings: iters=$iters bytes=$len total_ms=${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2u64)} ns_per_render=${std.text.fmt_f64_fixed(ns.to_f64() / iters.to_f64(), 1u64)} allocs_per_render=${std.text.fmt_f64_fixed(allocs.to_f64() / iters.to_f64(), 1u64)} checksum=$h"
-                std.sys.Stdio.eprintln(line)
-            }
-            assert len > 10_000u64 && h != 0u64
-        }
+        let (ns, allocs, sum) = bench_worker_recipe(iters)?
+        std.sys.Stdio.eprintln("blood recipe: iters=$iters ns_per_render=${ns / iters} allocs_per_render=${allocs / iters} checksum=$sum")
+        assert sum != 0u64
     }
 }
 

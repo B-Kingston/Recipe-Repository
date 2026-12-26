@@ -95,5 +95,5 @@ The binary also accepts `--healthcheck` (compose healthcheck), `--clean-ocr` (re
 ## Testing
 
 - Tests sit beside the code as `*_tests.blood` in each package.
-- Changing a template or its view model: the render test in `pkg/views` must still pass; add a sample input in `pkg/views/testdata/pages/` for a new page.
+- Pages are tested through the routes that serve them: a feature package's tests request the page and assert on what it must show. A new page or template branch gets such a test. `templates_tests.blood` in `views` and `setup` fails when an edited template was not embedded again.
 - Touching `web/src` or htmx attributes in templates: typecheck, build, and check the pages in a browser. Touching validation or SQL: run the tests.
