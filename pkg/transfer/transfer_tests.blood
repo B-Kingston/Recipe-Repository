@@ -51,10 +51,6 @@ priv fn seed_user(id: str) needs { sql.Db } fails { sql.Error } {
 
 const SHAKSHUKA: str = r#"{"format":"recipe-repository","version":1,"recipes":[{"title":"Shakshuka","plateName":"Skillet eggs","servings":4,"servingChoices":[1,2,4,6,8],"prepMinutes":10,"cookMinutes":25,"folder":"breakfast","cuisine":"other","ingredients":[{"name":"eggs","quantity":"6","unit":"","optional":false}],"steps":[{"text":"Poach the eggs.","ingredients":["eggs"]}],"sources":[{"title":"Reel","url":"https://example.com/reel"}]}]}"#
 
-priv fn png_bytes() -> Vec<u8> {
-    let decoded: Vec<u8> = try { std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=", .Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
-    decoded
-}
 priv fn png_base64() -> str { "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=" }
 
 priv fn snapshot(title: str) -> str {

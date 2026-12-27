@@ -437,23 +437,6 @@ pub shareable service SearchBackground {
     fn cancelled(id: str) -> bool;
 }
 
-/// Runs the background refresh in place (deterministic tests and threadless callers).
-pub layer SearchBackground.Inline: SearchBackground needs { IndexStore, embed.Embeddings, IndexSlots, std.Log } {
-    fn spawn_refresh(embedder: embed.Embedder, user_id: str) {
-        defer IndexSlots.release(user_id)
-        let result: Result<RefreshOutcome, Error> = try {
-            .Ok(refresh_index(embedder, .Some(user_id.clone()), std.u64.MAX)?)
-        } catch {
-            e => .Err(e),
-        }
-        match result {
-            .Ok(outcome) => std.Log.info("Library search index refreshed", [std.log.Field.Uint("refreshed", outcome.refreshed)]),
-            .Err(error) => std.Log.warn("Background library index refresh failed", [std.log.Field.Str("error", error.message.clone())]),
-        }
-    }
-    fn cancelled(_id: str) -> bool { false }
-}
-
 /// Real background refresh through the server's job lanes. The job's `SearchWork` link does
 /// the work (and releases the claimed `IndexSlots` entry when it ends or is cancelled).
 pub layer SearchBackground.Jobs: SearchBackground needs { web.Jobs, IndexSlots, std.sys.Clock } {

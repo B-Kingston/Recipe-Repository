@@ -496,10 +496,6 @@ priv fn pool_close(move p: Pool) needs { std.sys.Fs } {
     close_all(move writer)
 }
 
-priv fn pool_reader_count(pool: Pool) -> u64 {
-    std.sync.Atomic.load(pool.live_readers, std.sync.Ordering.Acquire)
-}
-
 priv fn recv_pool_channel<T: ?Discard>(pool: Pool, ch: std.sync.Channel<T>) -> T fails { sql.Error } {
     match move std.sync.Channel.recv_timeout<T>(ch, pool.busy_ns) {
         .Ok(value) => move value,

@@ -1,6 +1,16 @@
 /// Tests for the SQLite layer, migrations, and SQL parity.
 namespace sqlite
 
+priv fn pool_reader_count(pool: Pool) -> u64 {
+    std.sync.Atomic.load(pool.live_readers, std.sync.Ordering.Acquire)
+}
+
+/// Apply all pending migrations and discard migration warnings (see [[migrate_report]]).
+priv fn migrate(all: [Migration]) -> u64 needs { sql.Db } fails { MigrateError } {
+    let (count, _warnings) = migrate_report(all)?
+    count
+}
+
 test "memory opens with FULL synchronous, foreign keys, busy timeout and baseline migrations" {
     provide { std.sys.Clock.Fixed, Memory } {
         assert sql.Db.dialect() == sql.Dialect.Sqlite

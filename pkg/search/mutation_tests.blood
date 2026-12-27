@@ -1,12 +1,6 @@
 /// Table-driven regressions for search mutation breaks.
 namespace search
 
-priv fn mt_repeat(text: str, count: u64) -> str {
-    let out: str = ""
-    for _ in 0..count { out.push(text) }
-    out
-}
-
 test "mutation table: notes, addresses, phrases, ranking and keyword terms" {
     // S2: singular and plural notes.
     assert indexing_note(1u64) == "1 recipe is still being indexed, so results may be incomplete."

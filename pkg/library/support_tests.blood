@@ -116,10 +116,6 @@ fn edit_step(text: str, uses: Option<str>) -> BlockEdit {
     BlockEdit { text: text.clone(), quantity: .None, unit: .None, optional: false, step_ingredients: uses.clone() }
 }
 
-fn edit_ingredient(text: str, quantity: Option<str>, unit: Option<str>) -> BlockEdit {
-    BlockEdit { text: text.clone(), quantity: quantity.clone(), unit: unit.clone(), optional: false, step_ingredients: .None }
-}
-
 fn version_labels(user_id: str, recipe_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let rows = recipe_versions(user_id, recipe_id)?
     let out: Vec<str> = []

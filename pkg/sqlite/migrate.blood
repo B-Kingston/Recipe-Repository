@@ -15,7 +15,7 @@ pub fn Migration.checksum(m: Migration) -> [u8; 48] {
     std.crypto.sha384(bytes)
 }
 
-/// Failure from [[migrate]].
+/// Failure from [[migrate_report]].
 @derive(Eq, Show)
 pub enum MigrateError {
     /// A row in `_sqlx_migrations` has `success = false`.
@@ -463,13 +463,7 @@ pub fn migrate_report(all: [Migration]) -> (u64, Vec<str>) needs { sql.Db } fail
     (count, move warnings)
 }
 
-/// Apply all pending migrations and discard migration warnings (see [[migrate_report]]).
-pub fn migrate(all: [Migration]) -> u64 needs { sql.Db } fails { MigrateError } {
-    let (count, _warnings) = migrate_report(all)?
-    count
-}
-
-/// Apply the embedded migrations to the current `sql.Db` (see [[migrate]]).
+/// Apply the embedded migrations to the current `sql.Db`, discarding migration warnings.
 pub fn migrate_embedded() -> u64 needs { sql.Db } fails { MigrateError } {
     migrate_embedded_report()?.0
 }
