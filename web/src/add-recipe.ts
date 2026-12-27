@@ -1,6 +1,6 @@
 /* Add recipe: one card for ideas, recipe links, and reels. Every link typed
  * on the card is pinned under it as a slip, sorted the way the server sorts
- * them (ai::route_prompt): a Facebook or Instagram video is read from the
+ * them (pkg/prompts): a Facebook or Instagram video is read from the
  * video, and its slip names the parts ticked under Video options; any other
  * link is a page for the recipe model. The slips only mirror the textarea,
  * which stays the one field posted, so "remove" edits the text. The video
@@ -23,7 +23,6 @@ namespace Recipes {
   interface ParsedLink {
     host: string;
     path: string;
-    video: boolean;
     canonical: string;
   }
 
@@ -55,7 +54,7 @@ namespace Recipes {
       + hexByte(0x80 | ((code >> 6) & 0x3f)) + hexByte(0x80 | (code & 0x3f));
   }
 
-  /** The WHATWG URL path bytes Rust's url crate keeps for a social link. */
+  /** A social link's path, percent-encoded as the WHATWG URL standard does. */
   function encodePath(path: string): string {
     let out = "";
     for (let i = 0; i < path.length; i += 1) {
@@ -78,69 +77,22 @@ namespace Recipes {
     return out;
   }
 
-  function queryBytes(text: string): number[] {
-    const out: number[] = [];
-    for (let i = 0; i < text.length; i += 1) {
-      const ch = text.charAt(i);
-      if (ch === "+") {
-        out.push(32);
-        continue;
-      }
-      if (ch === "%" && i + 2 < text.length && /^[0-9a-fA-F]{2}$/.test(text.substring(i + 1, i + 3))) {
-        out.push(parseInt(text.substring(i + 1, i + 3), 16));
-        i += 2;
-        continue;
-      }
-      let code = text.charCodeAt(i);
-      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-        const next = text.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
-          i += 1;
-        }
-      }
-      if (code < 0x80) {
-        out.push(code);
-      } else {
-        const encoded = utf8Bytes(code).split("%");
-        for (let at = 1; at < encoded.length; at += 1) out.push(parseInt(encoded[at], 16));
-      }
-    }
-    return out;
+  /** Form-decodes a query key or value to one character per byte. */
+  function queryDecode(text: string): string {
+    return text.replace(/\+/g, " ")
+      .replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)));
   }
 
-  function bytesMatch(bytes: number[], expected: string): boolean {
-    if (bytes.length !== expected.length) return false;
-    for (let i = 0; i < bytes.length; i += 1) {
-      if (bytes[i] !== expected.charCodeAt(i)) return false;
-    }
-    return true;
-  }
-
-  /** The `?v=` id Rust keeps on a Facebook /watch link, or "". */
+  /** The `?v=` id the server keeps on a Facebook /watch link, or "". */
   function watchId(clsHost: string, path: string, query: string): string {
     if (!FACEBOOK.test(clsHost) || path.toLowerCase().indexOf("/watch") < 0) return "";
     const pairs = query.split("&");
     for (let i = 0; i < pairs.length; i += 1) {
       const pair = pairs[i];
       const eq = pair.indexOf("=");
-      const key = eq >= 0 ? pair.substring(0, eq) : pair;
-      const value = eq >= 0 ? pair.substring(eq + 1) : "";
-      if (!bytesMatch(queryBytes(key), "v")) continue;
-      const bytes = queryBytes(value);
-      if (bytes.length < 1 || bytes.length > 100) continue;
-      let okay = true;
-      let id = "";
-      for (let j = 0; j < bytes.length; j += 1) {
-        const b = bytes[j];
-        const allowed = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b === 45 || b === 95;
-        if (!allowed) {
-          okay = false;
-          break;
-        }
-        id += String.fromCharCode(b);
-      }
-      if (okay) return "?v=" + id;
+      if (queryDecode(eq >= 0 ? pair.substring(0, eq) : pair) !== "v") continue;
+      const id = queryDecode(eq >= 0 ? pair.substring(eq + 1) : "");
+      if (/^[A-Za-z0-9_-]{1,100}$/.test(id)) return "?v=" + id;
     }
     return "";
   }
@@ -212,10 +164,10 @@ namespace Recipes {
     }
     if (!valid) return null;
     const watch = watchId(clsHost, encPath, query);
-    return { host: clsHost, path: encPath, video: true, canonical: "https://" + hostLower + encPath + watch };
+    return { host: clsHost, path: encPath, canonical: "https://" + hostLower + encPath + watch };
   }
 
-  /** The word without the punctuation around it, as `ai::prompt_link` reads it. */
+  /** The word without the punctuation around it, as the server reads it. */
   function stripLink(word: string): string {
     return word.replace(/^[(<"']+/, "").replace(/[,.);>"'!?]+$/, "");
   }

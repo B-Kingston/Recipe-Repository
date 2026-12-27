@@ -9,12 +9,11 @@
 namespace Recipes {
   interface ModelList {
     models: string[];
-    selected?: string;
   }
 
-  // The server keeps a model listing for 15 minutes (ai::discover_models), so
-  // a list fetched within that time is still the current one: a save that
-  // swaps the panel in reuses it rather than asking again.
+  // The server keeps a model listing for 15 minutes, so a list fetched within
+  // that time is still the current one: a save that swaps the panel in reuses
+  // it rather than asking again.
   const LIST_FRESH_MS = 15 * 60 * 1000;
   const lists: { [source: string]: { at: number; data: ModelList } } = {};
 
@@ -22,9 +21,9 @@ namespace Recipes {
     return new Date().getTime();
   }
 
-  /** The model list for `source` ("pi", "claude", or an endpoint id), handed
-   * to `done` at once when a fresh one is kept, else fetched. Returns the
-   * request, or null when none was needed. */
+  /** The model list for the endpoint id `source`, handed to `done` at once
+   * when a fresh one is kept, else fetched. Returns the request, or null when
+   * none was needed. */
   function modelList(source: string, done: (data: ModelList | null) => void): XMLHttpRequest | null {
     const kept = lists[source];
     if (kept && now() - kept.at < LIST_FRESH_MS) {
@@ -37,14 +36,6 @@ namespace Recipes {
     });
   }
 
-  // Refresh (a subscription's check form) lists the models anew, so the
-  // lists kept here are dropped for the swapped-in panel to fetch again.
-  document.addEventListener("submit", (event) => {
-    const form = event.target as HTMLElement;
-    if (form.id === "check-codex") delete lists.pi;
-    if (form.id === "check-claude") delete lists.claude;
-  });
-
   function option(id: string, selected: boolean): HTMLOptionElement {
     const element = document.createElement("option");
     element.value = id;
@@ -53,16 +44,8 @@ namespace Recipes {
     return element;
   }
 
+  // Suggestions for a provider panel's free-text model field.
   function fill(panel: HTMLElement, data: ModelList): void {
-    const select = panel.querySelector("select");
-    if (select) {
-      const keep = select.value || data.selected || "";
-      const models = data.models.slice();
-      if (keep && models.indexOf(keep) === -1) models.unshift(keep);
-      select.innerHTML = "";
-      each(models, (id) => select.appendChild(option(id, id === keep)));
-      return;
-    }
     const list = panel.querySelector("datalist");
     if (!list || data.models.length === 0) return;
     list.innerHTML = "";
@@ -104,7 +87,7 @@ namespace Recipes {
     status.hidden = !text;
   }
 
-  function wireAutosave(form: HTMLFormElement, scope: string, canSave?: () => boolean): () => void {
+  function wireAutosave(form: HTMLFormElement, scope: string): () => void {
     form.className += " autosave-on";
     const status = form.querySelector("[data-autosave-status]") as HTMLElement | null;
     let timer = 0;
@@ -126,7 +109,6 @@ namespace Recipes {
       form.dispatchEvent(event);
     }
     return () => {
-      if (canSave && !canSave()) return;
       dirty = true;
       setAutosaveStatus(status, "Unsaved changes", false);
       if (timer) window.clearTimeout(timer);
@@ -148,9 +130,7 @@ namespace Recipes {
 
     function load(provider: string): void {
       const panel = panels[provider];
-      // A subscription that is not connected shows its sign-in link instead
-      // of a model field, so there is nothing to fill.
-      if (!panel || loaded[provider] || !panel.querySelector("select, datalist")) return;
+      if (!panel || loaded[provider]) return;
       loaded[provider] = true;
       modelList(provider, (data) => {
         if (!data || !data.models) { loaded[provider] = false; return; }
@@ -186,19 +166,7 @@ namespace Recipes {
     each(radios, (radio) => radio.addEventListener("change", sync));
     sync();
 
-    // Autosave, except while an unconnected subscription is picked: its
-    // panel has no model field yet (only the sign-in link), and the
-    // server would refuse Claude until it is connected.
-    const schedule = wireAutosave(form, "ai", () => {
-      let ok = true;
-      each(radios, (radio) => {
-        const input = radio as HTMLInputElement;
-        if (!input.checked || (input.value !== "pi" && input.value !== "claude")) return;
-        const panel = panels[input.value];
-        if (panel && !panel.querySelector("select")) ok = false;
-      });
-      return ok;
-    });
+    const schedule = wireAutosave(form, "ai");
     form.addEventListener("change", schedule);
     form.addEventListener("input", schedule);
   }
@@ -209,7 +177,7 @@ namespace Recipes {
     const provider = form.querySelector("#cleaner_provider") as HTMLSelectElement | null;
     const model = form.querySelector("#cleaner_model") as HTMLSelectElement | null;
     if (!provider || !model) return;
-    // R1: the model starts as plain text ("Provider's model") behind a
+    // The model starts as plain text ("Provider's model") behind a
     // toggle; choosing "Use provider's model" again clears the override
     // and saves that like any other change.
     const wrap = form.querySelector("[data-cleaner-modelwrap]") as HTMLElement | null;
@@ -365,7 +333,7 @@ namespace Recipes {
     }
     function begin(event: Event): void {
       const target = event.target as HTMLElement | null;
-      if (target && /^(button|a|input)$/i.test(target.tagName) && target.tagName !== "INPUT") return;
+      if (target && /^(button|a)$/i.test(target.tagName)) return;
       const x = pointX(event);
       if (x === null) return;
       dragging = true;

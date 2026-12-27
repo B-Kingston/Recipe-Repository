@@ -469,10 +469,6 @@ label.inline input { margin-top: 0; }
 .toggle-row input[type=radio] { flex: none; }
 .toggle-row .codex-status { margin-left: 0; }
 .toggle-row .muted { font-weight: 400; }
-.provider-row { cursor: default; }
-.provider-row > label { display: flex; flex: 1 1 auto; align-items: center; gap: 4px 12px; flex-wrap: wrap; margin: 0; font: inherit; cursor: pointer; }
-.provider-actions { display: flex; flex: none; gap: 8px; margin-left: auto; }
-.provider-actions .button.compact, .provider-actions button.compact { min-height: 34px; padding: 0 13px; font-size: 13px; }
 .choice-text { display: flex; flex: 1 1 0; flex-direction: column; gap: 2px; min-width: 0; }
 .check-row { display: flex; align-items: baseline; gap: .5rem; margin: 1rem 0 .2rem; font: 700 14.5px/1.4 var(--sans); }
 .check-row input { margin-top: 0; }
@@ -1064,7 +1060,6 @@ label > input[type=checkbox] { margin-right: 8px; }
 .source-disclosure[open] summary::after { content: "\2212"; }
 .source-disclosure summary:hover { box-shadow: inset 0 0 0 2px var(--cobalt); }
 /* The owner's Share-with-group pill, and a member's "Shared by" label. */
-.share-toggle { margin: 0; }
 .share-pill {
   display: inline-flex;
   align-items: center;
@@ -1434,33 +1429,6 @@ body.chat-expanded { overflow: hidden; }
 .still-viewer-next { right: 2vw; top: 50%; transform: translateY(-50%); }
 body.still-viewer-open { overflow: hidden; }
 
-/* The Settings sign-in popup (auth-popup.ts): a sign-in page's #auth-flow,
-   heading and blocks, on a scrolling backdrop. */
-.auth-popup {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 90;
-  overflow-y: auto;
-  padding: 8vh 16px 24px;
-  background: rgba(17, 26, 34, .45);
-}
-.auth-popup-card {
-  position: relative;
-  width: min(100%, 640px);
-  margin: 0 auto;
-  padding: 26px 24px 8px;
-  border-radius: var(--radius); corner-shape: var(--corner-shape);
-  background: var(--ground);
-  box-shadow: var(--shadow-lift);
-}
-.auth-popup-close { position: absolute; top: 10px; right: 10px; min-width: 44px; min-height: 44px; padding: 4px 10px; font-size: 22px; line-height: 1; }
-.auth-popup .form-intro { margin-bottom: 16px; padding-right: 48px; }
-.auth-popup .form-intro h1 { font-size: 1.8rem; }
-body.auth-popup-open { overflow: hidden; }
-
 /* The dish-photo prompt (recipe.ts): clicking the recipe's plate opens a
    choice of uploading an image or taking a photo. */
 .photo-prompt {
@@ -1639,7 +1607,6 @@ body.photo-prompt-open { overflow: hidden; }
 }
 .codex-status--connected { background: var(--green-wash); color: var(--green-ink); }
 .codex-status--missing { background: var(--red-wash); color: var(--red-ink); }
-.codex-user-code { margin: 6px 0 12px; color: var(--cobalt-deep); font: 700 28px/1.2 var(--mono); letter-spacing: .12em; }
 
 /* Draft evidence from a video import */
 .evidence-panel { margin: 24px 0 18px; }
@@ -1837,7 +1804,7 @@ body.htmx-request::before {
 @media print {
   body { background: white; }
   .ingredients-section { box-shadow: none; }
-  .utility-bar, .back-link, .version-tabs, .card-actions, .recipe-meta, .serves-picker, .source-disclosure, .serves-toggle, .chart-view, .recipe-chat, .chat-overlay, .add-block, .recipe-notes, .thumb-manage, .recipe-details-form, .hero-plate { display: none; }
+  .utility-bar, .back-link, .version-tabs, .card-actions, .recipe-meta, .serves-picker, .source-disclosure, .chart-view, .recipe-chat, .chat-overlay, .add-block, .recipe-notes, .thumb-manage, .recipe-details-form, .hero-plate { display: none; }
   .recipe-sheet .card-body { display: none; }
   .print-standard { display: block; }
   .app-shell { width: 100%; padding: 0; }
@@ -1858,11 +1825,6 @@ body.htmx-request::before {
   .card-actions .view-toggle .view-tab { flex: 1 1 0; justify-content: center; }
 }
 
-/* Servings picker beside the facts: the view toggle's pills, a little
-   tighter, with its label inside the wash. */
-.serves-toggle { align-items: center; flex-wrap: wrap; }
-.serves-toggle .view-tab { min-height: 34px; padding: 0 12px; }
-.serves-toggle-label { padding: 0 8px 0 12px; color: var(--cobalt-deep); font: 700 12px/1 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; }
 .serves-note { margin: 0; font-size: 14px; }
 
 /* Settings: the Group block's member list, pending invites, and the link of
@@ -2047,7 +2009,6 @@ body.htmx-request::before {
 .ai-tile.sel .chk { display: block; }
 .ai-tile .st { display: flex; align-items: center; gap: 6px; margin-top: 7px; font-size: 12.5px; font-weight: 700; color: var(--green-ink); }
 .ai-tile .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green-ink); flex: none; }
-.ai-tile .dot-off { background: transparent; box-shadow: inset 0 0 0 2px var(--border); }
 .ai-tile .key { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; }
 .ai-tile .mdl { display: block; margin-top: 3px; font-family: var(--mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .ai-tile .codex-status { margin: 7px 0 0; }
@@ -2205,28 +2166,6 @@ form.autosave-on .autosave-save { display: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.onboarding-cue {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  margin: 0 0 16px;
-  padding: 8px 14px;
-  border-radius: 999px; corner-shape: var(--corner-shape);
-  background: var(--cobalt-wash);
-  color: var(--cobalt-deep);
-  font: 700 13px/1.2 var(--sans);
-}
-.onboarding-dots { display: inline-flex; flex: none; gap: 6px; }
-.onboarding-dots span {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--cobalt-pale);
-}
-.onboarding-dots .is-current { background: var(--cobalt); }
-.onboarding-dots .is-done { background: var(--green-ink); }
 .onboarding-message { margin: 20px 0 0; }
 .onboarding-current {
   display: flex;
@@ -2302,13 +2241,6 @@ form.autosave-on .autosave-save { display: none; }
   margin: 0;
   color: var(--ink-strong);
   font: 800 1.45rem/1.15 var(--display);
-}
-.onboarding-provider-kind {
-  color: var(--muted);
-  font: 700 .78rem/1.1 var(--sans);
-  letter-spacing: .04em;
-  text-transform: uppercase;
-  vertical-align: middle;
 }
 .onboarding-provider .deck { color: var(--body); font: 15px/1.55 var(--sans); }
 .onboarding-points {
