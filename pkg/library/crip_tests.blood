@@ -3,7 +3,7 @@ namespace library
 @derive(crip.SqlRival)
 priv fn foe() needs { sql.Db } fails { sql.Error } {}
 
-priv fn crip_setup() -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+priv fn crip_setup() -> bool needs { sql.Db } {
     let migrated: bool = match (try { let _ = sqlite.migrate_embedded()?; true }) {
         .Ok(v) => v,
         .Err(_) => false,

@@ -36,7 +36,7 @@ pub fn update_library_view(call: web.Call) -> server.Reply needs { sql.Db, std.s
 /// `POST /library/sort`: the Sort now button on Not sorted yet. A page never
 /// waits for the sidecar; this does, so the reload shows the recipes filed,
 /// or says why they are not.
-pub fn sort_library(call: web.Call) -> server.Reply needs { Sorter, web.Jobs } fails { web.Error } {
+pub fn sort_library(call: web.Call) -> server.Reply needs { Sorter, web.Jobs } {
     if !Sorter.available() { return server.flash_redirect("/", "sort_failed") }
     if !web.Jobs.enter_slow(web.SlowWork.Search) { return server.flash_redirect("/", "sort_failed") }
     defer web.Jobs.leave_slow(web.SlowWork.Search)
@@ -263,7 +263,7 @@ pub layer Home: web.Feature needs { web.Feature, pages.Pages, sqlite.Db, Search,
             R_HOME => library_page(call)?,
             R_LIBRARY_VIEW => update_library_view(call)?,
             R_FILING => update_filing(call)?,
-            R_LIBRARY_SORT => sort_library(call)?,
+            R_LIBRARY_SORT => sort_library(call),
             _ => fail web.Error.NotFound,
         }
 

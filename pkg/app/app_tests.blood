@@ -318,9 +318,9 @@ priv fn run_probe(cfg: base.Config, move reqs: Vec<http.TestReq>) -> WiredOutcom
 }
 
 priv fn probe_responses(cfg: base.Config, move reqs: Vec<http.TestReq>) -> Vec<http.TestRes> needs {
-    std.Log, std.sys.Stdio, sql.Db, sqlite.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.Log, sql.Db, sqlite.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals,
-    proc.Runner, proc.Observer, BackupState, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
+    proc.Runner, proc.Observer, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
     std.sys.Process, std.sys.ProcSys,
 } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     match run_probe(cfg, move reqs)? {

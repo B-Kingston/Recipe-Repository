@@ -4,8 +4,8 @@ namespace library
 /// First source URL that is a supported social-video post.
 pub fn social_source_url(sources: [recipe.Source]) -> Option<str> {
     for source in sources {
-        let found: Option<str> = try { .Some(mediatext.canonical_social_url(source.url)?) } catch { _ => .None }
-        if found is .Some(_) { return found }
+        let found: Result<str, mediatext.UrlError> = try { .Ok(mediatext.canonical_social_url(source.url)?) } catch { e => .Err(e) }
+        if found is .Ok(url) { return .Some(url) }
     }
     .None
 }

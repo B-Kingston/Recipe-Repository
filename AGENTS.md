@@ -91,14 +91,14 @@ All builds, tests, and installs run in Docker, never on the host.
 ```sh
 # Server. BD_IMAGE names the toolchain image (default blood-dev:0.0.22).
 tools/bd blood check
-tools/bd blood test
+tools/bd blood test --timeout 300
 # Browser code.
 docker run --rm -v "$PWD":/app -w /app node:22.23.4-bookworm-slim \
   sh -c 'npm ci && npm run typecheck && npm run build:web'
 docker build .
 ```
 
-`tools/gate` runs check, lint and tests, but lint currently reports warnings and stops it before the tests, so run `check` and `test` yourself.
+`tools/gate` runs check, lint and tests. CI (`.github/workflows/ci.yml`) runs the same plus `bandage` (dead code and dependency lists), the browser build and the production image.
 
 Do not start the stack by hand. Deploy with `./deploy.sh [target]` (gitignored, host-specific: builds, backs up the live database, `docker compose up -d`, waits for `/healthz`). `AGENTS.local.md`, when present, has this machine's rules.
 

@@ -138,9 +138,9 @@ priv fn parse_number(raw: [u8]) -> Value fails { JsonError } {
         fail JsonError { at: 0u64, message: "invalid number" }
     }
     let text: str = std.text.from_utf8_lossy(raw)
-    let whole: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+    let whole: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
     if whole is .Some(n) { return .Number { value: .Pos(n) } }
-    let signed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+    let signed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
     // `-0` is the float -0.0.
     if signed is .Some(n) && n < 0i64 { return .Number { value: .Neg(n) } }
     .Number { value: .Float(f.to_bits()) }

@@ -1,6 +1,6 @@
 namespace library
 
-priv fn tx_apply_recipe(user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn tx_apply_recipe(user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let outcome = sql.tx_write(|mut tx: sql.Tx| -> SyncApplyOutcome {
         let v = apply_synced_recipe(tx, user_id, synced)?
         v

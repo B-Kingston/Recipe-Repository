@@ -316,7 +316,7 @@ priv fn signup_through_invite(call: web.Call) -> server.Reply needs { sql.Db, st
 }
 
 /// `POST /recipes/{id}/share`: the owner shares a recipe with their group, or stops sharing.
-priv fn update_share(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+priv fn update_share(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
     let id: str = call.param("id")?
     let form: web.Form = call.form()?
     let shared: bool = (form.get("shared") ?? "") == "on"

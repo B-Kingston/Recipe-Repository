@@ -20,7 +20,7 @@ test "unicode classes and whitespace follow Rust 1.88" {
     assert char_is_whitespace(9u32) && char_is_whitespace(32u32) && char_is_whitespace(0x3000u32)
     assert !char_is_whitespace(0x200bu32)
     assert trim_unicode(" \u{a0}hi\t\n") == "hi"
-    assert trim_start_unicode(" \u{a0}hi ") == "hi "
+    assert own_view(trim_start_unicode_view(" \u{a0}hi ")) == "hi "
     assert trim_end_unicode(" hi ") == " hi"
     assert split_whitespace(" a\u{a0}b  c ") == ["a", "b", "c"]
     assert split_alphanumeric_words("Pad_thai 2x") == ["Pad", "thai", "2x"]
@@ -51,7 +51,7 @@ test "unicode whitespace table includes next line and other non-ascii spaces" {
         assert char_is_whitespace(cp)
         let padded: str = "${ch}word${ch}"
         assert trim_unicode(padded) == "word"
-        assert trim_start_unicode(padded) == "word${ch}"
+        assert own_view(trim_start_unicode_view(padded)) == "word${ch}"
         assert trim_end_unicode(padded) == "${ch}word"
         assert split_whitespace("a${ch}b") == ["a", "b"]
         assert split_whitespace("a${ch}b").len() == 2

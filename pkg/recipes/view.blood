@@ -50,8 +50,8 @@ pub fn option_number(n: Option<i64>) -> str {
 /// The first supported social-video link, as the recipe stores it.
 pub fn stored_social_url(sources: [recipe.Source]) -> Option<str> {
     for source in sources {
-        let ok: bool = try { let _ = mediatext.canonical_social_url(source.url)?; true } catch { _ => false }
-        if ok { return .Some(source.url.clone()) }
+        let found: Result<str, mediatext.UrlError> = try { .Ok(mediatext.canonical_social_url(source.url)?) } catch { e => .Err(e) }
+        if found is .Ok(_) { return .Some(source.url.clone()) }
     }
     .None
 }

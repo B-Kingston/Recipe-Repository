@@ -164,7 +164,7 @@ priv fn delete_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db 
     pages.Pages.delete_page(call, move view, 200u16)?
 }
 
-priv fn delete_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+priv fn delete_recipe(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let _ = try { library.delete_recipe(user_id, id)? } catch { e => fail db_error(e) }
@@ -195,7 +195,7 @@ priv fn restore_version(call: web.Call) -> server.Reply needs { sql.Db, RecipeHo
     redirect_recipe(id)
 }
 
-priv fn delete_version(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { web.Error } {
+priv fn delete_version(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
     let id: str = call.param("id")?
     let version: i64 = path_version(call)?
     let user_id: str = call.session.user_id.clone()

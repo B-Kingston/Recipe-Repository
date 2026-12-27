@@ -16,8 +16,7 @@ ARG TARGETARCH
 RUN --mount=type=cache,id=kindle-recipes-builder-apt-archives,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=kindle-recipes-builder-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git clang-16 lld-16 make binutils \
-    sqlite3 libsqlite3-dev libcurl4-openssl-dev
+    ca-certificates curl git clang-16 lld-16 make binutils
 RUN set -eu; case "${TARGETARCH:-amd64}" in \
       amd64) name=blood-0.0.22-linux-x86_64.tar.gz; sha=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;; \
       arm64) name=blood-0.0.22-linux-arm64.tar.gz; sha=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;; \

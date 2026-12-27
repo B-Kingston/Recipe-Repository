@@ -3,7 +3,7 @@ namespace web
 
 /// A form or path number: an optional leading `+`, then digits, in u64 range.
 pub fn parse_usize(text: str) -> Option<u64> {
-    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
 
 /// Percent-encodes a path for a query value: unreserved and `/` stay, every other byte %XX.

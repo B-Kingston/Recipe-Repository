@@ -126,7 +126,7 @@ priv fn setup_create(call: web.Call) -> server.Reply needs { Passwords, pages.Pa
 // Sign in / out
 // ---------------------------------------------------------------------------
 
-priv fn login_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, base.Settings, std.sys.Clock } fails { web.Error } {
+priv fn login_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock } fails { web.Error } {
     let count: i64 = base.db_ok("counting users", try { user_count()? })?
     if count == 0i64 { return server.Reply.redirect("/setup") }
     let fields: server.Fields = call.ctx.query_fields()
@@ -144,7 +144,7 @@ priv fn login_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, 
     }, 200u16)?
 }
 
-priv fn login_again(call: web.Call, status: u16, error: str, username: str, next: str) -> server.Reply needs { pages.Pages, sql.Db, base.Settings, std.sys.Clock } fails { web.Error } {
+priv fn login_again(call: web.Call, status: u16, error: str, username: str, next: str) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock } fails { web.Error } {
     let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
     pages.Pages.login(call, move views.LoginView {
         error: error.clone(),
@@ -155,7 +155,7 @@ priv fn login_again(call: web.Call, status: u16, error: str, username: str, next
     }, status)?
 }
 
-priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pages.Pages, sql.Db, base.Settings, web.LiveTokens, OnboardingCheck, std.sys.Clock, std.sys.Random, std.Log } fails { web.Error } {
+priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pages.Pages, sql.Db, web.LiveTokens, OnboardingCheck, std.sys.Clock, std.sys.Random, std.Log } fails { web.Error } {
     let form: web.Form = call.form()?
     web.Form.validate(form, ["username", "password", "next"], ["username", "password"])?
     let username_field: str = form.need("username")?
