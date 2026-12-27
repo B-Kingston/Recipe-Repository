@@ -1,6 +1,8 @@
 # Library sync: plan
 
-Status: proposal. Nothing here is built yet.
+Status: the server's self-hosted hub (`pkg/syncapi`) is built; the server does
+not sync to a cloud hub. What follows is the original plan, written against the
+earlier Rust (Axum) server, so its file names and "Rust" details are historical.
 
 ## Goal
 

@@ -305,7 +305,7 @@ export const CASES: Case[] = [
   },
   {
     name: "web-search",
-    proves: "With PI_SEARCH_ENABLED the model searches when the answer depends on facts it should check (hosted search on Codex/Claude/OpenAI/Anthropic, the search API key otherwise) and ends its reply with the URLs it used.",
+    proves: "With PI_SEARCH_ENABLED the model searches when the answer depends on facts it should check (hosted search on OpenAI/Anthropic models that have it, the search API key otherwise) and ends its reply with the URLs it used.",
     usesModel: true,
     async run(context) {
       const { answer } = await ask(context, "Search the web: what minimum internal temperature does the USDA give for egg dishes like this? Put the URL of the page you used at the end.");

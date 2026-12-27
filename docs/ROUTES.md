@@ -2,8 +2,9 @@
 
 Mail and cloud sync are not built: `/forgot`, `/reset/{token}`,
 `/email/verify/{token}` and `/settings/email` answer 404 or "expired", and a
-non-blank `RESEND_API_KEY` stops the server from starting (see `ENV.md`). AI
-providers take API keys only.
+non-blank `RESEND_API_KEY` stops the server from starting (see `ENV.md`). There
+are no `/settings/cloud/*` routes. AI providers take API keys only: there are
+no subscription sign-in routes.
 
 ## Wired routes (130 registrations)
 
@@ -206,35 +207,3 @@ providers take API keys only.
 | GET | `/settings/library-data` |
 | POST | `/settings/library-data` |
 | GET | `/settings/library-data/export` |
-
-## Dropped by design
-
-### Cloud sync settings (12)
-
-| Method | Path | Reason |
-|---|---|---|
-| POST | `/settings/cloud/start` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/verify` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/cancel` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/unlock` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/key` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/new-key` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| GET | `/settings/cloud/show-key` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/sync` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/unlink` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/passphrase` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| GET | `/settings/cloud/delete` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-| POST | `/settings/cloud/delete` | Cloud hub client is not part of this port (`CLOUD_SYNC_URL` is inert). |
-
-### Subscription auth (7)
-
-| Method | Path | Reason |
-|---|---|---|
-| POST | `/settings/check/{provider}` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-| POST | `/settings/disconnect/{provider}` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-| GET | `/settings/authorise-codex` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-| GET | `/settings/authorise-codex/status/{flow_id}` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-| POST | `/settings/authorise-codex/check/{flow_id}` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-| GET | `/settings/authorise-claude` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-| POST | `/settings/authorise-claude` | ChatGPT/Claude subscription sign-in is removed; API-key endpoints only. |
-

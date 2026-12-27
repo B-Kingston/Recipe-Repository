@@ -14,7 +14,7 @@ Not built: sending mail, password recovery by mail, cloud sync from the server, 
 
 | Path | What lives there |
 |---|---|
-| `pkg/app`, `base`, `server`, `web`, `site`, `proc` | Entry point and the one `provide` chain, config, routing, sign-in gate and htmx layer, `/static` and `/healthz`, child processes, backups. |
+| `pkg/app`, `base`, `server`, `web`, `site`, `proc` | Entry point and the one `provide` chain, config, routing, sign-in gate and htmx layer, `/static` and the health checks, child processes, backups. |
 | `pkg/accounts`, `secure`, `groups`, `settings`, `setup` | Accounts and cookie sessions, hashing, groups and AI grants, per-account AI settings and keys, the Settings and onboarding pages. |
 | `pkg/library`, `sqlite` | Recipe tables and most SQL; the database layer and migrations. |
 | `pkg/recipes`, `home`, `notes`, `chat`, `drafts`, `photos`, `transfer` | Recipe pages and versions, library page and folders, notes, recipe chat, Add recipe and drafts, photos, export and import. |
@@ -57,7 +57,7 @@ Every page is rendered from the templates in `pkg/views/templates/` and `pkg/set
 
 ## Accounts and auth (load-bearing)
 
-- Every library route sits behind the cookie gate. Outside it: `/setup`, `/login`, `/logout`, `/logout/all`, `/healthz`, `/display.css`, `/static`, the invite routes under `/invites/{token}`, and the `/v1` sync routes, which use bearer device tokens. No session and no users → `/setup`; otherwise → `/login` (GETs carry `?next=`, accepted only as a local path).
+- Every library route sits behind the cookie gate. Outside it: `/setup`, `/login`, `/logout`, `/logout/all`, `/healthz`, `/healthz/backup`, `/display.css`, `/static`, the invite routes under `/invites/{token}`, and the `/v1` sync routes, which use bearer device tokens. No session and no users → `/setup`; otherwise → `/login` (GETs carry `?next=`, accepted only as a local path).
 - Passwords are Argon2 hashes only; an unknown username costs the same dummy check. A password change verifies the current password first, ends every session of the user, and issues a new one. Never log or return password material.
 - Sessions: the cookie holds 32 random bytes (base64url); the `sessions` table keeps only their SHA-256. A session ends 30 days after last use, extended at most daily. Cookies are `Path=/; HttpOnly; SameSite=Lax`, no `Secure` (plain HTTP on the LAN).
 - Multi-account: `recipe_session` holds the active token and `recipe_accounts` up to 7 others. The account menu lists only this browser's accounts, never the server's other users.
