@@ -8,7 +8,6 @@ mime 0.3.17 over complete bodies (`pkg/http` always buffers the body).
 
 ```blood
 pub const INVALID_BOUNDARY_MESSAGE: str
-pub const PHOTO_BODY_LIMIT: u64
 pub const IMPORT_BODY_LIMIT: u64
 pub fn boundary_of(content_type: view str) -> str fails { InvalidBoundary }
 
@@ -27,7 +26,6 @@ pub struct Limits {
 }
 pub fn Limits.defaults() -> Limits
 pub fn Limits.import() -> Limits
-pub fn Limits.generous() -> Limits
 
 // Error { place: Place, kind: ErrorKind }
 // Place: Headers { part }, Data { part, name: Option<str> }, BetweenParts
@@ -42,7 +40,7 @@ handler may break after `image` even if the tail is malformed). If the next
 `next_part` is called with unread data, it drains that data first like
 multer's `next_field`. `text` reads and decodes like `Field::text()`.
 
-`boundary_of` ports `mime 0.3.17` parsing and `multer::parse_boundary`
+`boundary_of` follows `mime 0.3.17` parsing and `multer::parse_boundary`
 acceptance/preservation (including empty, quoted spaces, 71+ byte and quoted
 punctuation boundaries); every failure uses axum's exact plain-text refusal.
 

@@ -6,9 +6,6 @@ namespace multipart
 /// boundary.
 pub const INVALID_BOUNDARY_MESSAGE: str = "Invalid `boundary` for `multipart/form-data` request"
 
-/// The dish-photo and note-photo route body limit (`DefaultBodyLimit`).
-pub const PHOTO_BODY_LIMIT: u64 = 8 * 1024 * 1024
-
 /// The library JSON import limit (`transfer::IMPORT_LIMIT`).
 pub const IMPORT_BODY_LIMIT: u64 = 64 * 1024 * 1024
 
@@ -73,11 +70,6 @@ pub fn Limits.defaults() -> Limits {
 /// Import route defaults: 64 MiB body, otherwise the same.
 pub fn Limits.import() -> Limits {
     Limits { max_body: IMPORT_BODY_LIMIT }
-}
-
-/// Test defaults: only the 32-header cap stays set.
-pub fn Limits.generous() -> Limits {
-    Limits { max_body: std.u64.MAX, max_parts: std.u64.MAX, max_header_bytes: std.u64.MAX, max_headers: 32 }
 }
 
 /// One part's metadata. Its bytes come from `Cursor.data` / `Cursor.text`.
@@ -508,7 +500,7 @@ priv fn trim_ws_start(d: [u8], from: u64, to: u64) -> u64 {
     i
 }
 
-/// Port of multer 3.1.0 ContentDispositionAttr::extract_from.
+/// As multer 3.1.0 ContentDispositionAttr::extract_from.
 @overflow(wrap)
 priv fn extract_attr(d: [u8], start: u64, end: u64, want_file: bool) -> Option<str> {
     let prefix: [u8] = if want_file { b"filename" } else { b"name" }
@@ -602,7 +594,7 @@ priv fn mime_build(s: [u8], slash: u64, plus: u64, semi_or_end: u64, has_semi: b
     MimeInfo { ok: true, multipart_form_data: is_m, has_param: found, param_s: ps, param_e: pe }
 }
 
-/// Port of mime 0.3.17 `parse` (the subset multer::parse_boundary observes).
+/// As mime 0.3.17 `parse` (the subset multer::parse_boundary observes).
 @overflow(wrap)
 priv fn mime_parse(content_type: view str, want: str) -> MimeInfo {
     let s: [u8] = content_type
