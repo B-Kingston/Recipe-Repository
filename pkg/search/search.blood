@@ -160,10 +160,9 @@ pub fn has_phrase(words: [str], phrase: [str]) -> bool {
     if phrase.len() == 0u64 || phrase.len() > words.len() { return false }
     let start: u64 = 0u64
     while start + phrase.len() <= words.len() {
-        let same: bool = true
-        for j in 0..phrase.len() {
-            if words[start + j] != phrase[j] { same = false; break }
-        }
+        let same: bool = for j in 0..phrase.len() {
+            if words[start + j] != phrase[j] { break false }
+        } else { true }
         if same { return true }
         start += 1u64
     }
@@ -292,10 +291,9 @@ pub fn keyword_scores(query: str, documents: Vec<(str, Vec<str>)>) -> Vec<Scored
     }
     let scored: Vec<Scored> = Vec.with_capacity<Scored>(doc_count)
     for di in 0..doc_count {
-        let has_any: bool = false
-        for ti in 0..term_count {
-            if counts[di * term_count + ti] > 0u64 { has_any = true; break }
-        }
+        let has_any: bool = for ti in 0..term_count {
+            if counts[di * term_count + ti] > 0u64 { break true }
+        } else { false }
         if !has_any { continue }
         let words_len: f32 = word_lens[di].to_f32()
         let norm: f32 = BM25_K1 * (1.0f32 - BM25_B + BM25_B * words_len / average)
