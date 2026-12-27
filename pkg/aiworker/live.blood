@@ -244,10 +244,9 @@ priv fn set_login_refused(info: CallInfo, refused: bool) needs { sql.Db, std.sys
     try { settings.mark_login_refused(login, refused)? } catch { e => fail base.db_error("recording login health", e) }
 }
 
-/// Maps a provider failure like the Node worker's workerFailure and decides the
-/// host retry: returns true for one retry, false for the final failure, or fails
-/// with the exact web error (auth/config).
-priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u64) -> bool needs { sql.Db, std.Log, std.sys.Clock } fails { web.Error } {
+/// Logs a provider failure. Returns when the call may be tried once more; otherwise fails with
+/// the error the page shows.
+priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u64) needs { sql.Db, std.Log, std.sys.Clock } fails { web.Error } {
     let code: str = failure_code(e)
     let message: str = llm.redact(e.message, info.endpoint.api_key)
     let retryable: bool = failure_retryable(e)
@@ -285,19 +284,7 @@ priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u6
             .Ai => fail web.Error.AiNotConfigured,
         }
     }
-    if attempt == 0u64 && retryable {
-        std.Log.warn("AI worker failed; retrying", [
-            std.log.Field.Str("call", info.call.clone()),
-            std.log.Field.Str("provider", provider),
-            std.log.Field.Uint("attempt", attempt),
-            std.log.Field.Str("code", code),
-            std.log.Field.Str("message", message),
-            std.log.Field.Bool("retryable", retryable),
-            std.log.Field.Uint("elapsed_ms", elapsed_ms),
-        ])
-        return true
-    }
-    std.Log.error("AI worker failed", [
+    let fields: Vec<std.log.Field> = [
         std.log.Field.Str("call", info.call.clone()),
         std.log.Field.Str("provider", provider),
         std.log.Field.Uint("attempt", attempt),
@@ -305,8 +292,12 @@ priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u6
         std.log.Field.Str("message", message),
         std.log.Field.Bool("retryable", retryable),
         std.log.Field.Uint("elapsed_ms", elapsed_ms),
-    ])
-    false
+    ]
+    if attempt > 0u64 || !retryable {
+        std.Log.error("AI worker failed", fields)
+        fail web.Error.Ai
+    }
+    std.Log.warn("AI worker failed; retrying", fields)
 }
 
 priv fn check_cancelled(cancel: Option<std.tasks.CancelToken>) needs { std.tasks.Tasks } fails { web.Error } {
@@ -365,8 +356,7 @@ priv fn run_generate_loop(prep: GeneratePrepared, cancel: Option<std.tasks.Cance
                 return GenerateReply { recipe: got.recipe, sources: got.sources }
             },
             .Err { error } => {
-                let again: bool = retry_or_fail(prep.info, error, attempt, elapsed)?
-                if !again { fail web.Error.Ai }
+                retry_or_fail(prep.info, error, attempt, elapsed)?
                 wait_backoff(prep.info.timeouts.backoff_ns, cancel)?
                 attempt = 1u64
             },
@@ -416,8 +406,7 @@ priv fn run_chat_loop(prep: ChatPrepared, cancel: Option<std.tasks.CancelToken>)
                 }
             },
             .Err { error } => {
-                let again: bool = retry_or_fail(prep.info, error, attempt, elapsed)?
-                if !again { fail web.Error.Ai }
+                retry_or_fail(prep.info, error, attempt, elapsed)?
                 wait_backoff(prep.info.timeouts.backoff_ns, cancel)?
                 attempt = 1u64
             },
@@ -453,8 +442,7 @@ priv fn run_clean_loop(prep: CleanPrepared, cancel: Option<std.tasks.CancelToken
                 return text
             },
             .Err { error } => {
-                let again: bool = retry_or_fail(prep.info, error, attempt, elapsed)?
-                if !again { fail web.Error.Ai }
+                retry_or_fail(prep.info, error, attempt, elapsed)?
                 wait_backoff(prep.info.timeouts.backoff_ns, cancel)?
                 attempt = 1u64
             },
