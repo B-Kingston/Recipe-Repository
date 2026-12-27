@@ -205,16 +205,6 @@ pub fn Ctx.body_len(ctx: Ctx) -> u64 {
     ctx.req.body_bytes().len
 }
 
-/// Request body as UTF-8 text, or `None` when the bytes are not valid UTF-8.
-pub fn Ctx.body_text(ctx: Ctx) -> Option<str> {
-    let bytes: [u8] = ctx.req.body_bytes()
-    try {
-        .Some(std.bytes.to_str(bytes)?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-}
-
 /// The `404` (or `405` with `Allow`) response for an unmatched request, or `None` when the
 /// router matched a route. Call before dispatching to [[Backend.handle]] so unmatched requests
 /// never reach the application handler with `route_id == http.NO_ROUTE`.

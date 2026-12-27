@@ -12,7 +12,6 @@ priv const O_RESTART: u32 = 6
 /// The accounts hook that sends a first visit to `/onboarding`: unanswered guide
 /// and no API-key provider ready for the account.
 pub layer OnboardingCheck.ApiKey: accounts.OnboardingCheck needs { sqlite.Db } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn needs_onboarding(user_id: str) -> bool fails { sql.Error } {
         provide { sqlite.SqlDb } {
         settings.needs_ai_onboarding(user_id)?

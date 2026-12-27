@@ -136,7 +136,7 @@ test "every PROVIDER_PRESETS entry is configured and generates through a stub" {
             let form_key: str = if p.key == "custom-openai" && i == settings.PROVIDER_PRESETS.len() { "" } else { "test-key-123456" }
             let form_model: str = if p.key == "custom-openai" { "stub-model" } else if p.key == "custom-anthropic" { settings.DEFAULT_ANTHROPIC_MODEL.clone() } else { "" }
             let id: str = setup.create_endpoint("u1", p.key, form_base, form_key, form_model)?
-            assert setup.api_ready("u1")
+            assert settings.ai_ready("u1")?
             let stored: settings.Endpoint = settings.find_endpoint("u1", id)? ?? (fail web.Error.Internal("missing endpoint"))
             let base: str = if p.spec == settings.ANTHROPIC_SPEC {
                 test_anthropic_messages_url(stored.base_url)

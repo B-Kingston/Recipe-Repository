@@ -40,8 +40,6 @@ priv shareable service ModelStub {
 priv layer TestModels: ModelStub, EndpointModels {
     let state: std.sync.Mutex<StubState> = std.sync.Mutex.new<StubState>(StubState { mode: ModelMode.Ok([]), seen: [] })
 
-    fn ready() -> bool { true }
-
     fn set(mode: ModelMode) {
         std.sync.Mutex.with<StubState, ()>(state, |mut st: StubState| { st.mode = mode.clone() })
     }
@@ -122,10 +120,6 @@ priv fn req_post(path: str, user: str, body: str) -> http.TestReq {
 
 priv fn send(req: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(req) }
 
-priv fn form_url(value: str) -> str {
-    value.replace("%", "%25").replace("&", "%26").replace("=", "%3D").replace("+", "%2B").replace(" ", "+")
-}
-
 priv fn assert_flash(r: http.TestRes, path: str, key: str) {
     assert r.status == 303u16
     assert location(r) == path
@@ -200,7 +194,6 @@ priv fn other_user_endpoint(id: str, user_id: str) needs { sql.Db } fails { sql.
 
 /// Empty Devices block.
 priv layer DevicesPanel.None: DevicesPanel {
-    fn ready() -> bool { false }
     fn panel(_user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
         let notice: str = if flash == "device_removed" { "Device removed." } else { "" }
         views.DevicesPanel {
@@ -698,7 +691,7 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
         seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-oat-x", "")?
         set_setting("u1", "ai_provider", "alice-ep")?
         assert settings.ai_account("u2")? == "u1"
-        assert api_ready("u2")
+        assert settings.shows_ai_ready("u2")
         let body: str = settings_body("u2")
         assert body.contains("alice's AI logins")
         assert body.contains("Claude · claude-sonnet-5-5")
@@ -934,7 +927,7 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
         assert stored == .Some(credential)
         assert !settings.needs_ai_onboarding("u1")?
         assert setting_of("u1", "ai_onboarding")? is .None
-        assert !api_ready("u1")
+        assert !settings.shows_ai_ready("u1")
         // Saved subscription settings cannot be chosen again; the credential stays.
         let r: http.TestRes = send(req_post("/settings", "u1", "provider=claude"))
         assert r.status == 400u16
@@ -1268,17 +1261,6 @@ test "group invite answers with the full settings page" {
 
 @derive(sql.Row)
 priv struct StrRow { priv value: str }
-
-test "setup.missing_hooks names the unready hook layers" {
-    provide { EndpointModels.Unavailable, DevicesPanel.Unavailable } {
-        assert !EndpointModels.ready() && !DevicesPanel.ready()
-        assert missing_hooks() == ["EndpointModels", "DevicesPanel"]
-    }
-    provide { TestModels, DevicesPanel.None } {
-        assert EndpointModels.ready() && !DevicesPanel.ready()
-        assert missing_hooks() == ["DevicesPanel"]
-    }
-}
 
 priv layer FixedClockAt(ns: u64): std.sys.Clock {
     fn now() -> u64 { ns }

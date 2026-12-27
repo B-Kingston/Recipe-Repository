@@ -130,9 +130,6 @@ pub fn start_thumbnail_recompute(call: web.Call) -> server.Reply needs { sql.Db,
         .Some(u) => u,
         .None => fail web.Error.BadRequest("This recipe has no social-video source to re-pick frames from."),
     }
-    if !PhotoJobs.ready() {
-        fail web.Error.Internal("Photo jobs are not provided.")
-    }
     let _ = PhotoJobs.start_recompute(call.session.user_id, recipe_id, recipe.title, video_url)
     redirect_recipe(recipe_id)
 }
@@ -153,9 +150,6 @@ pub fn start_moment_capture(call: web.Call) -> server.Reply needs { sql.Db, Phot
     let video_url: str = match PhotoJobs.social_source(sources) {
         .Some(u) => u,
         .None => fail web.Error.BadRequest("This recipe has no social-video source to find step moments in."),
-    }
-    if !PhotoJobs.ready() {
-        fail web.Error.Internal("Photo jobs are not provided.")
     }
     let _ = PhotoJobs.start_moments(call.session.user_id, recipe_id, video_url)
     redirect_recipe(recipe_id)

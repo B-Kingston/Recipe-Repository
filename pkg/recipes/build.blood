@@ -227,7 +227,7 @@ pub fn build_add_recipe_page(user_id: str, url: str) -> views.AddRecipeView need
         use_description: true,
         use_audio: true,
         use_ocr: true,
-        cleaner_configured: media_cleaner_configured(user_id),
-        ai_key_needed: !ai_ready(user_id),
+        cleaner_configured: settings.shows_cleaner_ready(user_id),
+        ai_key_needed: !settings.shows_ai_ready(user_id),
     }
 }

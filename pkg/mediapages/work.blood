@@ -735,7 +735,6 @@ pub layer MediaWork: web.JobWork needs {
 pub layer MediaRecipeHooks: recipes.RecipeHooks needs {
     recipes.RecipeHooks, web.Jobs, media.Ranker, std.sys.Random, std.Log,
 } {
-    fn ready() -> bool { true }
     fn moments_pending(recipe_id: str) -> bool fails { web.Error } {
         web.Jobs.busy("moments/${recipe_id}")
     }

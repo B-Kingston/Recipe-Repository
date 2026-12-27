@@ -141,10 +141,6 @@ pub fn json_bool(v: std.json.Value) -> Option<bool> {
     }
 }
 
-pub fn json_is_string(v: std.json.Value) -> bool {
-    match v { .Str { .. } => true, _ => false }
-}
-
 pub fn json_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     let ob: std.json.ObjectBuilder = std.json.object()
     for e in entries { ob.push(e.0, e.1) }

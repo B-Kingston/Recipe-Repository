@@ -12,9 +12,7 @@ pub enum ModelProbeError {
 
 /// Lists the models an API-key endpoint serves. Filled later by the provider client
 /// packages (`llm.Model`); tests use a stub. Never log or show the endpoint's key.
-pub shareable service EndpointModels default EndpointModels.Unavailable {
-    /// Whether a real provider-client layer is installed. `main` refuses to start when false.
-    fn ready() -> bool;
+pub shareable service EndpointModels {
     fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, ModelProbeError>;
     /// Proves the API key with a cheap authenticated call where possible.
     /// Works only with proof, Unverified when the server answered without
@@ -22,9 +20,8 @@ pub shareable service EndpointModels default EndpointModels.Unavailable {
     fn check_key(endpoint: settings.Endpoint) -> LoginCheck;
 }
 
-/// The default before a provider client package is wired: every listing fails.
+/// Every listing fails, for tests that do not reach a provider.
 pub layer EndpointModels.Unavailable: EndpointModels {
-    fn ready() -> bool { false }
     fn list_models(_endpoint: settings.Endpoint) -> Result<Vec<str>, ModelProbeError> {
         .Err(.Failed)
     }
@@ -115,24 +112,7 @@ pub struct DeviceExtras {
 }
 
 /// Builds the Devices block (owned by the sync package later, a narrow hook here).
-pub shareable service DevicesPanel default DevicesPanel.Unavailable {
-    /// Whether the sync package's real provider is installed. `main` refuses to start when false.
-    fn ready() -> bool;
+pub shareable service DevicesPanel {
     fn panel(user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error };
 }
 
-pub layer DevicesPanel.Unavailable: DevicesPanel {
-    fn ready() -> bool { false }
-    /// Production refuses to start while this layer is installed.
-    fn panel(_user_id: str, _flash: str, _extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
-        views.DevicesPanel { devices: [], pairing: .None, notice: "", error: "" }
-    }
-}
-
-/// Required hook layers that are not ready; `main` refuses to start while this is not empty.
-pub fn missing_hooks() -> Vec<str> needs { EndpointModels, DevicesPanel } {
-    let out: Vec<str> = []
-    if !EndpointModels.ready() { out.push("EndpointModels") }
-    if !DevicesPanel.ready() { out.push("DevicesPanel") }
-    out
-}

@@ -268,17 +268,14 @@ test "SyncPrune removes old tombstones, expired pairing codes and unused uploads
     }
 }
 
-test "app.main refuses missing hooks and wires the production layers" {
+test "app.main wires the production layers" {
     provide { std.sys.SystemFs } {
         let prod: str = std.sys.Fs.read_text("pkg/app/main.blood")?
-        assert !prod.contains("ALLOW_MISSING_HOOKS")
-        assert prod.contains("required hooks are not ready")
-        let state: str = std.sys.Fs.read_text("pkg/app/state.blood")?
-        assert state.contains("setup.missing_hooks()")
         assert prod.contains("aiworker.EndpointModels.Live")
         assert prod.contains("syncapi.DevicesPanel")
-        assert !prod.contains("setup.DevicesPanel.Unavailable")
-        assert !prod.contains("setup.DevicesPanel.Store")
+        for stub in ["EndpointModels.Unavailable", "PhotoJobs.None", "RecipeHooks.None", "Worker.Unavailable"] {
+            assert !prod.contains(stub)
+        }
     }
 }
 
@@ -409,23 +406,6 @@ test "wired startup accepts every required hook" {
             .Probed { responses } => assert responses.len() == 0u64,
             .Refused { message: _ } => assert false,
             _ => assert false,
-        }
-    }
-}
-
-test "missing_hooks reports every unready required hook" {
-    provide {
-        base.Settings.Fixed(base.Config {}),
-        accounts.GroupLeave.Missing, accounts.GroupInfo.Missing, accounts.OnboardingCheck.Missing,
-        accounts.DeviceSessions.Missing, accounts.AccountCleanup.Missing,
-        groups.SettingsPage.Unavailable, setup.EndpointModels.Unavailable, setup.DevicesPanel.Unavailable,
-        photos.PhotoJobs.None, search.SearchRuntime.Missing, recipes.RecipeHooks.Unavailable,
-    } {
-        let names: Vec<str> = missing_hooks()
-        assert names.len() == 11u64
-        for expected in ["GroupLeave", "GroupInfo", "OnboardingCheck", "DeviceSessions", "AccountCleanup",
-            "SettingsPage", "EndpointModels", "DevicesPanel", "PhotoJobs", "SearchRuntime", "RecipeHooks"] {
-            assert names.contains(expected.clone())
         }
     }
 }

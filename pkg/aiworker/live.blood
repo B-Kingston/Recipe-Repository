@@ -258,7 +258,6 @@ priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u6
             std.log.Field.Str("message", message),
         ])
         set_login_refused(info, true)?
-        let login: settings.Login = settings.Login.Endpoint { id: info.endpoint.id.clone() }
         fail web.Error.AiLoginRefused(settings.login_refused_message(info.endpoint.name))
     }
     if e.kind is .PrivateAddress {
@@ -689,7 +688,6 @@ priv fn check_endpoint_key(endpoint: settings.Endpoint) -> setup.LoginCheck need
 
 /// The Settings/onboarding endpoint model probe (`setup.EndpointModels`).
 pub layer EndpointModels.Live: setup.EndpointModels needs { https.Https, std.sys.Clock, std.tasks.Tasks } {
-    fn ready() -> bool { true }
     fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, setup.ModelProbeError> {
         match list_endpoint_models(endpoint) {
             .Ok { value: models } => .Ok { value: models },

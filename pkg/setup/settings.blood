@@ -38,8 +38,6 @@ pub fn login_check_redirect(check: LoginCheck) -> server.Reply {
 
 /// Back to the Settings page as a whole document (also the invite form's answer).
 pub layer SettingsPageHandler: groups.SettingsPage needs { sqlite.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, pages.Pages, std.Log } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
-
     fn render(call: web.Call, move extras: views.GroupExtras) -> server.Reply fails { web.Error } {
         provide { sqlite.SqlDb } {
         let view: views.SettingsView = settings_view(call.session.user_id, call.ctx.flash(), extras)?

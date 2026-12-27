@@ -103,7 +103,7 @@ priv fn add_recipe_page(
         use_description: channels.description,
         use_audio: channels.audio,
         use_ocr: channels.ocr,
-        cleaner_configured: cleaner_ready(user_id),
+        cleaner_configured: settings.shows_cleaner_ready(user_id),
     }
     pages.Pages.add_recipe(call, move view, 200u16)?
 }
@@ -127,17 +127,6 @@ priv fn channels_of(form: web.Form) -> mediatext.MediaChannels {
         description: form.get("use_description") is Option.Some { .. },
         audio: form.get("use_audio") is Option.Some { .. },
         ocr: form.get("use_ocr") is Option.Some { .. },
-    }
-}
-
-/// Whether video imports can run their cleaning pass for this account; a failed read is logged.
-priv fn cleaner_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
-    match (try { settings.media_cleaner_ready(user_id)? }) {
-        .Ok(ready) => ready,
-        .Err(e) => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            false
-        },
     }
 }
 

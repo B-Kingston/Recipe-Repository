@@ -130,7 +130,7 @@ priv fn append_responses_user(
                     let output: std.json.Value = if images.is_empty() {
                         let out_text: str = if !text.trim().is_empty() {
                             text
-                        } else if tool_parts_have_image(parts) {
+                        } else if content_parts_have_image(parts) {
                             "(see attached image)"
                         } else {
                             "(no tool output)"
@@ -207,13 +207,6 @@ priv fn tool_parts_text(parts: Vec<llm.Content>) -> str {
         }
     }
     out
-}
-
-priv fn tool_parts_have_image(parts: Vec<llm.Content>) -> bool {
-    for i in 0..parts.len() {
-        if parts[i] is .Image { return true }
-    }
-    false
 }
 
 priv fn replayable_kind(kind: str) -> bool {

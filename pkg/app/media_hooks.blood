@@ -166,7 +166,6 @@ pub layer MediaDraftCreator: mediapages.DraftCreator needs {
 pub layer MediaPhotoJobs: photos.PhotoJobs needs {
     web.Jobs, media.MediaEnv, media.Ranker, std.sys.Random,
 } {
-    fn ready() -> bool { true }
     fn thumbs_enabled() -> bool { mediapages.photo_thumbs_enabled() }
     fn embedder_available() -> bool { mediapages.photo_embedder_available() }
     fn social_source(sources: Vec<recipe.Source>) -> Option<str> {
@@ -221,7 +220,6 @@ pub layer MediaRecipeRefresh: chat.RecipeRefresh needs {
 /// Live base account cleanup: cancels and forgets the account's jobs and streams
 /// (model lists are cleared by AiAccountCleanup and media runs by MediaAccountCleanup).
 pub layer AccountCleanup.Live: accounts.AccountCleanup needs { web.Jobs } {
-    fn ready() -> bool { true }
     fn forget_account(user_id: str) {
         web.Jobs.forget_owner(user_id)
     }

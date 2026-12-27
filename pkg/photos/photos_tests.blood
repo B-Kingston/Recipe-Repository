@@ -350,12 +350,11 @@ test "discard refuses another account and leaves the candidates alone" {
     }
 }
 
-test "PhotoJobs.None reports not ready and follows the configured environment" {
+test "PhotoJobs.None follows the configured environment" {
     let off: base.Config = base.Config {}
     off.thumbnails = false
     off.embedding_url = .None
     provide { base.Settings.Fixed(off), PhotoJobs.None } {
-        assert !PhotoJobs.ready()
         assert !PhotoJobs.thumbs_enabled()
         assert !PhotoJobs.embedder_available()
     }
@@ -363,13 +362,12 @@ test "PhotoJobs.None reports not ready and follows the configured environment" {
     on.thumbnails = true
     on.embedding_url = .Some("http://embeddings:8080")
     provide { base.Settings.Fixed(on), PhotoJobs.None } {
-        assert !PhotoJobs.ready()
         assert PhotoJobs.thumbs_enabled()
         assert PhotoJobs.embedder_available()
     }
 }
 
-test "unavailable photo jobs answer Rust's 400s and never redirect as success" {
+test "photo jobs switched off by config answer 400 with the reason" {
     let off: base.Config = base.Config {}
     off.thumbnails = false
     off.embedding_url = .None
@@ -387,23 +385,5 @@ test "unavailable photo jobs answer Rust's 400s and never redirect as success" {
         assert recompute.status == 400u16 && text_of(recompute).contains("Dish-photo frame picking is disabled on this server.")
         let moments: http.TestRes = http.call_exchange(post_req("/recipes/r1/moments/capture", TOKEN1))
         assert moments.status == 400u16 && text_of(moments).contains("Video step moments need the embedding service (EMBEDDING_URL).")
-    }
-    let on: base.Config = base.Config {}
-    on.thumbnails = true
-    on.embedding_url = .Some("http://embeddings:8080")
-    provide {
-        web.JobHooks.None, web.Jobs.Memory,
-        std.sys.Host, proc.Runner.Live, proc.Observer.Silent,
-        Images.Live, PhotoJobs.None, sqlite.Memory, base.Settings.Fixed(on), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, web.Feature.End, Photos, TestGate, TestErrors, web.Web.Exchange(false),
-    } {
-        let _ = sqlite.migrate_embedded()?
-        db_setup()?
-        seed_recipe("r1", "u1", false)?
-        seed_source("r1", "https://www.instagram.com/reel/ABC/")?
-        let recompute: http.TestRes = http.call_exchange(post_req("/recipes/r1/thumbnail/recompute", TOKEN1))
-        assert recompute.status == 500u16 && !text_of(recompute).contains("/recipes/r1")
-        let moments: http.TestRes = http.call_exchange(post_req("/recipes/r1/moments/capture", TOKEN1))
-        assert moments.status == 500u16 && !text_of(moments).contains("/recipes/r1")
     }
 }

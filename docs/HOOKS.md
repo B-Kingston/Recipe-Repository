@@ -1,31 +1,14 @@
 # Wiring hooks
 
 `app/main.blood` builds the whole server in one `provide` chain. A **hook** is a
-`shareable service` whose default layer is unavailable and whose production layer
-is supplied by a package that owns the data or side effect. Hooks are how the
-features stay independent of `app` and of each other.
+`shareable service` whose production layer is supplied by the package that owns
+the data or side effect. Hooks are how the features stay independent of `app` and
+of each other.
 
-## Start-up refusal
-
-`app.missing_hooks()` (`pkg/app/state.blood`) asks every required hook for
-`ready()` and returns one combined list of names:
-
-- `accounts.GroupLeave`, `accounts.GroupInfo`, `accounts.OnboardingCheck`,
-  `accounts.DeviceSessions`, `accounts.AccountCleanup`
-- `groups.SettingsPage`
-- `setup.EndpointModels`, `setup.DevicesPanel`
-- `search.SearchRuntime`
-- `photos.PhotoJobs`
-- `recipes.RecipeHooks`
-
-`app.main` logs the list and exits with status 1 **before
-serving** while any name is missing or not ready. There is no environment switch
-to skip this check.
+A required hook has **no default layer**, so a build that forgets to provide one
+does not compile. Nothing is checked at start-up.
 
 ## Required hooks and their production layers
-
-Every layer below has `ready() == true`; the default/missing/test layers return
-`false`.
 
 | Hook (`service` file) | Purpose | Production layer in `app/main.blood` | Implementing package |
 |---|---|---|---|
@@ -41,10 +24,9 @@ Every layer below has `ready() == true`; the default/missing/test layers return
 | `photos.PhotoJobs` (`photos/jobs.blood`) | Start recipe thumbnail/moment jobs and advertise capabilities | `MediaPhotoJobs` | `app/media_hooks.blood` + `mediapages` |
 | `recipes.RecipeHooks` (`recipes/hooks.blood`) | Recipe-page data seam: notes/filing/moments/thumbnail state and refresh; chat is built only by `chat.load_panel` | `MediaRecipeHooks` → `recipes.RecipeHooks.Library` | `mediapages/work.blood` wrapping `recipes/hooks.blood` |
 
-## Other production seams (feature interfaces, not readiness-checked)
+## Other production seams
 
-These are `shareable service` or `web.Feature` layers in the same chain that
-have no `ready()` requirement and are checked by tests instead:
+The other `shareable service` and `web.Feature` layers in the same chain:
 
 - **Transport/session:** `web.Feature.End`, `site.Site`, `accounts.Accounts`,
   `accounts.CookieGate`, `web.Web.Exchange`, `web.Web.Worker`,
@@ -75,13 +57,10 @@ have no `ready()` requirement and are checked by tests instead:
 
 ## Rules for adding a hook
 
-1. Put the `shareable service` and its failing/default layer in the package that
-   owns the interface; give every layer an explicit `ready()` when `app.main`
-   must refuse to start without it.
-2. Add the service to `missing_hooks()` in its package and include that package's
-   helper in `app.missing_hooks()`.
-3. Wire the production layer once in `app/main.blood`; a wrapping layer declares
+1. Put the `shareable service` in the package that owns the interface. Give it no
+   `default` layer when the server cannot work without it.
+2. Wire the production layer once in `app/main.blood`; a wrapping layer declares
    `needs { TheHook, ... }` and delegates with `..` or calls through, so provide
    order from base to wrapper matters.
-4. Tests provide recording/in-memory layers; production code must not ship a
-   `Ready`/no-op substitute for a required hook.
+3. Tests provide recording, empty or failing layers; `app/main.blood` must never
+   wire one of those.

@@ -4,27 +4,7 @@
 /// live layer with the real extractor, its job slots and its embedder.
 namespace photos
 
-/// The first source link that is a supported Facebook/Instagram video post. The default
-/// layer's answer; the media package's live layer provides its own.
-priv fn social_source_of(sources: Vec<recipe.Source>) -> Option<str> {
-    for source in sources {
-        let found: Option<str> = try {
-            .Some(mediatext.canonical_social_url(source.url)?)
-        } catch {
-            mediatext.UrlError.TooLong => .None,
-            mediatext.UrlError.Invalid => .None,
-            mediatext.UrlError.NotHttps => .None,
-            mediatext.UrlError.Credentials => .None,
-            mediatext.UrlError.Unsupported => .None,
-        }
-        if found is .Some(_) { return found }
-    }
-    .None
-}
-
-pub shareable service PhotoJobs default PhotoJobs.None {
-    /// Whether a real provider is installed. `main` refuses to start when false.
-    fn ready() -> bool;
+pub shareable service PhotoJobs {
     /// `thumbs::enabled()` (THUMBNAILS_ENABLED, default true).
     fn thumbs_enabled() -> bool;
     /// Whether an embeddings sidecar is configured (EMBEDDING_URL).
@@ -39,10 +19,9 @@ pub shareable service PhotoJobs default PhotoJobs.None {
 }
 
 pub layer PhotoJobs.None: PhotoJobs needs { base.Settings } {
-    fn ready() -> bool { false }
     fn thumbs_enabled() -> bool { base.Settings.config().thumbnails }
     fn embedder_available() -> bool { base.Settings.config().embedding_url is .Some(_) }
-    fn social_source(sources: Vec<recipe.Source>) -> Option<str> { social_source_of(sources) }
+    fn social_source(sources: Vec<recipe.Source>) -> Option<str> { library.social_source_url(sources) }
     fn start_recompute(_user_id: str, _recipe_id: str, _title: str, _video_url: str) -> bool { false }
     fn start_moments(_user_id: str, _recipe_id: str, _video_url: str) -> bool { false }
 }

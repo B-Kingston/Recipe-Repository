@@ -26,23 +26,8 @@ pub const INVITE_DECLINED: str = "declined"
 /// settings page package, which provides a layer for this service. The invite
 /// form answers with that page itself so a one-time link can be shown.
 pub shareable service SettingsPage {
-    fn ready() -> bool;
     fn render(call: web.Call, move extras: views.GroupExtras) -> server.Reply fails { web.Error };
 }
-pub layer SettingsPage.Unavailable: SettingsPage {
-    fn ready() -> bool { false }
-    fn render(_call: web.Call, move _extras: views.GroupExtras) -> server.Reply fails { web.Error } {
-        fail web.Error.Internal("settings page is not provided")
-    }
-}
-
-/// Names of required group hooks whose provided layer is not ready.
-pub fn missing_hooks() -> Vec<str> needs { SettingsPage } {
-    let out: Vec<str> = []
-    if !SettingsPage.ready() { out.push("SettingsPage") }
-    out
-}
-
 priv fn trim(text: str) -> str { scale.trim_unicode(text).clone() }
 
 /// The invite page for `token` as the browser's active account sees it.
@@ -89,7 +74,6 @@ priv fn invite_page(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cloc
 /// `POST /settings/group/invite`: invites an address and answers with the Settings page.
 priv fn send_invite(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, std.sys.Clock, std.sys.Random, SettingsPage, std.Log } fails { web.Error } {
     let form: web.Form = call.form()?
-    if !SettingsPage.ready() { fail web.Error.Internal("settings page is not provided") }
     let address: str = trim(form.get("email") ?? "")
     let user_id: str = call.session.user_id.clone()
     if !valid_email(address) {

@@ -347,17 +347,6 @@ pub fn run_wired(
         http.Ticker.None,
         http.PipeLane.None,
     } {
-        let missing: Vec<str> = missing_hooks()
-        if missing.len() > 0u64 {
-            let names: str = ""
-            for name in missing.clone() {
-                if names.len() > 0u64 { names.push(", ") }
-                names.push(name)
-            }
-            std.Log.error("required hooks are not ready", [std.log.Field.Str("hooks", names.clone())])
-            http.BoundServer.close(move srv)
-            return WiredOutcome.Refused { message: "required hooks are not ready: $names" }
-        }
         let loaded_err: str = match (try { accounts.load_live_tokens()? }) {
             .Ok(n) => {
                 std.Log.info("loaded live session tokens", [std.log.Field.Uint("sessions", n)])

@@ -28,7 +28,6 @@ priv shareable service RefreshLog { fn count() -> u64; fn reset(); }
 /// `refresh_moments` records its calls.
 priv layer TestHooks(flags: u64): RecipeHooks, RefreshLog needs { sqlite.Db } {
     let refreshes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } {
         provide { sqlite.SqlDb } {
         if (flags & 32u64) == 0u64 { return [] }

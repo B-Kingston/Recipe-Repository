@@ -99,31 +99,25 @@ priv fn test_verify_password(password: str, stored: str) -> bool {
 /// membership, and unsets shared recipes; dissolves a group left with one member.
 /// Test-only no-op hook layers: production never provides these.
 pub layer GroupLeave.None: GroupLeave {
-    fn ready() -> bool { true }
     fn leave_group_in(_tx_id: u64, _user_id: str) fails { sql.Error } {}
 }
 pub layer GroupInfo.None: GroupInfo {
-    fn ready() -> bool { true }
     fn ai_dependents(_user_id: str) -> Vec<str> fails { sql.Error } { [] }
 }
 pub layer OnboardingCheck.None: OnboardingCheck {
-    fn ready() -> bool { true }
     fn needs_onboarding(_user_id: str) -> bool fails { sql.Error } { false }
 }
 pub layer DeviceSessions.None: DeviceSessions {
-    fn ready() -> bool { true }
     fn revoke_devices(_user_id: str) fails { sql.Error } {}
     fn revoke_devices_in(_tx_id: u64, _user_id: str) -> Vec<str> fails { sql.Error } { [] }
 }
 pub layer AccountCleanup.None: AccountCleanup {
-    fn ready() -> bool { true }
     fn forget_account(_user_id: str) {}
     fn forget_recipes(_endpoints: Vec<str>, _recipes: Vec<str>) {}
     fn revoke_cloud_token(_hub_url: str, _token: str) {}
 }
 
 pub layer GroupLeave.Test: GroupLeave needs { sqlite.Db } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn leave_group_in(tx_id: u64, user_id: str) fails { sql.Error } {
         provide { sqlite.SqlDb } {
         provide { sql.InTx(tx_id) } {
@@ -314,13 +308,6 @@ priv fn raw_ctx(raw: str, peer: Option<u32>, trust_proxy: bool) -> server.Ctx {
     let _ = wire
     let p: Option<server.Peer> = match peer { .Some(bits) => .Some(server.Peer.from_bits(bits)), .None => .None }
     server.Ctx.new(http.RequestMeta {}, req, p, trust_proxy)
-}
-
-priv fn reply_response(move r: server.Reply) -> http.Response {
-    match move r {
-        .Response(res) => res,
-        .Sse { head, .. } => http.Response.text(599u16, "sse"),
-    }
 }
 
 priv fn response_text(r: http.Response) -> str {
@@ -1074,7 +1061,6 @@ test "deleting the last account signs out and leads to setup" {
 
 /// Uses a mock `GroupInfo` (the group/AI computation belongs to the groups package).
 pub layer GroupInfo.Mock(move names: Vec<str>): GroupInfo {
-    fn ready() -> bool { true }
     fn ai_dependents(_user_id: str) -> Vec<str> fails { sql.Error } { names.clone() }
 }
 
@@ -1237,16 +1223,6 @@ priv fn raw_status(reply: server.Reply) -> u16 {
     match reply {
         .Response(res) => res.status,
         .Sse { .. } => 599u16,
-    }
-}
-
-priv fn raw_header(reply: server.Reply, name: str) -> str {
-    match reply {
-        .Response(res) => {
-            let vals: Vec<str> = server.response_header_all(res, name)
-            if vals.len() == 0u64 { "" } else { vals[0u64].clone() }
-        },
-        .Sse { .. } => "",
     }
 }
 
@@ -1735,7 +1711,6 @@ test "rule: limit allowances, windows and username keys match auth.rs" {
 }
 
 pub layer GroupLeave.Fail: GroupLeave {
-    fn ready() -> bool { true }
     fn leave_group_in(_tx_id: u64, _user_id: str) fails { sql.Error } { fail sql.Error.Internal }
 }
 
@@ -1912,7 +1887,6 @@ pub shareable service RevokedDevices { fn users() -> Vec<str>; }
 
 pub layer DeviceSessions.Recording: DeviceSessions, RevokedDevices {
     let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
-    fn ready() -> bool { true }
     fn revoke_devices(user_id: str) fails { sql.Error } {
         std.sync.Mutex.with<Vec<str>, ()>(seen, |mut v: Vec<str>| { v.push(user_id.clone()) })
     }
@@ -1960,7 +1934,6 @@ pub layer AccountCleanup.Recording: AccountCleanup, CleanupCalls {
     let accounts_seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     let recipes_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let tokens: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
-    fn ready() -> bool { true }
     fn forget_account(user_id: str) { std.sync.Mutex.with<Vec<str>, ()>(accounts_seen, |mut v: Vec<str>| { v.push(user_id.clone()) }) }
     fn forget_recipes(_endpoints: Vec<str>, _recipes: Vec<str>) { let _ = recipes_seen.fetch_add(1u64, std.sync.Ordering.AcqRel) }
     fn revoke_cloud_token(hub_url: str, token: str) {
@@ -2285,26 +2258,3 @@ test "password change removes old session and device live hashes and adds the ne
     }
 }
 
-test "missing production hook layers report not ready and fail destructive operations" {
-    provide {
-        GroupLeave.Missing, GroupInfo.Missing, OnboardingCheck.Missing,
-        DeviceSessions.Missing, AccountCleanup.Missing,
-    } {
-        assert missing_hooks() == ["GroupLeave", "GroupInfo", "OnboardingCheck", "DeviceSessions", "AccountCleanup"]
-        let leave_failed: bool = match (try { GroupLeave.leave_group_in(0u64, "u1")? }) {
-            .Err(sql.Error.Internal) => true,
-            _ => false,
-        }
-        assert leave_failed
-        let devices_failed: bool = match (try { DeviceSessions.revoke_devices("u1")? }) {
-            .Err(sql.Error.Internal) => true,
-            _ => false,
-        }
-        assert devices_failed
-        let onboard_failed: bool = match (try { OnboardingCheck.needs_onboarding("u1")? }) {
-            .Err(sql.Error.Internal) => true,
-            _ => false,
-        }
-        assert onboard_failed
-    }
-}

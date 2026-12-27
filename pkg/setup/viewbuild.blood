@@ -23,7 +23,7 @@ pub fn settings_view(
     } else {
         ""
     }
-    let ai_ready: bool = api_ready(user_id)
+    let ai_ready: bool = settings.shows_ai_ready(user_id)
     let owns_shared_ai: bool = base.db_ok("reading AI grants", try { settings.ai_grantees(user_id)? })?.len() > 0u64
     let provider: str = base.db_ok("reading the AI provider", try { settings.ai_provider(user_id)? })?
     let endpoints: Vec<views.EndpointRow> = []
@@ -58,7 +58,7 @@ pub fn settings_view(
     } else {
         ""
     }
-    let cleaner_configured: bool = media_cleaner_configured_key(user_id)
+    let cleaner_configured: bool = settings.shows_cleaner_ready(user_id)
     let cleaner_provider_opt: Option<str> = base.db_ok("loading the cleaner provider", try { settings.media_cleaner_setting(user_id)? })?
     let cleaner_provider: str = cleaner_provider_opt ?? ""
     let cleaner_model_opt: Option<str> = base.db_ok("loading the cleaner model", try { settings.media_cleaner_model(user_id)? })?
@@ -164,7 +164,7 @@ pub fn onboarding_view(
     }
     let provider: str = base.db_ok("reading the AI provider", try { settings.ai_provider(user_id)? })?
     let endpoints: Vec<settings.Endpoint> = base.db_ok("loading endpoints", try { settings.list_endpoints(user_id)? })?
-    let ai_ready: bool = api_ready(user_id)
+    let ai_ready: bool = settings.shows_ai_ready(user_id)
     let ai_user: str = base.db_ok("reading the AI account", try { settings.ai_account(user_id)? })?
     let shared_ai_owner: str = if ai_user != user_id {
         let loaded: Result<Option<str>, sql.Error> = try { accounts.username_of(ai_user)? }

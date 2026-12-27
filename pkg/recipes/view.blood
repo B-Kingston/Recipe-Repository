@@ -63,30 +63,6 @@ pub fn redirect_recipe(id: str) -> server.Reply {
     server.Reply.redirect("/recipes/$id")
 }
 
-// ---------------------------------------------------------------------------
-// Media cleaner configured (used by the Add recipe card)
-
-pub fn media_cleaner_configured(user_id: str) -> bool needs { sql.Db, std.Log } {
-    match (try { settings.media_cleaner_ready(user_id)? }) {
-        .Ok(v) => v,
-        .Err(e) => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            false
-        },
-    }
-}
-
-/// Whether the account's AI setup (own or shared) can run with an API key.
-pub fn ai_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
-    match (try { settings.ai_ready(user_id)? }) {
-        .Ok(v) => v,
-        .Err(e) => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            false
-        },
-    }
-}
-
 pub fn step_moments_enabled(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
     try { settings.step_moments_enabled(user_id)? } catch { e => fail web.Error.Internal("database error: $e") }
 }

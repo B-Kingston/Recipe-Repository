@@ -3,7 +3,7 @@
 namespace aiworker;
 
 /// The operations features use: generation, chat and media cleaning.
-pub shareable service Worker default Worker.Unavailable {
+pub shareable service Worker {
     fn generate(input: GenerateInput) -> GenerateReply fails { web.Error };
     fn chat(input: ChatInput) -> aiwire.ChatReply fails { web.Error };
     fn clean(input: CleanInput) -> str fails { web.Error };

@@ -1,6 +1,5 @@
-/// Data the recipe page shows from packages that own other feature numbers. The default
-/// layer fails on every call and reports itself not ready, so `main` refuses to start when
-/// no real provider is installed. `RecipeHooks.None` answers empty for tests only.
+/// Data the recipe page shows from packages that own other features. `RecipeHooks.None`
+/// answers empty, for tests only.
 namespace recipes
 
 /// One step's stored moment keyed by its step block id.
@@ -9,9 +8,7 @@ pub struct StepMomentEntry {
     pub moment: library.StepMoment
 }
 
-pub shareable service RecipeHooks default RecipeHooks.Unavailable {
-    /// Whether a real provider is installed. `main` refuses to start when false.
-    fn ready() -> bool;
+pub shareable service RecipeHooks {
     /// Every note on a recipe, newest first.
     fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error };
     /// The recipe page's folder/cuisine filing panel.
@@ -35,25 +32,8 @@ pub shareable service RecipeHooks default RecipeHooks.Unavailable {
     fn refresh_moments(user_id: str, recipe_id: str) -> () fails { web.Error };
 }
 
-pub layer RecipeHooks.Unavailable: RecipeHooks {
-    fn ready() -> bool { false }
-    fn notes(_user_id: str, _recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } { fail not_provided() }
-    fn filing(_user_id: str, _recipe_id: str) -> Option<views.Filing> fails { web.Error } { fail not_provided() }
-    fn in_group(_user_id: str) -> bool fails { web.Error } { fail not_provided() }
-    fn embedder_configured() -> bool fails { web.Error } { fail not_provided() }
-    fn moment_pool_present(_recipe_id: str) -> bool fails { web.Error } { fail not_provided() }
-    fn step_moments(_recipe_id: str) -> Vec<StepMomentEntry> fails { web.Error } { fail not_provided() }
-    fn still_seconds(_recipe_id: str) -> Vec<u64> fails { web.Error } { fail not_provided() }
-    fn moments_pending(_recipe_id: str) -> bool fails { web.Error } { fail not_provided() }
-    fn thumbnail_pending(_recipe_id: str) -> bool fails { web.Error } { fail not_provided() }
-    fn refresh_moments(_user_id: str, _recipe_id: str) -> () fails { web.Error } { fail not_provided() }
-}
-
-priv fn not_provided() -> web.Error { web.Error.Internal("RecipeHooks is not provided") }
-
-/// Empty answers for tests only. `ready` is false so `main` refuses it.
+/// Empty answers for tests only.
 pub layer RecipeHooks.None: RecipeHooks {
-    fn ready() -> bool { false }
     fn notes(_user_id: str, _recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } { [] }
     fn filing(_user_id: str, _recipe_id: str) -> Option<views.Filing> fails { web.Error } { .None }
     fn in_group(_user_id: str) -> bool fails { web.Error } { false }
@@ -68,7 +48,6 @@ pub layer RecipeHooks.None: RecipeHooks {
 
 /// Real recipe-page hooks backed by `pkg/library` and the other feature packages.
 pub layer RecipeHooks.Library: RecipeHooks needs { sqlite.Db, home.Search, base.Settings } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn notes(user_id: str, recipe_id: str) -> Vec<library.RecipeNote> fails { web.Error } {
         provide { sqlite.SqlDb } {
         try { library.recipe_notes(user_id, recipe_id)? } catch { e => fail db_error(e) }

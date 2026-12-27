@@ -14,17 +14,6 @@ pub fn is_subscription_provider(provider: str) -> bool {
     provider == settings.PROVIDER_CODEX || provider == settings.PROVIDER_CLAUDE
 }
 
-/// Whether an account's API-key setup is ready to generate.
-pub fn api_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
-    match (try { settings.ai_ready(user_id)? }) {
-        .Ok(v) => v,
-        .Err(e) => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            false
-        },
-    }
-}
-
 /// The `ai_provider` value's summary as Settings/onboarding show it: label and model.
 pub fn ai_summary(ai_user: str, default_model: str) -> str needs { sql.Db } fails { sql.Error } {
     let provider: str = settings.ai_provider(ai_user)?
@@ -49,17 +38,6 @@ pub fn ai_summary(ai_user: str, default_model: str) -> str needs { sql.Db } fail
         }
     }
     if trim_text(model) == "" { label.clone() } else { "$label · $model" }
-}
-
-/// Whether the account's video cleaner can run with its API-key provider.
-pub fn media_cleaner_configured_key(user_id: str) -> bool needs { sql.Db, std.Log } {
-    match (try { settings.media_cleaner_ready(user_id)? }) {
-        .Ok(v) => v,
-        .Err(e) => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            false
-        },
-    }
 }
 
 /// Whether the provider refused the login an API-key setup generates with.

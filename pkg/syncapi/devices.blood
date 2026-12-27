@@ -3,7 +3,6 @@ namespace syncapi
 
 /// The Settings Devices block, backed by the sync tables.
 pub layer DevicesPanel: setup.DevicesPanel needs { sqlite.Db } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn panel(user_id: str, flash: str, extras: setup.DeviceExtras) -> views.DevicesPanel fails { web.Error } {
         provide { sqlite.SqlDb } {
         let rows: Vec<syncstore.DeviceRow> = syncstore.list_devices(user_id)?

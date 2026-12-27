@@ -60,18 +60,6 @@ pub layer SyncPrune: PruneHooks needs { PruneHooks, sqlite.Db, std.sys.Clock, st
     }
 }
 
-/// Names of required hooks whose provided layer is not ready. `app.main` refuses to
-/// start while this list is non-empty.
-pub fn missing_hooks() -> Vec<str> needs { accounts.GroupLeave, accounts.GroupInfo, accounts.OnboardingCheck, accounts.DeviceSessions, accounts.AccountCleanup, groups.SettingsPage, setup.EndpointModels, setup.DevicesPanel, photos.PhotoJobs, search.SearchRuntime, recipes.RecipeHooks } {
-    let out: Vec<str> = accounts.missing_hooks()
-    for name in groups.missing_hooks() { out.push(name.clone()) }
-    for name in setup.missing_hooks() { out.push(name.clone()) }
-    for name in search.missing_hooks() { out.push(name.clone()) }
-    if !photos.PhotoJobs.ready() { out.push("PhotoJobs") }
-    if !recipes.RecipeHooks.ready() { out.push("RecipeHooks") }
-    out
-}
-
 /// Stop flag shared by the reactor loop and the hourly background loop.
 pub shareable service Stop default Stop.None {
     fn request();

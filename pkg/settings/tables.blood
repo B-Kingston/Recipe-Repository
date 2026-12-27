@@ -427,3 +427,20 @@ pub fn remove_web_search_key(user_id: str) -> () needs { sql.Db } fails { sql.Er
     )?
     ()
 }
+
+/// A setup check for a page: a failed read is logged and counts as not ready.
+priv fn ready_or_logged(check: Result<bool, sql.Error>) -> bool needs { std.Log } {
+    match check {
+        .Ok(ready) => ready,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        },
+    }
+}
+
+/// [[ai_ready]] for a page that only shows it.
+pub fn shows_ai_ready(user_id: str) -> bool needs { sql.Db, std.Log } { ready_or_logged(try { ai_ready(user_id)? }) }
+
+/// [[media_cleaner_ready]] for a page that only shows it.
+pub fn shows_cleaner_ready(user_id: str) -> bool needs { sql.Db, std.Log } { ready_or_logged(try { media_cleaner_ready(user_id)? }) }

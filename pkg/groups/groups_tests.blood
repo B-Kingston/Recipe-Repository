@@ -51,8 +51,6 @@ priv fn post_form(path: str, cookie: Option<str>, body: str) -> http.TestReq {
 
 priv fn send(req: http.TestReq) -> http.TestRes needs { http.Exchange } { http.call_exchange(req) }
 
-priv fn token_of(cookie: str) -> str { cookie[15u64..cookie.len()].clone() }
-
 /// A browser-like cookie header for an active session.
 priv fn account(name: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id: str = "${name}-id"
@@ -173,7 +171,6 @@ priv fn group_of_route(user_id: str) -> Option<str> needs { sql.Db } fails { sql
 }
 
 priv layer TestSettingsPage: SettingsPage needs { sqlite.Db, std.sys.Clock } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn render(call: web.Call, move extras: views.GroupExtras) -> server.Reply fails { web.Error } {
         provide { sqlite.SqlDb } {
         let user_id: str = call.session.user_id.clone()
@@ -247,9 +244,6 @@ priv struct TestInviteRow {
     priv email_masked: str,
     priv inviter_id: str,
 }
-
-@derive(sql.Row)
-priv struct NameRow { priv name: str }
 
 /// Every text value in the database, for checks that a secret or full address was never stored.
 priv fn every_stored_text() -> str needs { sql.Db } fails { sql.Error } {
@@ -1025,31 +1019,6 @@ test "find_recipe_thumbnail_needs_the_recipe_to_be_shared" {
         assert library.find_recipe_thumbnail("bob-id", "shared-thumb")? is .Some(_)
         let _ = sql.exec("UPDATE recipes SET shared=0 WHERE id='shared-thumb'", [])?
         assert library.find_recipe_thumbnail("bob-id", "shared-thumb")? is .None
-    }
-}
-
-// Finding 1: Unavailable reports not ready, and no invite row is written when it cannot render.
-test "unavailable_settings_page_is_not_ready_and_creates_no_invite" {
-    provide { SettingsPage.Unavailable } {
-        assert !SettingsPage.ready()
-        assert missing_hooks() == ["SettingsPage"]
-    }
-    provide {
-        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
-        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
-        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
-        base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        web.Feature.End, accounts.Accounts, groups.Groups, SettingsPage.Unavailable,
-        accounts.CookieGate, web.Web.Exchange(false),
-    } {
-        let _ = sqlite.migrate_embedded()?
-        let alice: str = account("alice")?
-        let res: http.TestRes = invite_route(alice, "jane@example.com")
-        assert res.status == 500u16
-        assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
-        assert count_one("SELECT COUNT(*) FROM group_invite_sends", [])? == 0i64
     }
 }
 
