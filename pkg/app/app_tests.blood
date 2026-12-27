@@ -249,6 +249,25 @@ test "GroupsPrune removes expired email tokens and keeps live ones" {
     }
 }
 
+test "SyncPrune removes old tombstones, expired pairing codes and unused uploads" {
+    provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory, PruneHooks.None, SyncPrune } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','','2020-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_docs(doc_id,user_id,kind,recipe_id,seq,deleted,deleted_at) VALUES('gone','u1','recipe','gone',900,1,'2020-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_docs(doc_id,user_id,kind,recipe_id,seq,deleted,deleted_at) VALUES('recent','u1','recipe','recent',901,1,'2099-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('old','u1','2020-01-01T00:00:00+00:00')", [])?
+        let _ = sql.exec("INSERT INTO sync_blobs(user_id,id,jpeg,created_at) VALUES('u1','old-upload',x'ffd8','2020-01-01T00:00:00+00:00')", [])?
+        PruneHooks.run()
+        assert sql.scalar<str>("SELECT group_concat(doc_id) FROM sync_docs", [])? == "recent"
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_codes", [])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_blobs", [])? == 0i64
+    }
+    // The server must run it: this cleanup was once written but never wired.
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text("pkg/app/main.blood")?.contains("        SyncPrune,\n")
+    }
+}
+
 test "app.main refuses missing hooks and wires the production layers" {
     provide { std.sys.SystemFs } {
         let prod: str = std.sys.Fs.read_text("pkg/app/main.blood")?

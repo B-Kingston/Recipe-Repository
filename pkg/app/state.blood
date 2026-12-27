@@ -46,6 +46,20 @@ pub layer AccountsPrune: PruneHooks needs { PruneHooks, sqlite.Db, web.LiveToken
         }}
 }
 
+/// Hourly cleanup for the sync tables: old tombstones, expired pairing codes and unused uploads.
+pub layer SyncPrune: PruneHooks needs { PruneHooks, sqlite.Db, std.sys.Clock, std.Log } {
+    fn run() {
+        provide { sqlite.SqlDb } {
+            match (try { syncstore.prune(base.stamp())? }) {
+                .Ok(0u64) => (),
+                .Ok(removed) => std.Log.info("Removed old sync tombstones", [std.log.Field.Uint("removed", removed)]),
+                .Err(error) => std.Log.warn("Old sync data could not be removed", [std.log.Field.Str("error", web.Error.detail(error))]),
+            }
+        }
+        PruneHooks.run()
+    }
+}
+
 /// Names of required hooks whose provided layer is not ready. `app.main` refuses to
 /// start while this list is non-empty.
 pub fn missing_hooks() -> Vec<str> needs { accounts.GroupLeave, accounts.GroupInfo, accounts.OnboardingCheck, accounts.DeviceSessions, accounts.AccountCleanup, groups.SettingsPage, setup.EndpointModels, setup.DevicesPanel, photos.PhotoJobs, search.SearchRuntime, recipes.RecipeHooks } {

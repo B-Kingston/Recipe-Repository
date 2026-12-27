@@ -193,10 +193,10 @@ keeps the two hubs the same.
   on a second device is refused by the existing stale check because
   `updated_at` now agrees.
 
-The merge rules live in Kotlin (`domain/sync/Merge.kt`) and Blood
-(`pkg/syncmerge`). Both test suites run the same **fixtures** in
-`sync/fixtures/*.json`: base, local, remote, expected. They're pure functions with
-no I/O.
+The merge rules live in Kotlin (`domain/sync/Merge.kt`), because only replicas
+merge; the hub stores what they push. Its tests run the **fixtures** in
+`sync/fixtures/merge/*.json`: base, local, remote, expected. They're pure functions
+with no I/O.
 
 ### Bridging
 
@@ -252,8 +252,7 @@ someone cuts off a lost phone.
   devices section of Settings.
 - `pkg/syncstore`: the queries on `sync_*`, building documents from tables
   and applying them.
-- `pkg/syncmerge`: pure merge functions, checked against
-  `sync/fixtures/merge/`.
+- `pkg/syncmerge`: the wire documents, parsed and written as JSON.
 - `/v1` errors are JSON, not the HTML error page.
 
 ### Reaching it away from home

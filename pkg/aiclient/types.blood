@@ -70,8 +70,7 @@ pub struct ChatOutcome {
     pub sources: Vec<recipe.Source> = []
 }
 
-/// One recipe-chat turn. `library` and `recipe` are the JSON values the host
-/// sends the worker (library notes/versions, recipe snapshot).
+/// One recipe-chat turn. A recipe without a title gets no edit tools.
 pub struct ChatInput {
     pub model: str
     pub prompt: str
@@ -80,8 +79,8 @@ pub struct ChatInput {
     pub search_mode: prompts.SearchMode = prompts.SearchMode.Off
     pub web_search: Option<WebSearchConfig> = Option.None
     pub hosted_search: bool = false
-    pub library: std.json.Value
-    pub recipe: std.json.Value
+    pub library: aiwire.ChatLibrary
+    pub recipe: recipe.Snapshot
     pub label: str = "AI provider"
     pub can_see_photos: bool = true
     pub deadline_ms: u64 = llm.DEFAULT_DEADLINE_MS

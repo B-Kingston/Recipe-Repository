@@ -137,10 +137,12 @@ priv fn whole(v: Option<std.json.Value>) -> Option<i64> {
         .Some(x) => json_integer(Option.Some(x.clone())),
     }
 }
-priv fn count_of(v: Option<std.json.Value>) -> Option<i64> {
-    match whole(v) {
-        .Some(n) => if n >= 0i64 { Option.Some(n) } else { Option.None },
-        .None => Option.None,
+priv fn count_of(v: Option<std.json.Value>) -> Option<i64> { not_negative(whole(v)) }
+
+priv fn not_negative(count: Option<i64>) -> Option<i64> {
+    match count {
+        .Some(n) if n >= 0i64 => count,
+        _ => .None,
     }
 }
 
@@ -158,60 +160,36 @@ priv fn lines(value: Option<std.json.Value>) -> Option<Vec<str>> {
     }
 }
 
-/// The working copy of the host's recipe snapshot, or None without a title.
-priv fn recipe_draft(value: std.json.Value) -> Option<recipe.Proposal> {
-    match value {
-        .Object { .. } => (),
-        _ => return Option.None,
-    }
-    let title: str = mediatext.uni_trim(json_text(aiwire.json_field(value, "title")))
-    if title.is_empty() { return Option.None }
+/// The working copy of the recipe the chat is about, or None without a title.
+priv fn recipe_draft(snapshot: recipe.Snapshot) -> Option<recipe.Proposal> {
+    let title: str = mediatext.uni_trim(snapshot.title)
+    if title.is_empty() { return .None }
     let ingredients: Vec<recipe.ProposedIngredient> = []
-    match aiwire.json_field(value, "ingredients") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() {
-                let entry: std.json.Value = match items.get(i) {
-                    .Object { .. } => items.get(i).clone(),
-                    _ => aiwire.json_obj([]),
-                }
-                ingredients.push(recipe.ProposedIngredient {
-                    from: Option.Some(i),
-                    name: json_text(aiwire.json_field(entry, "name")),
-                    quantity: json_text(aiwire.json_field(entry, "quantity")),
-                    unit: json_text(aiwire.json_field(entry, "unit")),
-                    optional: as_bool(aiwire.json_field_or_null(entry, "optional")) ?? false,
-                })
-            }
-        },
-        _ => (),
+    for i in 0..snapshot.ingredients.len() {
+        let row: recipe.SnapshotIngredient = snapshot.ingredients[i]
+        ingredients.push(recipe.ProposedIngredient {
+            from: .Some(i),
+            name: row.name.clone(),
+            quantity: row.quantity.clone(),
+            unit: row.unit.clone(),
+            optional: row.optional,
+        })
     }
     let steps: Vec<recipe.ProposedStep> = []
-    match aiwire.json_field(value, "steps") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() {
-                let entry: std.json.Value = match items.get(i) {
-                    .Object { .. } => items.get(i).clone(),
-                    _ => aiwire.json_obj([]),
-                }
-                let uses: Vec<str> = match lines(aiwire.json_field(entry, "ingredients")) {
-                    .Some(v) => v,
-                    .None => [],
-                }
-                steps.push(recipe.ProposedStep {
-                    from: Option.Some(i),
-                    text: json_text(aiwire.json_field(entry, "text")),
-                    ingredients: uses,
-                })
-            }
-        },
-        _ => (),
+    for i in 0..snapshot.steps.len() {
+        let uses: Vec<str> = []
+        for line in snapshot.steps[i].ingredients {
+            let text: str = mediatext.uni_trim(line)
+            if !text.is_empty() { uses.push(text) }
+        }
+        steps.push(recipe.ProposedStep { from: .Some(i), text: snapshot.steps[i].text.clone(), ingredients: uses })
     }
-    Option.Some(recipe.Proposal {
+    .Some(recipe.Proposal {
         title,
-        description: json_text(aiwire.json_field(value, "description")),
-        servings: count_of(aiwire.json_field(value, "servings")),
-        prep_minutes: count_of(aiwire.json_field(value, "prepMinutes")),
-        cook_minutes: count_of(aiwire.json_field(value, "cookMinutes")),
+        description: snapshot.description.clone(),
+        servings: not_negative(snapshot.servings),
+        prep_minutes: not_negative(snapshot.prep_minutes),
+        cook_minutes: not_negative(snapshot.cook_minutes),
         ingredients,
         steps,
     })

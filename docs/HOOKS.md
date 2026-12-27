@@ -71,7 +71,7 @@ have no `ready()` requirement and are checked by tests instead:
   `syncapi.SyncRoutes`, `mediapages.RunStore.Memory`,
   `mediapages.MediaDebugEvents`, `mediapages.MediaRecipeHooks`.
 - **Prune loop:** `PruneHooks.None` chained upward through `AccountsPrune`,
-  `GroupsPrune` and `PruneDrafts`; `Stop.Memory` wakes the hourly loop.
+  `GroupsPrune`, `SyncPrune` and `PruneDrafts`; `Stop.Memory` wakes the hourly loop.
 
 ## Rules for adding a hook
 

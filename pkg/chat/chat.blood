@@ -567,7 +567,7 @@ pub fn answer_turn(
     } catch {
         e => fail base.db_error("reading versions for chat", e),
     }
-    let library_json: std.json.Value = chat_library(user_id, recipe_id, notes, versions)?
+    let chat_notes: aiwire.ChatLibrary = chat_library(user_id, recipe_id, notes, versions)?
     let summary: str = library_summary(notes, versions)
     let pressed: bool = for row in thread {
         if row.id == answer_id && !row.offered_by.is_empty() { break true }
@@ -581,7 +581,7 @@ pub fn answer_turn(
     let reply: aiwire.ChatReply = aiworker.Worker.chat(aiworker.ChatInput {
         user_id: user_id.clone(),
         prompt,
-        library: library_json,
+        library: chat_notes,
         snapshot: snapshot.clone(),
         job: job_id.clone(),
     })?

@@ -20,17 +20,13 @@ pub struct ChatVersion {
 
 @derive(Eq)
 pub struct ChatLibrary {
-    pub notes: Vec<ChatNote>
-    pub versions: Vec<ChatVersion>
-    pub current_version: Option<i64>
+    pub notes: Vec<ChatNote> = []
+    pub versions: Vec<ChatVersion> = []
+    pub current_version: Option<i64> = .None
 }
 
 priv fn opt_i64_json(v: Option<i64>) -> std.json.Value {
     match v { .Some(n) => j_i64(n), .None => .Null }
-}
-
-priv fn opt_str_json(v: Option<str>) -> std.json.Value {
-    match v { .Some(s) => j_str(s), .None => .Null }
 }
 
 pub fn snapshot_to_value(s: recipe.Snapshot) -> std.json.Value {
@@ -71,67 +67,24 @@ pub fn snapshot_to_value(s: recipe.Snapshot) -> std.json.Value {
     canonical_value(json_obj(entries))
 }
 
-pub fn chat_library_to_value(lib: ChatLibrary) -> std.json.Value {
-    let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for n in lib.notes {
-        notes.push(json_obj([
-            ("version", opt_i64_json(n.version)),
-            ("createdAt", j_str(n.created_at)),
-            ("text", j_str(n.text)),
-            ("hasPhoto", j_bool(n.has_photo)),
-            ("photo", opt_str_json(n.photo)),
-        ]))
-    }
-    let versions: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for v in lib.versions {
-        versions.push(json_obj([
-            ("version", j_i64(v.version)),
-            ("label", j_str(v.label)),
-            ("createdAt", j_str(v.created_at)),
-            ("recipe", snapshot_to_value(v.recipe)),
-        ]))
-    }
-    canonical_value(json_obj([
-        ("notes", .List { items: move notes }),
-        ("versions", .List { items: move versions }),
-        ("currentVersion", opt_i64_json(lib.current_version)),
-    ]))
-}
-
 /// The chat library as the log shows it: note text and whether a photo was sent, never bytes.
-pub fn chat_library_log(library: std.json.Value) -> std.json.Value {
+pub fn chat_library_log(library: ChatLibrary) -> std.json.Value {
     let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    match json_field(library, "notes") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() {
-                let note: std.json.Value = items.get(i).clone()
-                let photo: std.json.Value = json_field_or_null(note, "photo")
-                notes.push(json_obj([
-                    ("version", json_field_or_null(note, "version")),
-                    ("createdAt", json_field_or_null(note, "createdAt")),
-                    ("text", json_field_or_null(note, "text")),
-                    ("hasPhoto", json_field_or_null(note, "hasPhoto")),
-                    ("photoSent", j_bool(json_is_string(photo))),
-                ]))
-            }
-        }
-        _ => (),
+    for note in library.notes {
+        notes.push(json_obj([
+            ("version", opt_i64_json(note.version)),
+            ("createdAt", j_str(note.created_at)),
+            ("text", j_str(note.text)),
+            ("hasPhoto", j_bool(note.has_photo)),
+            ("photoSent", j_bool(note.photo.is_some())),
+        ]))
     }
     let versions: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    match json_field(library, "versions") {
-        .Some(.List { items }) => {
-            for i in 0..items.len() {
-                let version: std.json.Value = items.get(i).clone()
-                versions.push(json_field_or_null(version, "version"))
-            }
-        }
-        _ => (),
-    }
-    let current: std.json.Value = json_field_or_null(library, "currentVersion")
+    for version in library.versions { versions.push(j_i64(version.version)) }
     canonical_value(json_obj([
         ("notes", .List { items: move notes }),
         ("versions", .List { items: move versions }),
-        ("currentVersion", current),
+        ("currentVersion", opt_i64_json(library.current_version)),
     ]))
 }
 

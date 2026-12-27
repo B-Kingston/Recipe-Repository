@@ -46,8 +46,8 @@ priv struct ChatPrepared {
     pub search_mode: prompts.SearchMode
     pub web_search: Option<aiclient.WebSearchConfig>
     pub hosted_search: bool
-    pub library: std.json.Value
-    pub recipe: std.json.Value
+    pub library: aiwire.ChatLibrary
+    pub recipe: recipe.Snapshot
     pub label: str
     pub can_see_photos: bool
     pub search_key_provider: str
@@ -138,7 +138,7 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
         web_search,
         hosted_search,
         library: input.library.clone(),
-        recipe: aiwire.snapshot_to_value(input.snapshot),
+        recipe: input.snapshot.clone(),
         label: endpoint_label(ep),
         can_see_photos,
         search_key_provider,

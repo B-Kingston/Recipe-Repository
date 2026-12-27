@@ -21,8 +21,50 @@ priv fn stub_json(body: str) -> https.StubReply {
     https.StubReply { status: 200u16, headers: [], body: std.bytes.of_str(body) }
 }
 
+/// A recipe snapshot from the JSON fields a test cares about; the rest stay empty.
+priv fn snap(text: str) -> recipe.Snapshot {
+    let v: std.json.Value = j(text)
+    let ingredients: Vec<recipe.SnapshotIngredient> = []
+    match aiwire.json_field(v, "ingredients") {
+        .Some(.List { items }) => for i in 0..items.len() {
+            let row: std.json.Value = items.get(i).clone()
+            ingredients.push(recipe.SnapshotIngredient {
+                name: json_text(aiwire.json_field(row, "name")),
+                quantity: json_text(aiwire.json_field(row, "quantity")),
+                unit: json_text(aiwire.json_field(row, "unit")),
+                optional: as_bool(aiwire.json_field_or_null(row, "optional")) ?? false,
+            })
+        },
+        _ => (),
+    }
+    let steps: Vec<recipe.SnapshotStep> = []
+    match aiwire.json_field(v, "steps") {
+        .Some(.List { items }) => for i in 0..items.len() {
+            let row: std.json.Value = items.get(i).clone()
+            let uses: Vec<str> = []
+            match aiwire.json_field(row, "ingredients") {
+                .Some(.List { items: lines }) => for k in 0..lines.len() { uses.push(json_text(.Some(lines.get(k).clone()))) },
+                _ => (),
+            }
+            steps.push(recipe.SnapshotStep { text: json_text(aiwire.json_field(row, "text")), ingredients: uses })
+        },
+        _ => (),
+    }
+    recipe.Snapshot {
+        schema_version: 1u8,
+        title: json_text(aiwire.json_field(v, "title")),
+        plate_name: .None,
+        description: json_text(aiwire.json_field(v, "description")),
+        servings: json_integer(aiwire.json_field(v, "servings")),
+        prep_minutes: json_integer(aiwire.json_field(v, "prepMinutes")),
+        cook_minutes: json_integer(aiwire.json_field(v, "cookMinutes")),
+        ingredients,
+        steps,
+    }
+}
+
 priv fn snapshot() -> recipe.Proposal {
-    match recipe_draft(j("{\"schemaVersion\":1,\"title\":\"Shortbread\",\"description\":\"Buttery.\",\"servings\":12,\"prepMinutes\":15,\"cookMinutes\":null,\"ingredients\":[{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\",\"optional\":false},{\"name\":\"sugar\",\"quantity\":\"100\",\"unit\":\"g\",\"optional\":false},{\"name\":\"flour\",\"quantity\":\"300\",\"unit\":\"g\",\"optional\":false}],\"steps\":[{\"text\":\"Cream the butter and sugar.\",\"ingredients\":[\"200 g butter\",\"100 g sugar\"]},{\"text\":\"Work in the flour.\",\"ingredients\":[\"300 g flour\"]},{\"text\":\"Bake at 160C for 25 minutes.\",\"ingredients\":[]}]}")) {
+    match recipe_draft(snap("{\"schemaVersion\":1,\"title\":\"Shortbread\",\"description\":\"Buttery.\",\"servings\":12,\"prepMinutes\":15,\"cookMinutes\":null,\"ingredients\":[{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\",\"optional\":false},{\"name\":\"sugar\",\"quantity\":\"100\",\"unit\":\"g\",\"optional\":false},{\"name\":\"flour\",\"quantity\":\"300\",\"unit\":\"g\",\"optional\":false}],\"steps\":[{\"text\":\"Cream the butter and sugar.\",\"ingredients\":[\"200 g butter\",\"100 g sugar\"]},{\"text\":\"Work in the flour.\",\"ingredients\":[\"300 g flour\"]},{\"text\":\"Bake at 160C for 25 minutes.\",\"ingredients\":[]}]}")) {
         .Some(d) => d,
         .None => recipe.Proposal { title: "", description: "", servings: Option.None, prep_minutes: Option.None, cook_minutes: Option.None, ingredients: [], steps: [] },
     }
@@ -44,9 +86,8 @@ test "recipeDraft reads the host's snapshot and marks where each item came from"
     assert draft.cook_minutes is .None
     assert draft.ingredients[0].from == .Some(0u64) && draft.ingredients[1].from == .Some(1u64) && draft.ingredients[2].from == .Some(2u64)
     assert draft.steps[0].from == .Some(0u64) && draft.steps[2].from == .Some(2u64)
-    assert recipe_draft(j("{\"title\":\" \"}")) is .None
-    assert recipe_draft(.Null) is .None
-    assert recipe_draft(j("{\"title\":\"X\"}")) is .Some { .. }
+    assert recipe_draft(snap("{\"title\":\" \"}")) is .None
+    assert recipe_draft(snap("{\"title\":\"X\"}")) is .Some { .. }
 }
 
 // pi/recipe-edits.test.ts: the ingredient tools add, change, move, and remove on the working copy
@@ -134,7 +175,7 @@ test "draftChanged ignores where items came from and sees what the cook would" {
 
 // pi/recipe-edits.test.ts: a step's ingredient lines sent back as they were are no change
 test "a step's ingredient lines sent back as they were are no change" {
-    let original: recipe.Proposal = match recipe_draft(j("{\"title\":\"Dal\",\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\" 2 tsp salt \",\"  \"]}]}")) {
+    let original: recipe.Proposal = match recipe_draft(snap("{\"title\":\"Dal\",\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\" 2 tsp salt \",\"  \"]}]}")) {
         .Some(d) => d,
         .None => snapshot(),
     }
@@ -501,19 +542,18 @@ test "chatReply drops the cite tags Claude's web search puts around quotes" {
     assert chat_reply("Use <CITE index=\"3\">ghee</CITE>.")?.reply == "Use ghee."
 }
 
-priv fn test_library() -> ChatLibrary {
-    chat_library(j("{\"notes\":[{\"version\":null,\"createdAt\":\"26 Oct 2026, 09:00\",\"text\":\"Kids want it milder.\",\"hasPhoto\":false,\"photo\":null},{\"version\":1,\"createdAt\":\"20 Oct 2026, 19:30\",\"text\":\"Too salty.\",\"hasPhoto\":true,\"photo\":\"aGVsbG8=\"},{\"version\":\"2\",\"text\":5},\"junk\"],\"versions\":[{\"version\":2,\"label\":\"Chat: Less salt\",\"createdAt\":\"21 Oct 2026, 10:00\",\"recipe\":{\"title\":\"Dal\"}},{\"version\":1,\"label\":\"Original recipe\",\"createdAt\":\"19 Oct 2026, 10:00\",\"recipe\":{\"title\":\"Dal\"}},{\"label\":\"no number\"}],\"currentVersion\":2}"))
-}
-
-// pi/recipe-worker.test.ts: chatLibrary keeps well-formed notes and versions and drops the rest
-test "chatLibrary keeps well-formed notes and versions and drops the rest" {
-    let parsed: ChatLibrary = test_library()
-    assert parsed.notes.len() == 3u64
-    assert parsed.notes[2].version is .None && parsed.notes[2].created_at == "" && parsed.notes[2].text == "" && !parsed.notes[2].has_photo && parsed.notes[2].photo is .None
-    assert parsed.versions.len() == 2u64 && parsed.versions[0].version == 2i64 && parsed.versions[1].version == 1i64
-    assert parsed.current_version == .Some(2i64)
-    let empty: ChatLibrary = chat_library(.Null)
-    assert empty.notes.len() == 0u64 && empty.versions.len() == 0u64 && empty.current_version is .None
+priv fn test_library() -> aiwire.ChatLibrary {
+    aiwire.ChatLibrary {
+        notes: [
+            aiwire.ChatNote { version: .None, created_at: "26 Oct 2026, 09:00", text: "Kids want it milder.", has_photo: false, photo: .None },
+            aiwire.ChatNote { version: .Some(1i64), created_at: "20 Oct 2026, 19:30", text: "Too salty.", has_photo: true, photo: .Some("aGVsbG8=") },
+        ],
+        versions: [
+            aiwire.ChatVersion { version: 2i64, label: "Chat: Less salt", created_at: "21 Oct 2026, 10:00", recipe: snap("{\"title\":\"Dal\"}") },
+            aiwire.ChatVersion { version: 1i64, label: "Original recipe", created_at: "19 Oct 2026, 10:00", recipe: snap("{\"title\":\"Dal\"}") },
+        ],
+        current_version: .Some(2i64),
+    }
 }
 
 // pi/recipe-worker.test.ts: recipe_notes lists each note with what it is about and its photo
@@ -521,27 +561,39 @@ test "recipe_notes lists each note with what it is about and its photo" {
     let listing: str = format_chat_notes(test_library())
     assert listing.starts_with("Note 1 · written 26 Oct 2026, 09:00 · about the whole recipe\nKids want it milder.")
     assert listing.contains("Note 2 · written 20 Oct 2026, 19:30 · about version 1 (Original recipe) · has a photo (note_photo)\nToo salty.")
-    assert format_chat_notes(chat_library(j("{\"notes\":[]}"))) == "The cook has not kept any notes on this recipe."
-    let current: ChatLibrary = chat_library(j("{\"notes\":[{\"version\":2,\"text\":\"Better\"}],\"versions\":[{\"version\":2,\"label\":\"Less salt\"}],\"currentVersion\":2}"))
+    assert format_chat_notes(aiwire.ChatLibrary {}) == "The cook has not kept any notes on this recipe."
+    let current: aiwire.ChatLibrary = aiwire.ChatLibrary {
+        notes: [
+            aiwire.ChatNote { version: .Some(2i64), created_at: "", text: "Better", has_photo: false, photo: .None },
+        ],
+        versions: [
+            aiwire.ChatVersion { version: 2i64, label: "Less salt", created_at: "", recipe: snap("{\"title\":\"Dal\"}") },
+        ],
+        current_version: .Some(2i64),
+    }
     assert format_chat_notes(current).contains("about version 2 (Less salt), which is the current recipe")
 }
 
 // pi/recipe-worker.test.ts: note_photo returns the photo only when there is one the model can see
 test "note_photo returns the photo only when there is one the model can see" {
-    let lib: ChatLibrary = test_library()
+    let lib: aiwire.ChatLibrary = test_library()
     let shown: ToolOutput = run_chat_tool(lib, "note_photo", j("{\"note\":2}"), true)
     assert !shown.is_error && shown.photo == .Some("aGVsbG8=")
     assert run_chat_tool(lib, "note_photo", j("{\"note\":1}"), true).is_error
     assert run_chat_tool(lib, "note_photo", j("{\"note\":9}"), true).is_error
     let blind: ToolOutput = run_chat_tool(lib, "note_photo", j("{\"note\":2}"), false)
     assert blind.is_error && blind.text.contains("cannot view photos")
-    let withheld: ChatLibrary = chat_library(j("{\"notes\":[{\"version\":null,\"text\":\"\",\"hasPhoto\":true,\"photo\":null}]}"))
+    let withheld: aiwire.ChatLibrary = aiwire.ChatLibrary {
+        notes: [
+            aiwire.ChatNote { version: .None, created_at: "", text: "", has_photo: true, photo: .None },
+        ],
+    }
     assert run_chat_tool(withheld, "note_photo", j("{\"note\":1}"), true).text.contains("work from the note's text")
 }
 
 // pi/recipe-worker.test.ts: recipe_version returns a saved version, and unknown versions and tools are errors
 test "recipe_version returns a saved version, and unknown versions and tools are errors" {
-    let lib: ChatLibrary = test_library()
+    let lib: aiwire.ChatLibrary = test_library()
     let old: ToolOutput = run_chat_tool(lib, "recipe_version", j("{\"version\":1}"), true)
     assert !old.is_error
     let parsed: std.json.Value = aiwire.parse_json(old.text) ?? .Null
@@ -561,7 +613,7 @@ test "recipe_version returns a saved version, and unknown versions and tools are
 
 // pi/recipe-worker.test.ts: the chat tools read numbers sent as numeric strings, as the edit tools do
 test "the chat tools read numbers sent as numeric strings, as the edit tools do" {
-    let lib: ChatLibrary = test_library()
+    let lib: aiwire.ChatLibrary = test_library()
     let photo: ToolOutput = run_chat_tool(lib, "note_photo", j("{\"note\":\"2\"}"), true)
     assert !photo.is_error
     let version: ToolOutput = run_chat_tool(lib, "recipe_version", j("{\"version\":\" 1 \"}"), true)
@@ -751,8 +803,17 @@ test "chatWithTools runs the model's lookups, then returns its answer" {
             model: "m",
             prompt: "It was too salty",
             system_prompt: "system",
-            library: j("{\"notes\":[{\"version\":null,\"createdAt\":\"26 Oct 2026, 09:00\",\"text\":\"Kids want it milder.\",\"hasPhoto\":false,\"photo\":null},{\"version\":1,\"createdAt\":\"20 Oct 2026, 19:30\",\"text\":\"Too salty.\",\"hasPhoto\":true,\"photo\":\"aGVsbG8=\"}],\"versions\":[{\"version\":1,\"label\":\"Original recipe\",\"createdAt\":\"19 Oct 2026, 10:00\",\"recipe\":{\"title\":\"Dal\"}}],\"currentVersion\":2}"),
-            recipe: .Null,
+            library: aiwire.ChatLibrary {
+                notes: [
+                    aiwire.ChatNote { version: .None, created_at: "26 Oct 2026, 09:00", text: "Kids want it milder.", has_photo: false, photo: .None },
+                    aiwire.ChatNote { version: .Some(1i64), created_at: "20 Oct 2026, 19:30", text: "Too salty.", has_photo: true, photo: .Some("aGVsbG8=") },
+                ],
+                versions: [
+                    aiwire.ChatVersion { version: 1i64, label: "Original recipe", created_at: "19 Oct 2026, 10:00", recipe: snap("{\"title\":\"Dal\"}") },
+                ],
+                current_version: .Some(2i64),
+            },
+            recipe: snap("{}"),
             can_see_photos: true,
         }
         let out: ChatOutcome = chat(input)?
@@ -773,7 +834,7 @@ test "chatWithTools stops a model that never answers and reports failed calls" {
     let replies: Vec<ModelReply> = []
     for _i in 0..9u64 { replies.push(m_reply_tool("recipe_notes", j("{}"))) }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel(replies) } {
-        let result: Result<ChatOutcome, llm.Error> = try { .Ok(chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?) } catch { e => .Err(e) }
+        let result: Result<ChatOutcome, llm.Error> = try { .Ok(chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{}") })?) } catch { e => .Err(e) }
         match result {
             .Err(e) => {
                 assert e.kind is .Output
@@ -783,7 +844,7 @@ test "chatWithTools stops a model that never answers and reports failed calls" {
         }
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.E(llm.Error.new(llm.ErrorKind.Server, "overloaded", true))]) } {
-        let result: Result<ChatOutcome, llm.Error> = try { .Ok(chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?) } catch { e => .Err(e) }
+        let result: Result<ChatOutcome, llm.Error> = try { .Ok(chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{}") })?) } catch { e => .Err(e) }
         match result {
             .Err(e) => assert e.retryable && e.message == "overloaded",
             .Ok(_) => assert false,
@@ -793,12 +854,12 @@ test "chatWithTools stops a model that never answers and reports failed calls" {
 
 // pi/recipe-worker.test.ts: chatWithTools offers the edit tools with a recipe and returns what they changed
 test "chatWithTools offers the edit tools with a recipe and returns what they changed" {
-    let recipe: std.json.Value = j("{\"title\":\"Dal\",\"ingredients\":[{\"name\":\"salt\",\"quantity\":\"2\",\"unit\":\"tsp\"}],\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\"2 tsp salt\"]}]}")
+    let recipe: recipe.Snapshot = snap("{\"title\":\"Dal\",\"ingredients\":[{\"name\":\"salt\",\"quantity\":\"2\",\"unit\":\"tsp\"}],\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\"2 tsp salt\"]}]}")
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
         m_reply_calls([call_of("change_ingredient", j("{\"ingredient\":1,\"quantity\":\"1\"}")), call_of("change_step", j("{\"step\":1,\"ingredients\":[\"1 tsp salt\"]}"))]),
         m_reply_text("{\"reply\":\"Halved the salt.\",\"label\":\"Less salt\"}"),
     ]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Too salty", system_prompt: "s", library: j("{}"), recipe: recipe.clone() })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Too salty", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: recipe.clone() })?
         let seen: Vec<SeenRequest> = ModelCtrl.seen()
         assert seen[0].tool_names.contains("change_ingredient") && seen[0].tool_names.contains("answer")
         assert !seen[0].tool_names.contains("search_web")
@@ -813,7 +874,7 @@ test "chatWithTools offers the edit tools with a recipe and returns what they ch
         }
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([m_reply_text("Fine as is.")]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe })?
         assert out.proposal is .None
     }
 }
@@ -832,8 +893,8 @@ test "chatWithTools offers web_search with a search key and answers it through t
             system_prompt: "s",
             search_mode: prompts.SearchMode.GapFill,
             web_search: Option.Some(WebSearchConfig { provider: "tavily", api_key: "tvly-secret" }),
-            library: j("{}"),
-            recipe: .Null,
+            library: aiwire.ChatLibrary {},
+            recipe: snap("{}"),
         }
         let out: ChatOutcome = chat(input)?
         assert out.tool_calls == ["search_web"]
@@ -847,7 +908,7 @@ test "chatWithTools offers web_search with a search key and answers it through t
         // Without a search key the tool is not offered.
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([m_reply_text("Plain.")]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{}") })?
         assert out.reply == "Plain."
         let seen: Vec<SeenRequest> = ModelCtrl.seen()
         assert !seen[0].tool_names.contains("search_web")
@@ -868,8 +929,8 @@ test "a failed web search is an error result, not a failed chat" {
             system_prompt: "s",
             search_mode: prompts.SearchMode.GapFill,
             web_search: Option.Some(WebSearchConfig { provider: "exa", api_key: "k-secret-123" }),
-            library: j("{}"),
-            recipe: .Null,
+            library: aiwire.ChatLibrary {},
+            recipe: snap("{}"),
         }
         let out: ChatOutcome = chat(input)?
         assert out.reply == "From what I know, 160C."
@@ -891,7 +952,7 @@ test "a search_web call without a query does not use up a search" {
         m_reply_text("Done."),
     ]) } {
         https.StubCtrl.on(https.Method.Post, https.StubMatch.Exact { url: "https://api.tavily.com/search" }, stub_json("{\"results\":[]}"))
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", search_mode: prompts.SearchMode.GapFill, web_search: Option.Some(WebSearchConfig { provider: "tavily", api_key: "k" }), library: j("{}"), recipe: .Null })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", search_mode: prompts.SearchMode.GapFill, web_search: Option.Some(WebSearchConfig { provider: "tavily", api_key: "k" }), library: aiwire.ChatLibrary {}, recipe: snap("{}") })?
         assert out.reply == "Done."
         assert https.StubCtrl.count() == 3u64
         let seen: Vec<SeenRequest> = ModelCtrl.seen()
@@ -902,14 +963,14 @@ test "a search_web call without a query does not use up a search" {
 
 // pi/recipe-worker.test.ts: the answer tool finishes the turn, with edits called alongside it
 test "the answer tool finishes the turn, with edits called alongside it" {
-    let recipe: std.json.Value = j("{\"title\":\"Dal\",\"ingredients\":[{\"name\":\"salt\",\"quantity\":\"2\",\"unit\":\"tsp\"}],\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\"2 tsp salt\"]}]}")
+    let recipe: recipe.Snapshot = snap("{\"title\":\"Dal\",\"ingredients\":[{\"name\":\"salt\",\"quantity\":\"2\",\"unit\":\"tsp\"}],\"steps\":[{\"text\":\"Simmer.\",\"ingredients\":[\"2 tsp salt\"]}]}")
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
         m_reply_calls([
             call_of("change_ingredient", j("{\"ingredient\":1,\"quantity\":\"1\"}")),
             call_of("answer", j("{\"reply\":\"Halved the salt.\",\"label\":\"Less salt\"}")),
         ]),
     ]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Too salty", system_prompt: "s", library: j("{}"), recipe: recipe.clone() })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Too salty", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: recipe.clone() })?
         assert ModelCtrl.count() == 1u64
         assert out.reply == "Halved the salt." && out.label == "Less salt"
         assert out.tool_calls == ["change_ingredient"]
@@ -919,7 +980,7 @@ test "the answer tool finishes the turn, with edits called alongside it" {
         m_reply_calls([call_of("answer", j("{\"reply\":\" \"}")), call_of("json", j("{}"))]),
         m_reply_tool("answer", j("{\"reply\":\"Done.\"}")),
     ]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{}") })?
         assert out.reply == "Done."
         let seen: Vec<SeenRequest> = ModelCtrl.seen()
         assert seen[1].last_texts[0] == "Give answer your reply to the cook as `reply`."
@@ -934,13 +995,13 @@ test "a model still editing when the rounds run out keeps its proposal" {
         if at > 0u64 { ings.push(",") }
         ings.push("{\"name\":\"item ${at + 1u64}\",\"quantity\":\"1\",\"unit\":\"\"}")
     }
-    let recipe: std.json.Value = j("{\"title\":\"Shortbread\",\"ingredients\":[$ings],\"steps\":[]}")
+    let recipe: recipe.Snapshot = snap("{\"title\":\"Shortbread\",\"ingredients\":[$ings],\"steps\":[]}")
     let replies: Vec<ModelReply> = []
     for turn in 1..=9u64 {
         replies.push(m_reply_tool("change_ingredient", j("{\"ingredient\":$turn,\"quantity\":\"2\"}")))
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel(replies) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Double everything", system_prompt: "s", library: j("{}"), recipe })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "Double everything", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe })?
         assert ModelCtrl.count() == 9u64
         assert out.reply.contains("may be incomplete")
         match out.proposal {
@@ -958,7 +1019,7 @@ test "a model still editing when the rounds run out keeps its proposal" {
 test "chatWithTools asks once more after an empty turn" {
     let empty: ModelReply = .R(llm.Reply { content: [], stop: .ToolUse })
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([empty, m_reply_text("{\"reply\":\"Rest it 5 minutes.\",\"label\":\"\"}")]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{}") })?
         assert out.reply == "Rest it 5 minutes."
         assert ModelCtrl.count() == 2u64
     }
@@ -1135,7 +1196,7 @@ test "JSON integers accept decimals, exponents and negative zero like JS" {
     let details: ToolOutput = run_edit_tool(mut draft, "change_details", j("{\"servings\":2.0,\"prepMinutes\":1e2,\"cookMinutes\":-0.0}"))
     assert !details.is_error
     assert draft.servings == .Some(2i64) && draft.prep_minutes == .Some(100i64) && draft.cook_minutes == .Some(0i64)
-    let read: recipe.Proposal = recipe_draft(j("{\"title\":\"Dal\",\"prepMinutes\":1e2,\"cookMinutes\":-0.0,\"servings\":4.0}")) ?? snapshot()
+    let read: recipe.Proposal = recipe_draft(snap("{\"title\":\"Dal\",\"prepMinutes\":1e2,\"cookMinutes\":-0.0,\"servings\":4.0}")) ?? snapshot()
     assert read.prep_minutes == .Some(100i64) && read.cook_minutes == .Some(0i64) && read.servings == .Some(4i64)
     let missing: ToolOutput = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":9.0,\"quantity\":\"1\"}"))
     assert missing.is_error && missing.text.starts_with("There is no ingredient 9. ")
@@ -1221,12 +1282,9 @@ test "formatRecipeEvidence caps cleaner scalar and total text in UTF-16 units" {
     match too_long { .Err(e) => assert e.message == "The video cleaner returned too much text.", .Ok(_) => assert false }
 }
 
-test "chatReply trims label and offer; chatLibrary reads a photo without hasPhoto" {
+test "chatReply trims label and offer" {
     let reply: ChatAnswer = chat_reply("{\"reply\":\"Use butter.\",\"label\":\"  Butter swap  \",\"offer\":\"  Make it vegan  \"}")?
     assert reply.label == "Butter swap" && reply.offer == "Make it vegan"
-    let lib: ChatLibrary = chat_library(j("{\"notes\":[{\"text\":\"soft\",\"photo\":\"abc\"},{\"text\":\"hard\",\"hasPhoto\":true,\"photo\":null}]}"))
-    assert lib.notes[0].has_photo && lib.notes[0].photo == .Some("abc")
-    assert lib.notes[1].has_photo && lib.notes[1].photo is .None
 }
 
 test "answer tool schema includes offer and edit schema keeps minLength on add_ingredient name" {
@@ -1247,7 +1305,7 @@ test "chat preserves offer without edits and clears it with a proposal" {
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
         m_reply_text("{\"reply\":\"You could use butter.\",\"label\":\"Ignored\",\"offer\":\"Use butter instead\"}"),
     ]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: .Null })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{}") })?
         assert out.reply == "You could use butter."
         assert out.label == ""
         assert out.offer == "Use butter instead"
@@ -1258,7 +1316,7 @@ test "chat preserves offer without edits and clears it with a proposal" {
             call_of("answer", j("{\"reply\":\"Used more butter.\",\"label\":\"More butter\",\"offer\":\"Add salt\"}")),
         ]),
     ]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: j("{\"title\":\"Toast\",\"ingredients\":[{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\"}],\"steps\":[]}") })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{\"title\":\"Toast\",\"ingredients\":[{\"name\":\"butter\",\"quantity\":\"200\",\"unit\":\"g\"}],\"steps\":[]}") })?
         assert out.reply == "Used more butter."
         assert out.label == "More butter"
         assert out.offer == ""
@@ -1270,7 +1328,7 @@ test "chat clears label when no edit was applied and keeps search errors redacte
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
         m_reply_text("{\"reply\":\"Just a question.\",\"label\":\"Looks changed\"}"),
     ]) } {
-        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: j("{}"), recipe: j("{\"title\":\"Toast\",\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\"}],\"steps\":[]}") })?
+        let out: ChatOutcome = chat(ChatInput { model: "m", prompt: "p", system_prompt: "s", library: aiwire.ChatLibrary {}, recipe: snap("{\"title\":\"Toast\",\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\"}],\"steps\":[]}") })?
         assert out.label == "" && out.proposal is .None
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
@@ -1285,8 +1343,8 @@ test "chat clears label when no edit was applied and keeps search errors redacte
             system_prompt: "s",
             search_mode: prompts.SearchMode.GapFill,
             web_search: Option.Some(WebSearchConfig { provider: "exa", api_key: "Exa" }),
-            library: j("{}"),
-            recipe: .Null,
+            library: aiwire.ChatLibrary {},
+            recipe: snap("{}"),
         })?
         assert out.reply == "From knowledge."
         let seen: Vec<SeenRequest> = ModelCtrl.seen()

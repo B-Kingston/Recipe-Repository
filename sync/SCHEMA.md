@@ -227,7 +227,7 @@ current copy, `remote` = the hub's copy from the 409.
   `"" < "failed" < "ready" < "applied" = "discarded"` (on an
   applied/discarded tie, take `remote`).
 
-Test vectors: `sync/fixtures/merge/*.json`. Kotlin and Rust both run every file.
+Test vectors: `sync/fixtures/merge/*.json`. Kotlin runs every file.
 Each file is:
 
 ```json

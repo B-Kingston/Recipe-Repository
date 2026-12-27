@@ -1,4 +1,4 @@
-/// Pure chat helpers (panel data, prompt history, library JSON, proposal views) and constants.
+/// Pure chat helpers (panel data, prompt history, the tools' library, proposal views) and constants.
 namespace chat;
 
 pub const CHAT_SETTING: str = "recipe_chat";
@@ -236,14 +236,13 @@ pub fn chat_prompt(
     Option.Some { value: prompt }
 }
 
-/// What the chat's tools read, as the worker request's `library` JSON. Photo bytes go only to
-/// the worker and are never logged.
+/// What the chat's tools read. Photo bytes go only to the worker and are never logged.
 pub fn chat_library(
     user_id: str,
     recipe_id: str,
     notes: Vec<library.ChatNoteRow>,
     versions: Vec<library.VersionListRow>,
-) -> std.json.Value needs { sql.Db } fails { web.Error } {
+) -> aiwire.ChatLibrary needs { sql.Db } fails { web.Error } {
     let photos_left: u64 = CHAT_PHOTOS
     let notes_out: Vec<aiwire.ChatNote> = []
     for note in notes {
@@ -307,11 +306,7 @@ pub fn chat_library(
     } else {
         Option.None
     }
-    aiwire.chat_library_to_value(aiwire.ChatLibrary {
-        notes: notes_out,
-        versions: saved,
-        current_version: current,
-    })
+    aiwire.ChatLibrary { notes: notes_out, versions: saved, current_version: current }
 }
 
 /// The model's offered change as a button can show it, or empty.

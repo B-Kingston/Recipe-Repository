@@ -205,7 +205,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
     let use_hosted: bool = searching && input.hosted_search
     let use_api: bool = searching && !use_hosted && (match input.web_search { .Some(_) => true, .None => false })
     let search_mode_label: str = if use_hosted { "hosted" } else if use_api { "api" } else { "none" }
-    let library: ChatLibrary = chat_library(input.library)
+    let library: aiwire.ChatLibrary = input.library
     let original_draft: Option<recipe.Proposal> = recipe_draft(input.recipe)
     let has_draft: bool = match original_draft { .Some(_) => true, .None => false }
     let original: recipe.Proposal = match original_draft {
