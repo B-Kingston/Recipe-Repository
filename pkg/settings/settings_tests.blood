@@ -98,15 +98,11 @@ priv fn add_endpoint(id: str, user_id: str, name: str, spec: str, base_url: str,
     )?
 }
 
-priv fn json(text: str) -> std.json.Value {
-    parse_json(text) ?? .Null
-}
-
-priv fn cred_value(v: Option<std.json.Value>) -> std.json.Value {
-    match v {
-        .Some(x) => x.clone(),
-        .None => .Null,
-    }
+priv fn add_credential(user_id: str, pi_provider: str, credential: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO pi_credentials (user_id,provider,credential_json,updated_at) VALUES (?, ?, ?, '2026-01-01T00:00:00+00:00')",
+        [sql.text(user_id), sql.text(pi_provider), sql.text(credential)],
+    )?
 }
 
 // src/tests/settings.rs: ai_provider_defaults_to_codex
@@ -132,20 +128,18 @@ test "settings_belong_to_each_user" {
     }
 }
 
-// src/tests/settings.rs: credentials_are_stored_per_provider
-test "credentials_are_stored_per_provider" {
+test "a stored login counts only for its own account and provider, and only when it is JSON" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
-        let codex: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"codex\",\"refresh\":\"r\",\"expires\":1}")
-        let claude: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"sk-ant-oat-x\",\"refresh\":\"r\",\"expires\":1}")
-        store_pi_credential("u1", CODEX_PI_PROVIDER, codex)?
-        store_pi_credential("u1", CLAUDE_PI_PROVIDER, claude)?
-        assert canonical_json(cred_value(pi_credential("u1", CODEX_PI_PROVIDER)?)) == canonical_json(codex)
-        assert canonical_json(cred_value(pi_credential("u1", CLAUDE_PI_PROVIDER)?)) == canonical_json(claude)
-        assert pi_credential("u2", CODEX_PI_PROVIDER)? is .None
-        remove_pi_credential("u1", CODEX_PI_PROVIDER)?
-        assert pi_credential("u1", CODEX_PI_PROVIDER)? is .None
-        assert pi_credential("u1", CLAUDE_PI_PROVIDER)? is .Some(_)
+        add_credential("u1", CLAUDE_PI_PROVIDER, "{\"type\":\"oauth\"}")?
+        add_credential("u2", CODEX_PI_PROVIDER, "not json")?
+        set_app_setting("u1", "ai_provider", "claude")?
+        set_app_setting("u3", "ai_provider", "claude")?
+        assert !needs_ai_onboarding("u1")?
+        assert needs_ai_onboarding("u2")?
+        assert needs_ai_onboarding("u3")?
+        set_app_setting("u1", "ai_provider", "pi")?
+        assert needs_ai_onboarding("u1")?
     }
 }
 
@@ -154,8 +148,7 @@ test "provider_configured counts only keyed API endpoints, never a subscription"
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
         assert !provider_configured("u1", "claude")?
-        let cred: std.json.Value = json("{\"type\":\"api_key\",\"key\":\"sk-ant-api-key\"}")
-        store_pi_credential("u1", CLAUDE_PI_PROVIDER, cred)?
+        add_credential("u1", CLAUDE_PI_PROVIDER, "{\"type\":\"api_key\",\"key\":\"sk-ant-api-key\"}")?
         assert !provider_configured("u1", "claude")?
         assert own_ai_configured("u1")? == false
         set_app_setting("u1", "ai_provider", "claude")?
@@ -195,57 +188,6 @@ test "only_the_native_provider_apis_have_web_search" {
     assert !endpoint_has_web_search("anthropic", "https://api.example.com/anthropic")
     assert !endpoint_has_web_search("openai", "https://proxy.example.com/v1")
     assert !endpoint_has_web_search("openai", " https://api.openai.com/v1 ")
-}
-
-// src/tests/settings.rs: a_refreshed_token_is_written_back_only_over_the_login_it_came_from
-test "a_refreshed_token_is_written_back_only_over_the_login_it_came_from" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
-        setup()?
-        let codex: str = CODEX_PI_PROVIDER
-        let login: Login = .Subscription { user_id: "u1", pi_provider: codex.clone() }
-        let started: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"a1\",\"refresh\":\"r1\",\"expires\":1}")
-        let refreshed: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"a2\",\"refresh\":\"r2\",\"expires\":2}")
-        store_pi_credential("u1", codex, started)?
-        mark_login_refused(login, true)?
-        store_refreshed_pi_credential("u1", codex, started, refreshed)?
-        assert canonical_json(cred_value(pi_credential("u1", codex)?)) == canonical_json(refreshed)
-        // A refresh alone does not clear an earlier refusal.
-        assert subscription_login_refused("u1", codex)?
-
-        let reconnected: std.json.Value = json("{\"type\":\"oauth\",\"access\":\"b1\",\"refresh\":\"s1\",\"expires\":3}")
-        store_pi_credential("u1", codex, reconnected)?
-        store_refreshed_pi_credential("u1", codex, refreshed, started)?
-        assert canonical_json(cred_value(pi_credential("u1", codex)?)) == canonical_json(reconnected)
-
-        let _ = sql.exec("DELETE FROM pi_credentials WHERE user_id='u1'", [])?
-        store_refreshed_pi_credential("u1", codex, reconnected, refreshed)?
-        assert pi_credential("u1", codex)? is .None
-    }
-}
-
-// src/tests/settings.rs: a_refused_subscription_login_is_flagged_until_it_works_again (table part)
-test "a_refused_subscription_login_is_flagged_until_it_works_again" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
-        setup()?
-        store_pi_credential("u1", CLAUDE_PI_PROVIDER, json("{\"type\":\"oauth\"}"))?
-        let login: Login = .Subscription { user_id: "u1", pi_provider: CLAUDE_PI_PROVIDER }
-        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
-        mark_login_refused(login, true)?
-        assert subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
-        // Clearing an earlier refusal.
-        mark_login_refused(login, false)?
-        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
-        // Clearing when none is recorded is a no-op and does not stamp.
-        mark_login_refused(login, false)?
-        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
-        // Reconnecting (storing a credential) clears it.
-        mark_login_refused(login, true)?
-        assert subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
-        store_pi_credential("u1", CLAUDE_PI_PROVIDER, json("{\"type\":\"oauth\",\"access\":\"new\"}"))?
-        assert !subscription_login_refused("u1", CLAUDE_PI_PROVIDER)?
-        // A missing login reads as not refused.
-        assert !subscription_login_refused("u2", CLAUDE_PI_PROVIDER)?
-    }
 }
 
 // src/tests/settings.rs: a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts (table part)
@@ -556,10 +498,7 @@ test "provider presets, specs, models and headers match Rust" {
     assert web_search_label("exa") == "Exa"
     assert web_search_label("tavily") == "Tavily"
     assert web_search_label("bing") == "Web search"
-    assert subscription_name("anthropic") == "Claude"
-    assert subscription_name("openai-codex") == "ChatGPT (Codex)"
-    assert login_refused_message(.Subscription { user_id: "u", pi_provider: "anthropic" }, "Claude") == "Your Claude sign-in has expired or was revoked. Reconnect Claude in Settings, then try again."
-    assert login_refused_message(.Endpoint { id: "e" }, "Groq") == "Groq rejected its API key. Remove it in Settings and add it again with a working key, then try again."
+    assert login_refused_message("Groq") == "Groq rejected its API key. Remove it in Settings and add it again with a working key, then try again."
 
     assert header_safe_key("sk-ant-test")
     assert header_safe_key("~!@#$%^&*()")
@@ -581,23 +520,16 @@ test "reasoning efforts and model option constants keep their order" {
     assert MODEL_OPTIONS[8] == "gpt-5.3-codex-spark"
     assert CLAUDE_MODEL_OPTIONS[0] == "claude-sonnet-5-5"
     assert CLAUDE_MODEL_OPTIONS[5] == "claude-opus-5"
-    assert DEFAULT_MODEL == "gpt-6-luna"
     assert DEFAULT_CLAUDE_MODEL == "claude-sonnet-5-5"
     assert DEFAULT_REASONING_EFFORT == "low"
 }
 
-test "canonical credential JSON matches serde_json" {
-    let parsed: std.json.Value = json(" { \"b\" : 1.50, \"a\" : [true, null, \"x\\ny\"], \"b\" : 2 } ")
-    assert canonical_json(parsed) == "{\"a\":[true,null,\"x\\ny\"],\"b\":2}"
-    assert canonical_json(json("-0")) == "-0.0"
-    assert canonical_json(json("18446744073709551615")) == "18446744073709551615"
-    assert canonical_json(json("-9223372036854775808")) == "-9223372036854775808"
+test "stored JSON is parsed as serde_json parses it" {
+    assert parse_json(" {\"a\":[true,null]} ") is .Some(_)
     assert parse_json("not json") is .None
     assert parse_json("{\"a\":1} trailing") is .None
     // Lone surrogate refused like serde_json.
     assert parse_json("\"\\ud800\"") is .None
-    // Last duplicate wins and keys sort.
-    assert canonical_json(json("{\"z\":1,\"a\":2,\"z\":3}")) == "{\"a\":2,\"z\":3}"
 }
 
 // src/tests/config.rs: env_bool_reads_the_usual_spellings_and_keeps_the_default_otherwise
@@ -637,7 +569,7 @@ test "ai_ready media_cleaner_ready and needs_ai_onboarding agree on API keys onl
         assert !media_cleaner_ready("u1")?
         // A stored legacy subscription credential keeps the guide away, as in Rust,
         // but is not configured/ready anywhere.
-        store_pi_credential("u1", CODEX_PI_PROVIDER, json("{\"type\":\"oauth\",\"access\":\"a\"}"))?
+        add_credential("u1", CODEX_PI_PROVIDER, "{\"type\":\"oauth\",\"access\":\"a\"}")?
         assert !needs_ai_onboarding("u1")?
         assert !ai_ready("u1")?
         assert !media_cleaner_ready("u1")?
@@ -656,7 +588,7 @@ test "ai_ready media_cleaner_ready and needs_ai_onboarding agree on API keys onl
         assert media_cleaner_ready("u2")?
         assert ai_account("u2")? == "u1"
         // A subscription-only granter is neither configured nor followed.
-        store_pi_credential("u2", CLAUDE_PI_PROVIDER, json("{\"type\":\"oauth\"}"))?
+        add_credential("u2", CLAUDE_PI_PROVIDER, "{\"type\":\"oauth\"}")?
         set_app_setting("u2", "ai_provider", "claude")?
         assert ai_account("u2")? == "u1"
         remove_endpoint("u1", "e1")?

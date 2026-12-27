@@ -279,7 +279,7 @@ priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u6
         ])
         set_login_refused(info, true)?
         let login: settings.Login = settings.Login.Endpoint { id: info.endpoint.id.clone() }
-        fail web.Error.AiLoginRefused(settings.login_refused_message(login, info.endpoint.name))
+        fail web.Error.AiLoginRefused(settings.login_refused_message(info.endpoint.name))
     }
     if e.kind is .PrivateAddress {
         std.Log.error("AI worker failed", [

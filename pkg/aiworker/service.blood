@@ -150,7 +150,7 @@ priv fn list_source_models(source: ModelSource, job: str) -> Result<Vec<str>, we
                     std.log.Field.Str("message", error.message.clone()),
                 ])
                 try { settings.mark_login_refused(settings.Login.Endpoint { id: ep.id.clone() }, true)? } catch { e => return .Err { error: db_web("recording a refused login", e) } }
-                return .Err { error: web.Error.AiLoginRefused(settings.login_refused_message(settings.Login.Endpoint { id: ep.id.clone() }, ep.name)) }
+                return .Err { error: web.Error.AiLoginRefused(settings.login_refused_message(ep.name)) }
             }
             std.Log.error("Model discovery failed", [
                 std.log.Field.Str("status", "failed"),

@@ -1,4 +1,4 @@
-/// Table accessors for per-account settings, credentials, endpoints, web search keys and grants.
+/// Table accessors for per-account settings, endpoints, web search keys and grants.
 namespace settings;
 
 @derive(sql.Row, Eq)
@@ -25,99 +25,25 @@ pub fn all_user_ids() -> Vec<str> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-/// The stored subscription OAuth credential for a Pi provider id, if any.
-pub fn pi_credential(user_id: str, pi_provider: str) -> Option<std.json.Value> needs { sql.Db } fails { sql.Error } {
+/// Whether a subscription login (from the removed sign-in) is stored for a Pi provider id.
+priv fn has_pi_credential(user_id: str, pi_provider: str) -> bool needs { sql.Db } fails { sql.Error } {
     let json: Option<str> = sql"SELECT credential_json FROM pi_credentials WHERE user_id=$user_id AND provider=$pi_provider".scalar_opt<str>()?
     match json {
-        .Some(text) => parse_json(text),
-        .None => .None,
-    }
-}
-
-/// Persists (or replaces) the credential for one user and provider id.
-pub fn store_pi_credential(user_id: str, pi_provider: str, credential: std.json.Value) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let json: str = canonical_json(credential)
-    let _ = sql.exec(
-        "INSERT INTO pi_credentials (user_id,provider,credential_json,updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(user_id,provider) DO UPDATE SET
-           credential_json = excluded.credential_json,
-           updated_at = excluded.updated_at,
-           auth_failed_at = NULL",
-        [sql.text(user_id), sql.text(pi_provider), sql.text(json), sql.text(base.stamp())],
-    )?
-    ()
-}
-
-/// Writes back the token a worker run refreshed, but only over the credential the run started
-/// from (`started_from`). A refresh alone does not prove the login, so an earlier refusal stays.
-pub fn store_refreshed_pi_credential(
-    user_id: str,
-    pi_provider: str,
-    started_from: std.json.Value,
-    refreshed: std.json.Value,
-) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let stored: Option<str> = sql.scalar_opt<str>(
-        "SELECT credential_json FROM pi_credentials WHERE user_id=? AND provider=?",
-        [sql.text(user_id), sql.text(pi_provider)],
-    )?
-    let stored_text: str = match stored {
-        .Some(v) => v,
-        .None => return,
-    }
-    let matches: bool = match parse_json(stored_text) {
-        .Some(v) => canonical_json(v) == canonical_json(started_from),
+        .Some(text) => parse_json(text).is_some(),
         .None => false,
     }
-    if !matches { return }
-    let json: str = canonical_json(refreshed)
-    let _ = sql.exec(
-        "UPDATE pi_credentials SET credential_json=?, updated_at=?
-         WHERE user_id=? AND provider=? AND credential_json=?",
-        [sql.text(json), sql.text(base.stamp()), sql.text(user_id), sql.text(pi_provider), sql.text(stored_text)],
-    )?
-    ()
 }
 
-/// Removes one user's credential for a provider id.
-pub fn remove_pi_credential(user_id: str, pi_provider: str) -> () needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec(
-        "DELETE FROM pi_credentials WHERE user_id=? AND provider=?",
-        [sql.text(user_id), sql.text(pi_provider)],
-    )?
-    ()
-}
-
-/// Records whether a provider refused a login: `true` stamps the failure, `false` clears an
+/// Records whether an endpoint's key was refused: `true` stamps the failure, `false` clears an
 /// earlier one (a no-op when none is recorded).
 pub fn mark_login_refused(login: Login, refused: bool) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Endpoint { id } = login
     let failed_at: sql.Val = if refused { sql.text(base.stamp()) } else { sql.null() }
-    match login {
-        .Subscription { user_id, pi_provider } => {
-            let _ = sql.exec(
-                "UPDATE pi_credentials SET auth_failed_at=?
-                 WHERE user_id=? AND provider=? AND (? OR auth_failed_at IS NOT NULL)",
-                [failed_at, sql.text(user_id), sql.text(pi_provider), sql.bool(refused)],
-            )?
-        }
-        .Endpoint { id } => {
-            let _ = sql.exec(
-                "UPDATE ai_endpoints SET auth_failed_at=?
-                 WHERE id=? AND (? OR auth_failed_at IS NOT NULL)",
-                [failed_at, sql.text(id), sql.bool(refused)],
-            )?
-        }
-    }
-    ()
-}
-
-/// Whether the provider refused this subscription's login on its last use.
-pub fn subscription_login_refused(user_id: str, pi_provider: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let flag: Option<i64> = sql"SELECT auth_failed_at IS NOT NULL FROM pi_credentials WHERE user_id=$user_id AND provider=$pi_provider".scalar_opt<i64>()?
-    match flag {
-        .Some(v) => v != 0i64,
-        .None => false,
-    }
+    let _ = sql.exec(
+        "UPDATE ai_endpoints SET auth_failed_at=?
+         WHERE id=? AND (? OR auth_failed_at IS NOT NULL)",
+        [failed_at, sql.text(id), sql.bool(refused)],
+    )?
 }
 
 /// One of the user's app_settings values, if it has been saved.
@@ -314,7 +240,7 @@ pub fn media_cleaner_ready(user_id: str) -> bool needs { sql.Db } fails { sql.Er
 priv fn own_subscription_login(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
     let provider: str = ai_provider(user_id)?
     match pi_provider_for(provider) {
-        .Some(pi_provider) => pi_credential(user_id, pi_provider)?.is_some(),
+        .Some(pi_provider) => has_pi_credential(user_id, pi_provider)?,
         .None => false,
     }
 }
@@ -337,7 +263,7 @@ pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Er
     let ai_user: str = ai_account(user_id)?
     let provider: str = ai_provider(ai_user)?
     match pi_provider_for(provider) {
-        .Some(pi_provider) => pi_credential(ai_user, pi_provider)?.is_none(),
+        .Some(pi_provider) => !has_pi_credential(ai_user, pi_provider)?,
         .None => !provider_configured(ai_user, provider)?,
     }
 }
@@ -427,8 +353,6 @@ pub fn search_engine(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
 pub fn keyword_search_selected(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
     search_engine(user_id)? == SEARCH_BM25
 }
-
-priv const ENDPOINT_COLUMNS: str = "id,name,spec,base_url,api_key,model,auth_failed_at IS NOT NULL AS auth_failed";
 
 /// All registered AI endpoints for one user, oldest first.
 pub fn list_endpoints(user_id: str) -> Vec<Endpoint> needs { sql.Db } fails { sql.Error } {
