@@ -32,10 +32,6 @@ priv fn fake_delayed_reply(status: u16, body: str, delay_ms: u64) -> FakeOutcome
     FakeOutcome.Reply { status, headers: [], body: bytes, delay_ms }
 }
 
-priv fn fake_failure(error: https.Error) -> FakeOutcome {
-    FakeOutcome.Fail { error }
-}
-
 priv fn fake_json_reply(body: str) -> FakeOutcome {
     fake_reply(200u16, body)
 }

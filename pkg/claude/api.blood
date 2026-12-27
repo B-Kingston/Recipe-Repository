@@ -215,7 +215,6 @@ priv fn send_turn(opts: ApiOptions, req: llm.Request) -> llm.Reply needs { https
     let raw_continuation: Vec<std.json.Value> = []
     let content: Vec<llm.Content> = []
     let citations: Vec<llm.Citation> = []
-    let usage: llm.Usage = llm.Usage {}
     let served: bool = false
     let calls: u64 = 0u64
     let model: str = req.model.clone()
@@ -235,11 +234,6 @@ priv fn send_turn(opts: ApiOptions, req: llm.Request) -> llm.Reply needs { https
                 .None => citations.push(c),
             }
         }
-        usage.input_tokens = std.u64.saturating_add(usage.input_tokens, parsed.reply.usage.input_tokens)
-        usage.output_tokens = std.u64.saturating_add(usage.output_tokens, parsed.reply.usage.output_tokens)
-        usage.cache_read_tokens = std.u64.saturating_add(usage.cache_read_tokens, parsed.reply.usage.cache_read_tokens)
-        usage.cache_write_tokens = std.u64.saturating_add(usage.cache_write_tokens, parsed.reply.usage.cache_write_tokens)
-        usage.reasoning_tokens = std.u64.saturating_add(usage.reasoning_tokens, parsed.reply.usage.reasoning_tokens)
         if parsed.reply.served_search { served = true }
         model = parsed.reply.model
         if parsed.reply.stop is .Pause {
@@ -265,7 +259,6 @@ priv fn send_turn(opts: ApiOptions, req: llm.Request) -> llm.Reply needs { https
     llm.Reply {
         content,
         stop: final_stop,
-        usage,
         model,
         served_search: served,
         citations,

@@ -4,12 +4,11 @@ namespace openai;
 priv const MAX_TOOL_CALLS: u64 = 256u64;
 priv const MAX_CONTENT_BLOCKS: u64 = 1024u64;
 
-/// Builds the Chat Completions request body at one structured-output level.
+/// Builds the Chat Completions request body.
 pub fn build_chat_body(
     compat: Compat,
     options: Options,
     request: llm.Request,
-    level: Structured,
 ) -> std.json.Value fails { llm.Error } {
     let model: str = request.model.trim()
     if model.is_empty() {
@@ -59,25 +58,11 @@ pub fn build_chat_body(
             ]))
         }
         entries.push(("tools", j_arr(move tools)))
-        match request.tool_choice {
-            .Auto => (),
-            .Required => entries.push(("tool_choice", j_str("required"))),
-            .None => entries.push(("tool_choice", j_str("none"))),
-        }
     }
 
-    match request.output {
-        .Text => (),
-        .Json { schema, name } => append_chat_format(mut entries, level, schema, name, compat),
-    }
-
-    let token_limit: u64 = if request.max_tokens > 0u64 {
-        request.max_tokens
-    } else {
-        match provider(options.spec) {
-            .Some(p) => p.default_max_tokens,
-            .None => 0u64,
-        }
+    let token_limit: u64 = match provider(options.spec) {
+        .Some(p) => p.default_max_tokens,
+        .None => 0u64,
     }
     if token_limit > 0u64 {
         match compat.token_field {
@@ -100,10 +85,7 @@ pub fn build_chat_body(
         }
     }
 
-    match options.store {
-        .Some(v) => entries.push(("store", j_bool(v))),
-        .None => if compat.store { entries.push(("store", j_bool(false))) },
-    }
+    if compat.store { entries.push(("store", j_bool(false))) }
 
     j_obj(entries)
 }
@@ -154,34 +136,6 @@ priv fn append_together_reasoning(mut entries: Vec<(str, std.json.Value)>, model
         .ToggleOnly => entries.push(("reasoning", j_obj([("enabled", j_bool(true))]))),
         .NonReasoning => (),
     }
-}
-
-priv fn append_chat_format(
-    mut entries: Vec<(str, std.json.Value)>,
-    level: Structured,
-    schema: std.json.Value,
-    name: str,
-    compat: Compat,
-) {
-    if level == .PromptOnly { return }
-    let format_name: str = if name.trim().is_empty() { "response" } else { name.trim() }
-    if level == .JsonObject {
-        entries.push(("response_format", j_obj([("type", j_str("json_object"))])))
-        return
-    }
-    let js_entries: Vec<(str, std.json.Value)> = [
-        ("name", j_str(format_name)),
-        ("schema", schema.clone()),
-    ]
-    let js_entries2: Vec<(str, std.json.Value)> = []
-    for e in move js_entries { js_entries2.push(e) }
-    if compat.strict_tools {
-        js_entries2.push(("strict", j_bool(true)))
-    }
-    entries.push(("response_format", j_obj([
-        ("type", j_str("json_schema")),
-        ("json_schema", j_obj(js_entries2)),
-    ])))
 }
 
 priv fn append_user_messages(
@@ -583,7 +537,6 @@ pub fn parse_chat_reply(body: str, key: str, request_model: str) -> llm.Reply fa
     if stop is .EndTurn && content_has_tool_use(content) {
         stop = llm.Stop.ToolUse
     }
-    let usage: llm.Usage = parse_chat_usage(root)
     let model: str = match field_str(root, "model") {
         .Some(m) => if m.is_empty() { request_model } else { m },
         .None => request_model,
@@ -591,7 +544,6 @@ pub fn parse_chat_reply(body: str, key: str, request_model: str) -> llm.Reply fa
     let reply: llm.Reply = llm.Reply {
         content,
         stop,
-        usage,
         model,
         served_search: false,
         citations: [],
@@ -608,39 +560,4 @@ priv fn content_has_tool_use(content: Vec<llm.Content>) -> bool {
         if content[i] is .ToolUse { return true }
     }
     false
-}
-
-
-pub fn parse_chat_usage(root: std.json.Value) -> llm.Usage {
-    let u: std.json.Value = match field(root, "usage") {
-        .Some(v) => v,
-        .None => return llm.Usage {},
-    }
-    if !u.is_object() { return llm.Usage {} }
-    let prompt: u64 = field_u64(u, "prompt_tokens") ?? 0u64
-    let output: u64 = field_u64(u, "completion_tokens") ?? 0u64
-    let cached: u64 = match details_u64(u, "prompt_tokens_details", "cached_tokens") {
-        .Some(v) => v,
-        .None => match field_u64(u, "prompt_cache_hit_tokens") {
-            .Some(v) => v,
-            .None => field_u64(u, "cached_tokens") ?? 0u64,
-        },
-    }
-    let cache_write: u64 = details_u64(u, "prompt_tokens_details", "cache_write_tokens") ?? 0u64
-    let reasoning: u64 = details_u64(u, "completion_tokens_details", "reasoning_tokens") ?? 0u64
-    let input: u64 = std.u64.saturating_sub(prompt, std.u64.saturating_add(cached, cache_write))
-    llm.Usage {
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cached,
-        cache_write_tokens: cache_write,
-        reasoning_tokens: reasoning,
-    }
-}
-
-priv fn details_u64(u: std.json.Value, details_key: str, key: str) -> Option<u64> {
-    match field(u, details_key) {
-        .Some(d) => field_u64(d, key),
-        .None => Option.None,
-    }
 }

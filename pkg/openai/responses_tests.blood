@@ -215,52 +215,11 @@ test "Responses is only available at the native OpenAI address" {
     }
 }
 
-test "Responses structured schema, max_output_tokens, fallbacks, usage, refusal and incomplete" {
-    let replies: Vec<FakeOutcome> = [fake_json_reply(responses_text("done"))]
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk")) } {
-        let schema: std.json.Value = j_obj([("type", j_str("object"))])
-        let _ = llm.send(llm.Request {
-            model: "gpt-5.6-luna",
-            messages: [llm.Message.user("p")],
-            output: llm.Output.Json { schema, name: "recipe" },
-            effort: .High,
-            max_tokens: 50u64,
-        })?
-        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
-        assert field_u64(sent, "max_output_tokens") == .Some(50u64)
-        let reasoning: std.json.Value = field(sent, "reasoning") ?? .Null
-        assert field_str(reasoning, "effort") == .Some("high")
-        let text_obj: std.json.Value = field(sent, "text") ?? .Null
-        let fmt: std.json.Value = field(text_obj, "format") ?? .Null
-        assert field_str(fmt, "type") == .Some("json_schema")
-        assert field_str(fmt, "name") == .Some("recipe")
-        assert field_bool(fmt, "strict") == .Some(true)
-        assert field(sent, "store") is .Some { .. }
-    }
-    let fallback_replies: Vec<FakeOutcome> = [
-        fake_reply(400u16, r#"{"error":{"message":"json_schema response_format unsupported"}}"#),
-        fake_reply(400u16, r#"{"error":{"message":"json_object not supported"}}"#),
-        fake_json_reply(responses_text("fallback")),
-    ]
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(fallback_replies), Responses(simple_responses_options("", "sk")) } {
-        let schema: std.json.Value = j_obj([("type", j_str("object"))])
-        let reply: llm.Reply = llm.send(llm.Request {
-            model: "gpt-5.6-luna",
-            messages: [llm.Message.user("p")],
-            output: llm.Output.Json { schema, name: "x" },
-        })?
-        assert reply.text() == "fallback"
-        assert FakeCtrl.requests().len() == 3u64
-    }
+test "Responses incomplete and failed replies" {
     let incomplete: str = r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"cut"}]}],"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":2},"output_tokens_details":{"reasoning_tokens":5}}}"#
     let reply: llm.Reply = parse_responses_reply(incomplete, "k", "m")?
     assert reply.stop is .MaxTokens
     assert reply.raw_stop == "incomplete.max_output_tokens"
-    assert reply.usage.input_tokens == 88u64
-    assert reply.usage.output_tokens == 20u64
-    assert reply.usage.cache_read_tokens == 10u64
-    assert reply.usage.cache_write_tokens == 2u64
-    assert reply.usage.reasoning_tokens == 5u64
     let failed: bool = try {
         let _ = parse_responses_reply(r#"{"status":"failed","error":{"message":"boom"}}"#, "k", "m")?
         false

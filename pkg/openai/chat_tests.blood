@@ -250,7 +250,7 @@ test "check proves the key through the models list" {
     }
 }
 
-test "Chat sends tools with multiple tool calls, tool choose, and replays tool calls and results" {
+test "Chat sends tools with multiple tool calls, and replays tool calls and results" {
     let response: str = r#"{"model":"m","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"look","arguments":"{\"q\":\"a\"}"}},{"id":"c2","type":"function","function":{"name":"read","arguments":{"n":2}}}]}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#
     let replies: Vec<FakeOutcome> = [fake_json_reply(response)]
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk")) } {
@@ -270,8 +270,6 @@ test "Chat sends tools with multiple tool calls, tool choose, and replays tool c
                 llm.Tool { name: "look", description: "Look.", schema: schema.clone() },
                 llm.Tool { name: "read", description: "Read.", schema: schema },
             ],
-            tool_choice: .Required,
-            max_tokens: 100u64,
         })?
         assert reply.stop is .ToolUse
         assert reply.text() == ""
@@ -284,7 +282,6 @@ test "Chat sends tools with multiple tool calls, tool choose, and replays tool c
         assert field_u64(calls[1].input.clone(), "n") == .Some(2u64)
         let seen: Vec<https.Request> = FakeCtrl.requests()
         let sent: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
-        assert field_str(sent, "tool_choice") == .Some("required")
         assert field(sent, "max_completion_tokens") is .Some { .. }
         let tools: Vec<std.json.Value> = get_items(sent, "tools") ?? []
         assert tools.len() == 2u64
@@ -303,18 +300,17 @@ test "Chat sends tools with multiple tool calls, tool choose, and replays tool c
     }
 }
 
-test "Chat images, token field names, reasoning styles and structured fallbacks" {
+test "Chat images, token field names and reasoning styles" {
     let replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("ok"))]
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("deepseek", "", "k")) } {
         let reply: llm.Reply = llm.send(llm.Request {
             model: "deepseek-v4-pro",
             messages: [llm.Message.user("hi")],
             effort: .High,
-            max_tokens: 64u64,
         })?
         assert reply.text() == "ok"
         let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
-        assert field_u64(sent, "max_tokens") == .Some(64u64)
+        assert field_u64(sent, "max_tokens") == .Some(65536u64)
         assert field(sent, "max_completion_tokens") is .None
         assert field_str(sent, "reasoning_effort") == .Some("high")
         let thinking: std.json.Value = field(sent, "thinking") ?? .Null
@@ -348,41 +344,6 @@ test "Chat images, token field names, reasoning styles and structured fallbacks"
         } catch { e => e }
         assert err.kind is .Unsupported
     }
-    let fallback_replies: Vec<FakeOutcome> = [
-        fake_reply(400u16, r#"{"error":{"message":"response_format json_schema is not supported"}}"#),
-        fake_reply(400u16, r#"{"error":{"message":"json_object is not supported"}}"#),
-        fake_json_reply(test_reply_json("{\"ok\":true}")),
-    ]
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(fallback_replies), Chat(simple_options("openai", "", "sk")) } {
-        let schema: std.json.Value = j_obj([("type", j_str("object"))])
-        let reply: llm.Reply = llm.send(llm.Request {
-            model: "gpt-5",
-            messages: [llm.Message.user("json please")],
-            output: llm.Output.Json { schema, name: "recipe" },
-        })?
-        assert reply.text() == "{\"ok\":true}"
-        let seen: Vec<https.Request> = FakeCtrl.requests()
-        assert seen.len() == 3u64
-        let first: std.json.Value = parse_json_text(fake_request_body(seen[0])) ?? .Null
-        let fmt1: std.json.Value = field(first, "response_format") ?? .Null
-        assert field_str(fmt1, "type") == .Some("json_schema")
-        let second: std.json.Value = parse_json_text(fake_request_body(seen[1])) ?? .Null
-        let fmt2: std.json.Value = field(second, "response_format") ?? .Null
-        assert field_str(fmt2, "type") == .Some("json_object")
-        let third: std.json.Value = parse_json_text(fake_request_body(seen[2])) ?? .Null
-        assert field(third, "response_format") is .None
-    }
-    let prompt_only: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("{}"))]
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(prompt_only), Chat(simple_options("openai-compatible", "https://example.com/v1", "k")) } {
-        let schema: std.json.Value = j_obj([("type", j_str("object"))])
-        let _ = llm.send(llm.Request {
-            model: "m",
-            messages: [llm.Message.user("x")],
-            output: llm.Output.Json { schema, name: "x" },
-        })?
-        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
-        assert field(sent, "response_format") is .None
-    }
     let together_replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("ok"))]
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(together_replies), Chat(simple_options("together", "", "k")) } {
         let _ = llm.send(llm.Request { model: "deepseek-ai/DeepSeek-V4-Pro-0813", messages: [llm.Message.user("x")], effort: .Medium })?
@@ -409,10 +370,6 @@ test "Chat parses real OpenRouter extras, usage, citations-free reasoning, refus
         assert reply.stop is .ToolUse || reply.stop is .Refusal
         assert reply.is_refusal()
         assert reply.tool_calls().len() == 1u64
-        assert reply.usage.input_tokens == 90u64
-        assert reply.usage.output_tokens == 20u64
-        assert reply.usage.cache_read_tokens == 10u64
-        assert reply.usage.reasoning_tokens == 5u64
         assert reply.model == "tencent/hy4.1-flash"
         let has_thinking: bool = false
         let has_details: bool = false

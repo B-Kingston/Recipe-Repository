@@ -4,12 +4,11 @@ namespace openai;
 priv const MAX_RESPONSE_ITEMS: u64 = 4096u64;
 priv const MAX_RESPONSE_PARTS: u64 = 4096u64;
 
-/// Builds a Responses API body at one structured-output level.
+/// Builds a Responses API body.
 pub fn build_responses_body(
     compat: Compat,
     options: Options,
     request: llm.Request,
-    level: Structured,
 ) -> std.json.Value fails { llm.Error } {
     let model: str = request.model.trim()
     if model.is_empty() {
@@ -59,12 +58,6 @@ pub fn build_responses_body(
     }
     if request.search.enabled {
         entries.push(("tool_choice", j_str(if request.search.force { "required" } else { "auto" })))
-    } else if !request.tools.is_empty() {
-        match request.tool_choice {
-            .Auto => (),
-            .Required => entries.push(("tool_choice", j_str("required"))),
-            .None => entries.push(("tool_choice", j_str("none"))),
-        }
     }
 
     if !(request.effort is .Default) {
@@ -84,34 +77,9 @@ pub fn build_responses_body(
         entries.push(("include", j_arr([j_str("reasoning.encrypted_content")])))
     }
 
-    let text_entries: Vec<(str, std.json.Value)> = []
-    if !options.verbosity.is_empty() {
-        text_entries.push(("verbosity", j_str(options.verbosity)))
-    }
-    match request.output {
-        .Text => (),
-        .Json { schema, name } => if level != .PromptOnly {
-            let format_name: str = if name.trim().is_empty() { "response" } else { name.trim() }
-            if level == .JsonObject {
-                text_entries.push(("format", j_obj([("type", j_str("json_object"))])))
-            } else {
-                let fmt: Vec<(str, std.json.Value)> = [
-                    ("type", j_str("json_schema")),
-                    ("name", j_str(format_name)),
-                    ("schema", schema.clone()),
-                ]
-                if compat.strict_tools { fmt.push(("strict", j_bool(true))) }
-                text_entries.push(("format", j_obj(fmt)))
-            }
-        },
-    }
-    if !text_entries.is_empty() {
-        entries.push(("text", j_obj(text_entries)))
-    }
+    entries.push(("text", j_obj([("verbosity", j_str("low"))])))
 
-    let token_limit: u64 = if request.max_tokens > 0u64 {
-        request.max_tokens
-    } else if options.responses_minimal {
+    let token_limit: u64 = if options.responses_minimal {
         0u64
     } else {
         match provider(options.spec) {
@@ -122,10 +90,7 @@ pub fn build_responses_body(
     if token_limit > 0u64 {
         entries.push(("max_output_tokens", std.json.Value.from_u64(token_limit)))
     }
-    match options.store {
-        .Some(v) => entries.push(("store", j_bool(v))),
-        .None => if compat.store && !options.responses_minimal { entries.push(("store", j_bool(false))) },
-    }
+    if compat.store && !options.responses_minimal { entries.push(("store", j_bool(false))) }
     j_obj(entries)
 }
 
@@ -559,7 +524,6 @@ pub fn parse_responses_reply(body: str, key: str, request_model: str) -> llm.Rep
     } else {
         status
     }
-    let usage: llm.Usage = parse_responses_usage(root)
     let model: str = match field_str(root, "model") {
         .Some(m) => if m.is_empty() { request_model } else { m },
         .None => request_model,
@@ -567,7 +531,6 @@ pub fn parse_responses_reply(body: str, key: str, request_model: str) -> llm.Rep
     llm.Reply {
         content,
         stop,
-        usage,
         model,
         served_search,
         citations,
@@ -664,36 +627,5 @@ priv fn add_citation(mut out: Vec<llm.Citation>, url: str, title: str) {
             }
             out.push(llm.Citation { url: normalized, title: title.trim().clone() })
         },
-    }
-}
-
-
-pub fn parse_responses_usage(root: std.json.Value) -> llm.Usage {
-    let u: std.json.Value = match field(root, "usage") {
-        .Some(v) => v,
-        .None => return llm.Usage {},
-    }
-    if !u.is_object() { return llm.Usage {} }
-    let input_total: u64 = field_u64(u, "input_tokens") ?? 0u64
-    let output: u64 = field_u64(u, "output_tokens") ?? 0u64
-    let cached: u64 = match field(u, "input_tokens_details") {
-        .Some(d) => field_u64(d, "cached_tokens") ?? 0u64,
-        .None => 0u64,
-    }
-    let cache_write: u64 = match field(u, "input_tokens_details") {
-        .Some(d) => field_u64(d, "cache_write_tokens") ?? 0u64,
-        .None => 0u64,
-    }
-    let reasoning: u64 = match field(u, "output_tokens_details") {
-        .Some(d) => field_u64(d, "reasoning_tokens") ?? 0u64,
-        .None => 0u64,
-    }
-    let input: u64 = std.u64.saturating_sub(input_total, std.u64.saturating_add(cached, cache_write))
-    llm.Usage {
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cached,
-        cache_write_tokens: cache_write,
-        reasoning_tokens: reasoning,
     }
 }

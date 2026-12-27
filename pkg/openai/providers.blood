@@ -9,15 +9,6 @@ pub enum TokenField {
     MaxCompletionTokens,
 }
 
-/// Strongest structured-output mechanism the provider documents. A request with a
-/// schema starts at this level and steps down on a schema-specific rejection.
-@derive(Copy, Eq)
-pub enum Structured {
-    Schema,
-    JsonObject,
-    PromptOnly,
-}
-
 /// How reasoning effort is carried in Chat Completions.
 @derive(Copy, Eq)
 pub enum ReasoningStyle {
@@ -28,16 +19,7 @@ pub enum ReasoningStyle {
     None,
 }
 
-/// How `list_models` is obtained.
-@derive(Copy, Eq)
-pub enum ModelListStyle {
-    /// Use the provider record (documented path and fallback path).
-    Provider,
-    /// Always use `{base}/models` and its OpenAI `data` list.
-    OpenAi,
-}
-
-/// The provider-specific flags a record holds; callers may replace them in Options.
+/// The provider-specific flags a record holds.
 @derive(Copy, Eq)
 pub struct Compat {
     /// Send the system prompt as a `developer` message.
@@ -52,8 +34,6 @@ pub struct Compat {
     pub tools: bool = true
     /// Accept image parts as `image_url` data URLs.
     pub images: bool = true
-    /// Strongest structured-output mode documented for the provider.
-    pub structured: Structured = Structured.Schema
     /// Output token limit field.
     pub token_field: TokenField = TokenField.MaxCompletionTokens
     /// Some models expect `reasoning_content` on every assistant message replayed.
@@ -93,7 +73,6 @@ pub const PROVIDERS: [Provider; 11] = [
             reasoning: ReasoningStyle.OpenAi
             store: true
             strict_tools: true
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
         },
         // No default documented; send a recipe-safe cap (65,536 covers the live
@@ -110,7 +89,6 @@ pub const PROVIDERS: [Provider; 11] = [
             reasoning: ReasoningStyle.OpenRouter
             store: true
             strict_tools: true
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
         },
         // OpenRouter forwards an omitted limit to the upstream provider, so its
@@ -126,7 +104,6 @@ pub const PROVIDERS: [Provider; 11] = [
         compat: Compat {
             reasoning: ReasoningStyle.None
             strict_tools: false
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
         },
         // Documented: max_completion_tokens defaults to 128,000 when unset.
@@ -142,7 +119,6 @@ pub const PROVIDERS: [Provider; 11] = [
             reasoning: ReasoningStyle.DeepSeek
             strict_tools: true
             images: false
-            structured: Structured.JsonObject
             token_field: TokenField.MaxTokens
             requires_reasoning_content: true
         },
@@ -161,7 +137,6 @@ pub const PROVIDERS: [Provider; 11] = [
             reasoning: ReasoningStyle.OpenAi
             store: true
             strict_tools: true
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
         },
         // Documented reasoning default is 1,024; send 32,768 for a full recipe.
@@ -175,7 +150,6 @@ pub const PROVIDERS: [Provider; 11] = [
         base_url: "https://api.together.ai/v1",
         compat: Compat {
             reasoning: ReasoningStyle.Together
-            structured: Structured.Schema
             token_field: TokenField.MaxTokens
         },
         // Documented: max_tokens is typically unset and generation runs to the
@@ -191,7 +165,6 @@ pub const PROVIDERS: [Provider; 11] = [
         compat: Compat {
             reasoning: ReasoningStyle.OpenAi
             strict_tools: true
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
             requires_reasoning_content: true
         },
@@ -208,7 +181,6 @@ pub const PROVIDERS: [Provider; 11] = [
         base_url: "https://api.cerebras.ai/v1",
         compat: Compat {
             reasoning: ReasoningStyle.OpenAi
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
         },
         // Documented default is approximately 16K; 32,768 gives recipe + reasoning room.
@@ -222,7 +194,6 @@ pub const PROVIDERS: [Provider; 11] = [
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai/",
         compat: Compat {
             reasoning: ReasoningStyle.OpenAi
-            structured: Structured.Schema
             token_field: TokenField.MaxCompletionTokens
         },
         // OpenAI-compatibility docs document max_completion_tokens as the
@@ -237,7 +208,6 @@ pub const PROVIDERS: [Provider; 11] = [
         base_url: "https://api.mistral.ai/v1",
         compat: Compat {
             reasoning: ReasoningStyle.OpenAi
-            structured: Structured.Schema
             token_field: TokenField.MaxTokens
         },
         // Docs document no default max_tokens; send 32,768 explicitly.
@@ -251,7 +221,6 @@ pub const PROVIDERS: [Provider; 11] = [
         base_url: "",
         compat: Compat {
             reasoning: ReasoningStyle.None
-            structured: Structured.PromptOnly
             token_field: TokenField.MaxCompletionTokens
             // Node's piAiModel for a custom server: no developer role, no
             // reasoning_effort, no store; the old worker sends text only.

@@ -218,22 +218,7 @@ test "Together effort is per model as Node pi-ai" {
     }
 }
 
-test "usage follows Node precedence; bounded_detail respects UTF-8; Chat refuses hosted search" {
-    let u1: std.json.Value = parse_json_text(r#"{"usage":{"prompt_tokens":100,"cached_tokens":5,"prompt_tokens_details":{"cached_tokens":10}}}"#) ?? .Null
-    let g1: llm.Usage = parse_chat_usage(u1)
-    assert g1.input_tokens == 90u64 && g1.cache_read_tokens == 10u64
-    let u2: std.json.Value = parse_json_text(r#"{"usage":{"prompt_tokens":100,"cached_tokens":5,"prompt_cache_hit_tokens":7,"prompt_tokens_details":{"cached_tokens":0}}}"#) ?? .Null
-    let g2: llm.Usage = parse_chat_usage(u2)
-    assert g2.input_tokens == 100u64 && g2.cache_read_tokens == 0u64
-    let u3: std.json.Value = parse_json_text(r#"{"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":7}}"#) ?? .Null
-    let g3: llm.Usage = parse_chat_usage(u3)
-    assert g3.input_tokens == 93u64 && g3.cache_read_tokens == 7u64
-    let u4: std.json.Value = parse_json_text(r#"{"usage":{"prompt_tokens":100,"cached_tokens":4}}"#) ?? .Null
-    let g4: llm.Usage = parse_chat_usage(u4)
-    assert g4.input_tokens == 96u64 && g4.cache_read_tokens == 4u64
-    let u5: std.json.Value = parse_json_text(r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"reasoning_tokens":9}}"#) ?? .Null
-    let g5: llm.Usage = parse_chat_usage(u5)
-    assert g5.reasoning_tokens == 0u64
+test "bounded_detail respects UTF-8; Chat refuses hosted search" {
     let cut: str = bounded_detail("éééé", 3u64)
     assert cut == "é"
     assert cut.len() == 2u64
@@ -250,23 +235,7 @@ test "usage follows Node precedence; bounded_detail respects UTF-8; Chat refuses
     }
 }
 
-test "Chat schema strict, tool_choice none and empty tool name" {
-    let replies: Vec<FakeOutcome> = [fake_json_reply(test_reply_json("{}"))]
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openai", "", "sk")) } {
-        let schema: std.json.Value = j_obj([("type", j_str("object"))])
-        let _ = llm.send(llm.Request {
-            model: "m",
-            messages: [llm.Message.user("x")],
-            tools: [llm.Tool { name: "look", description: "Look.", schema: schema.clone() }],
-            tool_choice: .None,
-            output: llm.Output.Json { schema, name: "x" },
-        })?
-        let sent: std.json.Value = parse_json_text(fake_request_body(FakeCtrl.requests()[0])) ?? .Null
-        assert field_str(sent, "tool_choice") == .Some("none")
-        let fmt: std.json.Value = field(sent, "response_format") ?? .Null
-        let js: std.json.Value = field(fmt, "json_schema") ?? .Null
-        assert field_bool(js, "strict") == .Some(true)
-    }
+test "a tool call with an empty function name is refused" {
     let empty_name: bool = try {
         let _ = parse_chat_reply(r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":" ","arguments":"{}"}}]}}]}"#, "k", "m")?
         false
@@ -409,19 +378,6 @@ test "model lists: Fireworks account pages, OpenAi style, invalid account and 50
         assert seen.len() == 3u64
         assert seen[1].url == "https://api.fireworks.ai/v1/accounts/acct/models?pageSize=200"
         assert seen[2].url == "https://api.fireworks.ai/v1/accounts/acct/models?pageSize=200&pageToken=tok%2B1"
-    }
-    let replies_openai: Vec<FakeOutcome> = [fake_reply(404u16, r#"{"error":"not found"}"#)]
-    let opts2: Options = Options {
-        spec: "fireworks",
-        api_key: "fw",
-        model_list: .OpenAi,
-        retry: llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: 0u64, max_delay_ms: 0u64 },
-    }
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies_openai), Chat(opts2) } {
-        let err: llm.Error = try { let _ = llm.list_models()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
-        assert err.kind is .Rejected
-        assert FakeCtrl.count() == 1u64
-        assert FakeCtrl.requests()[0].url == "https://api.fireworks.ai/inference/v1/models"
     }
     let empty: Vec<FakeOutcome> = []
     let opts3: Options = Options {

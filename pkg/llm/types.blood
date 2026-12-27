@@ -2,7 +2,7 @@
 /// OpenAI-style client and the recipe layer. No I/O and no recipe knowledge.
 namespace llm;
 
-/// Whole-call deadline in milliseconds (Node worker: OPENAI_RESPONSE_TIMEOUT_MS).
+/// Whole-call deadline in milliseconds.
 pub const DEFAULT_DEADLINE_MS: u64 = 600_000u64;
 
 @derive(Copy, Eq)
@@ -33,13 +33,6 @@ pub struct Tool {
     pub description: str
     /// JSON Schema for the tool's input object.
     pub schema: std.json.Value
-}
-
-@derive(Copy, Eq)
-pub enum ToolChoice {
-    Auto,
-    Required,
-    None,
 }
 
 /// Reasoning effort. `Default` omits the field and lets the provider decide.
@@ -76,16 +69,6 @@ pub fn parse_effort(value: str) -> Result<Effort, Error> {
     .Err(Error.input("Invalid reasoningEffort: $value"))
 }
 
-/// Response format. Plain text or JSON constrained by a schema.
-pub enum Output {
-    Text,
-    Json { schema: std.json.Value, name: str }
-}
-
-pub fn Output.json(move schema: std.json.Value, name: str) -> Output {
-    .Json { schema, name: name.clone() }
-}
-
 /// Hosted provider web search. `force` maps to OpenAI's required tool
 /// choice; Anthropic layers keep it off because forced tools and thinking
 /// cannot be combined. `max_uses == 0` leaves the provider default.
@@ -108,11 +91,7 @@ pub struct Request {
     pub system: str = ""
     pub messages: Vec<Message> = []
     pub tools: Vec<Tool> = []
-    pub tool_choice: ToolChoice = ToolChoice.Auto
-    pub output: Output = Output.Text
     pub effort: Effort = Effort.Default
-    /// 0: provider default. Anthropic layers compute it from effort.
-    pub max_tokens: u64 = 0u64
     pub search: Search = Search { enabled: false, force: false, max_uses: 0u64 }
     /// One wall-clock deadline for the whole call, including continuations
     /// and retries.
@@ -121,15 +100,6 @@ pub struct Request {
     /// false returns Stop.Pause so one-shot callers can refuse it.
     pub follow_pause: bool = true
     pub cancel: Option<std.tasks.CancelToken> = Option.None
-}
-
-@derive(Copy)
-pub struct Usage {
-    pub input_tokens: u64 = 0u64
-    pub output_tokens: u64 = 0u64
-    pub cache_read_tokens: u64 = 0u64
-    pub cache_write_tokens: u64 = 0u64
-    pub reasoning_tokens: u64 = 0u64
 }
 
 pub struct Citation {
@@ -154,7 +124,6 @@ pub enum Stop {
 pub struct Reply {
     pub content: Vec<Content> = []
     pub stop: Stop = Stop.EndTurn
-    pub usage: Usage = Usage {}
     pub model: str = ""
     /// A provider-hosted search ran and completed.
     pub served_search: bool = false

@@ -69,7 +69,7 @@ priv fn resolve(options: Options) -> Resolved fails { llm.Error } {
     let base: str = ""
     let allow_private: bool = false
     match check {
-        .Ok { base: b, allow_private: a } => { base = b; allow_private = a || options.allow_private },
+        .Ok { base: b, allow_private: a } => { base = b; allow_private = a },
         .Bad { message } => fail llm.Error.config(message),
     }
     let key: str = options.api_key.clone()
@@ -80,10 +80,7 @@ priv fn resolve(options: Options) -> Resolved fails { llm.Error } {
     if !key.is_empty() && !llm.header_safe_key(key) {
         fail llm.Error.config("That API key contains characters that cannot be sent in a request header.")
     }
-    let compat: Compat = match options.compat {
-        .Some(c) => c,
-        .None => record.compat,
-    }
+    let compat: Compat = record.compat
     Resolved { record, compat, base_url: base, api_key: key, allow_private, options: options.clone() }
 }
 
@@ -529,7 +526,7 @@ pub fn list_models(options: Options, cancel: Option<std.tasks.CancelToken>) -> V
     let first_resp: https.Response = get_json_response(list_options, first_url, first_left, cancel)?
     let current_url: str = ""
     let current_resp: https.Response = first_resp
-    if current_resp.status == 404u16 && options.model_list is .Provider && !cfg.record.models_fallback.is_empty() {
+    if current_resp.status == 404u16 && !cfg.record.models_fallback.is_empty() {
         let account: str = fireworks_account_id(options)?
         let path: str = cfg.record.models_fallback.replace("{account}", account)
         let fallback: str = add_query_param(url_for(cfg.base_url, path), "pageSize", "${FIREWORKS_PAGE_SIZE}")

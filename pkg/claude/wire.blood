@@ -318,12 +318,9 @@ priv fn encode_tool(t: llm.Tool) -> std.json.Value {
 /// assistant content sent back unchanged after a pause_turn, if any.
 priv fn request_body(req: llm.Request, raw_continuation: Vec<std.json.Value>) -> std.json.Value {
     let plan: ThinkingPlan = thinking_plan(req.model, req.effort)
-    let max_tokens: u64 = if req.max_tokens > 0u64 { req.max_tokens } else { plan.max_tokens }
     let entries: Vec<(str, std.json.Value)> = []
     entries.push(("model", j_str(req.model)))
-    entries.push(("max_tokens", std.json.Value.from_u64(max_tokens)))
-    // Anthropic rejects max_tokens <= budget_tokens; a caller override smaller
-    // than an enabled budget still sends the caller's value.
+    entries.push(("max_tokens", std.json.Value.from_u64(plan.max_tokens)))
     match plan.mode {
         .Adaptive => entries.push(("thinking", obj([("type", j_str("adaptive"))]))),
         .Enabled { budget_tokens } => entries.push(("thinking", obj([
@@ -331,22 +328,8 @@ priv fn request_body(req: llm.Request, raw_continuation: Vec<std.json.Value>) ->
             ("budget_tokens", std.json.Value.from_u64(budget_tokens)),
         ]))),
     }
-    let format: std.json.Value = match req.output {
-        .Text => .Null,
-        .Json { schema, name: _ } => obj([
-            ("type", j_str("json_schema")),
-            ("schema", schema.clone()),
-        ]),
-    }
-    let out_cfg: Vec<(str, std.json.Value)> = []
     if plan.effort.len() > 0u64 {
-        out_cfg.push(("effort", j_str(plan.effort)))
-    }
-    if !(format is .Null) {
-        out_cfg.push(("format", format))
-    }
-    if out_cfg.len() > 0u64 {
-        entries.push(("output_config", obj(out_cfg)))
+        entries.push(("output_config", obj([("effort", j_str(plan.effort))])))
     }
     let sys: buf<std.json.Value> = std.buf.new<std.json.Value>()
     sys.push(obj([
@@ -416,26 +399,6 @@ priv fn parse_stop(value: Option<std.json.Value>) -> ParsedStop {
     ParsedStop { stop, raw }
 }
 
-priv fn u64_field(v: std.json.Value, key: str) -> u64 {
-    match field(v, key) {
-        .Some(x) => match x {
-            .Number { value } => {
-                let parsed: Option<u64> = try {
-                    Option.Some(std.num.parse_u64(value.text)?)
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => Option.None,
-                }
-                match parsed {
-                    .Some(n) => n,
-                    .None => 0u64,
-                }
-            },
-            _ => 0u64,
-        },
-        .None => 0u64,
-    }
-}
-
 priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
     match v.get_view(key) {
         .Some(x) => Option.Some(x.to_owned()),
@@ -447,24 +410,6 @@ priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
     match field(v, key) {
         .Some(.Str { value }) => Option.Some(value),
         _ => Option.None,
-    }
-}
-
-priv fn parse_usage(data: std.json.Value) -> llm.Usage {
-    let u: std.json.Value = match field(data, "usage") {
-        .Some(x) => x,
-        .None => .Null,
-    }
-    let thinking: u64 = match field(u, "output_tokens_details") {
-        .Some(d) => u64_field(d, "thinking_tokens"),
-        .None => 0u64,
-    }
-    llm.Usage {
-        input_tokens: u64_field(u, "input_tokens"),
-        output_tokens: u64_field(u, "output_tokens"),
-        cache_read_tokens: u64_field(u, "cache_read_input_tokens"),
-        cache_write_tokens: u64_field(u, "cache_creation_input_tokens"),
-        reasoning_tokens: thinking,
     }
 }
 
@@ -537,7 +482,6 @@ priv fn parse_reply(data: std.json.Value, requested_model: str) -> ApiReply {
         reply: llm.Reply {
             content,
             stop: stop.stop,
-            usage: parse_usage(data),
             model,
             served_search: searched,
             citations,

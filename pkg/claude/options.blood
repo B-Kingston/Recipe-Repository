@@ -34,22 +34,9 @@ pub fn ApiOptions.attempts(move o: ApiOptions, max_attempts: u64) -> ApiOptions 
     o
 }
 
-pub fn ApiOptions.max_bytes(move o: ApiOptions, max_response_bytes: u64) -> ApiOptions {
-    o.max_response_bytes = max_response_bytes
-    o
-}
-
 /// Allow http(s) to a private/home address for an account-entered custom base
 /// URL (a local model server); redirects are never followed.
 pub fn ApiOptions.allow_private(move o: ApiOptions) -> ApiOptions {
     o.allow_private = true
     o
 }
-
-/// Backoff parameters for tests and unusual deployments.
-pub fn ApiOptions.backoff(move o: ApiOptions, base_ms: u64, max_ms: u64) -> ApiOptions {
-    o.retry_base_ms = base_ms
-    o.retry_max_ms = max_ms
-    o
-}
-
