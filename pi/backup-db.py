@@ -325,10 +325,8 @@ def safe_rows(con, sql):
         return []
 
 
-def manifest_data(con):
-    """Describe the database's content. Missing/older tables or columns never refuse a sound backup."""
-    names = table_names(con)
-    data = {
+def manifest_data_empty():
+    return {
         "v": MANIFEST_VERSION,
         "recipes": {},
         "versions": [],
@@ -343,11 +341,19 @@ def manifest_data(con):
         "deletions": {},
         "changes": {},
     }
+
+
+def column(cols, name, default):
+    return name if name in cols else default
+
+
+def manifest_data(con):
+    """Describe the database's content. Missing/older tables or columns never refuse a sound backup."""
+    names = table_names(con)
+    data = manifest_data_empty()
     if "recipes" in names:
         cols = table_columns(con, "recipes")
         if "id" in cols:
-            def rc(name, default):
-                return name if name in cols else default
             blocks_by_recipe = {}
             if "recipe_blocks" in names:
                 for row in safe_rows(
@@ -373,12 +379,12 @@ def manifest_data(con):
                 ):
                     sources_by_recipe.setdefault(row[0], []).append(row)
             q = (
-                "SELECT id," + rc("title", "''") + ", " + rc("description", "''") + ", "
-                + rc("updated_at", "''") + ", " + rc("thumbnail_jpeg", "NULL") + ", "
-                + rc("servings", "NULL") + ", " + rc("serving_choices_json", "''") + ", "
-                + rc("prep_minutes", "NULL") + ", " + rc("cook_minutes", "NULL") + ", "
-                + rc("plate_name", "''") + ", " + rc("folder", "''") + ", "
-                + rc("cuisine", "''") + " FROM recipes ORDER BY id"
+                "SELECT id," + column(cols, "title", "''") + ", " + column(cols, "description", "''") + ", "
+                + column(cols, "updated_at", "''") + ", " + column(cols, "thumbnail_jpeg", "NULL") + ", "
+                + column(cols, "servings", "NULL") + ", " + column(cols, "serving_choices_json", "''") + ", "
+                + column(cols, "prep_minutes", "NULL") + ", " + column(cols, "cook_minutes", "NULL") + ", "
+                + column(cols, "plate_name", "''") + ", " + column(cols, "folder", "''") + ", "
+                + column(cols, "cuisine", "''") + " FROM recipes ORDER BY id"
             )
             for (rid, title, description, updated_at, photo, servings, serving_choices,
                  prep, cook, plate_name, folder, cuisine) in safe_rows(con, q):
@@ -411,11 +417,9 @@ def manifest_data(con):
     if "recipe_notes" in names:
         cols = table_columns(con, "recipe_notes")
         if "id" in cols:
-            def nc(name, default):
-                return name if name in cols else default
             q = (
-                "SELECT id," + nc("body", "''") + ", " + nc("photo_jpeg", "NULL") + ", "
-                + nc("updated_at", "''") + " FROM recipe_notes ORDER BY id"
+                "SELECT id," + column(cols, "body", "''") + ", " + column(cols, "photo_jpeg", "NULL") + ", "
+                + column(cols, "updated_at", "''") + " FROM recipe_notes ORDER BY id"
             )
             for nid, body, photo, updated_at in safe_rows(con, q):
                 data["notes"].append(str(nid))
@@ -425,11 +429,9 @@ def manifest_data(con):
     if "recipe_versions" in names:
         cols = table_columns(con, "recipe_versions")
         if "id" in cols:
-            def vc(name, default):
-                return name if name in cols else default
             q = (
-                "SELECT id," + vc("snapshot", "''") + ", " + vc("label", "''") + ", "
-                + vc("version", "0") + " FROM recipe_versions ORDER BY id"
+                "SELECT id," + column(cols, "snapshot", "''") + ", " + column(cols, "label", "''") + ", "
+                + column(cols, "version", "0") + " FROM recipe_versions ORDER BY id"
             )
             for vid, snapshot, label, version in safe_rows(con, q):
                 data["versions"].append(str(vid))
@@ -437,7 +439,7 @@ def manifest_data(con):
     if "recipe_chat_messages" in names:
         cols = table_columns(con, "recipe_chat_messages")
         if "id" in cols:
-            cexpr = "content" if "content" in cols else "''"
+            cexpr = column(cols, "content", "''")
             for cid, content in safe_rows(con, f"SELECT id,{cexpr} FROM recipe_chat_messages ORDER BY id"):
                 data["chats"].append(str(cid))
                 data["chat_hashes"][str(cid)] = hash_parts(content)
@@ -456,9 +458,20 @@ def manifest_data(con):
     return data
 
 
+def mapping(manifest, name):
+    value = manifest.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def manifest_entity_ids(m, field):
+    if field == "recipes":
+        return set(mapping(m, field))
+    return set(m.get(field, [])) if isinstance(m.get(field), list) else set()
+
+
 def ledger_delta(prev, cur, section, kind, ident):
-    prev_map = prev.get(section, {}) if isinstance(prev.get(section), dict) else {}
-    cur_map = cur.get(section, {}) if isinstance(cur.get(section), dict) else {}
+    prev_map = mapping(prev, section)
+    cur_map = mapping(cur, section)
     try:
         p = int(prev_map.get(kind, {}).get(ident, 0))
     except Exception:
@@ -471,29 +484,22 @@ def ledger_delta(prev, cur, section, kind, ident):
 
 
 def compare_manifests(prev, cur):
-    """Return all unexplained findings between two v4 manifests as (type, kind, id)."""
+    """Return all unexplained findings between two manifests as (type, kind, id)."""
     if not isinstance(prev, dict) or not isinstance(cur, dict):
         return []
     findings = []
-    missing_specs = [
-        ("recipes", "recipe", "missing recipe ids", True),
-        ("versions", "version", "missing version ids", False),
-        ("notes", "note", "missing note ids", False),
-        ("chats", "chat", "missing chat ids", False),
-        ("accounts", "account", "missing account ids", False),
-    ]
-    for field, kind, label, is_map in missing_specs:
-        if is_map:
-            prev_ids = set(prev.get(field, {}).keys()) if isinstance(prev.get(field), dict) else set()
-            cur_ids = set(cur.get(field, {}).keys()) if isinstance(cur.get(field), dict) else set()
-        else:
-            prev_ids = set(prev.get(field, [])) if isinstance(prev.get(field), list) else set()
-            cur_ids = set(cur.get(field, [])) if isinstance(cur.get(field), list) else set()
-        for ident in sorted(prev_ids - cur_ids):
+    for field, kind, label in (
+        ("recipes", "recipe", "missing recipe ids"),
+        ("versions", "version", "missing version ids"),
+        ("notes", "note", "missing note ids"),
+        ("chats", "chat", "missing chat ids"),
+        ("accounts", "account", "missing account ids"),
+    ):
+        for ident in sorted(manifest_entity_ids(prev, field) - manifest_entity_ids(cur, field)):
             if not ledger_delta(prev, cur, "deletions", kind, ident):
                 findings.append((label, kind, ident))
-    prev_recipes = prev.get("recipes", {}) if isinstance(prev.get("recipes"), dict) else {}
-    cur_recipes = cur.get("recipes", {}) if isinstance(cur.get("recipes"), dict) else {}
+    prev_recipes = mapping(prev, "recipes")
+    cur_recipes = mapping(cur, "recipes")
     for rid in sorted(set(prev_recipes) & set(cur_recipes)):
         a = prev_recipes.get(rid, {})
         b = cur_recipes.get(rid, {})
@@ -515,9 +521,7 @@ def compare_manifests(prev, cur):
         if a.get("photo_hash") != b.get("photo_hash"):
             if not ledger_delta(prev, cur, "changes", "recipe_photo", rid):
                 findings.append(("changed recipe photos", "recipe", rid))
-    prev_notes = set(prev.get("notes", [])) if isinstance(prev.get("notes"), list) else set()
-    cur_notes = set(cur.get("notes", [])) if isinstance(cur.get("notes"), list) else set()
-    for nid in sorted(prev_notes & cur_notes):
+    for nid in sorted(manifest_entity_ids(prev, "notes") & manifest_entity_ids(cur, "notes")):
         if prev.get("note_updated_at", {}).get(nid) != cur.get("note_updated_at", {}).get(nid):
             continue
         if prev.get("note_bodies", {}).get(nid) != cur.get("note_bodies", {}).get(nid):
@@ -525,14 +529,14 @@ def compare_manifests(prev, cur):
         if prev.get("note_photos", {}).get(nid) != cur.get("note_photos", {}).get(nid):
             if not ledger_delta(prev, cur, "changes", "note_photo", nid):
                 findings.append(("changed note photos", "note", nid))
-    prev_versions = prev.get("version_hashes", {}) if isinstance(prev.get("version_hashes"), dict) else {}
-    cur_versions = cur.get("version_hashes", {}) if isinstance(cur.get("version_hashes"), dict) else {}
+    prev_versions = mapping(prev, "version_hashes")
+    cur_versions = mapping(cur, "version_hashes")
     for vid in sorted(set(prev_versions) & set(cur_versions)):
         if prev_versions.get(vid) != cur_versions.get(vid):
             if not ledger_delta(prev, cur, "changes", "version_text", vid):
                 findings.append(("changed version hashes", "version", vid))
-    prev_chats = prev.get("chat_hashes", {}) if isinstance(prev.get("chat_hashes"), dict) else {}
-    cur_chats = cur.get("chat_hashes", {}) if isinstance(cur.get("chat_hashes"), dict) else {}
+    prev_chats = mapping(prev, "chat_hashes")
+    cur_chats = mapping(cur, "chat_hashes")
     for cid in sorted(set(prev_chats) & set(cur_chats)):
         if prev_chats.get(cid) != cur_chats.get(cid):
             if not ledger_delta(prev, cur, "changes", "chat_text", cid):
@@ -594,16 +598,6 @@ def seconds_until_due(newest, seconds, now):
     return seconds - age
 
 
-def mode_due(dir_path, seconds_text):
-    seconds = float(seconds_text)
-    backups = backup_files(dir_path)
-    if not backups:
-        print("yes")
-        return 0
-    print("yes" if seconds_until_due(backups[-1], seconds, time.time()) <= 0.0 else "no")
-    return 0
-
-
 def mode_delay(dir_path, seconds_text):
     seconds = float(seconds_text)
     backups = backup_files(dir_path)
@@ -662,6 +656,7 @@ def remove_sidecars(path):
 
 
 def mark_pinned(entry, pinned):
+    entry["pinned"] = pinned
     m = entry.get("manifest")
     if not isinstance(m, dict):
         return
@@ -700,8 +695,7 @@ def rebuild_manifest(entry):
         finally:
             con.close()
     except sqlite3.Error:
-        return False
-    data["v"] = MANIFEST_VERSION
+        return
     data["counter"] = entry["counter"]
     data["at"] = float(at)
     data["pinned"] = pinned
@@ -717,16 +711,12 @@ def rebuild_manifest(entry):
     entry["at"] = float(at)
     entry["pinned"] = pinned
     entry["settled"] = settled
-    return True
 
 
 def prepare_manifests(backups):
-    changed = False
     for b in backups:
         if not valid_manifest(b.get("manifest")):
-            if rebuild_manifest(b):
-                changed = True
-    return changed
+            rebuild_manifest(b)
 
 
 def rebuild_state_from_manifests(backups):
@@ -757,13 +747,10 @@ def load_start_state(dir_path, backups):
         state["pin"] = pin if pin else backups[0]["name"]
         state["note"] = "backup state was unavailable; rebuilt from backup manifests"
         state["status"] = "warning"
-        newest_at = backups[-1].get("manifest", {}).get("at") if isinstance(backups[-1].get("manifest"), dict) else backups[-1]["at"]
-        state["backup_at"] = time.strftime("%Y-%m-%d", time.gmtime(float(newest_at)))
+        state["backup_at"] = time.strftime("%Y-%m-%d", time.gmtime(backups[-1]["at"]))
         state["warning"] = format_warning(state["note"], findings)
         rebuilt = True
-    elif state_problem:
-        state = default_state()
-    else:
+    elif not state_problem:
         state["findings"] = normalize_findings(state.get("findings", []))
         if state["findings"] and not state.get("warning"):
             state["warning"] = format_warning(state.get("note", ""), state["findings"])
@@ -782,82 +769,27 @@ def one_pin(dir_path, state, backups):
         want = b["name"] == chosen
         if bool(b.get("pinned")) != want:
             mark_pinned(b, want)
-            if isinstance(b.get("manifest"), dict):
-                b["manifest"]["pinned"] = want
-            b["pinned"] = want
     state["pin"] = chosen
 
 
 def keep(items, pinned=None):
-    """Pure choice: return the counters of files to keep from (counter, date) entries.
+    """Pure choice: the counters to keep from (counter, "YYYY-MM-DD") entries.
 
-    Items may also carry a third pinned flag when present. Keeps the newest 3 by counter,
-    the newest file of each of the 14 most recent distinct UTC dates (ordered by counters),
-    the first file of each of the 12 most recent distinct months, and one pinned file.
+    Keeps the newest 3 by counter, the newest file of each of the 14 most recent distinct UTC
+    dates (ordered by counters), the first file of each of the 12 most recent distinct months,
+    and the pinned counter.
     """
-    parsed = []
-    pins = []
-    for item in items:
-        counter = item[0]
-        value = item[1]
-        parsed.append((counter, value))
-        if len(item) >= 3 and bool(item[2]):
-            pins.append(counter)
+    newest_first = sorted(items, reverse=True)
+    newest_of_date = {}
+    first_of_month = {}
+    for counter, date in newest_first:
+        newest_of_date.setdefault(date, counter)
+        first_of_month[date[:7]] = counter
+    kept = {counter for counter, _ in newest_first[:3]}
+    kept.update(list(newest_of_date.values())[:14])
+    kept.update(list(first_of_month.values())[:12])
     if pinned is not None:
-        if isinstance(pinned, (list, tuple, set)):
-            pins.extend(pinned)
-        else:
-            pins.append(pinned)
-    counters = {c for c, _ in parsed}
-    def date_of(value):
-        if isinstance(value, str):
-            text = value.strip()
-            if len(text) >= 10 and text[4] == '-' and text[7] == '-':
-                return text[:10]
-            try:
-                value = float(text)
-            except ValueError:
-                return text
-        if isinstance(value, (int, float)):
-            return time.strftime("%Y-%m-%d", time.gmtime(float(value)))
-        try:
-            return value.strftime("%Y-%m-%d")
-        except Exception:
-            return str(value)[:10]
-    dated = sorted(((c, date_of(v)) for c, v in parsed), key=lambda pair: pair[0])
-    kept = set(c for c, _ in dated[-3:])
-    # 14 most recent distinct dates in counter order; newest counter of each date.
-    date_newest = {}
-    date_order = []
-    for c, d in reversed(dated):
-        if d not in date_newest:
-            date_newest[d] = c
-            date_order.append(d)
-            if len(date_order) >= 14:
-                break
-    for d in date_order:
-        kept.add(date_newest[d])
-    # 12 most recent distinct months in counter order; first (oldest) file of each month.
-    month_first = {}
-    for c, d in dated:
-        m = d[:7]
-        if m not in month_first:
-            month_first[m] = c
-    month_order = []
-    seen_months = set()
-    for c, d in reversed(dated):
-        m = d[:7]
-        if m not in seen_months:
-            seen_months.add(m)
-            month_order.append(m)
-            if len(month_order) >= 12:
-                break
-    for m in month_order:
-        kept.add(month_first[m])
-    for pc in pins:
-        if pc in counters:
-            kept.add(pc)
-            break
+        kept.add(pinned)
     return kept
 
 
@@ -869,29 +801,23 @@ def reconcile_comparisons(dir_path, state, backups):
     any point repeats the comparison instead of losing its verdict.
     """
     if not backups:
-        return False
+        return
     prepare_manifests(backups)
-    ordered = sorted(backups, key=lambda b: b["counter"])
-    for b in ordered:
+    for b in backups:
         if not valid_manifest(b.get("manifest")):
             raise BackupError(f"backup counter {b['counter']} has no readable manifest to compare")
-    found_any = False
-    names = {b["name"] for b in ordered}
-    for i, cur in enumerate(ordered):
+    names = {b["name"] for b in backups}
+    for i, cur in enumerate(backups):
         if compared_with(cur) is not None:
             continue
-        prev = ordered[i - 1] if i > 0 else None
-        prev_counter = prev["counter"] if prev is not None else 0
-        if prev is not None and not valid_manifest(prev.get("manifest")):
-            raise BackupError(f"backup counter {prev['counter']} has no readable manifest to compare")
+        prev = backups[i - 1] if i > 0 else None
+        cm = cur["manifest"]
         findings = []
         if prev is not None:
-            pm = prev.get("manifest") or {}
-            cm = cur.get("manifest") or {}
+            pm = prev["manifest"]
             if not (bool(pm.get("settled")) and bool(cm.get("settled"))):
                 findings = compare_manifests(pm, cm)
         if findings:
-            found_any = True
             existing = normalize_findings(state.get("findings", []))
             merged = normalize_findings(existing + findings)
             state["findings"] = merged
@@ -901,32 +827,20 @@ def reconcile_comparisons(dir_path, state, backups):
                 state["pin"] = prev["name"]
             pin_name = state.get("pin", "")
             if pin_name:
-                for b in ordered:
+                for b in backups:
                     if b["name"] == pin_name and not b.get("pinned"):
                         mark_pinned(b, True)
-                        if isinstance(b.get("manifest"), dict):
-                            b["manifest"]["pinned"] = True
-                        b["pinned"] = True
             state["status"] = "warning"
-            warning = format_warning(state.get("note", ""), merged)
-            if not warning:
-                warning = format_warning("backup has unresolved findings", merged)
-            state["warning"] = warning
+            state["warning"] = format_warning(state.get("note", ""), merged)
             write_state(dir_path, state)
             sync_dir(dir_path)
-        cm = cur.get("manifest")
-        if not isinstance(cm, dict):
-            raise BackupError(f"backup counter {cur['counter']} has no readable manifest to compare")
-        cm["compared_with"] = prev_counter
+        cm["compared_with"] = prev["counter"] if prev is not None else 0
         try:
             write_manifest(cur["manifest_path"], cm)
         except OSError as e:
             cm.pop("compared_with", None)
             raise BackupError(f"cannot record comparison for counter {cur['counter']}: {e}")
-        cur["compared_with"] = prev_counter
-        cur["manifest"] = cm
         sync_dir(dir_path)
-    return found_any
 
 
 def rotate(dir_path, state):
@@ -941,15 +855,7 @@ def rotate(dir_path, state):
         raise BackupError("backup rotation refused: comparison still owed for counter " + str(owed[0]["counter"]))
     one_pin(dir_path, state, backups)
     backups = backup_files(dir_path)
-    pinned_name = state.get("pin", "")
-    pinned_counter = None
-    pinned_entries = [b for b in backups if b["name"] == pinned_name]
-    if pinned_entries:
-        pinned_counter = pinned_entries[0]["counter"]
-    else:
-        marked = [b for b in backups if b.get("pinned")]
-        if marked:
-            pinned_counter = marked[0]["counter"]
+    pinned_counter = next((b["counter"] for b in backups if b["name"] == state["pin"]), None)
     items = []
     for b in backups:
         date = time.strftime("%Y-%m-%d", time.gmtime(b["at"]))
@@ -984,12 +890,6 @@ def parse_stamp(value):
             return None
 
 
-def manifest_entity_ids(m, field):
-    if field == "recipes":
-        return set(m.get("recipes", {}).keys()) if isinstance(m.get("recipes"), dict) else set()
-    return set(m.get(field, [])) if isinstance(m.get(field), list) else set()
-
-
 def needed_ledger_keys(backups):
     needed = set()
     ordered = sorted(backups, key=lambda b: (b["at"], b["counter"]))
@@ -1002,8 +902,8 @@ def needed_ledger_keys(backups):
                             ("chat", "chats"), ("account", "accounts")):
             for ident in manifest_entity_ids(prev, field) - manifest_entity_ids(cur, field):
                 needed.add((kind, ident))
-        prev_rec = prev.get("recipes", {}) if isinstance(prev.get("recipes"), dict) else {}
-        cur_rec = cur.get("recipes", {}) if isinstance(cur.get("recipes"), dict) else {}
+        prev_rec = mapping(prev, "recipes")
+        cur_rec = mapping(cur, "recipes")
         for rid in set(prev_rec) & set(cur_rec):
             a, b = prev_rec.get(rid, {}), cur_rec.get(rid, {})
             if not isinstance(a, dict) or not isinstance(b, dict):
@@ -1013,21 +913,13 @@ def needed_ledger_keys(backups):
                               ("step_ingredients", "steps_hash")):
                 if a.get(key) != b.get(key):
                     needed.add((kind, rid))
-        prev_np = prev.get("note_photos", {}) if isinstance(prev.get("note_photos"), dict) else {}
-        cur_np = cur.get("note_photos", {}) if isinstance(cur.get("note_photos"), dict) else {}
-        for nid in set(prev_np) & set(cur_np):
-            if prev_np.get(nid) != cur_np.get(nid):
-                needed.add(("note_photo", nid))
-        prev_v = prev.get("version_hashes", {}) if isinstance(prev.get("version_hashes"), dict) else {}
-        cur_v = cur.get("version_hashes", {}) if isinstance(cur.get("version_hashes"), dict) else {}
-        for vid in set(prev_v) & set(cur_v):
-            if prev_v.get(vid) != cur_v.get(vid):
-                needed.add(("version_text", vid))
-        prev_c = prev.get("chat_hashes", {}) if isinstance(prev.get("chat_hashes"), dict) else {}
-        cur_c = cur.get("chat_hashes", {}) if isinstance(cur.get("chat_hashes"), dict) else {}
-        for cid in set(prev_c) & set(cur_c):
-            if prev_c.get(cid) != cur_c.get(cid):
-                needed.add(("chat_text", cid))
+        for kind, name in (("note_photo", "note_photos"),
+                           ("version_text", "version_hashes"),
+                           ("chat_text", "chat_hashes")):
+            before, after = mapping(prev, name), mapping(cur, name)
+            for ident in set(before) & set(after):
+                if before.get(ident) != after.get(ident):
+                    needed.add((kind, ident))
     return needed
 
 
@@ -1212,7 +1104,6 @@ def mode_backup(src_path, dir_path, if_older, wait_seconds):
         except sqlite3.Error:
             manifest_cur = manifest_data_empty()
         at = time.time()
-        manifest_cur["v"] = MANIFEST_VERSION
         manifest_cur["counter"] = counter
         manifest_cur["at"] = at
         manifest_cur["pinned"] = False
@@ -1273,24 +1164,6 @@ def mode_backup(src_path, dir_path, if_older, wait_seconds):
             remove_sidecars(tmp_path)
         if lock_fd is not None:
             release_lock(lock_fd)
-
-
-def manifest_data_empty():
-    return {
-        "v": MANIFEST_VERSION,
-        "recipes": {},
-        "versions": [],
-        "version_hashes": {},
-        "notes": [],
-        "note_bodies": {},
-        "note_photos": {},
-        "note_updated_at": {},
-        "chats": [],
-        "chat_hashes": {},
-        "accounts": [],
-        "deletions": {},
-        "changes": {},
-    }
 
 
 def mode_reconcile(dir_path, wait_seconds):
@@ -1355,8 +1228,6 @@ def mode_accept(dir_path, wait_seconds):
                     write_manifest(b["manifest_path"], m)
                 except OSError:
                     pass
-            b["pinned"] = False
-            b["settled"] = True
         if backups and (problem or state.get("backup_at", "never") == "never"):
             newest_at = backups[-1]["at"]
             state["backup_at"] = time.strftime("%Y-%m-%d", time.gmtime(float(newest_at)))
@@ -1376,36 +1247,27 @@ def mode_accept(dir_path, wait_seconds):
         release_lock(lock_fd)
 
 
+def wait_option(args):
+    if "--wait" not in args:
+        return 0.0
+    try:
+        return float(args[args.index("--wait") + 1])
+    except (IndexError, ValueError):
+        return 60.0
+
+
 def main():
     args = sys.argv[1:]
     if len(args) == 3 and args[0] == "pending":
         return mode_pending(args[1], args[2])
-    if len(args) == 3 and args[0] == "due":
-        return mode_due(args[1], args[2])
     if len(args) == 3 and args[0] == "delay":
         return mode_delay(args[1], args[2])
     if len(args) == 2 and args[0] == "newest":
         return mode_newest(args[1])
     if len(args) >= 2 and args[0] == "reconcile":
-        wait = 60.0 if "--wait" in args else 0.0
-        if "--wait" in args:
-            i = args.index("--wait")
-            if i + 1 < len(args):
-                try:
-                    wait = float(args[i + 1])
-                except ValueError:
-                    pass
-        return mode_reconcile(args[1], wait)
+        return mode_reconcile(args[1], wait_option(args))
     if len(args) >= 2 and args[0] == "accept":
-        wait = 60.0 if "--wait" in args else 0.0
-        if "--wait" in args:
-            i = args.index("--wait")
-            if i + 1 < len(args):
-                try:
-                    wait = float(args[i + 1])
-                except ValueError:
-                    pass
-        return mode_accept(args[1], wait)
+        return mode_accept(args[1], wait_option(args))
     if len(args) >= 3 and args[0] == "backup":
         wait = 0.0
         older = None
@@ -1429,7 +1291,7 @@ def main():
                 positional.append(rest[i]); i += 1
         if len(positional) == 2:
             return mode_backup(positional[0], positional[1], older, wait)
-    print("usage: backup-db.py pending SRC VERSIONS | due DIR SECONDS | delay DIR SECONDS | newest DIR | reconcile DIR [--wait S] | accept DIR [--wait S] | backup SRC DIR [--wait S] [--if-older S]", file=sys.stderr)
+    print("usage: backup-db.py pending SRC VERSIONS | delay DIR SECONDS | newest DIR | reconcile DIR [--wait S] | accept DIR [--wait S] | backup SRC DIR [--wait S] [--if-older S]", file=sys.stderr)
     return 2
 
 

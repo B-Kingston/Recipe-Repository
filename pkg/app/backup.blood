@@ -233,29 +233,6 @@ pub fn reconcile_backups(dir: str) -> BackupOutcome needs { std.sys.Fs, proc.Run
         _ => .Failed("backup comparison failed with unknown exit status"),
     }
 }
-/// Whether a backup is due according to the newest backup file in `dir`.
-pub fn backup_due(dir: str, seconds: u64) -> Result<bool, str> needs { std.sys.Fs, proc.Runner } {
-    let args: Vec<str> = ["due", dir.clone(), "${seconds}"]
-    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup schedule")
-    let out: proc.RunOutcome = match outcome {
-        .Ok(v) => move v,
-        .Err(e) => return .Err { error: move e },
-    }
-    if out.timed_out || out.cancelled || out.truncated {
-        return .Err { error: "backup schedule helper did not finish" }
-    }
-    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
-    match out.status {
-        .Code { code: 0 } => if text == "yes" { .Ok { value: true } } else if text == "no" { .Ok { value: false } } else { .Err { error: "unexpected backup schedule report" } },
-        .Code { code } => {
-            let detail: str = output_detail(out)
-            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "backup schedule check failed (exit $code)" } }
-        }
-        .Signal { number } => .Err { error: "backup schedule check was killed by signal $number" },
-        _ => .Err { error: "backup schedule check failed" },
-    }
-}
-
 /// Whether `source` has user tables and is missing any embedded migration version in `versions_csv`.
 pub fn backup_pending(source: str, versions_csv: str) -> Result<bool, str> needs { std.sys.Fs, proc.Runner } {
     let args: Vec<str> = ["pending", source.clone(), versions_csv.clone()]
