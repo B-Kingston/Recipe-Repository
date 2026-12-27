@@ -14,13 +14,6 @@ priv const R_MOMENTS: u32 = 7
 priv const R_CANDIDATE: u32 = 8
 priv const R_STILLS: u32 = 9
 
-pub fn sql_failure(e: sql.Error) -> web.Error {
-    match e {
-        sql.Error.NotFound => web.Error.NotFound,
-        _ => web.Error.Internal("database: $e"),
-    }
-}
-
 fn redirect_recipe(recipe_id: str) -> server.Reply {
     server.Reply.redirect("/recipes/$recipe_id")
 }
@@ -36,7 +29,7 @@ pub fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
 priv fn find_owned_recipe(user_id: str, recipe_id: str) needs { sql.Db } fails { web.Error } {
     try {
         let _ = library.find_recipe(user_id, recipe_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     ()
 }
 
@@ -44,7 +37,7 @@ pub fn recipe_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
     let recipe_id: str = call.param("id")?
     let jpeg: Option<Vec<u8>> = try {
         library.find_recipe_thumbnail(call.session.user_id, recipe_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let .Some(bytes) = jpeg else { fail web.Error.NotFound }
     image_reply(bytes)
 }
@@ -87,7 +80,7 @@ pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, Images, 
     }
     try {
         library.set_uploaded_thumbnail(call.session.user_id, recipe_id, jpeg)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     redirect_recipe(recipe_id)
 }
 
@@ -103,7 +96,7 @@ pub fn choose_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
     }
     try {
         library.choose_thumbnail(call.session.user_id, recipe_id, idx)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     redirect_recipe(recipe_id)
 }
 
@@ -112,7 +105,7 @@ pub fn discard_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails 
     find_owned_recipe(call.session.user_id, recipe_id)?
     try {
         library.delete_recipe_thumbnails(recipe_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     redirect_recipe(recipe_id)
 }
 
@@ -120,7 +113,7 @@ pub fn remove_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
     let recipe_id: str = call.param("id")?
     try {
         library.remove_recipe_thumbnail(call.session.user_id, recipe_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     redirect_recipe(recipe_id)
 }
 
@@ -128,11 +121,11 @@ pub fn start_thumbnail_recompute(call: web.Call) -> server.Reply needs { sql.Db,
     let recipe_id: str = call.param("id")?
     let recipe = try {
         library.find_recipe(call.session.user_id, recipe_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     if !PhotoJobs.thumbs_enabled() {
         fail web.Error.BadRequest("Dish-photo frame picking is disabled on this server.")
     }
-    let sources = try { library.sources(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
+    let sources = try { library.sources(call.session.user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
     let video_url: str = match PhotoJobs.social_source(sources) {
         .Some(u) => u,
         .None => fail web.Error.BadRequest("This recipe has no social-video source to re-pick frames from."),
@@ -152,11 +145,11 @@ pub fn start_moment_capture(call: web.Call) -> server.Reply needs { sql.Db, Phot
     }
     let enabled: bool = try {
         settings.step_moments_enabled(call.session.user_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     if !enabled {
         fail web.Error.BadRequest("Video step moments are turned off in Settings.")
     }
-    let sources = try { library.sources(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
+    let sources = try { library.sources(call.session.user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
     let video_url: str = match PhotoJobs.social_source(sources) {
         .Some(u) => u,
         .None => fail web.Error.BadRequest("This recipe has no social-video source to find step moments in."),
@@ -171,13 +164,13 @@ pub fn start_moment_capture(call: web.Call) -> server.Reply needs { sql.Db, Phot
 pub fn candidate_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
     let recipe_id: str = call.param("id")?
     let raw_idx: str = call.param("idx")?
-    let idx: u64 = match parse_usize(raw_idx) {
+    let idx: u64 = match web.parse_usize(raw_idx) {
         .Some(n) => n,
         .None => fail web.Error.Rejected { status: 400u16, message: "Invalid URL: Cannot parse value at index 1 with value `$raw_idx` to a `u64`" },
     }
     let jpeg: Option<Vec<u8>> = try {
         library.find_recipe_thumbnail_jpeg(call.session.user_id, recipe_id, idx.to_i64())?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let .Some(bytes) = jpeg else { fail web.Error.NotFound }
     image_reply(bytes)
 }
@@ -191,24 +184,9 @@ pub fn recipe_still(call: web.Call) -> server.Reply needs { sql.Db } fails { web
     }
     let jpeg: Option<Vec<u8>> = try {
         library.find_recipe_still(call.session.user_id, recipe_id, seconds)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let .Some(bytes) = jpeg else { fail web.Error.NotFound }
     image_reply(bytes)
-}
-
-/// Optional `+`, then ASCII digits, in u64 range.
-priv fn parse_usize(text: str) -> Option<u64> {
-    let digits: u64 = if text.starts_with("+") { 1u64 } else { 0u64 }
-    if text.len() == digits { return .None }
-    let n: u64 = 0u64
-    for i in digits..text.len() {
-        let c: u8 = text.byte(i)
-        if c < '0' || c > '9' { return .None }
-        let d: u64 = (c - '0').to_u64()
-        if n > (std.u64.MAX - d) / 10u64 { return .None }
-        n = n * 10u64 + d
-    }
-    .Some(n)
 }
 
 pub layer Photos: web.Feature needs { web.Feature, sqlite.Db, std.sys.Clock, std.sys.Random, Images, PhotoJobs, web.Jobs } {

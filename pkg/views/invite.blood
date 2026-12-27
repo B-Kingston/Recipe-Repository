@@ -9,8 +9,6 @@ pub struct InviteView {
     pub viewer: str
     pub error: str
     pub username: str
-    pub recovery: bool
-    pub email: str
 }
 
 pub fn InviteView.to_value(move view: InviteView) -> html_template.Value {
@@ -21,7 +19,5 @@ pub fn InviteView.to_value(move view: InviteView) -> html_template.Value {
         ("viewer", v_str(view.viewer)),
         ("error", v_str(view.error)),
         ("username", v_str(view.username)),
-        ("recovery", v_bool(view.recovery)),
-        ("email", v_str(view.email)),
     ])
 }

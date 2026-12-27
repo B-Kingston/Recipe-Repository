@@ -12,7 +12,7 @@ priv layer TestGate: web.Gate {
                 let query: str = ctx.raw_query()
                 let target: str = if query != "" { "${path}?${query}" } else { path }
                 let safe: bool = ctx.method() is http.Method.Get | http.Method.Head
-                let to: str = if safe && target != "/" { "/login?next=${accounts.encode_query_value(target)}" } else { "/login" }
+                let to: str = if safe && target != "/" { "/login?next=${web.encode_query_value(target)}" } else { "/login" }
                 web.Admit.Answer(server.full_page_redirect(ctx, to))
             }
         }
@@ -29,18 +29,16 @@ priv enum ModelMode {
 priv struct StubState {
     mode: ModelMode
     seen: Vec<str>
-    forgotten: Vec<str>
 }
 
 priv shareable service ModelStub {
     fn set(mode: ModelMode);
     fn seen() -> Vec<str>;
-    fn forgotten() -> Vec<str>;
 }
 
 /// Stub model service for tests: answers the configured mode and records endpoint ids.
 priv layer TestModels: ModelStub, EndpointModels {
-    let state: std.sync.Mutex<StubState> = std.sync.Mutex.new<StubState>(StubState { mode: ModelMode.Ok([]), seen: [], forgotten: [] })
+    let state: std.sync.Mutex<StubState> = std.sync.Mutex.new<StubState>(StubState { mode: ModelMode.Ok([]), seen: [] })
 
     fn ready() -> bool { true }
 
@@ -50,14 +48,6 @@ priv layer TestModels: ModelStub, EndpointModels {
 
     fn seen() -> Vec<str> {
         std.sync.Mutex.with<StubState, Vec<str>>(state, |mut st: StubState| -> Vec<str> { st.seen.clone() })
-    }
-
-    fn forgotten() -> Vec<str> {
-        std.sync.Mutex.with<StubState, Vec<str>>(state, |mut st: StubState| -> Vec<str> { st.forgotten.clone() })
-    }
-
-    fn forget_models(key: str) {
-        std.sync.Mutex.with<StubState, ()>(state, |mut st: StubState| { st.forgotten.push(key.clone()) })
     }
 
     fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, ModelProbeError> {
@@ -226,8 +216,8 @@ test "settings_belong_to_each_user" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -247,8 +237,8 @@ test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -269,8 +259,8 @@ test "the_media_cleaner_rejects_unknown_and_foreign_providers" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -289,8 +279,8 @@ test "deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -307,8 +297,8 @@ test "saving_an_endpoint_switches_the_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -324,8 +314,8 @@ test "saving_an_endpoint_stores_its_model_only_from_its_own_field" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -346,8 +336,8 @@ test "switching_back_to_codex_keeps_the_endpoint_row" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -366,8 +356,8 @@ test "unknown_or_foreign_provider_is_rejected" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -386,8 +376,8 @@ test "adding_a_named_provider_needs_only_its_key_and_makes_it_active" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -406,8 +396,8 @@ test "adding_native_providers_stores_their_base_url_and_numbers_repeats" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -425,8 +415,8 @@ test "adding_a_custom_server_takes_its_url_and_model_and_allows_no_key" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -444,8 +434,8 @@ test "adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -476,8 +466,8 @@ test "a_custom_anthropic_server_is_listed_without_web_research" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -495,8 +485,8 @@ test "deleting an endpoint clears both cached model catalogues" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -506,7 +496,6 @@ test "deleting an endpoint clears both cached model catalogues" {
         assert ModelStore.cached("ep-del") == ["cached-model"]
         assert_flash(send(req_post("/settings/endpoints/ep-del/delete", "u1", "")), "/settings#settings-ai", "provider_removed")
         assert ModelStore.cached("ep-del").len() == 0u64
-        assert ModelStub.forgotten() == ["ep-del"]
     }
 }
 
@@ -514,8 +503,8 @@ test "deleting_the_active_endpoint_falls_back_to_codex" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -532,8 +521,8 @@ test "deleting_an_inactive_endpoint_keeps_the_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -550,8 +539,8 @@ test "deleting_another_users_endpoint_does_nothing" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -568,8 +557,8 @@ test "reasoning_effort_persists_in_endpoint_mode" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -584,8 +573,8 @@ test "blank_effort_defaults_to_low" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -600,8 +589,8 @@ test "unsupported_effort_is_rejected" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -617,8 +606,8 @@ test "the_cleaner_model_is_a_select_that_keeps_the_saved_model" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -638,8 +627,8 @@ test "settings without an AI provider needs a key before listing cleaner models"
         web.Live.None,
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -658,8 +647,8 @@ test "a_search_key_is_saved_masked_replaced_and_removed" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -695,8 +684,8 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -733,8 +722,8 @@ test "group changes and revoked grants take effect immediately while a model cac
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -776,8 +765,8 @@ test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -810,8 +799,8 @@ test "a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -842,8 +831,8 @@ test "login_checks_flash_their_outcome_in_the_ai_block" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -870,8 +859,8 @@ test "checking_an_unknown_login_is_not_found" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -893,8 +882,8 @@ test "an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_form" 
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -919,8 +908,8 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -957,8 +946,8 @@ test "settings_models lists an endpoint catalogue and rejects unknown providers"
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -986,8 +975,8 @@ test "a_foreign_endpoint_cannot_be_checked_or_listed" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1003,8 +992,8 @@ test "api_key_onboarding_connects_provider_and_returns_to_success" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { model: "gpt-6-luna" }),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1048,8 +1037,8 @@ test "api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1079,8 +1068,8 @@ test "htmx_api_key_connect_returns_whole_page_with_flash" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1100,8 +1089,8 @@ test "onboarding_mutations_refuse_cross_origin_and_stay_account_scoped" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1127,8 +1116,8 @@ test "completing_and_restarting_the_guide_from_settings" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1160,8 +1149,8 @@ test "skipping_sticks_per_account_and_opens_the_library_with_a_notice" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1182,8 +1171,8 @@ test "300 random settings and onboarding requests stay account scoped" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1256,8 +1245,8 @@ test "group invite answers with the full settings page" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         accounts.Passwords.Unavailable, SettingsPageHandler,
         web.Feature.End, Settings, groups.Groups, TestGate, web.Web.Exchange(false),
     } {
@@ -1303,8 +1292,8 @@ test "settings switches measurements and page reflect what was saved" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { embedding_url: .Some("http://embeddings:8080") }),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config { embedding_url: .Some("http://embeddings:8080") }),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1338,8 +1327,8 @@ test "update settings rejects non-preset endpoint specs and saves nothing" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1361,8 +1350,8 @@ test "api account honors the picked ai source" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1390,8 +1379,8 @@ test "model cache keeps nonempty entries and expires after fifteen minutes" {
     provide {
         std.sys.SystemFs, std.Log.Null, FixedClockAt(900_000_000_000u64), std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1417,8 +1406,8 @@ test "repeated form fields are refused with 422" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
-        ModelStore.Memory, SetupPages.Render, DevicesPanel.None, TestModels,
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        ModelStore.Memory, DevicesPanel.None, TestModels,
         web.Feature.End, Onboarding, Settings, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?

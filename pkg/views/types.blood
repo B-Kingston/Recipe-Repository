@@ -214,44 +214,6 @@ pub struct DevicesPanel {
 }
 
 @derive(std.Json)
-pub struct CloudKeyView {
-    pub url: str
-    pub svg_path: str
-    pub svg_size: u64
-}
-
-@derive(std.Json)
-pub struct CloudDeviceView {
-    pub name: str
-    pub last_seen: str
-    pub current: bool
-}
-
-@derive(std.Json)
-pub struct CloudPanel {
-    pub stage: str
-    pub notice: str
-    pub error: str
-    pub email: str
-    pub status: str
-    pub status_error: bool
-    pub hub_notice: str
-    pub devices: Vec<CloudDeviceView>
-    pub devices_available: bool
-    pub guard_applies: bool
-    pub guard_message: str
-    pub key: Option<CloudKeyView>
-    pub has_passphrase: bool
-    pub key_warning: str
-}
-
-@derive(std.Json)
-pub struct EmailStatus {
-    pub verified: str
-    pub pending: str
-}
-
-@derive(std.Json)
 pub struct SelectOption {
     pub value: str
     pub selected: bool

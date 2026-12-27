@@ -21,20 +21,20 @@ pub layer OnboardingCheck.ApiKey: accounts.OnboardingCheck needs { sqlite.Db } {
 }
 
 fn set_onboarding_state(user_id: str, state: str) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
-    let _ = db_ok("saving onboarding state", try {
+    let _ = base.db_ok("saving onboarding state", try {
         settings.set_ai_onboarding_state(user_id, state)?
     })?
     ()
 }
 
-pub fn onboarding_page(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, SetupPages, std.Log } fails { web.Error } {
+pub fn onboarding_page(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, pages.Pages, std.Log } fails { web.Error } {
     let view: views.OnboardingView = onboarding_view(call.session.user_id, "choose", call.ctx.flash(), "", "", "", "")?
-    SetupPages.onboarding(call, move view, 200u16)?
+    pages.Pages.onboarding(call, move view, 200u16)?
 }
 
-fn onboarding_api_key_page(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, SetupPages, std.Log } fails { web.Error } {
+fn onboarding_api_key_page(call: web.Call) -> server.Reply needs { sql.Db, base.Settings, pages.Pages, std.Log } fails { web.Error } {
     let view: views.OnboardingView = onboarding_view(call.session.user_id, "api-key", "", "", "", "", "")?
-    SetupPages.onboarding(call, move view, 200u16)?
+    pages.Pages.onboarding(call, move view, 200u16)?
 }
 
 fn onboarding_skip(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
@@ -52,7 +52,7 @@ fn restart_onboarding(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cl
     server.flash_redirect("/onboarding", "onboarding_restarted")
 }
 
-fn onboarding_connect_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, base.Settings, SetupPages, std.Log } fails { web.Error } {
+fn onboarding_connect_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, base.Settings, pages.Pages, std.Log } fails { web.Error } {
     let form: web.Form = call.form()?
     web.Form.validate(form, ["provider", "base_url", "api_key", "model"], ["provider"])?
     let provider: str = form.need("provider")?
@@ -76,14 +76,14 @@ fn onboarding_connect_endpoint(call: web.Call) -> server.Reply needs { sql.Db, s
                 trim_text(base_url),
                 trim_text(model),
             )?
-            SetupPages.onboarding(call, move view, 200u16)?
+            pages.Pages.onboarding(call, move view, 200u16)?
         }
         .Err(error) => fail error,
     }
 }
 
 /// Onboarding routes: the guide, API-key form, connect, skip, complete and restart.
-pub layer Onboarding: web.Feature needs { web.Feature, SetupPages, sqlite.Db, base.Settings, std.sys.Clock, std.sys.Random, std.Log } {
+pub layer Onboarding: web.Feature needs { web.Feature, pages.Pages, sqlite.Db, base.Settings, std.sys.Clock, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         provide { sqlite.SqlDb } {
         web.route(mut b, .Get, "/onboarding", web.id(ONBOARDING, O_PAGE))?

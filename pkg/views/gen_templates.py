@@ -35,9 +35,10 @@ NAMES = {
     "media_debug.html": "MEDIA_DEBUG_HTML",
     "media_debug_run.html": "MEDIA_DEBUG_RUN_HTML",
     "media_import_run.html": "MEDIA_IMPORT_RUN_HTML",
+    "onboarding.html": "ONBOARDING_HTML",
     "password_reset.html": "PASSWORD_RESET_HTML",
     "recipe_chat_fragment.html": "RECIPE_CHAT_FRAGMENT_HTML",
-    "recovery.html": "RECOVERY_HTML",
+    "settings.html": "SETTINGS_HTML",
     "setup.html": "SETUP_HTML",
     "version.html": "VERSION_HTML",
 }

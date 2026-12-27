@@ -84,7 +84,7 @@ test "display_css is served without signing in, and healthz and static work" {
     provide {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         web.Feature.End, Site("static"), TestGate, HealthDetail.None,
         web.Web.Exchange(false),
     } {
@@ -115,7 +115,7 @@ test "saving a mode sets or clears the cookie" {
     provide {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         web.Feature.End, Site("static"), TestGate, HealthDetail.None,
         web.Web.Exchange(false),
     } {
@@ -147,7 +147,7 @@ test "display page checks the saved mode" {
     provide {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         web.Feature.End, Site("static"), TestGate, HealthDetail.None,
         web.Web.Exchange(false),
     } {
@@ -177,7 +177,7 @@ test "healthz answers ok and /healthz/backup shows the backup state only" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         web.Feature.End, Site("static"), TestGate, FailingHealth,
         web.Web.Exchange(false),
     } {

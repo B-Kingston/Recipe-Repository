@@ -267,7 +267,7 @@ pub fn draft_moment_views(
 ) -> Vec<Option<recipe.MomentView>> needs { sql.Db } fails { web.Error } {
     let out: Vec<Option<recipe.MomentView>> = []
     for _ in 0u64..step_count { out.push(Option.None) }
-    if social_source_url(sources) is Option.None { return out }
+    if library.social_source_url(sources) is Option.None { return out }
     let enabled: bool = try { settings.step_moments_enabled(user_id)? } catch { e => fail base.db_error("reading the step-moments setting", e) }
     if !enabled { return out }
     let moments: Vec<library.StepMoment> = try { library.draft_step_moments(id)? } catch { e => fail base.db_error("reading draft moments", e) }
@@ -276,7 +276,7 @@ pub fn draft_moment_views(
     let still_base: str = "/ai/drafts/$id/stills"
     for moment in moments {
         if moment.step_index < step_count {
-            out[moment.step_index] = Option.Some { value: moment_view(moment, stills, still_base) }
+            out[moment.step_index] = Option.Some { value: library.moment_view(moment, stills, still_base) }
         }
     }
     out

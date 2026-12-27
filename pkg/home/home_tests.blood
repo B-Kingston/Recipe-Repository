@@ -202,7 +202,7 @@ test "src/tests/folders.rs the folders view stacks pinned recipes and waits on t
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -246,7 +246,7 @@ test "src/tests/folders.rs pinning checks the folder and the owner and leaves th
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -278,7 +278,7 @@ test "src/tests/folders.rs the library view accepts only its three values" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -301,7 +301,7 @@ test "sort_now_shows_only_with_a_sidecar_and_says_when_it_fails" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -334,7 +334,7 @@ test "home A to Z sorts by title and keeps SQL order for equal keys" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -365,7 +365,7 @@ test "filing trims folder and cuisine before checking them" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -417,7 +417,7 @@ test "subscription login lender and borrower open the library while a new accoun
         web.Live.None,
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, sqlite.Memory, std.Log.Null, server.Peers.None, http.SseHub.None,
-        web.LiveTokens.Memory, pages.Pages.Pool(1u64), web.Feature.End, Search.None, Sorter.None, Home,
+        web.LiveTokens.Memory, pages.Pages.Pool, web.Feature.End, Search.None, Sorter.None, Home,
         TestGate, TestErrors, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?

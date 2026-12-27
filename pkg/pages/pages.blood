@@ -25,8 +25,8 @@ pub fn menu_of(menu: Option<web.AccountMenu>) -> Option<views.AccountMenu> {
 
 /// Turns the typed page views into `server.Reply` values (status is explicit: most pages use 200).
 /// Every page that extends `base.html` gets `call.session.menu` as its account menu;
-/// standalone pages (login, setup, recovery, invite) and the chat fragment ignore it.
-pub shareable service Pages default Pages.Unavailable {
+/// standalone pages (login, setup, invite) and the chat fragment ignore it.
+pub shareable service Pages {
 
     fn recipe(call: web.Call, move view: views.RecipeView, status: u16) -> server.Reply fails { web.Error };
     fn home(call: web.Call, move view: views.HomeView, status: u16) -> server.Reply fails { web.Error };
@@ -46,7 +46,8 @@ pub shareable service Pages default Pages.Unavailable {
     fn setup(call: web.Call, move view: views.SetupView, status: u16) -> server.Reply fails { web.Error };
     fn login(call: web.Call, move view: views.LoginView, status: u16) -> server.Reply fails { web.Error };
     fn invite(call: web.Call, move view: views.InviteView, status: u16) -> server.Reply fails { web.Error };
-    fn recovery(call: web.Call, move view: views.RecoveryView, status: u16) -> server.Reply fails { web.Error };
+    fn settings(call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error };
+    fn onboarding(call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error };
     fn recipe_chat_fragment(call: web.Call, move view: views.RecipeChatFragmentView) -> server.Reply fails { web.Error };
     /// Renders the HTML error page for `err`, with the request's account menu. Never fails:
     /// falls back to [[ERROR_PAGE_FALLBACK]] and the error's status when rendering does.
@@ -63,39 +64,6 @@ pub shareable service Pages default Pages.Unavailable {
 
 priv fn fallback(status: u16) -> http.Response {
     http.Response.text(status, ERROR_PAGE_FALLBACK.clone()).with_content_type("text/html; charset=utf-8")
-}
-
-/// Default when no renderer was provided: every typed render fails as an
-/// internal error, and the error page uses [[ERROR_PAGE_FALLBACK]].
-pub layer Pages.Unavailable: Pages {
-
-    fn recipe(_call: web.Call, move view: views.RecipeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn home(_call: web.Call, move view: views.HomeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn draft(_call: web.Call, move view: views.DraftView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn version(_call: web.Call, move view: views.VersionView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn media_debug(_call: web.Call, move view: views.MediaDebugView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn media_debug_run(_call: web.Call, move view: views.MediaDebugRunView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn media_import_run(_call: web.Call, move view: views.MediaImportRunView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn account_delete(_call: web.Call, move view: views.AccountDeleteView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn account_new(_call: web.Call, move view: views.AccountNewView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn add_recipe(_call: web.Call, move view: views.AddRecipeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn delete_page(_call: web.Call, move view: views.DeleteView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn display(_call: web.Call, move view: views.DisplayView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn draft_expired(_call: web.Call, move view: views.DraftExpiredView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn library_data(_call: web.Call, move view: views.LibraryDataView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn password_reset(_call: web.Call, move view: views.PasswordResetView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn setup(_call: web.Call, move view: views.SetupView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn login(_call: web.Call, move view: views.LoginView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn invite(_call: web.Call, move view: views.InviteView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn recovery(_call: web.Call, move view: views.RecoveryView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn recipe_chat_fragment(_call: web.Call, move _view: views.RecipeChatFragmentView) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
-    fn error(_call: web.Call, err: web.Error) -> http.Response {
-        let v: web.ErrorView = err.view()
-        fallback(v.status)
-    }
-    fn begin_render_pool() {}
-    fn stop_render_pool() {}
-    fn render_worker() {}
 }
 
 /// A request waiting for the render pool.
@@ -294,8 +262,7 @@ priv fn render_worker_errors(table: std.sync.Mutex<RenderTable>, bell: RenderBel
 
 /// Renders typed views through render workers that keep each template set sealed, or inline
 /// before the workers start (tests and the startup probe).
-pub layer Pages.Pool(max_slots: u64): Pages {
-    let _slots: u64 = max_slots
+pub layer Pages.Pool: Pages {
     let table: std.sync.Mutex<RenderTable> = std.sync.Mutex.new<RenderTable>(RenderTable { rows: [] })
     let bell: RenderBell = RenderBell { flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()) }
     let active: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
@@ -323,137 +290,103 @@ pub layer Pages.Pool(max_slots: u64): Pages {
 
     fn recipe(call: web.Call, move view: views.RecipeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.RecipeView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "recipe", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "recipe", views.RecipeView.to_value(move view))?)
     }
 
     fn home(call: web.Call, move view: views.HomeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.HomeView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "home", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "home", views.HomeView.to_value(move view))?)
     }
 
     fn draft(call: web.Call, move view: views.DraftView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.DraftView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "draft", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "draft", views.DraftView.to_value(move view))?)
     }
 
     fn version(call: web.Call, move view: views.VersionView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.VersionView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "version", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "version", views.VersionView.to_value(move view))?)
     }
 
     fn media_debug(call: web.Call, move view: views.MediaDebugView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.MediaDebugView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "media_debug", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "media_debug", views.MediaDebugView.to_value(move view))?)
     }
 
     fn media_debug_run(call: web.Call, move view: views.MediaDebugRunView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.MediaDebugRunView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "media_debug_run", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "media_debug_run", views.MediaDebugRunView.to_value(move view))?)
     }
 
     fn media_import_run(call: web.Call, move view: views.MediaImportRunView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.MediaImportRunView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "media_import_run", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "media_import_run", views.MediaImportRunView.to_value(move view))?)
     }
 
     fn account_delete(call: web.Call, move view: views.AccountDeleteView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.AccountDeleteView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "account_delete", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "account_delete", views.AccountDeleteView.to_value(move view))?)
     }
 
     fn account_new(call: web.Call, move view: views.AccountNewView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.AccountNewView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "account_new", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "account_new", views.AccountNewView.to_value(move view))?)
     }
 
     fn add_recipe(call: web.Call, move view: views.AddRecipeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.AddRecipeView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "add_recipe", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "add_recipe", views.AddRecipeView.to_value(move view))?)
     }
 
     fn delete_page(call: web.Call, move view: views.DeleteView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.DeleteView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "delete_page", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "delete_page", views.DeleteView.to_value(move view))?)
     }
 
     fn display(call: web.Call, move view: views.DisplayView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.DisplayView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "display", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "display", views.DisplayView.to_value(move view))?)
     }
 
     fn draft_expired(call: web.Call, move view: views.DraftExpiredView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.DraftExpiredView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "draft_expired", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "draft_expired", views.DraftExpiredView.to_value(move view))?)
     }
 
     fn library_data(call: web.Call, move view: views.LibraryDataView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.LibraryDataView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "library_data", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "library_data", views.LibraryDataView.to_value(move view))?)
     }
 
     fn password_reset(call: web.Call, move view: views.PasswordResetView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
-        let data: html_template.Value = views.PasswordResetView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "password_reset", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "password_reset", views.PasswordResetView.to_value(move view))?)
+    }
+
+    fn settings(call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error } {
+        view.account_menu = menu_of(call.session.menu)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "settings", views.SettingsView.to_value(move view))?)
+    }
+
+    fn onboarding(call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error } {
+        view.account_menu = menu_of(call.session.menu)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "onboarding", views.OnboardingView.to_value(move view))?)
     }
 
     fn setup(call: web.Call, move view: views.SetupView, status: u16) -> server.Reply fails { web.Error } {
-        let data: html_template.Value = views.SetupView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "setup", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "setup", views.SetupView.to_value(move view))?)
     }
 
     fn login(call: web.Call, move view: views.LoginView, status: u16) -> server.Reply fails { web.Error } {
-        let data: html_template.Value = views.LoginView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "login", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "login", views.LoginView.to_value(move view))?)
     }
 
     fn invite(call: web.Call, move view: views.InviteView, status: u16) -> server.Reply fails { web.Error } {
-        let data: html_template.Value = views.InviteView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "invite", move data)?
-        server.Reply.html(status, move html)
-    }
-
-    fn recovery(call: web.Call, move view: views.RecoveryView, status: u16) -> server.Reply fails { web.Error } {
-        let data: html_template.Value = views.RecoveryView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "recovery", move data)?
-        server.Reply.html(status, move html)
+        server.Reply.html(status, render_page(table, bell, active, next_id, "invite", views.InviteView.to_value(move view))?)
     }
 
     fn recipe_chat_fragment(_call: web.Call, move view: views.RecipeChatFragmentView) -> server.Reply fails { web.Error } {
-        let data: html_template.Value = views.RecipeChatFragmentView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, "recipe_chat_fragment", move data)?
-        server.Reply.html(200u16, move html)
+        server.Reply.html(200u16, render_page(table, bell, active, next_id, "recipe_chat_fragment", views.RecipeChatFragmentView.to_value(move view))?)
     }
 
     fn error(call: web.Call, err: web.Error) -> http.Response {

@@ -34,28 +34,9 @@ fn form_required(f: web.Form, name: str) -> str fails { web.Error } {
     }
 }
 
-/// Leading `+` allowed, digits only, in u64 range.
-pub fn parse_usize(text: str) -> Option<u64> {
-    let n: u64 = text.len()
-    if n == 0u64 { return .None }
-    let at: u64 = if text.byte(0u64) == '+' { 1u64 } else { 0u64 }
-    if at >= n { return .None }
-    let acc: u64 = 0u64
-    let i: u64 = at
-    while i < n {
-        let b: u8 = text.byte(i)
-        if b < '0' || b > '9' { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if acc > (std.u64.MAX - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
-        i += 1u64
-    }
-    .Some(acc)
-}
-
 fn lenient_usize(raw: Option<str>) -> Option<u64> {
     match raw {
-        .Some(text) => parse_usize(scale.trim_unicode(text)),
+        .Some(text) => web.parse_usize(scale.trim_unicode(text)),
         .None => .None,
     }
 }

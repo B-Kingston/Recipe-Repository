@@ -239,7 +239,7 @@ test "src/tests/chat.rs asking without an ai login stores the question and point
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -280,7 +280,7 @@ test "src/tests/chat.rs a second question waits for the running answer" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -302,7 +302,7 @@ test "src/tests/chat.rs chats are private to the account" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -331,7 +331,7 @@ test "src/tests/chat.rs the chat panel is collapsed until opened and stays as le
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -363,7 +363,7 @@ test "src/tests/chat.rs htmx ask returns the drawer fragment and a plain ask red
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -398,7 +398,7 @@ test "src/tests/chat.rs the chat poll endpoint returns only the drawer fragment"
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -428,7 +428,7 @@ test "src/tests/chat.rs htmx clear deny and keep answer with the drawer fragment
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -469,7 +469,7 @@ test "src/tests/chat.rs switching the chat off hides it and closes its routes" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -492,7 +492,7 @@ test "src/tests/chat.rs accepting a proposal applies it in place and marks the t
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -545,7 +545,7 @@ test "src/tests/chat.rs a details only change keeps the chart and an unusable la
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -571,7 +571,7 @@ test "src/tests/chat.rs a proposal is refused once the recipe changed since" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -600,7 +600,7 @@ test "src/tests/chat.rs denying a proposal leaves the recipe as it was" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -628,7 +628,7 @@ test "src/tests/chat.rs another account cannot accept or deny a proposal" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -652,7 +652,7 @@ test "src/tests/chat.rs a ready proposal lists its changes under accept and deny
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -683,7 +683,7 @@ test "src/tests/chat.rs a running answer polls and disables the question box" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -705,7 +705,7 @@ test "src/tests/chat.rs interrupted answers fail at startup" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -760,7 +760,7 @@ test "src/tests/chat.rs an answer that searched shows a sources pill" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -787,7 +787,7 @@ test "src/tests/chat.rs a ready row from before proposals renders and cannot be 
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -818,7 +818,7 @@ test "src/tests/chat.rs a thread cleared while the model runs drops the late ans
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -839,7 +839,7 @@ test "src/tests/chat.rs a refused proposal says the change was not made" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -863,7 +863,7 @@ test "src/tests/chat.rs an answer turn stores the reply sources and proposal or 
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -921,7 +921,7 @@ test "src/tests/chat.rs model text in answers and proposals is escaped" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1050,7 +1050,7 @@ test "src/tests/chat.rs a ready row from before proposals can be dismissed" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1076,7 +1076,7 @@ test "src/tests/chat.rs an offer stays on its answer and becomes undo once appli
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1149,7 +1149,7 @@ test "chat: pressing an offer asks for its change and saves it at once" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1213,7 +1213,7 @@ test "table: ask opens the chat drawer and accepts exactly 1000 characters" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1238,7 +1238,7 @@ test "table: keep clips a long answer and a no-op deny carries no notice" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1265,7 +1265,7 @@ test "table: accept and undo call RecipeRefresh" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1304,7 +1304,7 @@ test "chat: cancelled and stopped answers stay pending for startup" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1357,7 +1357,7 @@ test "chat: clear cancels the pending answer and a new question starts" {
         web.Live.None,
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,
@@ -1397,7 +1397,7 @@ test "chat: a refused answer job leaves the answer failed, not pending" {
         web.Live.None,
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeChatControl.Memory, FakeChat,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, ChatWork,

@@ -371,19 +371,3 @@ test "funcs: extreme arithmetic wraps like Rust release and never traps" {
     let is_null: bool = match bad { .Null => true, _ => false }
     assert is_null
 }
-
-test "pooled output buffers drop capacity after a large page" {
-    provide { std.sys.SystemFs } {
-        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
-        let view: RecipeView = std.json.decode<RecipeView>(json)?
-        view.recipe.description = std.text.repeat("x", 300_000u64)
-        let r = Renderer.new()?
-        let out = std.bytes.Bytes.with_capacity(65_536u64)
-        r.render_value("recipe", view.to_value(), mut out)?
-        assert out.len() > 300_000u64
-        assert out.cap() > MAX_KEPT_BUFFER_BYTES
-        reset_output_buffer(mut out)
-        assert out.len() == 0u64
-        assert out.cap() <= RESET_BUFFER_BYTES
-    }
-}

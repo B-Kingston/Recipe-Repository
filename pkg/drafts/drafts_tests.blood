@@ -144,7 +144,7 @@ test "src/tests/ai.rs import requires a ticked evidence source" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -173,7 +173,7 @@ test "src/tests/ai.rs the card sends a reel link to the video import" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -198,7 +198,7 @@ test "src/tests/ai.rs an overlong request is refused on the card" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -231,7 +231,7 @@ test "src/tests/ai.rs preview offers candidates and apply persists the chosen ph
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -262,7 +262,7 @@ test "src/tests/ai.rs applying a video draft moves its moments onto the recipe s
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -316,7 +316,7 @@ test "src/tests/ai.rs candidate bytes and choices stay scoped to the owner" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -343,7 +343,7 @@ test "src/tests/ai.rs a draft is saved as one new recipe" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -381,7 +381,7 @@ test "src/tests/ai.rs a second save of a consumed draft saves nothing" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -403,7 +403,7 @@ test "src/tests/ai.rs expired or saved drafts show the expired page" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -424,7 +424,7 @@ test "src/tests/ai.rs the card generates a draft and alter opens a new chain dra
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, MatchCounter.Memory, CountingMatcher, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -467,7 +467,7 @@ test "src/tests/ai.rs draft thumbnail serves bytes with an etag" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -485,12 +485,12 @@ test "src/tests/ai.rs draft thumbnail serves bytes with an etag" {
 
 test "draft pure helpers: stills, clock, sources, error envelope" {
     let audio: library.StepMoment = library.StepMoment { step_index: 1u64, seconds: 6u64, source: library.MomentKind.Audio }
-    assert stills_around([0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64], audio) == [8u64, 12u64, 16u64]
-    assert clock(6u64) == "0:06" && clock(65u64) == "1:05"
+    assert library.stills_around([0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64], audio) == [8u64, 12u64, 16u64]
+    assert library.moment_clock(6u64) == "0:06" && library.moment_clock(65u64) == "1:05"
     let frame: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 6u64, source: library.MomentKind.Frame }
-    assert stills_around([4u64, 6u64, 8u64], frame) == [4u64, 6u64, 8u64]
+    assert library.stills_around([4u64, 6u64, 8u64], frame) == [4u64, 6u64, 8u64]
     let zero_frame: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 0u64, source: library.MomentKind.Frame }
-    assert stills_around([0u64, 9223372036854775808u64, std.u64.MAX], zero_frame) == [std.u64.MAX, 9223372036854775808u64, 0u64]
+    assert library.stills_around([0u64, 9223372036854775808u64, std.u64.MAX], zero_frame) == [std.u64.MAX, 9223372036854775808u64, 0u64]
     let encoded: str = encode_error(web.Error.AiLoginRefused("bad"))
     let value: std.json.Value = aiwire.parse_json(encoded) ?? std.json.Value.Null
     assert aiwire.json_string(aiwire.json_field_or_null(value, "kind")) == .Some { value: "login_refused" }
@@ -503,7 +503,7 @@ test "src/tests/ai.rs prompt and path failures match Rust" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -548,7 +548,7 @@ test "draft preview and apply show the normalized generated recipe" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -636,7 +636,7 @@ test "table: alter carries moment pool, evidence and the full alteration prompt"
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -676,7 +676,7 @@ test "table: apply trims the thumbnail choice" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,
@@ -725,7 +725,7 @@ test "queued generations answer with a polling page, never 503" {
         web.Live.None,
         std.sys.Host, std.tasks.PoolTasks, std.Log.Null,
         server.Peers.None, http.SseHub.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: true }),
         sqlite.Memory, FakeAiMode.Memory, FakeAi, MomentMatcher.None, VideoImport.Unavailable,
         web.JobHooks.None, web.Jobs.Memory, web.JobWork.End, DraftWork,

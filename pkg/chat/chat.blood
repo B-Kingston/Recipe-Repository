@@ -222,7 +222,7 @@ pub fn load_panel(
         }
         index += 1u64
     }
-    let poll_url: str = "/recipes/${rec.id}/chat?back=${encode_query_value(back)}$run"
+    let poll_url: str = "/recipes/${rec.id}/chat?back=${web.encode_query_value(back)}$run"
     let needs_api_key: bool = match (try { settings.ai_ready(user_id)? }) {
         .Ok(ready) => !ready,
         .Err(_) => true,

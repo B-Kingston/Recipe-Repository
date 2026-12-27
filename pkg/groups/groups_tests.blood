@@ -299,7 +299,7 @@ test "without_mail_an_invite_shows_its_link_and_stores_only_hashes" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -346,7 +346,7 @@ test "bad_addresses_and_too_many_invites_are_refused" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -384,7 +384,7 @@ test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -445,7 +445,7 @@ test "declining_cancelling_and_expiry_end_an_invite" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -495,7 +495,7 @@ test "a_signed_out_visitor_can_create_an_account_through_an_invite" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -535,7 +535,7 @@ test "an_account_in_another_group_must_leave_it_first" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -568,7 +568,7 @@ test "leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -613,7 +613,7 @@ test "leaving deletes grants both ways and unshares the leaver's recipes" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -649,7 +649,7 @@ test "only_the_owner_in_a_group_toggles_sharing_and_it_is_not_an_edit" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -680,7 +680,7 @@ test "ai_resolution_prefers_own_then_the_chosen_or_earliest_grant" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -726,7 +726,7 @@ test "members_choose_who_may_use_their_ai_logins" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -794,7 +794,7 @@ test "the_api_key_and_full_addresses_never_reach_logs_or_pages" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -823,64 +823,13 @@ test "the_api_key_and_full_addresses_never_reach_logs_or_pages" {
     }
 }
 
-// No-mail recovery routes: `/forgot` and the recovery email form answer 404;
-// reset and verify answer the expired page, matching Rust without a Resend key.
-test "no_mail_recovery_routes_match_rust" {
-    provide {
-        std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
-        secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
-        groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
-        base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
-        web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage, groups.NoMailRecovery,
-        accounts.CookieGate, web.Web.Exchange(false),
-    } {
-        let _ = sqlite.migrate_embedded()?
-        let alice: str = account("alice")?
-        let forgot_get: http.TestRes = send(get_req("/forgot", Option.None))
-        assert forgot_get.status == 404u16
-        let forgot_post: http.TestRes = send(post_form("/forgot", Option.None, "account=alice"))
-        assert forgot_post.status == 404u16
-        let bad_form: http.TestRes = send(http.TestReq.post("/forgot").host("recipes.local:3000")
-            .header("Content-Type", "application/json").body_text("{}"))
-        assert bad_form.status == 415u16
-        let reset_get: http.TestRes = send(get_req("/reset/not-a-token", Option.None))
-        assert reset_get.status == 200u16 && text_of(reset_get).contains("This link has expired") && !text_of(reset_get).contains("/forgot")
-        assert text_of(reset_get).contains("This server does not send mail; ask the person who runs it for help.")
-        assert text_of(reset_get).contains("href=\"/login\"")
-        let reset_post: http.TestRes = send(post_form("/reset/not-a-token", Option.None, "new_password=abcdefgh&confirm_password=abcdefgh"))
-        assert reset_post.status == 200u16 && text_of(reset_post).contains("This link has expired")
-        let reset_bad: http.TestRes = send(http.TestReq.post("/reset/not-a-token").host("recipes.local:3000")
-            .header("Content-Type", "application/json").body_text("{}"))
-        assert reset_bad.status == 415u16
-        let verify_get: http.TestRes = send(get_req("/email/verify/not-a-token", Option.None))
-        assert verify_get.status == 200u16 && text_of(verify_get).contains("This link has expired") && !text_of(verify_get).contains("/forgot")
-        assert text_of(verify_get).contains("This server does not send mail; ask the person who runs it for help.")
-        assert text_of(verify_get).contains("href=\"/login\"")
-        assert !text_of(verify_get).contains("Send a new link from Settings")
-        let verify_post: http.TestRes = send(post_form("/email/verify/not-a-token", Option.None, "x=y"))
-        assert verify_post.status == 200u16 && text_of(verify_post).contains("This link has expired")
-        let email_guest: http.TestRes = send(get_req("/settings/email", Option.None))
-        assert email_guest.status == 303u16 && location(email_guest) == "/login?next=/settings/email"
-        let email_get: http.TestRes = send(get_req("/settings/email", Option.Some(alice.clone())))
-        assert email_get.status == 404u16
-        let email_post: http.TestRes = send(post_form("/settings/email", Option.Some(alice.clone()), "email=x@example.com"))
-        assert email_post.status == 404u16
-        let email_bad: http.TestRes = send(http.TestReq.post("/settings/email").host("recipes.local:3000")
-            .header("Cookie", alice)
-            .header("Content-Type", "application/json").body_text("{}"))
-        assert email_bad.status == 415u16
-    }
-}
-
 test "shown_link_uses_public_base_url_when_set_and_host_otherwise" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config { public_base_url: Option.Some("https://reciperepository.app/") }),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, TestSettingsPage,
         accounts.CookieGate, web.Web.Exchange(false),
@@ -1090,7 +1039,7 @@ test "unavailable_settings_page_is_not_ready_and_creates_no_invite" {
         secure.Crypto.Live, accounts.Passwords.Secure, accounts.RateLimits.Memory,
         groups.GroupLeaveHook, groups.GroupInfoHook, accounts.OnboardingCheck.None, accounts.DeviceSessions.None, accounts.AccountCleanup.None,
         base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, accounts.Accounts, groups.Groups, SettingsPage.Unavailable,
         accounts.CookieGate, web.Web.Exchange(false),

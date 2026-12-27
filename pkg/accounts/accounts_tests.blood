@@ -259,7 +259,7 @@ priv fn browser(active: str, remembered: Vec<str>) -> str {
 }
 
 priv fn user_id_of(db_username: str) -> str needs { sql.Db } fails { web.Error } {
-    match db_ok("looking up test user", try { username_of_by_name(db_username)? })? {
+    match base.db_ok("looking up test user", try { username_of_by_name(db_username)? })? {
         .Some(id) => id,
         .None => fail web.Error.Internal("test user missing"),
     }
@@ -275,7 +275,7 @@ priv fn add_account(db_username: str, password: str) -> str needs { Passwords, s
         .Ok(h) => h,
         .Err(_) => fail web.Error.Internal("test password hash failed"),
     }
-    let _ = db_ok("adding test account", try { insert_user(id, db_username, hash, base.stamp(), false)? })?
+    let _ = base.db_ok("adding test account", try { insert_user(id, db_username, hash, base.stamp(), false)? })?
     id
 }
 
@@ -294,7 +294,7 @@ priv fn give_session(user_id: str, token: str) -> str needs { sql.Db, std.sys.Cl
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let now_text: str = base.stamp_of(now)
     let expires: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
-    let _ = db_ok("inserting test session", try { insert_session(token_hash(token), user_id, now_text, expires)? })?
+    let _ = base.db_ok("inserting test session", try { insert_session(token_hash(token), user_id, now_text, expires)? })?
     "recipe_session=${token}"
 }
 
@@ -389,7 +389,7 @@ test "setup creates the first user only" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -411,7 +411,7 @@ test "setup requires matching passwords of at least eight characters" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -436,7 +436,7 @@ test "signed-out visitors go to setup, then to the login page with next" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -469,7 +469,7 @@ test "login checks credentials and returns to the requested page" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -526,7 +526,7 @@ test "sessions expire, extend once a day, and end on logout" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -575,7 +575,7 @@ test "reset password requires the current password and updates login" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -630,7 +630,7 @@ test "the account menu creates accounts and switches between them" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -708,7 +708,7 @@ test "signing in adds an account and signing out falls back to the next" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -757,7 +757,7 @@ test "an ended session hands over to a remembered account" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -790,7 +790,7 @@ test "signing out of an account that already ended keeps the others" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -813,7 +813,7 @@ test "a handler that sets the session cookie is not undone by the daily extensio
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -850,7 +850,7 @@ test "a browser remembers no more accounts than fit behind the active one" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -990,7 +990,7 @@ test "deleting an account removes everything it owns and nothing else" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.Test, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1052,7 +1052,7 @@ test "deleting the last account signs out and leads to setup" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.Test, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1083,7 +1083,7 @@ test "deleting an account warns about members sharing its AI logins" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.Mock(["bob"]),
         OnboardingCheck.None, DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1262,7 +1262,7 @@ test "failed sign-ins are limited per username, known or not" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1301,7 +1301,7 @@ test "a successful sign-in forgets the username's misses" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1327,7 +1327,7 @@ test "failed sign-ins are limited per client address, forwarded only behind a tr
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1361,7 +1361,7 @@ test "failed sign-ins are limited per client address, forwarded only behind a tr
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(true),
     } {
@@ -1387,7 +1387,7 @@ test "wrong current passwords are limited per user" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1427,7 +1427,7 @@ test "one address creates a limited number of accounts per hour" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1466,7 +1466,7 @@ test "one address creates a limited number of accounts per hour" {
 
 test "a limited request renders the 429 error page" {
     provide {
-        std.Log.Null, std.sys.Clock.Live, std.sys.Random.Live, pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        std.Log.Null, std.sys.Clock.Live, std.sys.Random.Live, pages.Pages.Pool, pages.Pages.ErrorPage,
     } {
         let call: web.Call = web.Call {
             ctx: raw_ctx("GET / HTTP/1.1\r\nHost: x\r\n\r\n", .None, false),
@@ -1485,7 +1485,7 @@ test "forms sent from another origin are refused" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1549,7 +1549,7 @@ test "rule: passwords are Argon2 PHC hashes matching Rust and stored exactly" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1591,7 +1591,7 @@ test "rule: unknown usernames go through the dummy password check" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Spy, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1620,7 +1620,7 @@ test "rule: session tokens, cookies and LiveTokens stay in step" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.Test, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.Database, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1730,8 +1730,8 @@ test "rule: limit allowances, windows and username keys match auth.rs" {
     assert local_target("/\\evil.example") == "/"
     assert local_target("https://evil.example") == "/"
     assert local_target("/ok\n") == "/"
-    assert encode_query_value("/recipes/r1?view=chart&step=2") == "/recipes/r1%3Fview%3Dchart%26step%3D2"
-    assert encode_query_value("é") == "%C3%A9"
+    assert web.encode_query_value("/recipes/r1?view=chart&step=2") == "/recipes/r1%3Fview%3Dchart%26step%3D2"
+    assert web.encode_query_value("é") == "%C3%A9"
 }
 
 pub layer GroupLeave.Fail: GroupLeave {
@@ -1775,7 +1775,7 @@ test "busy password service answers 503 and sets no session cookie" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Busy, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1809,7 +1809,7 @@ test "busy password checks do not use up the sign-in limits" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.BusyFirst, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1880,7 +1880,7 @@ test "a limited sign-in never logs the submitted password" {
         std.sys.Clock.Live, std.sys.Random.Live, TestLog, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1928,7 +1928,7 @@ test "sign out everywhere revokes device sessions for every held account and cle
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.Recording, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1976,7 +1976,7 @@ test "deleting an account calls the in-memory cleanup hook" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.Recording, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -1996,7 +1996,7 @@ test "deleting an account revokes its cloud token best effort" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.Recording, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -2019,7 +2019,7 @@ test "expired session hashes leave LiveTokens when the next sign-in cleans them"
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -2095,7 +2095,7 @@ test "setup stays the first user only when another account appears during hashin
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.SetupRace, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -2137,7 +2137,7 @@ test "sign-in refuses a session when the password changed after the check" {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.StaleOnVerify, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -2191,7 +2191,7 @@ test "password change loses to a concurrent change and answers wrong current pas
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.StaleOnPasswordChange, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.None, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(2u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {
@@ -2259,7 +2259,7 @@ test "password change removes old session and device live hashes and adds the ne
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
         Passwords.Test, RateLimits.Memory, GroupLeave.None, GroupInfo.None, OnboardingCheck.None,
         DeviceSessions.Database, AccountCleanup.None, base.Settings.Fixed(base.Config {}),
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
+        pages.Pages.Pool, pages.Pages.ErrorPage, server.Peers.None, http.SseHub.None, web.Live.None,
         web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
         web.Feature.End, TestHome, Accounts, CookieGate, web.Web.Exchange(false),
     } {

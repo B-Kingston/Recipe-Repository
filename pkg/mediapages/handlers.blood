@@ -344,18 +344,6 @@ pub fn start_import(
     run_id
 }
 
-pub fn social_source_url(sources: Vec<recipe.Source>) -> Option<str> {
-    for i in 0..sources.len() {
-        let raw: str = sources[i].url.clone()
-        let res: std.Result<str, web.Error> = try media.canonical_social_url(raw)
-        match res {
-            std.Result.Ok { value: u } => return Option.Some { value: u },
-            std.Result.Err { error: _ } => (),
-        }
-    }
-    Option.None
-}
-
 /// Claims the recipe's slot for one kind of upkeep job and starts it. False means the slot was
 /// already held (or jobs stopped).
 priv fn start_upkeep_job(

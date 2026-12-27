@@ -21,7 +21,7 @@ fn build_step(
         ingredients: scaled,
         ingredients_text,
         moment: match moment {
-            .Some(m) => .Some(moment_view(m, still_seconds, "/recipes/$id/stills")),
+            .Some(m) => .Some(library.moment_view(m, still_seconds, "/recipes/$id/stills")),
             .None => .None,
         },
     }
@@ -64,7 +64,7 @@ pub fn build_recipe_page(
     }
     let uses = try { library.step_ingredients_by_step(rec.id)? } catch { e => fail db_error(e) }
     let source_list: Vec<recipe.Source> = try { library.sources(owner_id, rec.id)? } catch { e => fail db_error(e) }
-    let video_url: Option<str> = social_source_url(source_list)
+    let video_url: Option<str> = stored_social_url(source_list)
     let moments_shown: bool = (video_url is .Some(_)) && step_moments_enabled(owner_id)?
     let step_moments_map: Map<str, library.StepMoment> = Map.new<str, library.StepMoment>()
     if moments_shown {

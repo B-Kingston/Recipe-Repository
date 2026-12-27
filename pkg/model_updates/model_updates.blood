@@ -328,23 +328,16 @@ pub fn pending(user_id: str) -> Option<Update> needs { sql.Db } fails { sql.Erro
     }
 }
 
-priv fn sql_failure(e: sql.Error) -> web.Error {
-    match e {
-        sql.Error.NotFound => web.Error.NotFound,
-        _ => web.Error.Internal("database: $e"),
-    }
-}
-
 /// `POST /model-updates/dismiss`: hides the notice until a newer model appears.
 pub fn dismiss(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let update: Option<Update> = try {
         pending(call.session.user_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     match update {
         .Some(u) => {
             try {
                 settings.set_app_setting(call.session.user_id, DISMISSED_SETTING, u.newer)?
-            } catch { e => fail sql_failure(e) }
+            } catch { e => fail base.sql_failure(e) }
         },
         .None => (),
     }

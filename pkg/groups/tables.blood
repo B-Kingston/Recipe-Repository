@@ -297,3 +297,9 @@ priv fn choose_marked(ai_user: str, picked: Option<str>, granters: Vec<(str, str
     }
     granters[0u64].0.clone()
 }
+
+/// Deletes expired email links the old server left; answers how many rows were removed.
+pub fn prune_email_tokens() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let removed: i64 = sql.exec("DELETE FROM email_tokens WHERE expires_at <= ?1", [sql.text(base.stamp())])?
+    if removed < 0i64 { 0u64 } else { removed.to_u64() }
+}

@@ -55,25 +55,6 @@ priv fn strip_prefix(value: str, prefix: str) -> Option<str> {
     if value.starts_with(prefix) { .Some(value[prefix.len()..value.len()].clone()) } else { .None }
 }
 
-/// `str::parse::<usize>()`: leading `+` allowed, digits only, in u64 range.
-fn parse_usize(text: str) -> Option<u64> {
-    let n: u64 = text.len()
-    if n == 0u64 { return .None }
-    let at: u64 = if text.byte(0u64) == '+' { 1u64 } else { 0u64 }
-    if at >= n { return .None }
-    let acc: u64 = 0u64
-    let i: u64 = at
-    while i < n {
-        let b: u8 = text.byte(i)
-        if b < '0' || b > '9' { return .None }
-        let d: u64 = (b - '0').to_u64()
-        if acc > (std.u64.MAX - d) / 10u64 { return .None }
-        acc = acc * 10u64 + d
-        i += 1u64
-    }
-    .Some(acc)
-}
-
 /// `str::parse::<i64>()`: optional sign, digits only, in range.
 fn parse_i64(text: str) -> Option<i64> {
     let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1u64 } else { 0u64 }

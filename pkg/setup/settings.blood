@@ -37,20 +37,20 @@ pub fn login_check_redirect(check: LoginCheck) -> server.Reply {
 }
 
 /// Back to the Settings page as a whole document (also the invite form's answer).
-pub layer SettingsPageHandler: groups.SettingsPage needs { sqlite.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, SetupPages, std.Log } {
+pub layer SettingsPageHandler: groups.SettingsPage needs { sqlite.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, pages.Pages, std.Log } {
     fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
 
     fn render(call: web.Call, move extras: views.GroupExtras) -> server.Reply fails { web.Error } {
         provide { sqlite.SqlDb } {
         let view: views.SettingsView = settings_view(call.session.user_id, call.ctx.flash(), extras)?
-        SetupPages.settings(call, move view, 200u16)?
+        pages.Pages.settings(call, move view, 200u16)?
 
         }}
 }
 
-fn settings_page(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, SetupPages, std.Log } fails { web.Error } {
+fn settings_page(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, pages.Pages, std.Log } fails { web.Error } {
     let view: views.SettingsView = settings_view(call.session.user_id, call.ctx.flash(), groups.extras_default())?
-    SetupPages.settings(call, move view, 200u16)?
+    pages.Pages.settings(call, move view, 200u16)?
 }
 
 fn update_settings(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
@@ -68,7 +68,7 @@ fn update_settings(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     if is_subscription_provider(provider) {
         fail web.Error.BadRequest("An API key is needed: add an AI provider with an API key first.")
     }
-    let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider)? })?
+    let endpoint_opt: Option<settings.Endpoint> = base.db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider)? })?
     let .Some(endpoint) = endpoint_opt else {
         fail web.Error.BadRequest("Choose a saved API endpoint.")
     }
@@ -76,10 +76,10 @@ fn update_settings(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
         fail web.Error.BadRequest("Choose a saved API endpoint.")
     }
     if model != "" && model_for == provider {
-        let _ = db_ok("saving the endpoint model", try { settings.update_endpoint_model(user_id, provider, model)? })?
+        let _ = base.db_ok("saving the endpoint model", try { settings.update_endpoint_model(user_id, provider, model)? })?
     }
-    let _ = db_ok("saving reasoning effort", try { settings.set_app_setting(user_id, "reasoning_effort", effort)? })?
-    let _ = db_ok("saving the AI provider", try { settings.set_app_setting(user_id, "ai_provider", provider)? })?
+    let _ = base.db_ok("saving reasoning effort", try { settings.set_app_setting(user_id, "reasoning_effort", effort)? })?
+    let _ = base.db_ok("saving the AI provider", try { settings.set_app_setting(user_id, "ai_provider", provider)? })?
     server.flash_redirect("/settings#settings-ai", "provider_saved")
 }
 
@@ -90,14 +90,14 @@ fn update_media_cleaner(call: web.Call) -> server.Reply needs { sql.Db, std.sys.
     let model: str = trim_text(form.get("model") ?? "")
     let user_id: str = call.session.user_id.clone()
     let known: bool = provider == ""
-        || db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider)? })?.is_some()
+        || base.db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider)? })?.is_some()
     if !known {
         fail web.Error.BadRequest("Choose a provider for the video cleaner.")
     }
-    let _ = db_ok("saving the cleaner provider", try {
+    let _ = base.db_ok("saving the cleaner provider", try {
         settings.set_app_setting(user_id, settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), provider)?
     })?
-    let _ = db_ok("saving the cleaner model", try {
+    let _ = base.db_ok("saving the cleaner model", try {
         settings.set_app_setting(user_id, settings.MEDIA_CLEANER_MODEL_SETTING.clone(), model)?
     })?
     server.flash_redirect("/settings#settings-cleaner", "cleaner_saved")
@@ -110,7 +110,7 @@ fn update_measurements(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
     if !str_in(settings.MEASUREMENT_SYSTEMS, system) {
         fail web.Error.BadRequest("Choose metric, imperial, or as written.")
     }
-    let _ = db_ok("saving measurement units", try {
+    let _ = base.db_ok("saving measurement units", try {
         settings.set_app_setting(call.session.user_id, settings.MEASUREMENT_SETTING.clone(), system)?
     })?
     server.flash_redirect("/settings#settings-units", "units_saved")
@@ -156,14 +156,14 @@ fn add_web_search_key(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cl
     if !settings.header_safe_key(api_key) {
         fail web.Error.BadRequest("That does not look like a search API key: paste the key alone, without spaces.")
     }
-    let _ = db_ok("saving the search key", try {
+    let _ = base.db_ok("saving the search key", try {
         settings.store_web_search_key(call.session.user_id, provider, api_key)?
     })?
     server.flash_redirect("/settings#settings-web-search", "web_search_saved")
 }
 
 fn delete_web_search_key(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
-    let _ = db_ok("removing the search key", try {
+    let _ = base.db_ok("removing the search key", try {
         settings.remove_web_search_key(call.session.user_id)?
     })?
     server.flash_redirect("/settings#settings-web-search", "web_search_removed")
@@ -176,7 +176,7 @@ fn update_search_engine(call: web.Call) -> server.Reply needs { sql.Db, std.sys.
     if !str_in(settings.SEARCH_ENGINES, engine) {
         fail web.Error.BadRequest("Unknown search engine.")
     }
-    let _ = db_ok("saving the search engine", try {
+    let _ = base.db_ok("saving the search engine", try {
         settings.set_app_setting(call.session.user_id, settings.SEARCH_ENGINE_SETTING.clone(), engine)?
     })?
     server.flash_redirect("/settings#settings-search", "search_saved")
@@ -193,26 +193,25 @@ fn add_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, s
     server.flash_redirect("/settings#settings-ai", "provider_added")
 }
 
-fn delete_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, ModelStore, EndpointModels } fails { web.Error } {
+fn delete_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, ModelStore } fails { web.Error } {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
-    let _ = db_ok("removing endpoint", try { settings.remove_endpoint(user_id, id)? })?
+    let _ = base.db_ok("removing endpoint", try { settings.remove_endpoint(user_id, id)? })?
     ModelStore.forget(id)
-    EndpointModels.forget_models(id)
-    let provider: str = db_ok("reading the AI provider", try { settings.ai_provider(user_id)? })?
+    let provider: str = base.db_ok("reading the AI provider", try { settings.ai_provider(user_id)? })?
     if provider == id {
-        let _ = db_ok("resetting the AI provider", try {
+        let _ = base.db_ok("resetting the AI provider", try {
             settings.set_app_setting(user_id, "ai_provider", settings.PROVIDER_CODEX.clone())?
         })?
     }
-    let cleaner: Option<str> = db_ok("loading the cleaner provider", try { settings.media_cleaner_setting(user_id)? })?
+    let cleaner: Option<str> = base.db_ok("loading the cleaner provider", try { settings.media_cleaner_setting(user_id)? })?
     match cleaner {
         .Some(value) => {
             if value == id {
-                let _ = db_ok("resetting the cleaner provider", try {
+                let _ = base.db_ok("resetting the cleaner provider", try {
                     settings.set_app_setting(user_id, settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), "")?
                 })?
-                let _ = db_ok("resetting the cleaner model", try {
+                let _ = base.db_ok("resetting the cleaner model", try {
                     settings.set_app_setting(user_id, settings.MEDIA_CLEANER_MODEL_SETTING.clone(), "")?
                 })?
             }
@@ -225,7 +224,7 @@ fn delete_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
 fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, web.Jobs } fails { web.Error } {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
-    let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, id)? })?
+    let endpoint_opt: Option<settings.Endpoint> = base.db_ok("loading endpoint", try { settings.find_endpoint(user_id, id)? })?
     let .Some(endpoint) = endpoint_opt else {
         fail web.Error.NotFound
     }
@@ -243,7 +242,7 @@ fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock,
 fn settings_models(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, ModelStore, web.Jobs, std.Log } fails { web.Error } {
     let provider: str = call.ctx.query("provider") ?? ""
     let user_id: str = call.session.user_id.clone()
-    let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider)? })?
+    let endpoint_opt: Option<settings.Endpoint> = base.db_ok("loading endpoint", try { settings.find_endpoint(user_id, provider)? })?
     let .Some(endpoint) = endpoint_opt else {
         fail web.Error.BadRequest("Unknown model provider.")
     }
@@ -266,7 +265,7 @@ fn settings_models(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
 
 /// Settings routes: the page and every AI-key settings mutator.
 pub layer Settings: web.Feature needs {
-    web.Feature, SetupPages, sqlite.Db, base.Settings, std.sys.Clock, std.sys.Random,
+    web.Feature, pages.Pages, sqlite.Db, base.Settings, std.sys.Clock, std.sys.Random,
     EndpointModels, ModelStore, web.Jobs, DevicesPanel, std.Log,
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

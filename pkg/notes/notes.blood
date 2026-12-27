@@ -182,11 +182,11 @@ priv fn resolve_about(
     match about {
         .Recipe => .None,
         .Current => {
-            let version: i64 = try { library.current_version(user_id, recipe_id)? } catch { e => fail photos.sql_failure(e) }
+            let version: i64 = try { library.current_version(user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
             .Some(version)
         },
         .Version(version) => {
-            let saved: Vec<library.VersionListRow> = try { library.recipe_versions(user_id, recipe_id)? } catch { e => fail photos.sql_failure(e) }
+            let saved: Vec<library.VersionListRow> = try { library.recipe_versions(user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
             if keep == .Some(version) { return .Some(version) }
             for row in saved {
                 if row.version == version { return .Some(version) }
@@ -199,7 +199,7 @@ priv fn resolve_about(
 pub fn add_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, photos.Images, web.Jobs } fails { web.Error } {
     let boundary: str = photos.boundary_for(call.ctx)?
     let recipe_id: str = call.param("id")?
-    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail photos.sql_failure(e) }
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
     let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.defaults())
     let body_text: str = ""
     let about_text_raw: str = ""
@@ -251,7 +251,7 @@ pub fn add_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, s
     }
     try {
         library.insert_note(call.session.user_id, recipe.id, version, body, jpeg, .None)?
-    } catch { e => fail photos.sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let target: str = return_target(recipe.id, back)
     server.flash_redirect("$target#notes", "note_added")
 }
@@ -264,8 +264,8 @@ pub fn update_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     let back: str = form.get("back") ?? ""
     let recipe_id: str = call.param("id")?
     let note_id: str = call.param("note_id")?
-    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail photos.sql_failure(e) }
-    let note = try { library.find_note(call.session.user_id, recipe.id, note_id)? } catch { e => fail photos.sql_failure(e) }
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
+    let note = try { library.find_note(call.session.user_id, recipe.id, note_id)? } catch { e => fail base.sql_failure(e) }
     let body: str = note_body(body_text)?
     if body == "" && !note.has_photo {
         fail web.Error.BadRequest("A note without a photo needs some text. Delete it instead.")
@@ -273,7 +273,7 @@ pub fn update_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     let version: Option<i64> = resolve_about(call.session.user_id, recipe.id.clone(), parse_about(about_raw)?, note.version)?
     try {
         library.update_note(call.session.user_id, recipe.id, note.id, body, version)?
-    } catch { e => fail photos.sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let target: str = return_target(recipe.id, back)
     server.flash_redirect("$target#notes", "note_saved")
 }
@@ -284,10 +284,10 @@ pub fn delete_note(call: web.Call) -> server.Reply needs { sql.Db } fails { web.
     let back: str = form.get("back") ?? ""
     let recipe_id: str = call.param("id")?
     let note_id: str = call.param("note_id")?
-    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail photos.sql_failure(e) }
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail base.sql_failure(e) }
     try {
         library.delete_note(call.session.user_id, recipe.id, note_id)?
-    } catch { e => fail photos.sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let target: str = return_target(recipe.id, back)
     server.flash_redirect("$target#notes", "note_deleted")
 }
@@ -297,7 +297,7 @@ pub fn note_photo(call: web.Call) -> server.Reply needs { sql.Db } fails { web.E
     let note_id: str = call.param("note_id")?
     let jpeg: Option<Vec<u8>> = try {
         library.note_photo_jpeg(call.session.user_id, recipe_id, note_id)?
-    } catch { e => fail photos.sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let .Some(bytes) = jpeg else { fail web.Error.NotFound }
     photos.image_reply(bytes)
 }

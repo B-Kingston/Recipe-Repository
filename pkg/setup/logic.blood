@@ -1,13 +1,6 @@
 /// Pure and database-backed logic for the Settings and onboarding pages.
 namespace setup
 
-priv fn db_ok<T: ?Discard>(what: str, move result: Result<T, sql.Error>) -> T fails { web.Error } {
-    match move result {
-        .Ok(v) => v,
-        .Err(e) => fail base.db_error(what, e),
-    }
-}
-
 /// `text` without surrounding Unicode whitespace.
 pub fn trim_text(text: str) -> str { scale.trim_unicode(text).clone() }
 
@@ -285,7 +278,7 @@ pub fn normalise_url(raw: str, name: str) -> str fails { web.Error } {
 /// A display name for a new endpoint: the provider's label, or a custom server's
 /// host, numbered when the user already has one by that name.
 pub fn endpoint_name(user_id: str, preset: settings.ProviderPreset, base_url: str) -> str needs { sql.Db } fails { web.Error } {
-    let base: str = if preset.custom {
+    let label: str = if preset.custom {
         let parts: Vec<str> = base_url.split("://")
         let without_scheme: str = if parts.len() > 1u64 { parts[1].clone() } else { base_url.clone() }
         let host_parts: Vec<str> = without_scheme.split("/")
@@ -294,14 +287,14 @@ pub fn endpoint_name(user_id: str, preset: settings.ProviderPreset, base_url: st
         preset.label.clone()
     }
     let taken: Vec<str> = []
-    let endpoints: Vec<settings.Endpoint> = db_ok("loading endpoints", try { settings.list_endpoints(user_id)? })?
+    let endpoints: Vec<settings.Endpoint> = base.db_ok("loading endpoints", try { settings.list_endpoints(user_id)? })?
     for e in endpoints {
         taken.push(e.name.clone())
     }
-    let name: str = base.clone()
+    let name: str = label.clone()
     let n: u64 = 2u64
     while taken.contains(name.clone()) {
-        name = "${base} $n"
+        name = "${label} $n"
         n += 1u64
     }
     name.clone()
@@ -332,10 +325,10 @@ pub fn create_endpoint(user_id: str, form_provider: str, form_base_url: str, for
         fail web.Error.BadRequest("That does not look like an API key: paste the key alone, without spaces.")
     }
     let name: str = endpoint_name(user_id, preset, base_url)?
-    let id: str = db_ok("adding an endpoint", try {
+    let id: str = base.db_ok("adding an endpoint", try {
         settings.insert_endpoint(user_id, name, preset.spec, base_url, api_key, model)?
     })?
-    let _ = db_ok("saving the AI provider", try {
+    let _ = base.db_ok("saving the AI provider", try {
         settings.set_app_setting(user_id, "ai_provider", id)?
     })?
     id.clone()
@@ -344,14 +337,10 @@ pub fn create_endpoint(user_id: str, form_provider: str, form_base_url: str, for
 /// Saves a checkbox: any present value means "on".
 pub fn save_switch(user_id: str, key: str, present: bool) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let value: str = if present { "on" } else { "off" }
-    let _ = db_ok("saving a switch", try { settings.set_app_setting(user_id, key, value)? })?
+    let _ = base.db_ok("saving a switch", try { settings.set_app_setting(user_id, key, value)? })?
 }
 
 /// The cleaner cache key for a stored cleaner provider value or active provider.
 pub fn cleaner_cache_key(cleaner_provider: str, provider: str) -> str {
-    let source: str = if cleaner_provider == "" { provider.clone() } else { cleaner_provider.clone() }
-    match settings.pi_provider_for(source) {
-        .Some(pi) => pi,
-        .None => source,
-    }
+    if cleaner_provider == "" { provider.clone() } else { cleaner_provider.clone() }
 }

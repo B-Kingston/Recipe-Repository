@@ -51,6 +51,22 @@ pub fn new_id() -> str needs { std.sys.Random } fails { web.Error } {
 /// generic text, the log sees `what`.
 pub fn db_error(what: str, e: sql.Error) -> web.Error { .Internal("$what: $e") }
 
+/// The value of a store call, or its failure as [[db_error]].
+pub fn db_ok<T: ?Discard>(what: str, move result: Result<T, sql.Error>) -> T fails { web.Error } {
+    match move result {
+        .Ok(v) => v,
+        .Err(e) => fail db_error(what, e),
+    }
+}
+
+/// A failed lookup as a page error: a missing row is "not found", anything else internal.
+pub fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
 /// The trimmed text, refused when empty.
 pub fn required(text: str, name: str) -> str fails { web.Error } {
     let v: str = scale.trim_unicode(text)
@@ -105,9 +121,7 @@ pub struct Config {
     pub thumbnails: bool = true,
     pub embedding_url: Option<str> = .None,
     pub resend_api_key: Option<str> = .None,
-    pub resend_from: Option<str> = .None,
     pub public_base_url: Option<str> = .None,
-    pub cloud_sync_url: Option<str> = .None,
     pub temp_dir: str = "/tmp",
 }
 

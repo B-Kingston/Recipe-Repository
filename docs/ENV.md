@@ -15,9 +15,7 @@ the point named below. Environment variables are never logged.
 | `THUMBNAILS_ENABLED` | `true` | `app/config.blood:load_config`; `media/types.blood:MediaEnvValues.from_process` | Bool: extract dish-photo candidates and let the recipe page pick video frames. Both places read the same bool spelling. |
 | `EMBEDDING_URL` | unset | `app/config.blood:load_config` | Base URL of the EmbeddingGemma 2 sidecar; trimmed, blank means off. Without it search falls back to BM25, imports skip moments and dish photos keep heuristic order. |
 | `RESEND_API_KEY` | unset | `app/config.blood:load_config`; checked in `app/main.blood:run_inner` | This no-mail build **refuses to start** when it is non-blank (`mail_refusal`); unset it to run. The key is never logged. |
-| `RESEND_FROM` | unset | `app/config.blood:load_config` | Parsed into `base.Config` for the mail contract; unused while mail is parked. |
 | `PUBLIC_BASE_URL` | unset | `app/config.blood:load_config` | http(s) base URL for group invite links and the device pairing address (`groups.link_base`). Unset, they use the request's `Host` over http. |
-| `CLOUD_SYNC_URL` | unset | `app/config.blood:load_config` | Parsed into `base.Config`; cloud sync is a dropped feature in this port and no outbound cloud requests are made. |
 | `MODEL_UPDATE_CHECK` | `true` | `app/main.blood:run_wired` | Bool: start the daily model-update check at startup. |
 | `RUST_LOG` | `kindle_recipes=info` | `app/main.blood:run_inner` via `log_level_from` | Comma-separated `target=level` or bare level directives; the most verbose recognized level wins, default `info`. |
 | `BACKUP_DIR` | `/data/backups` | `app/backup.blood:backup_directory` | Directory for startup/pre-migration/manual backups and the backup health state; also accepts `--backup-now PATH` and `--backup-accept`. |

@@ -50,7 +50,7 @@ priv fn check_account_fields(username: str, password: str, confirm: str, blank_m
 /// account exists.
 priv fn store_account(name: str, password_hash: str, first: bool) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
     let id: str = base.new_id()?
-    let created: i64 = db_ok("creating account", try { insert_user(id, name, password_hash, base.stamp(), first)? })?
+    let created: i64 = base.db_ok("creating account", try { insert_user(id, name, password_hash, base.stamp(), first)? })?
     if created == 0i64 {
         let refusal: str = if first { "A user already exists." } else { USERNAME_TAKEN }
         fail web.Error.BadRequest(refusal)
@@ -84,7 +84,7 @@ priv fn redirect_with(location: str, cookies: Vec<str>) -> server.Reply {
 // ---------------------------------------------------------------------------
 
 priv fn setup_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
-    let count: i64 = db_ok("counting users", try { user_count()? })?
+    let count: i64 = base.db_ok("counting users", try { user_count()? })?
     if count > 0i64 { return server.Reply.redirect("/") }
     pages.Pages.setup(call, move views.SetupView { error: "", username: "" }, 200u16)?
 }
@@ -95,7 +95,7 @@ priv fn setup_create(call: web.Call) -> server.Reply needs { Passwords, pages.Pa
     let username: str = form.need("username")?
     let password: str = form.need("password")?
     let confirm: str = form.get("confirm_password") ?? ""
-    let count: i64 = db_ok("counting users", try { user_count()? })?
+    let count: i64 = base.db_ok("counting users", try { user_count()? })?
     if count > 0i64 { return server.Reply.redirect("/") }
     let checked: Result<(str, str), web.Error> = try { check_account_fields(username, password, confirm, "Password is required.")? }
     let (name, password_text): (str, str) = match move checked {
@@ -127,35 +127,30 @@ priv fn setup_create(call: web.Call) -> server.Reply needs { Passwords, pages.Pa
 // ---------------------------------------------------------------------------
 
 priv fn login_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, base.Settings, std.sys.Clock } fails { web.Error } {
-    let count: i64 = db_ok("counting users", try { user_count()? })?
+    let count: i64 = base.db_ok("counting users", try { user_count()? })?
     if count == 0i64 { return server.Reply.redirect("/setup") }
     let fields: server.Fields = call.ctx.query_fields()
     web.validate_query(fields, ["next", "username"], [])?
     let next_raw: str = fields.get("next") ?? "/"
     let user_raw: str = fields.get("username") ?? ""
     let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
-    let cfg: base.Config = base.Settings.config()
-    let forgot: bool = mail_recovery_enabled(cfg)
     let notice: str = if call.ctx.flash() == "account_deleted" { "Account deleted." } else { "" }
     pages.Pages.login(call, move views.LoginView {
         error: "",
         username: trim(user_raw),
         next: local_target(next_raw),
         adding: sessions.len() > 0u64,
-        forgot,
         notice,
     }, 200u16)?
 }
 
 priv fn login_again(call: web.Call, status: u16, error: str, username: str, next: str) -> server.Reply needs { pages.Pages, sql.Db, base.Settings, std.sys.Clock } fails { web.Error } {
     let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
-    let cfg: base.Config = base.Settings.config()
     pages.Pages.login(call, move views.LoginView {
         error: error.clone(),
         username: username.clone(),
         next: next.clone(),
         adding: sessions.len() > 0u64,
-        forgot: mail_recovery_enabled(cfg),
         notice: "",
     }, status)?
 }
@@ -179,7 +174,7 @@ priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pag
         .Ok(_) => (),
     }
     // Letter case is ignored, as it is when a username is taken.
-    let auth: Option<AuthRow> = db_ok("loading account", try { find_auth(username)? })?
+    let auth: Option<AuthRow> = base.db_ok("loading account", try { find_auth(username)? })?
     let user_id: Option<str> = match auth { .Some(r) => .Some(r.id.clone()), .None => .None }
     let stored: Option<str> = match auth { .Some(r) => .Some(r.password_hash.clone()), .None => .None }
     let expected_hash: Option<str> = stored.clone()
@@ -206,8 +201,8 @@ priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pag
     }
     // Delete expired sessions (and their live-token entries) before signing in.
     let now: str = base.stamp()
-    let expired: Vec<str> = db_ok("loading expired sessions", try { expired_session_hashes(now)? })?
-    let _ = db_ok("deleting expired sessions", try { delete_expired_sessions(now)? })?
+    let expired: Vec<str> = base.db_ok("loading expired sessions", try { expired_session_hashes(now)? })?
+    let _ = base.db_ok("deleting expired sessions", try { delete_expired_sessions(now)? })?
     for hash in expired { web.LiveTokens.remove(.Session, hash) }
     let signed: Option<(str, str)> = sign_in_browser_checked(call.ctx, user_id, password_hash)?
     let .Some((session_cookie_text, accounts_cookie_text)) = signed else {
@@ -216,7 +211,7 @@ priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pag
     RateLimits.clear(user_key)
     RateLimits.forgive(address_key)
     let onboarding: bool = if next == "/" {
-        db_ok("checking onboarding", try { OnboardingCheck.needs_onboarding(user_id)? })?
+        base.db_ok("checking onboarding", try { OnboardingCheck.needs_onboarding(user_id)? })?
     } else {
         false
     }
@@ -256,7 +251,7 @@ priv fn logout_all(call: web.Call) -> server.Reply needs { sql.Db, web.LiveToken
     for t in remembered_tokens(call.ctx) { tokens.push(t.clone()) }
     for token in tokens { end_session(token)? }
     for s in sessions {
-        let _ = db_ok("revoking devices", try { DeviceSessions.revoke_devices(s.user_id)? })?
+        let _ = base.db_ok("revoking devices", try { DeviceSessions.revoke_devices(s.user_id)? })?
     }
     let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
     redirect_with("/login", [session_cookie_text, accounts_cookie_text])
@@ -379,7 +374,7 @@ priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLi
         },
         .Ok(_) => (),
     }
-    let stored: Option<str> = db_ok("loading password", try { password_hash_of(user_id)? })?
+    let stored: Option<str> = base.db_ok("loading password", try { password_hash_of(user_id)? })?
     let .Some(stored_hash) = stored else { fail web.Error.NotFound }
     let current_ok: bool = match (try { Passwords.verify_or_dummy(.Some(stored_hash.clone()), current_password)? }) {
         .Ok(v) => v,
@@ -425,7 +420,7 @@ priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLi
             }
         })?
     }
-    let changed: bool = db_ok("changing password", tx_result)?
+    let changed: bool = base.db_ok("changing password", tx_result)?
     if !changed {
         return password_reset_again(call, 200u16, "Current password is incorrect.")?
     }
@@ -440,9 +435,9 @@ priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLi
 // ---------------------------------------------------------------------------
 
 priv fn delete_account_page(call: web.Call) -> server.Reply needs { sql.Db, GroupInfo, pages.Pages } fails { web.Error } {
-    let username: Option<str> = db_ok("loading username", try { username_of(call.session.user_id)? })?
+    let username: Option<str> = base.db_ok("loading username", try { username_of(call.session.user_id)? })?
     let .Some(name) = username else { fail web.Error.NotFound }
-    let sharing: Vec<str> = db_ok("loading group dependents", try { GroupInfo.ai_dependents(call.session.user_id)? })?
+    let sharing: Vec<str> = base.db_ok("loading group dependents", try { GroupInfo.ai_dependents(call.session.user_id)? })?
     pages.Pages.account_delete(call, move views.AccountDeleteView { account_menu: .None, username: name, sharing }, 200u16)?
 }
 
@@ -450,8 +445,8 @@ priv fn delete_account(call: web.Call) -> server.Reply needs { sql.Db, GroupLeav
     let user_id: str = call.session.user_id.clone()
     let sessions: Vec<BrowserSession> = browser_sessions(call.ctx)?
     AccountCleanup.forget_account(user_id)
-    let cloud: Option<CloudLinkRow> = db_ok("loading cloud link", try { cloud_link(user_id)? })?
-    let deleted: DeletedAccount = db_ok("deleting account", try { delete_user(user_id)? })?
+    let cloud: Option<CloudLinkRow> = base.db_ok("loading cloud link", try { cloud_link(user_id)? })?
+    let deleted: DeletedAccount = base.db_ok("deleting account", try { delete_user(user_id)? })?
     AccountCleanup.forget_account(user_id)
     for hash in deleted.session_hashes.clone() { web.LiveTokens.remove(.Session, hash) }
     for hash in deleted.device_hashes.clone() { web.LiveTokens.remove(.Device, hash) }
@@ -533,7 +528,7 @@ pub layer CookieGate: web.Gate needs { sqlite.Db, web.LiveTokens, std.sys.Clock 
         provide { sqlite.SqlDb } {
         let sessions: Vec<BrowserSession> = browser_sessions(ctx)?
         if sessions.len() == 0u64 {
-            let count: i64 = db_ok("counting users", try { user_count()? })?
+            let count: i64 = base.db_ok("counting users", try { user_count()? })?
             if count == 0i64 { return web.Admit.Answer(server.full_page_redirect(ctx, "/setup")) }
             return web.Admit.Answer(login_redirect(ctx))
         }

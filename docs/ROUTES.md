@@ -57,19 +57,11 @@ no subscription sign-in routes.
 
 | Method | Path |
 |---|---|
-| GET | `/email/verify/{token}` |
-| POST | `/email/verify/{token}` |
-| GET | `/forgot` |
-| POST | `/forgot` |
 | GET | `/invites/{token}` |
 | POST | `/invites/{token}/accept` |
 | POST | `/invites/{token}/decline` |
 | POST | `/invites/{token}/signup` |
 | POST | `/recipes/{id}/share` |
-| GET | `/reset/{token}` |
-| POST | `/reset/{token}` |
-| GET | `/settings/email` |
-| POST | `/settings/email` |
 | POST | `/settings/group/ai-grants` |
 | POST | `/settings/group/ai-source` |
 | POST | `/settings/group/invite` |

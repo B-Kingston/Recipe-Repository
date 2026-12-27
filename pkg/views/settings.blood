@@ -26,7 +26,6 @@ pub struct SettingsView {
     pub web_search_notice: str
     pub search_notice: str
     pub account_notice: str
-    pub recovery_email: Option<EmailStatus>
     pub web_search_providers: Vec<ProviderPair>
     pub web_search_label: str
     pub web_search_key_masked: str
@@ -42,7 +41,6 @@ pub struct SettingsView {
     pub onboarding_skipped: bool
     pub group: GroupPanel
     pub devices: DevicesPanel
-    pub cloud: Option<CloudPanel>
 }
 
 pub fn SettingsView.to_value(move view: SettingsView) -> html_template.Value {
@@ -56,13 +54,8 @@ pub fn SettingsView.to_value(move view: SettingsView) -> html_template.Value {
     for p in move view.presets { presets.push(p.to_value()) }
     let cleaner_model_options: Vec<html_template.Value> = Vec.with_capacity(view.cleaner_model_options.len())
     for o in move view.cleaner_model_options { cleaner_model_options.push(o.to_value()) }
-    let recovery_email: html_template.Value = opt_email_status(view.recovery_email)
     let web_search_providers: Vec<html_template.Value> = Vec.with_capacity(view.web_search_providers.len())
     for p in move view.web_search_providers { web_search_providers.push(p.to_value()) }
-    let cloud: html_template.Value = match move view.cloud {
-        .Some(c) => c.to_value(),
-        .None => html_template.Value.null(),
-    }
     html_template.Value.map([
         ("account_menu", opt_account_menu(view.account_menu)),
         ("shared_ai_owner", v_str(view.shared_ai_owner)),
@@ -87,7 +80,6 @@ pub fn SettingsView.to_value(move view: SettingsView) -> html_template.Value {
         ("web_search_notice", v_str(view.web_search_notice)),
         ("search_notice", v_str(view.search_notice)),
         ("account_notice", v_str(view.account_notice)),
-        ("recovery_email", recovery_email),
         ("web_search_providers", v_list(move web_search_providers)),
         ("web_search_label", v_str(view.web_search_label)),
         ("web_search_key_masked", v_str(view.web_search_key_masked)),
@@ -103,6 +95,5 @@ pub fn SettingsView.to_value(move view: SettingsView) -> html_template.Value {
         ("onboarding_skipped", v_bool(view.onboarding_skipped)),
         ("group", view.group.to_value()),
         ("devices", view.devices.to_value()),
-        ("cloud", cloud),
     ])
 }

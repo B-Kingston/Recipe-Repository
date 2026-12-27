@@ -30,7 +30,7 @@ priv fn body_of(move r: server.Reply) -> str {
 }
 
 test "pages fills the account menu into base pages and leaves standalone pages alone" {
-    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool(2u64) } {
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool } {
         let menu: Option<web.AccountMenu> = .Some(web.AccountMenu {
             username: "alice", initial: "A",
             others: [web.MenuAccount { id: "bob-id", username: "bob", initial: "B" }],
@@ -40,7 +40,7 @@ test "pages fills the account menu into base pages and leaves standalone pages a
         let html: str = body_of(Pages.setup(call, move views.SetupView { error: "", username: "" }, 200u16)?)
         assert html.contains("<!doctype html>") && html.contains("Set up Recipe Repository") && !html.contains("data-account-menu")
 
-        let html2: str = body_of(Pages.login(call, move views.LoginView { error: "", username: "alice", next: "/", adding: false, forgot: false, notice: "" }, 200u16)?)
+        let html2: str = body_of(Pages.login(call, move views.LoginView { error: "", username: "alice", next: "/", adding: false, notice: "" }, 200u16)?)
         assert html2.contains("Sign in") && !html2.contains("data-account-menu")
 
         let html3: str = body_of(Pages.display(call, move views.DisplayView { account_menu: .None, mode: "eink", kindle: false, saved: true }, 200u16)?)
@@ -49,8 +49,8 @@ test "pages fills the account menu into base pages and leaves standalone pages a
     }
 }
 
-test "pages error page carries the account menu and falls back when no pool exists" {
-    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool(1u64) } {
+test "pages error page carries the account menu" {
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool } {
         let call: web.Call = test_call(.Some(web.AccountMenu { username: "alice", initial: "A", others: [], several_signed_in: false }))
         let res: http.Response = Pages.error(call, web.Error.NotFound)
         assert res.status == 404u16
@@ -58,17 +58,10 @@ test "pages error page carries the account menu and falls back when no pool exis
         let body: str = match res.body { .Text(s) => s, _ => "" }
         assert body.contains("<h1>Not found</h1>") && body.contains("data-account-menu") && body.contains("alice")
     }
-    provide { std.Log.Null, Pages.Unavailable } {
-        let call: web.Call = test_call(.None)
-        let res: http.Response = Pages.error(call, web.Error.BadRequest("Nope."))
-        assert res.status == 400u16
-        let body: str = match res.body { .Text(s) => s, _ => "" }
-        assert body == ERROR_PAGE_FALLBACK
-    }
 }
 
 test "pages chat fragment renders without the base document" {
-    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool(1u64) } {
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool } {
         let call: web.Call = test_call(.None)
         let view: views.RecipeChatFragmentView = std.json.decode<views.RecipeChatFragmentView>("{\"recipe\":{\"id\":\"r1\",\"title\":\"Soup\",\"description\":\"\",\"servings\":null,\"serving_choices_json\":\"\",\"prep_minutes\":null,\"cook_minutes\":null,\"chart_json\":\"\",\"updated_at\":\"\",\"plate_name\":\"\",\"has_photo\":false,\"shared\":false},\"chat\":{\"open\":false,\"messages\":[],\"poll_state\":\"\",\"notice\":\"\",\"back\":\"/\",\"poll_url\":\"\",\"max_question\":2000}}") ?? assert(false)
         let html: str = body_of(Pages.recipe_chat_fragment(call, move view)?)
@@ -77,13 +70,13 @@ test "pages chat fragment renders without the base document" {
 }
 
 test "pages render pool renders on a worker task and drains before stopping" {
-    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool(1u64) } {
+    provide { std.tasks.PoolTasks, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, Pages.Pool } {
         Pages.begin_render_pool()
         scope {
             let worker = fork { Pages.render_worker() }
             let call: web.Call = test_call(.None)
             let outcome: std.Result<server.Reply, web.Error> = try {
-                std.Result.Ok { value: Pages.login(call, move views.LoginView { error: "", username: "alice", next: "/", adding: false, forgot: false, notice: "" }, 200u16)? }
+                std.Result.Ok { value: Pages.login(call, move views.LoginView { error: "", username: "alice", next: "/", adding: false, notice: "" }, 200u16)? }
             } catch {
                 e => std.Result.Err { error: e },
             }

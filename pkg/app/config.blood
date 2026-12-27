@@ -4,8 +4,7 @@ namespace app
 /// Reads the environment once, at start:
 /// `DATABASE_URL` (`sqlite:path` form), `APP_BIND`, `PI_MODEL`,
 /// `PI_SEARCH_ENABLED`, `TRUST_PROXY_HEADERS`, `THUMBNAILS_ENABLED`,
-/// `EMBEDDING_URL`, `RESEND_API_KEY`, `RESEND_FROM`, `PUBLIC_BASE_URL`,
-/// `CLOUD_SYNC_URL`.
+/// `EMBEDDING_URL`, `RESEND_API_KEY`, `PUBLIC_BASE_URL`.
 pub fn load_config() -> base.Config needs { std.sys.Env } {
     let cfg: base.Config = base.Config {}
     cfg.database_url = std.sys.Env.var("DATABASE_URL") ?? "sqlite:recipes.sqlite3"
@@ -16,9 +15,7 @@ pub fn load_config() -> base.Config needs { std.sys.Env } {
     cfg.thumbnails = base.env_bool("THUMBNAILS_ENABLED", true)
     cfg.embedding_url = embedding_url_of(std.sys.Env.var("EMBEDDING_URL"))
     cfg.resend_api_key = std.sys.Env.var("RESEND_API_KEY")
-    cfg.resend_from = std.sys.Env.var("RESEND_FROM")
     cfg.public_base_url = std.sys.Env.var("PUBLIC_BASE_URL")
-    cfg.cloud_sync_url = std.sys.Env.var("CLOUD_SYNC_URL")
     cfg.temp_dir = std.sys.temp_dir_for(std.path.host_flavor())
     cfg
 }

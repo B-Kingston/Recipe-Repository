@@ -20,9 +20,6 @@ pub shareable service EndpointModels default EndpointModels.Unavailable {
     /// Works only with proof, Unverified when the server answered without
     /// proving the key, Refused when the provider rejected it.
     fn check_key(endpoint: settings.Endpoint) -> LoginCheck;
-    /// Drops any model catalogue cached outside [[ModelStore]] for source `key`
-    /// (an endpoint id), for example when that endpoint is deleted.
-    fn forget_models(key: str);
 }
 
 /// The default before a provider client package is wired: every listing fails.
@@ -32,7 +29,6 @@ pub layer EndpointModels.Unavailable: EndpointModels {
         .Err(.Failed)
     }
     fn check_key(_endpoint: settings.Endpoint) -> LoginCheck { .Failed }
-    fn forget_models(_key: str) {}
 }
 
 /// One cached model catalogue: last models found for a source key (an endpoint id).

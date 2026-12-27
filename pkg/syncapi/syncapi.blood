@@ -398,7 +398,7 @@ pub fn watch_revisions(last: Map<str, i64>) -> Map<str, i64> needs { sql.Db, web
 // Settings devices (session routes)
 // ---------------------------------------------------------------------------
 
-priv fn settings_pair(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, syncstore.Qr, accounts.RateLimits, base.Settings, setup.ModelStore, setup.DevicesPanel, setup.SetupPages, std.Log } fails { web.Error } {
+priv fn settings_pair(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, syncstore.Qr, accounts.RateLimits, base.Settings, setup.ModelStore, setup.DevicesPanel, pages.Pages, std.Log } fails { web.Error } {
     let user_id: str = call.session.user_id.clone()
     let created: syncstore.CreatedPairCode = syncstore.create_pair_code(user_id)?
     if created.taken_empty {
@@ -417,7 +417,7 @@ priv fn settings_pair(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cl
     let flash: str = call.ctx.flash()
     let settings: views.SettingsView = setup.settings_view(user_id, flash, views.GroupExtras { invite_link: "", invite_to: "", error: "" })?
     settings.devices = setup.DevicesPanel.panel(user_id, flash, setup.DeviceExtras { pairing: .Some(pairing), error: "" })?
-    setup.SetupPages.settings(call, move settings, 200u16)?
+    pages.Pages.settings(call, move settings, 200u16)?
 }
 
 priv fn settings_remove(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens } fails { web.Error } {
@@ -432,7 +432,7 @@ priv fn settings_remove(call: web.Call) -> server.Reply needs { sql.Db, web.Live
 // Feature routes and dispatch
 // ---------------------------------------------------------------------------
 
-pub layer SyncRoutes: web.Feature needs { web.Feature, sqlite.Db, syncstore.Library, syncstore.Qr, accounts.RateLimits, accounts.Passwords, base.Settings, setup.ModelStore, setup.DevicesPanel, setup.SetupPages, recipes.RecipeHooks, web.LiveTokens, web.Live, std.sys.Clock, std.sys.Random, std.Log } {
+pub layer SyncRoutes: web.Feature needs { web.Feature, sqlite.Db, syncstore.Library, syncstore.Qr, accounts.RateLimits, accounts.Passwords, base.Settings, setup.ModelStore, setup.DevicesPanel, pages.Pages, recipes.RecipeHooks, web.LiveTokens, web.Live, std.sys.Clock, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         provide { sqlite.SqlDb } {
         web.route(mut b, .Post, "/v1/pair", web.id(API, R_PAIR, .RawOpen))?

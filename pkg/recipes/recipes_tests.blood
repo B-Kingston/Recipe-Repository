@@ -10,7 +10,7 @@ priv layer TestGate: web.Gate {
                 let query: str = ctx.raw_query()
                 let target: str = if query != "" { "${path}?${query}" } else { path }
                 let safe: bool = ctx.method() is http.Method.Get | http.Method.Head
-                let to: str = if safe && target != "/" { "/login?next=${chat.encode_query_value(target)}" } else { "/login" }
+                let to: str = if safe && target != "/" { "/login?next=${web.encode_query_value(target)}" } else { "/login" }
                 web.Admit.Answer(server.full_page_redirect(ctx, to))
             }
         }
@@ -158,7 +158,7 @@ test "src/tests/recipes.rs recipe_plate_rim_carries_a_short_title_and_the_timing
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -186,7 +186,7 @@ test "src/tests/recipes.rs recipe_page_scales_amounts_to_the_chosen_servings" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -220,7 +220,7 @@ test "src/tests/recipes.rs first_edit_keeps_the_original_recipe_as_version_one" 
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -244,7 +244,7 @@ test "src/tests/recipes.rs every_block_edit_drops_the_chart_and_stamps_the_recip
         provide {
             std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
             server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-            pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+            pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
             TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
         } {
             let old: str = "2000-01-01T00:00:00+00:00"
@@ -277,7 +277,7 @@ test "src/tests/recipes.rs saving_an_unchanged_block_keeps_the_chart_and_records
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -298,7 +298,7 @@ test "src/tests/recipes.rs inferred_step_ingredients_show_but_an_untouched_form_
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -321,7 +321,7 @@ test "src/tests/recipes.rs moving_a_block_saves_the_text_submitted_with_the_move
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -345,7 +345,7 @@ test "src/tests/recipes.rs moving_a_block_swaps_positions_without_changing_ids" 
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -365,7 +365,7 @@ test "src/tests/recipes.rs moving_a_block_without_a_neighbour_records_no_version
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -383,7 +383,7 @@ test "src/tests/recipes.rs moving_the_top_block_still_saves_its_submitted_text" 
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -403,7 +403,7 @@ test "src/tests/recipes.rs moving_a_block_with_an_unchanged_form_records_only_th
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -421,7 +421,7 @@ test "src/tests/recipes.rs deleting_a_block_compacts_the_remaining_positions" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -442,7 +442,7 @@ test "src/tests/recipes.rs the_page_keeps_the_servings_on_its_forms_and_links" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(1u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -472,7 +472,7 @@ test "src/tests/recipes.rs a_bad_servings_or_step_shows_the_page_as_written" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -495,7 +495,7 @@ test "src/tests/recipes.rs revisions_store_version_snapshots_and_render_read_onl
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -532,7 +532,7 @@ test "version tabs mark the open version and a saved version lists its ingredien
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -565,7 +565,7 @@ test "src/tests/recipes.rs restoring_a_version_makes_it_current_and_keeps_the_hi
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -601,7 +601,7 @@ test "src/tests/recipes.rs versions_keep_and_restore_the_plate_name" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -640,7 +640,7 @@ test "src/tests/recipes.rs deleting_a_recipe_takes_its_frame_candidates_along" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -667,7 +667,7 @@ test "the delete page names the recipe, offers both ways out and is the owner's 
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -692,7 +692,7 @@ test "src/tests/recipes.rs an_edit_returns_to_the_view_and_servings_it_was_made_
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -727,7 +727,7 @@ test "src/tests/groups.rs a_member_saves_a_copy_of_a_shared_recipe_to_their_libr
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -773,7 +773,7 @@ test "src/tests/groups.rs members_read_a_shared_recipe_and_nobody_else_does" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -842,7 +842,7 @@ test "src/tests/htmx.rs signed_out_htmx_requests_load_the_sign_in_page_whole rec
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -859,7 +859,7 @@ test "src/tests/htmx.rs htmx_errors_land_in_the_main_column recipe page" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -882,7 +882,7 @@ test "version path parse refusal matches axum" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -948,7 +948,7 @@ test "table: recipe forms, queries and move bodies match serde and axum" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1082,7 +1082,7 @@ test "table: keep recipe view matches http::Uri and every version route" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         // URI parser acceptance/reduction (http 1.4.2 Uri::parse).
@@ -1152,7 +1152,7 @@ test "table: recipe mutation handlers and moment refresh calls" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1226,7 +1226,7 @@ test "table: recipe page settings, pending hooks and version notes" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(39u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1285,7 +1285,7 @@ test "table: add guidance and thumbnails setting" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
+        pages.Pages.Pool, pages.Pages.ErrorPage,
         base.Settings.Fixed(base.Config { search_grounding: false, thumbnails: false }),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
@@ -1307,7 +1307,7 @@ test "table: shared recipe page loads the owner's sources" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
@@ -1326,14 +1326,14 @@ test "table: shared recipe page loads the owner's sources" {
 // Missed breaks: view_still_offsets, view_moment_clock_pad, feature_viewquery_max54.
 test "table: still offsets, moment clock and checked view query" {
     let audio: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 0u64, source: .Audio }
-    assert recipes.stills_around([2u64, 6u64, 10u64, 11u64], audio) == [2u64, 6u64, 10u64]
+    assert library.stills_around([2u64, 6u64, 10u64, 11u64], audio) == [2u64, 6u64, 10u64]
     let frame: library.StepMoment = library.StepMoment { step_index: 0u64, seconds: 6u64, source: .Frame }
-    assert recipes.stills_around([1u64, 4u64, 6u64, 8u64, 11u64], frame) == [4u64, 6u64, 8u64]
+    assert library.stills_around([1u64, 4u64, 6u64, 8u64, 11u64], frame) == [4u64, 6u64, 8u64]
     for (seconds, text) in [
         (0u64, "0:00"), (5u64, "0:05"), (9u64, "0:09"), (10u64, "0:10"),
         (59u64, "0:59"), (60u64, "1:00"), (65u64, "1:05"), (125u64, "2:05"),
     ] {
-        assert recipes.moment_clock(seconds) == text
+        assert library.moment_clock(seconds) == text
     }
     for (query, expected) in [
         ("view=chart&step=2&serves=4", "?view=chart&step=2&serves=4"),
@@ -1377,7 +1377,7 @@ test "table: stored version errors, step moment errors and copy log line" {
     provide {
         std.sys.SystemFs, TestLogWriter, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         assert recipes.version_error(library.VersionError.InvalidJson("bad json")).detail() == "Stored recipe version is invalid: bad json"
@@ -1456,7 +1456,7 @@ test "add recipe and chat show the API key notice until an API-key provider is c
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
         server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory, web.JobHooks.None, web.Jobs.Memory, web.JobWork.End,
-        pages.Pages.Pool(1u64), pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
+        pages.Pages.Pool, pages.Pages.ErrorPage, base.Settings.Fixed(base.Config {}),
         TestHooks(0u64), web.Feature.End, Recipes, TestGate, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?

@@ -10,36 +10,6 @@ pub const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000i64
 /// SHA-256 in lowercase hex, as `sessions.token_hash` stores it.
 pub fn token_hash(token: str) -> str { web.token_hash(token) }
 
-/// Whether a Resend key and a usable public base URL are both configured.
-pub fn mail_recovery_enabled(config: base.Config) -> bool {
-    let key_on: bool = match config.resend_api_key {
-        .Some(k) => trim(k) != "",
-        .None => false,
-    }
-    if !key_on { return false }
-    match config.public_base_url {
-        .Some(url) => valid_public_base_url(trim(url).clone()),
-        .None => false,
-    }
-}
-
-/// Non-blank http(s) URL with a non-empty host.
-priv fn valid_public_base_url(url: str) -> bool {
-    let rest: str = if url.starts_with("http://") {
-        url[7u64..url.len()].clone()
-    } else if url.starts_with("https://") {
-        url[8u64..url.len()].clone()
-    } else {
-        return false
-    }
-    if rest == "" { return false }
-    let slash: u64 = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
-    let authority: str = rest[0u64..slash].clone()
-    // host non-empty (strip userinfo if any)
-    if authority == "" || authority == ":" { return false }
-    true
-}
-
 /// A new secret token: 32 random bytes in unpadded base64url (43 characters).
 pub fn new_token() -> str needs { std.sys.Random } fails { web.Error } {
     let bytes: Vec<u8> = match (try { std.sys.Random.bytes(32u64)? }) {
@@ -128,7 +98,7 @@ pub fn browser_sessions(ctx: server.Ctx) -> Vec<BrowserSession> needs { sql.Db, 
     for t in move remembered { ordered.push(t) }
     for token in ordered {
         let hash: str = token_hash(token)
-        let got: Option<SessionRow> = db_ok("loading session", try { live_session(hash, now)? })?
+        let got: Option<SessionRow> = base.db_ok("loading session", try { live_session(hash, now)? })?
         match got {
             .Some(row) => {
                 let seen: bool = for s in out {
@@ -191,7 +161,7 @@ fn new_session() -> NewSession needs { std.sys.Clock, std.sys.Random } fails { w
 /// before returning, so the answer that carries the token passes the large-upload filter.
 pub fn start_session(user_id: str) -> str needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
     let row: NewSession = new_session()?
-    let _ = db_ok("creating session", try { insert_session(row.hash, user_id, row.created_at, row.expires_at)? })?
+    let _ = base.db_ok("creating session", try { insert_session(row.hash, user_id, row.created_at, row.expires_at)? })?
     web.LiveTokens.add_owned(.Session, row.hash, user_id)
     row.token.clone()
 }
@@ -201,7 +171,7 @@ pub fn start_session(user_id: str) -> str needs { sql.Db, web.LiveTokens, std.sy
 /// so the caller answers with the ordinary sign-in failure and no session exists.
 pub fn start_session_checked(user_id: str, password_hash: str) -> Option<str> needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
     let row: NewSession = new_session()?
-    let created: i64 = db_ok("creating session", try { insert_session_checked(row.hash, user_id, row.created_at, row.expires_at, password_hash)? })?
+    let created: i64 = base.db_ok("creating session", try { insert_session_checked(row.hash, user_id, row.created_at, row.expires_at, password_hash)? })?
     if created == 0i64 { return Option.None }
     web.LiveTokens.add_owned(.Session, row.hash, user_id)
     Option.Some(row.token.clone())
@@ -214,14 +184,14 @@ pub fn create_session_cookie(user_id: str) -> str needs { sql.Db, web.LiveTokens
 /// Ends one session by token and removes its live-token entry.
 pub fn end_session(token: str) needs { sql.Db, web.LiveTokens } fails { web.Error } {
     let hash: str = token_hash(token)
-    let _ = db_ok("ending session", try { delete_session(hash)? })?
+    let _ = base.db_ok("ending session", try { delete_session(hash)? })?
     web.LiveTokens.remove(.Session, hash)
 }
 
 /// Gives a session a full new lifetime from now.
 pub fn extend_session(token: str) needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let expires: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, SESSION_DAYS) })
-    let _ = db_ok("extending session", try { update_session_expiry(token_hash(token), expires)? })?
+    let _ = base.db_ok("extending session", try { update_session_expiry(token_hash(token), expires)? })?
 }
 
 /// Ends this user's older sessions and the oldest over the cap, after their new session exists;
@@ -260,7 +230,7 @@ pub fn sign_in_browser_checked(ctx: server.Ctx, user_id: str, password_hash: str
 pub fn load_account_menu(user_id: str, sessions: Vec<BrowserSession>) -> web.AccountMenu needs { sql.Db } fails { web.Error } {
     let ids: Vec<str> = Vec.with_capacity(sessions.len())
     for s in sessions { ids.push(s.user_id.clone()) }
-    let rows: Vec<UserNameRow> = db_ok("loading account menu", try { users_for_menu(ids)? })?
+    let rows: Vec<UserNameRow> = base.db_ok("loading account menu", try { users_for_menu(ids)? })?
     let username: str = ""
     let others: Vec<web.MenuAccount> = []
     for row in rows {
@@ -292,28 +262,6 @@ pub fn local_target(next: str) -> str {
     next.clone()
 }
 
-/// Percent-encodes a path for a query value: unreserved and `/` stay, every other byte %XX.
-pub fn encode_query_value(value: str) -> str {
-    let out: str = std.text.with_capacity(value.len)
-    for byte in std.bytes.of_str(value) {
-        let plain: bool = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
-            || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_'
-            || byte == '~' || byte == '/'
-        if plain {
-            out.push_char(std.text.Char((byte & 127u8).to_u32()))
-        } else {
-            out.push("%")
-            out.push_char(std.text.Char(hex_upper(byte >> 4u8).to_u32()))
-            out.push_char(std.text.Char(hex_upper(byte & 15u8).to_u32()))
-        }
-    }
-    out
-}
-
-priv fn hex_upper(n: u8) -> u8 {
-    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
-}
-
 /// Full-page redirect for a signed-out visitor; a GET keeps its path and query in `next`.
 pub fn login_redirect(ctx: server.Ctx) -> server.Reply {
     let path: str = ctx.path()
@@ -323,7 +271,7 @@ pub fn login_redirect(ctx: server.Ctx) -> server.Reply {
     if !safe || target == "/" {
         return server.full_page_redirect(ctx, "/login")
     }
-    server.full_page_redirect(ctx, "/login?next=${encode_query_value(target)}")
+    server.full_page_redirect(ctx, "/login?next=${web.encode_query_value(target)}")
 }
 
 @derive(sql.Row)

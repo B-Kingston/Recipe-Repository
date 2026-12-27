@@ -102,7 +102,7 @@ test "src/tests/transfer.rs exported file reads back to the same recipe" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -139,7 +139,7 @@ test "src/tests/transfer.rs export refuses another account's recipe" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -225,7 +225,7 @@ test "src/tests/transfer.rs photo versions chat and notes round trip between acc
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -288,7 +288,7 @@ test "src/tests/transfer.rs pending answers and proposals do not travel" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -359,7 +359,7 @@ test "library data routes import, refuse and export" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -459,7 +459,7 @@ test "import refuses a 66 MiB body with the readable HTML page" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         web.LiveTokens.add(.Session, web.token_hash(TOKEN_ANN))
         let _ = sqlite.migrate_embedded()?
@@ -524,7 +524,7 @@ test "exported snapshots include plateName in serde key order only when present"
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory,
         base.Settings.Fixed(base.Config {}), std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -555,7 +555,7 @@ test "library data page shows the last backup date or the backup notices" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, site.HealthDetail.None, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -566,7 +566,7 @@ test "library data page shows the last backup date or the backup notices" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, BackupWarn, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, BackupWarn, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?
@@ -580,7 +580,7 @@ test "library data page shows the last backup date or the backup notices" {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Host, proc.Runner.Live, proc.Observer.Silent, photos.Images.Live, sqlite.Memory, base.Settings.Fixed(base.Config {}),
         std.Log.Null, server.Peers.None, http.SseHub.None, web.Live.None, web.LiveTokens.Memory,
-        pages.Pages.Pool(1u64), web.Feature.End, Transfer, TestGate, TestErrors, BackupFailed, web.Web.Exchange(false),
+        pages.Pages.Pool, web.Feature.End, Transfer, TestGate, TestErrors, BackupFailed, web.Web.Exchange(false),
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("ann")?

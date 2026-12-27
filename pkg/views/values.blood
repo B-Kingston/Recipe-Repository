@@ -483,57 +483,6 @@ pub fn DevicesPanel.to_value(move d: DevicesPanel) -> html_template.Value {
         ("error", v_str(d.error)),
     ])
 }
-pub fn CloudKeyView.to_value(move k: CloudKeyView) -> html_template.Value {
-    html_template.Value.map([
-        ("url", v_str(k.url)),
-        ("svg_path", v_str(k.svg_path)),
-        ("svg_size", v_uint(k.svg_size)),
-    ])
-}
-pub fn CloudDeviceView.to_value(move d: CloudDeviceView) -> html_template.Value {
-    html_template.Value.map([
-        ("name", v_str(d.name)),
-        ("last_seen", v_str(d.last_seen)),
-        ("current", v_bool(d.current)),
-    ])
-}
-pub fn CloudPanel.to_value(move c: CloudPanel) -> html_template.Value {
-    let devices: Vec<html_template.Value> = Vec.with_capacity(c.devices.len())
-    for d in move c.devices { devices.push(d.to_value()) }
-    let key: html_template.Value = match move c.key {
-        .Some(k) => k.to_value(),
-        .None => html_template.Value.null(),
-    }
-    html_template.Value.map([
-        ("stage", v_str(c.stage)),
-        ("notice", v_str(c.notice)),
-        ("error", v_str(c.error)),
-        ("email", v_str(c.email)),
-        ("status", v_str(c.status)),
-        ("status_error", v_bool(c.status_error)),
-        ("hub_notice", v_str(c.hub_notice)),
-        ("devices", v_list(move devices)),
-        ("devices_available", v_bool(c.devices_available)),
-        ("guard_applies", v_bool(c.guard_applies)),
-        ("guard_message", v_str(c.guard_message)),
-        ("key", key),
-        ("has_passphrase", v_bool(c.has_passphrase)),
-        ("key_warning", v_str(c.key_warning)),
-    ])
-}
-
-pub fn EmailStatus.to_value(move e: EmailStatus) -> html_template.Value {
-    html_template.Value.map([
-        ("verified", v_str(e.verified)),
-        ("pending", v_str(e.pending)),
-    ])
-}
-pub fn opt_email_status(move o: Option<EmailStatus>) -> html_template.Value {
-    match move o {
-        .Some(e) => e.to_value(),
-        .None => html_template.Value.null(),
-    }
-}
 pub fn SelectOption.to_value(move o: SelectOption) -> html_template.Value {
     html_template.Value.map([
         ("value", v_str(o.value)),

@@ -7,11 +7,6 @@ pub const MAX_OUTPUT_BYTES: u64 = 67_108_864u64
 pub const MAX_LOOP_ITERATIONS: u64 = 10_000_000u64
 pub const MAX_CALL_DEPTH: u64 = 64u64
 
-/// A pooled worker should reset and drop its output buffer after a large page
-/// so a one-off 1.8 MiB page does not stay reserved for every later request.
-pub const MAX_KEPT_BUFFER_BYTES: u64 = 262_144u64
-pub const RESET_BUFFER_BYTES: u64 = 65_536u64
-
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
     Seal
@@ -51,10 +46,11 @@ priv fn seal_base(main: str) -> html_template.Sealed fails { html_template.Error
     seal([("base", BASE_HTML), ("brand_mark", BRAND_MARK_HTML)], main)?
 }
 
-priv const KINDS: [str; 21] = [
+priv const KINDS: [str; 22] = [
     "recipe", "recipe_chat_fragment", "home", "draft", "version", "media_debug", "media_debug_run",
     "media_import_run", "account_delete", "account_new", "add_recipe", "delete_page", "display",
-    "draft_expired", "error", "invite", "library_data", "login", "password_reset", "recovery", "setup",
+    "draft_expired", "error", "invite", "library_data", "login", "onboarding", "password_reset",
+    "settings", "setup",
 ]
 
 priv fn compile_page(kind: str) -> html_template.Sealed fails { html_template.Error } {
@@ -90,10 +86,11 @@ priv fn compile_page(kind: str) -> html_template.Sealed fails { html_template.Er
         "draft_expired" => seal_base(DRAFT_EXPIRED_HTML)?,
         "error" => seal_base(ERROR_HTML)?,
         "library_data" => seal_base(LIBRARY_DATA_HTML)?,
+        "onboarding" => seal_base(ONBOARDING_HTML)?,
+        "settings" => seal_base(SETTINGS_HTML)?,
         "password_reset" => seal_base(PASSWORD_RESET_HTML)?,
         "invite" => seal([], INVITE_HTML)?,
         "login" => seal([], LOGIN_HTML)?,
-        "recovery" => seal([], RECOVERY_HTML)?,
         "setup" => seal([], SETUP_HTML)?,
         _ => fail html_template.Error { kind: .Runtime, template: "", line: 0u32, col: 0u32, message: "unknown page template $(kind)" },
     }
@@ -149,16 +146,5 @@ pub fn render_value_page(kind: str, data: html_template.Value, mut out: std.byte
     let scratch = html_template.RenderScratch.new()
     page.render_into_with("main", data, options(), mut scratch, mut out) catch {
         e => fail wrap(.Render, e),
-    }
-}
-
-/// After the response that used `out` has been sent, clear it for reuse; if it
-/// grew past `MAX_KEPT_BUFFER_BYTES`, replace it with a small buffer so pooled
-/// renderers drop the memory of an occasional large page.
-pub fn reset_output_buffer(mut out: std.bytes.Bytes) {
-    if out.cap() > MAX_KEPT_BUFFER_BYTES {
-        out = move std.bytes.Bytes.with_capacity(RESET_BUFFER_BYTES)
-    } else {
-        out.clear()
     }
 }
