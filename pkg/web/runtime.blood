@@ -16,7 +16,6 @@ pub const REQUEST_IDLE_MS: u64 = 300_000u64;
 /// kept-alive connection closes after [[REQUEST_IDLE_MS]] and an answer may take 15 minutes to
 /// go out. Bodies up to [[SMALL_BODY]] need no token, so strangers cannot hold connections by
 /// saying little; [[Peers.arm_body]] also caps each body at 2 KiB/s after a 30-second grace.
-/// Rust had no limits here.
 pub fn http_config() -> http.Config {
     http.Config {
         max_body: READ_BODY_CEILING, idle_ms: REQUEST_IDLE_MS, read_progress_ms: 15_000u64, write_ms: 900_000u64,
@@ -113,7 +112,7 @@ priv fn check_body(meta: http.RequestMeta, req: http.Request) -> Option<http.Res
         if access is .Raw { return .Some(render_error(call, Error.SyncUnauthorized)) }
         return match move Gate.turn_away(call.ctx) { .Response(res) => .Some(res), .Sse { .. } => .Some(http.Response.empty(401u16)) }
     }
-    // A body over the route's logical limit is refused before reading, with axum's text.
+    // A body over the route's logical limit is refused before reading.
     if size > cap { return .Some(body_limit_response()) }
     if size <= SMALL_BODY {
         arm_request_body(meta, req, size)
@@ -174,7 +173,7 @@ pub layer Web.Worker(trust_proxy: bool): http.WorkerHandler needs { Feature, Gat
 
 /// Sends events to open streams, from any thread.
 ///
-/// Every stream ends on the topic's last event, as Rust's `/v1/live` ends on the last revision: one
+/// Every stream ends on the topic's last event: one
 /// published while a stream is being opened is sent when it opens, and a client that falls behind
 /// misses events in between, never the last. So an event says what is so now ("revision 7",
 /// "changed"), and comes after the change is in the database. "Last" is the order of the calls: when
@@ -245,7 +244,7 @@ pub layer Live.Hub(handle: http.ServerHandle): Live needs { http.SseHub } {
 /// A handler or job still busy `grace_ms` later does not hold the server up: the process ends with
 /// status 0. That is safe in the middle of a commit. With SQLite's WAL a transaction counts from
 /// the moment its commit frame is in the log; a process that ends before that has changed nothing,
-/// and one that ends after it has lost nothing, whoever was told. Rust ends the same way, at once.
+/// and one that ends after it has lost nothing, whoever was told.
 pub fn serve(move srv: http.BoundServer, pool: http.WorkerPool, signals: std.sys.SignalWatcher, runners: Runners = Runners {}, grace_ms: u64 = 3_000u64) -> str needs { std.os.Libc, std.Log, http.Exchange, http.WorkerHandler, http.WorkerLane, http.Ticker, http.PipeLane, http.SseHub, Jobs, JobWork, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let finished: std.sync.WaitFlag = std.sync.WaitFlag.new()
     scope {

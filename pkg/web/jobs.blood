@@ -1,10 +1,8 @@
 /// Background jobs: work a handler starts that outlives its request, and the slots AI and media
-/// work share. Everything is in memory, as in Rust: what must survive a restart is in the database.
+/// work share. Everything is in memory: what must survive a restart is in the database.
 ///
-/// Rust ran each job as a loose task, limited by three semaphores. Here each [[Lane]] has its own
-/// queue and runner threads, so a video import never holds up a chat answer, and [[Jobs.enter]]
-/// keeps the limits of `run_worker` (2 AI workers) and `run_subscription_worker` (one run per
-/// login).
+/// Each [[Lane]] has its own queue and runner threads, so a video import never holds up a chat
+/// answer. [[Jobs.enter]] keeps the slot limits (see [[Slot]]).
 namespace web
 
 @derive(Copy, std.Eq, std.Show)

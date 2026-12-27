@@ -43,7 +43,7 @@ pub struct CachedModels {
     pub refreshed_ns: u64,
 }
 
-/// In-memory last discovered model catalogue per source, as Rust's `AppState.model_catalogue`.
+/// In-memory last discovered model catalogue per source.
 pub shareable service ModelStore {
     /// The last stored catalogue, fresh or stale; empty when none was stored.
     fn cached(key: str) -> Vec<str>;

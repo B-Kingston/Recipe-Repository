@@ -1,5 +1,5 @@
 /// SQL accessors for accounts' own tables (`users`, `sessions`) and the delete-account
-/// transaction (which clears every per-account table, as `src/auth.rs::delete_user` does).
+/// transaction (which clears every per-account table).
 namespace accounts
 
 @derive(sql.Row)
@@ -129,7 +129,7 @@ pub fn delete_expired_sessions(now: str) -> i64 needs { sql.Db } fails { sql.Err
     sql.exec("DELETE FROM sessions WHERE expires_at <= ?1", [sql.text(now)])?
 }
 
-/// Users in `ids`, ordered by `username COLLATE NOCASE, username` (Rust `load_account_menu`).
+/// Users in `ids`, ordered by `username COLLATE NOCASE, username`.
 pub fn users_for_menu(ids: Vec<str>) -> Vec<UserNameRow> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0u64 { return [] }
     let placeholders: str = ""
@@ -156,7 +156,7 @@ pub struct DeletedAccount {
     pub device_hashes: Vec<str>,
 }
 
-/// Rust `auth.rs::delete_user`, in one `BEGIN IMMEDIATE` transaction over every per-account
+/// Deletes the account in one `BEGIN IMMEDIATE` transaction over every per-account
 /// table. `GroupLeave.leave_group_in` and `DeviceSessions.revoke_devices_in` run inside the
 /// same transaction through `sql.InTx`; the removed session and device hashes are read under
 /// that write lock so none inserted just before the commit is left live.

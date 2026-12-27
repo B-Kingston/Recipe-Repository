@@ -1,8 +1,8 @@
-/// Environment configuration, matching `src/main.rs`'s reads and defaults.
+/// Environment configuration.
 namespace app
 
-/// Reads the environment once, at start. Names and defaults follow `src/main.rs`:
-/// `DATABASE_URL` (sqlx `sqlite:path` form), `APP_BIND`, `PI_MODEL`,
+/// Reads the environment once, at start:
+/// `DATABASE_URL` (`sqlite:path` form), `APP_BIND`, `PI_MODEL`,
 /// `PI_SEARCH_ENABLED`, `TRUST_PROXY_HEADERS`, `THUMBNAILS_ENABLED`,
 /// `EMBEDDING_URL`, `RESEND_API_KEY`, `RESEND_FROM`, `PUBLIC_BASE_URL`,
 /// `CLOUD_SYNC_URL`.
@@ -23,7 +23,7 @@ pub fn load_config() -> base.Config needs { std.sys.Env } {
     cfg
 }
 
-/// Rust `embeddings::Embedder::from_env`: trim, and a blank value turns the sidecar off.
+/// Trimmed; a blank value turns the sidecar off.
 pub fn embedding_url_of(raw: Option<str>) -> Option<str> {
     match raw {
         .Some(text) => {
@@ -34,9 +34,9 @@ pub fn embedding_url_of(raw: Option<str>) -> Option<str> {
     }
 }
 
-/// Converts `DATABASE_URL` from sqlx's `sqlite:path` form to the path `sqlite.Open` takes:
+/// Converts `DATABASE_URL` from its `sqlite:path` form to the path `sqlite.Open` takes:
 /// `sqlite:recipes.sqlite3` -> `recipes.sqlite3`, `sqlite:/data/x` -> `/data/x`,
-/// `sqlite:///data/x` -> `/data/x` (sqlx trims leading `//`), and any `?query` is dropped.
+/// `sqlite:///data/x` -> `/data/x` (a leading `//` is trimmed), and any `?query` is dropped.
 pub fn database_path(url: str) -> str {
     let rest: str = if url.starts_with("sqlite:") { url[7u64..url.len()].clone() } else { url.clone() }
     let path: str = rest
@@ -47,7 +47,7 @@ pub fn database_path(url: str) -> str {
 }
 
 /// RUST_LOG-like level: parse comma directives `target=level` or a bare `level`,
-/// keep the most verbose level named; default `info` (Rust's `kindle_recipes=info`).
+/// keep the most verbose level named; default `info`.
 pub fn log_level_from(raw: str) -> std.log.Level {
     let chosen: std.log.Level = .Info
     let seen: bool = false
@@ -85,7 +85,7 @@ priv fn rank(level: std.log.Level) -> u8 {
     }
 }
 
-/// The last `:` in `text`, matching Rust's `rsplit_once(':')`.
+/// The last `:` in `text`.
 priv fn last_colon(text: str) -> Option<u64> {
     let at: Option<u64> = .None
     for i in 0u64..text.len() {
@@ -94,7 +94,7 @@ priv fn last_colon(text: str) -> Option<u64> {
     at
 }
 
-/// The port from Rust's healthcheck: `APP_BIND.rsplit_once(':')` port, else `3000`.
+/// The healthcheck's port: what follows the last `:` of `APP_BIND`, else `3000`.
 pub fn bind_port(bind: str) -> Option<u16> {
     match last_colon(bind) {
         .Some(i) => {
@@ -109,7 +109,7 @@ pub fn bind_port(bind: str) -> Option<u16> {
     }
 }
 
-/// The bind address as `(host, port)`, as Rust's `APP_BIND.parse::<SocketAddr>()` accepts:
+/// The bind address as `(host, port)`:
 /// an IPv4 literal, or a bracketed IPv6 literal (including `[::]` for every interface).
 pub fn parse_bind(bind: str) -> Option<(server.Ip, u16)> {
     let i: u64 = match last_colon(bind) { .Some(i) => i, .None => return .None }
@@ -135,7 +135,7 @@ pub fn parse_bind(bind: str) -> Option<(server.Ip, u16)> {
 }
 
 /// The socket address for `host` and `port` (host byte order; `[::]` stays IPv6 so the
-/// listener's dual-stack default accepts IPv4 where the system allows it, as Rust does).
+/// listener's dual-stack default accepts IPv4 where the system allows it).
 pub fn socket_addr_of(host: server.Ip, port: u16) -> std.sys.SocketAddr {
     match host {
         .V4(bits) => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), port),

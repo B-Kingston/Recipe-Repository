@@ -10,7 +10,6 @@ priv layer FixedEnv(move value: Option<str>): std.sys.Env {
     fn hostname() -> str { "" }
 }
 
-/// From `src/tests/config.rs`: env_bool_reads_the_usual_spellings_and_keeps_the_default_otherwise.
 test "env_bool reads the usual spellings and keeps the default otherwise" {
     let name: str = "KINDLE_RECIPES_TEST_BOOL"
     for off in ["false", "0", "no", "off", " OFF ", "False"] {

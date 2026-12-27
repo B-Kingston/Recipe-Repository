@@ -222,7 +222,6 @@ priv layer DevicesPanel.None: DevicesPanel {
     }
 }
 
-// src/tests/settings.rs: settings_belong_to_each_user
 test "settings_belong_to_each_user" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -244,7 +243,6 @@ test "settings_belong_to_each_user" {
     }
 }
 
-// src/tests/settings.rs: the_media_cleaner_follows_the_ai_provider_until_one_is_chosen
 test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -267,7 +265,6 @@ test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     }
 }
 
-// src/tests/settings.rs: the_media_cleaner_rejects_unknown_and_foreign_providers
 test "the_media_cleaner_rejects_unknown_and_foreign_providers" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -288,7 +285,6 @@ test "the_media_cleaner_rejects_unknown_and_foreign_providers" {
     }
 }
 
-// src/tests/settings.rs: deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider
 test "deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -307,7 +303,6 @@ test "deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider" {
     }
 }
 
-// src/tests/settings.rs: saving_an_endpoint_switches_the_provider
 test "saving_an_endpoint_switches_the_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -325,7 +320,6 @@ test "saving_an_endpoint_switches_the_provider" {
     }
 }
 
-// src/tests/settings.rs: saving_an_endpoint_stores_its_model_only_from_its_own_field
 test "saving_an_endpoint_stores_its_model_only_from_its_own_field" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -348,7 +342,6 @@ test "saving_an_endpoint_stores_its_model_only_from_its_own_field" {
     }
 }
 
-// src/tests/settings.rs: switching_back_to_codex_keeps_the_endpoint_row
 test "switching_back_to_codex_keeps_the_endpoint_row" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -369,7 +362,6 @@ test "switching_back_to_codex_keeps_the_endpoint_row" {
     }
 }
 
-// src/tests/settings.rs: unknown_or_foreign_provider_is_rejected
 test "unknown_or_foreign_provider_is_rejected" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -390,7 +382,6 @@ test "unknown_or_foreign_provider_is_rejected" {
     }
 }
 
-// src/tests/settings.rs: adding_a_named_provider_needs_only_its_key_and_makes_it_active
 test "adding_a_named_provider_needs_only_its_key_and_makes_it_active" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -411,7 +402,6 @@ test "adding_a_named_provider_needs_only_its_key_and_makes_it_active" {
     }
 }
 
-// src/tests/settings.rs: adding_native_providers_stores_their_base_url_and_numbers_repeats
 test "adding_native_providers_stores_their_base_url_and_numbers_repeats" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -431,7 +421,6 @@ test "adding_native_providers_stores_their_base_url_and_numbers_repeats" {
     }
 }
 
-// src/tests/settings.rs: adding_a_custom_server_takes_its_url_and_model_and_allows_no_key
 test "adding_a_custom_server_takes_its_url_and_model_and_allows_no_key" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -451,7 +440,6 @@ test "adding_a_custom_server_takes_its_url_and_model_and_allows_no_key" {
     }
 }
 
-// src/tests/settings.rs: adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls
 test "adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -484,7 +472,6 @@ test "adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls" {
     }
 }
 
-// src/tests/settings.rs: a_custom_anthropic_server_is_listed_without_web_research
 test "a_custom_anthropic_server_is_listed_without_web_research" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -523,7 +510,6 @@ test "deleting an endpoint clears both cached model catalogues" {
     }
 }
 
-// src/tests/settings.rs: deleting_the_active_endpoint_falls_back_to_codex
 test "deleting_the_active_endpoint_falls_back_to_codex" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -542,7 +528,6 @@ test "deleting_the_active_endpoint_falls_back_to_codex" {
     }
 }
 
-// src/tests/settings.rs: deleting_an_inactive_endpoint_keeps_the_provider
 test "deleting_an_inactive_endpoint_keeps_the_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -561,7 +546,6 @@ test "deleting_an_inactive_endpoint_keeps_the_provider" {
     }
 }
 
-// src/tests/settings.rs: deleting_another_users_endpoint_does_nothing
 test "deleting_another_users_endpoint_does_nothing" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -580,7 +564,6 @@ test "deleting_another_users_endpoint_does_nothing" {
     }
 }
 
-// src/tests/settings.rs: reasoning_effort_persists_in_endpoint_mode
 test "reasoning_effort_persists_in_endpoint_mode" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -597,7 +580,6 @@ test "reasoning_effort_persists_in_endpoint_mode" {
     }
 }
 
-// src/tests/settings.rs: blank_effort_defaults_to_low
 test "blank_effort_defaults_to_low" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -614,7 +596,6 @@ test "blank_effort_defaults_to_low" {
     }
 }
 
-// src/tests/settings.rs: unsupported_effort_is_rejected
 test "unsupported_effort_is_rejected" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -632,7 +613,6 @@ test "unsupported_effort_is_rejected" {
     }
 }
 
-// src/tests/settings.rs: the_cleaner_model_is_a_select_that_keeps_the_saved_model
 test "the_cleaner_model_is_a_select_that_keeps_the_saved_model" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -674,7 +654,6 @@ test "settings without an AI provider needs a key before listing cleaner models"
     }
 }
 
-// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed
 test "a_search_key_is_saved_masked_replaced_and_removed" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -712,7 +691,6 @@ test "a_search_key_is_saved_masked_replaced_and_removed" {
     }
 }
 
-// src/tests/settings.rs: a_group_member_generates_with_shared_ai_logins_until_connecting_their_own
 test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -794,7 +772,6 @@ test "group changes and revoked grants take effect immediately while a model cac
     }
 }
 
-// src/tests/settings.rs: members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override
 test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -829,7 +806,6 @@ test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they
     }
 }
 
-// src/tests/settings.rs: a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts
 test "a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -862,7 +838,6 @@ test "a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts" {
     }
 }
 
-// src/tests/settings.rs: login_checks_flash_their_outcome_in_the_ai_block
 test "login_checks_flash_their_outcome_in_the_ai_block" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -891,7 +866,6 @@ test "login_checks_flash_their_outcome_in_the_ai_block" {
     }
 }
 
-// src/tests/settings.rs: checking_an_unknown_login_is_not_found
 test "checking_an_unknown_login_is_not_found" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -915,7 +889,6 @@ test "checking_an_unknown_login_is_not_found" {
     }
 }
 
-// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed (shared part)
 test "an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_form" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -942,7 +915,6 @@ test "an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_form" 
     }
 }
 
-// src/tests/settings.rs: a stored subscription today shows an API-key notice and keeps its credential
 test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -981,7 +953,6 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
     }
 }
 
-// src/tests/settings.rs: settings_models (API-key endpoints only)
 test "settings_models lists an endpoint catalogue and rejects unknown providers" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1011,7 +982,6 @@ test "settings_models lists an endpoint catalogue and rejects unknown providers"
     }
 }
 
-// src/tests/settings.rs: unknown_or_foreign_provider_is_rejected (model endpoint ownership)
 test "a_foreign_endpoint_cannot_be_checked_or_listed" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1029,7 +999,6 @@ test "a_foreign_endpoint_cannot_be_checked_or_listed" {
     }
 }
 
-// src/tests/onboarding.rs: api_key_onboarding_connects_provider_and_returns_to_success
 test "api_key_onboarding_connects_provider_and_returns_to_success" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1075,7 +1044,6 @@ test "api_key_onboarding_connects_provider_and_returns_to_success" {
     }
 }
 
-// src/tests/onboarding.rs: api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely
 test "api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1107,7 +1075,6 @@ test "api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely" {
     }
 }
 
-// src/tests/onboarding.rs: htmx_api_key_connect_returns_whole_page_with_flash
 test "htmx_api_key_connect_returns_whole_page_with_flash" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1129,7 +1096,6 @@ test "htmx_api_key_connect_returns_whole_page_with_flash" {
     }
 }
 
-// src/tests/onboarding.rs: onboarding_mutations_refuse_cross_origin_and_stay_account_scoped
 test "onboarding_mutations_refuse_cross_origin_and_stay_account_scoped" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1157,7 +1123,6 @@ test "onboarding_mutations_refuse_cross_origin_and_stay_account_scoped" {
     }
 }
 
-// src/tests/onboarding.rs: completing_and_restarting_the_guide_from_settings
 test "completing_and_restarting_the_guide_from_settings" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1191,7 +1156,6 @@ test "completing_and_restarting_the_guide_from_settings" {
     }
 }
 
-// src/tests/onboarding.rs: skipping_sticks_per_account_and_opens_the_library_with_a_notice
 test "skipping_sticks_per_account_and_opens_the_library_with_a_notice" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1334,7 +1298,7 @@ priv layer FixedClockAt(ns: u64): std.sys.Clock {
     fn sleep(_d: std.time.Duration) { () }
 }
 
-// Audit breaks 7-10, 30: each Settings handler saves its own key and the page reflects it.
+// Each Settings handler saves its own key and the page reflects it.
 test "settings switches measurements and page reflect what was saved" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1369,7 +1333,7 @@ test "settings switches measurements and page reflect what was saved" {
     }
 }
 
-// Audit breaks 1 and 3: bad endpoint specs are refused before any setting is written.
+// Bad endpoint specs are refused before any setting is written.
 test "update settings rejects non-preset endpoint specs and saves nothing" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1392,7 +1356,7 @@ test "update settings rejects non-preset endpoint specs and saves nothing" {
     }
 }
 
-// Audit break 28: the group member picked in ai_source serves the account.
+// The group member picked in ai_source serves the account.
 test "api account honors the picked ai source" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1420,7 +1384,7 @@ test "api account honors the picked ai source" {
     }
 }
 
-// Audit breaks 26 and 27: model discovery keeps a non-empty cache on an empty reply,
+// Model discovery keeps a non-empty cache on an empty reply,
 // and a cached catalogue expires after 15 minutes.
 test "model cache keeps nonempty entries and expires after fifteen minutes" {
     provide {
@@ -1448,7 +1412,7 @@ test "model cache keeps nonempty entries and expires after fifteen minutes" {
     }
 }
 
-// F3: repeated form fields are refused by every settings and onboarding form.
+// Repeated form fields are refused by every settings and onboarding form.
 test "repeated form fields are refused with 422" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,

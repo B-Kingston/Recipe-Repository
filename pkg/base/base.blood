@@ -1,11 +1,12 @@
-/// Shared pieces of the Rust `main.rs`.
+/// Small shared pieces every feature needs.
 namespace base
 
-/// The time now as Rust's `stamp()` writes it, for example `2026-12-24T09:41:07.123456789+00:00`.
+/// The time now, for example `2026-12-24T09:41:07.123456789+00:00`.
 /// Every stored timestamp has this form, and they are compared as text.
 pub fn stamp() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall()) }
 
-/// `t` as chrono's `to_rfc3339` writes a UTC time: 0, 3, 6 or 9 fraction digits, then `+00:00`.
+/// `t` in UTC with 0, 3, 6 or 9 fraction digits, then `+00:00` (chrono's `to_rfc3339`, the form
+/// existing databases hold).
 pub fn stamp_of(t: std.time.Timestamp) -> str {
     let dt = std.time.utc(t)
     let out: str = std.time.format_date(dt.date)
@@ -38,7 +39,7 @@ priv fn push_padded(mut out: str, n: u64, width: u64) {
     out.push(digits)
 }
 
-/// A new random id, as Rust's `Uuid::new_v4().to_string()`.
+/// A new random (version 4) UUID as text.
 pub fn new_id() -> str needs { std.sys.Random } fails { web.Error } {
     match (try { std.Uuid.v4()? }) {
         .Ok(id) => id.text(),
@@ -46,18 +47,18 @@ pub fn new_id() -> str needs { std.sys.Random } fails { web.Error } {
     }
 }
 
-/// A database failure as the page error Rust's `From<sqlx::Error>` gives: the reader sees the
+/// A database failure as a page error: the reader sees the
 /// generic text, the log sees `what`.
 pub fn db_error(what: str, e: sql.Error) -> web.Error { .Internal("$what: $e") }
 
-/// Rust's `required`: the trimmed text, refused when empty.
+/// The trimmed text, refused when empty.
 pub fn required(text: str, name: str) -> str fails { web.Error } {
     let v: str = scale.trim_unicode(text)
     if v == "" { fail web.Error.BadRequest("$name is required.") }
     v
 }
 
-/// Rust's `number`: an optional whole number from a form field.
+/// An optional whole number from a form field.
 pub fn number(text: str) -> Option<i64> fails { web.Error } {
     let v: str = scale.trim_unicode(text)
     if v == "" { return .None }
@@ -66,7 +67,7 @@ pub fn number(text: str) -> Option<i64> fails { web.Error } {
     .Some(n)
 }
 
-/// Rust's `str::parse::<i64>`: an optional `+` or `-`, then digits only, in range.
+/// An optional `+` or `-`, then digits only, in range.
 pub fn parse_i64(text: str) -> Option<i64> {
     let digits: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
     if text.len() == digits { return .None }
@@ -83,7 +84,7 @@ pub fn parse_i64(text: str) -> Option<i64> {
     .Some(n)
 }
 
-/// Rust's `env_bool`: anything but a known word keeps the default.
+/// An on/off variable: anything but a known word keeps the default.
 pub fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
     let raw: str = std.sys.Env.var(name) ?? ""
     match std.text.ascii_lower_str(scale.trim_unicode(raw)) {

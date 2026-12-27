@@ -349,7 +349,6 @@ pub layer TestHome: web.Feature needs { web.Feature, pages.Pages } {
 // Passwords, setup, login and the sign-in wall
 // ---------------------------------------------------------------------------
 
-/// From `src/tests/auth.rs`: password_hashes_verify_and_reject.
 test "Passwords: hashes verify and reject" {
     provide { std.sys.Random.Live, Passwords.Test } {
         let hash: str = Passwords.hash("hunter2")?
@@ -370,7 +369,6 @@ test "Passwords: hashes verify and reject" {
     }
 }
 
-/// From `src/tests/auth.rs`: whitespace_only_passwords_are_rejected_and_stored_exactly.
 test "setup rejects whitespace-only passwords and stores a spaced one exactly" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory, Passwords.Test } {
         let _ = sqlite.migrate_embedded()?
@@ -386,7 +384,6 @@ test "setup rejects whitespace-only passwords and stores a spaced one exactly" {
     }
 }
 
-/// From `src/tests/auth.rs`: setup_creates_the_first_user_only.
 test "setup creates the first user only" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -409,7 +406,6 @@ test "setup creates the first user only" {
     }
 }
 
-/// From `src/tests/auth.rs`: setup_requires_matching_passwords_of_at_least_eight_characters.
 test "setup requires matching passwords of at least eight characters" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -435,7 +431,6 @@ test "setup requires matching passwords of at least eight characters" {
     }
 }
 
-/// From `src/tests/auth.rs`: signed_out_visitors_go_to_setup_then_to_the_login_page.
 test "signed-out visitors go to setup, then to the login page with next" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -469,7 +464,6 @@ test "signed-out visitors go to setup, then to the login page with next" {
     }
 }
 
-/// From `src/tests/auth.rs`: login_checks_credentials_and_returns_to_the_requested_page.
 test "login checks credentials and returns to the requested page" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -576,7 +570,6 @@ test "sessions expire, extend once a day, and end on logout" {
     }
 }
 
-/// From `src/tests/auth.rs`: reset_password_requires_current_password_and_updates_login.
 test "reset password requires the current password and updates login" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -632,7 +625,6 @@ test "reset password requires the current password and updates login" {
     }
 }
 
-/// From `src/tests/auth.rs`: the_account_menu_creates_accounts_and_switches_between_them.
 test "the account menu creates accounts and switches between them" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -711,7 +703,6 @@ test "the account menu creates accounts and switches between them" {
     }
 }
 
-/// From `src/tests/auth.rs`: signing_in_adds_an_account_and_signing_out_falls_back_to_the_next.
 test "signing in adds an account and signing out falls back to the next" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -761,7 +752,6 @@ test "signing in adds an account and signing out falls back to the next" {
     }
 }
 
-/// From `src/tests/auth.rs`: an_ended_session_hands_over_to_a_remembered_account.
 test "an ended session hands over to a remembered account" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -795,7 +785,6 @@ test "an ended session hands over to a remembered account" {
     }
 }
 
-/// From `src/tests/auth.rs`: signing_out_of_an_account_that_already_ended_keeps_the_others.
 test "signing out of an account that already ended keeps the others" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -819,7 +808,6 @@ test "signing out of an account that already ended keeps the others" {
     }
 }
 
-/// From `src/tests/auth.rs`: a_handler_that_sets_the_session_cookie_is_not_undone_by_the_daily_extension.
 test "a handler that sets the session cookie is not undone by the daily extension" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -857,7 +845,6 @@ test "a handler that sets the session cookie is not undone by the daily extensio
     }
 }
 
-/// From `src/tests/auth.rs`: a_browser_remembers_no_more_accounts_than_fit_behind_the_active_one.
 test "a browser remembers no more accounts than fit behind the active one" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -996,7 +983,6 @@ priv fn owned_rows(user_id: str) -> Vec<(str, i64)> needs { sql.Db } fails { sql
     counts
 }
 
-/// From `src/tests/auth.rs`: deleting_an_account_removes_everything_it_owns_and_nothing_else
 /// (session/row deletion and browser hand-over; in-memory AI/media cleanup is delegated to
 /// AccountCleanup in the owning packages).
 test "deleting an account removes everything it owns and nothing else" {
@@ -1061,7 +1047,6 @@ test "deleting an account removes everything it owns and nothing else" {
     }
 }
 
-/// From `src/tests/auth.rs`: deleting_the_last_account_signs_out_and_leads_to_setup.
 test "deleting the last account signs out and leads to setup" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -1087,7 +1072,6 @@ test "deleting the last account signs out and leads to setup" {
     }
 }
 
-/// From `src/tests/auth.rs`: deleting_an_account_that_shares_ai_warns_the_members_who_lose_it.
 /// Uses a mock `GroupInfo` (the group/AI computation belongs to the groups package).
 pub layer GroupInfo.Mock(move names: Vec<str>): GroupInfo {
     fn ready() -> bool { true }
@@ -1117,7 +1101,6 @@ test "deleting an account warns about members sharing its AI logins" {
 // Security rule tests: rate limits, CSRF, dummy hash, live tokens, password rules
 // ---------------------------------------------------------------------------
 
-/// From `src/tests/auth.rs`: limits_slide_with_their_window_and_hold_a_bounded_number_of_keys.
 test "limits slide with their window and hold a bounded number of keys" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, RateLimits.Memory } {
         let start: u64 = 1_000_000_000_000u64
@@ -1274,7 +1257,6 @@ priv fn raw_body(reply: server.Reply) -> str {
     }
 }
 
-/// From `src/tests/auth.rs`: failed_sign_ins_are_limited_per_username_known_or_not.
 test "failed sign-ins are limited per username, known or not" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -1314,7 +1296,6 @@ test "failed sign-ins are limited per username, known or not" {
     }
 }
 
-/// From `src/tests/auth.rs`: a_successful_sign_in_forgets_the_usernames_misses.
 test "a successful sign-in forgets the username's misses" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -1341,8 +1322,6 @@ test "a successful sign-in forgets the username's misses" {
     }
 }
 
-/// From `src/tests/auth.rs`: failed_sign_ins_are_limited_per_address and
-/// behind_a_trusted_proxy_the_forwarded_address_is_limited.
 test "failed sign-ins are limited per client address, forwarded only behind a trusted proxy" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -1403,7 +1382,6 @@ test "failed sign-ins are limited per client address, forwarded only behind a tr
     }
 }
 
-/// From `src/tests/auth.rs`: wrong_current_passwords_are_limited_per_user.
 test "wrong current passwords are limited per user" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -1444,7 +1422,6 @@ priv fn raw_create_ctx(peer: u32, form: str) -> server.Ctx {
     raw_ctx("${head}${form}", .Some(peer), false)
 }
 
-/// From `src/tests/auth.rs`: one_address_creates_a_limited_number_of_accounts.
 test "one address creates a limited number of accounts per hour" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -1487,7 +1464,6 @@ test "one address creates a limited number of accounts per hour" {
     }
 }
 
-/// From `src/tests/auth.rs`: a_limited_request_renders_the_429_error_page_for_too_many_requests.
 test "a limited request renders the 429 error page" {
     provide {
         std.Log.Null, std.sys.Clock.Live, std.sys.Random.Live, pages.Pages.Pool(1u64), pages.Pages.ErrorPage,
@@ -1504,7 +1480,6 @@ test "a limited request renders the 429 error page" {
     }
 }
 
-/// From `src/tests/auth.rs`: forms_sent_from_another_origin_are_refused.
 test "forms sent from another origin are refused" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,

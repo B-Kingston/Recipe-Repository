@@ -1,5 +1,5 @@
 /// The accounts feature: setup, sign-in, sign-out, account creation/switching, password
-/// change and account deletion, ported from `src/auth.rs`.
+/// change and account deletion.
 namespace accounts
 
 priv const ACCOUNTS: u32 = 10
@@ -22,7 +22,7 @@ const MIN_PASSWORD_CHARS: u64 = 8u64
 const MAX_PASSWORD_CHARS: u64 = 1024u64
 const MAX_USERNAME_CHARS: u64 = 40u64
 
-/// Rules for a password being set (Rust `check_new_password`).
+/// Rules for a password being set.
 pub fn check_new_password(password: str, confirm: str, blank_message: str) fails { web.Error } {
     if trim(password) == "" { fail web.Error.BadRequest(blank_message.clone()) }
     if password != confirm { fail web.Error.BadRequest("Passwords do not match.") }
@@ -58,7 +58,7 @@ priv fn store_account(name: str, password_hash: str, first: bool) -> str needs {
     id
 }
 
-/// A new account's username, trimmed and checked (Rust `check_new_username`).
+/// A new account's username, trimmed and checked.
 pub fn check_new_username(username: str) -> str fails { web.Error } {
     let name: str = trim(username)
     if name == "" { fail web.Error.BadRequest("Username is required.") }

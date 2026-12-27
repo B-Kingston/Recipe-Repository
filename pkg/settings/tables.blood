@@ -248,7 +248,7 @@ priv fn own_subscription_login(user_id: str) -> bool needs { sql.Db } fails { sq
 /// Whether an account should be sent to the guided AI setup: it never answered it and
 /// has an API-key provider, neither its own nor shared, and no stored legacy
 /// subscription login. Legacy subscription accounts (and borrowers whose lender has
-/// one) land on home as in Rust; the subscription is still not configured/ready for AI
+/// one) land on home; the subscription is still not configured/ready for AI
 /// use anywhere else.
 pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
     match ai_onboarding_state(user_id)? {

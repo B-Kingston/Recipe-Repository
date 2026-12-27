@@ -1,4 +1,4 @@
-/// Address, link-base and host helpers groups needs without mail sending (from `src/mail.rs`).
+/// Address, link-base and host helpers groups needs without mail sending.
 namespace groups
 
 /// An address as it may be shown or logged: the first character of the
@@ -26,10 +26,10 @@ priv fn last_at(text: str) -> Option<u64> {
     found
 }
 
-/// Rust `char::is_whitespace`.
+/// Unicode whitespace.
 priv fn scalar_whitespace(cp: u32) -> bool { std.text.is_whitespace(std.text.Char(cp)) }
 
-/// Rust `char::is_control` (Unicode general category Cc).
+/// Unicode general category Cc.
 priv fn scalar_control(cp: u32) -> bool { cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) }
 
 /// Whether `address` looks like a deliverable email address: one line, at
@@ -100,7 +100,7 @@ pub fn public_base_url(raw: str) -> Option<str> {
     let scheme_ok: bool = url.scheme == "http" || url.scheme == "https"
     if !scheme_ok || url.host == "" { return Option.None }
     let raw_href: str = url.href()
-    // Rust's `url` crate leaves a literal caret as `^`; std.url percent-encodes it.
+    // A literal caret stays `^` in the link; std.url percent-encodes it.
     let href: str = restore_carets(trimmed, raw_href)
     let end: u64 = href.len()
     let stop: u64 = end

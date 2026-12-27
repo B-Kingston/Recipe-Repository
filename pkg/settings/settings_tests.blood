@@ -105,7 +105,6 @@ priv fn add_credential(user_id: str, pi_provider: str, credential: str) needs { 
     )?
 }
 
-// src/tests/settings.rs: ai_provider_defaults_to_codex
 test "ai_provider_defaults_to_codex" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -113,7 +112,6 @@ test "ai_provider_defaults_to_codex" {
     }
 }
 
-// src/tests/settings.rs: settings_belong_to_each_user
 test "settings_belong_to_each_user" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -143,7 +141,6 @@ test "a stored login counts only for its own account and provider, and only when
     }
 }
 
-// src/tests/settings.rs: any_stored_subscription_credential_can_be_selected_as_generation_would_use_it
 test "provider_configured counts only keyed API endpoints, never a subscription" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -165,7 +162,6 @@ test "provider_configured counts only keyed API endpoints, never a subscription"
     }
 }
 
-// src/tests/settings.rs: mask_key_never_exposes_the_full_key
 test "mask_key_never_exposes_the_full_key" {
     assert mask_key("sk-ant-test-abcdefgh") == "••••efgh"
     assert mask_key("abc") == "••••"
@@ -177,7 +173,6 @@ test "mask_key_never_exposes_the_full_key" {
     assert mask_key("12345678") == "••••5678"
 }
 
-// src/tests/settings.rs: only_the_native_apis_keep_grounded_search (web-search part)
 test "only_the_native_provider_apis_have_web_search" {
     assert endpoint_has_web_search("openai", "https://api.openai.com/v1")
     assert endpoint_has_web_search("anthropic", "https://api.anthropic.com")
@@ -190,7 +185,6 @@ test "only_the_native_provider_apis_have_web_search" {
     assert !endpoint_has_web_search("openai", " https://api.openai.com/v1 ")
 }
 
-// src/tests/settings.rs: a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts (table part)
 test "a_rejected_endpoint_key_is_flagged_on_its_row" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -209,7 +203,6 @@ test "a_rejected_endpoint_key_is_flagged_on_its_row" {
     }
 }
 
-// src/tests/settings.rs: a_group_member_generates_with_shared_ai_logins_until_connecting_their_own
 test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -259,7 +252,6 @@ priv fn stored_cred(user_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Er
     set_app_setting(user_id, "ai_provider", id)?
 }
 
-// src/tests/settings.rs: a grant counts only while both accounts are in its group
 test "a grant counts only while both accounts are in its group" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -297,7 +289,6 @@ test "a grant counts only while both accounts are in its group" {
     }
 }
 
-// src/tests/settings.rs: set_ai_grants replaces members and keeps kept grants' dates.
 test "set_ai_grants keeps kept grants and their dates" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -322,7 +313,6 @@ test "set_ai_grants keeps kept grants and their dates" {
     }
 }
 
-// src/tests/settings.rs: members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override (table part)
 test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -353,7 +343,6 @@ test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they
     }
 }
 
-// src/tests/settings.rs: the_media_cleaner_follows_the_ai_provider_until_one_is_chosen (table part)
 test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -370,7 +359,6 @@ test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     }
 }
 
-// src/tests/settings.rs: choice settings, onboarding, step moments, measurement rule
 test "choice settings defaults and onboarding state" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -405,7 +393,6 @@ test "choice settings defaults and onboarding state" {
     }
 }
 
-// src/tests/settings.rs: endpoint list, insert, update model, remove
 test "endpoints list oldest first and belong to their owner" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -433,7 +420,6 @@ test "endpoints list oldest first and belong to their owner" {
     }
 }
 
-// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed (table part)
 test "a_search_key_is_saved_replaced_and_removed" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -532,7 +518,6 @@ test "stored JSON is parsed as serde_json parses it" {
     assert parse_json("\"\\ud800\"") is .None
 }
 
-// src/tests/config.rs: env_bool_reads_the_usual_spellings_and_keeps_the_default_otherwise
 test "env_bool reads usual spellings and keeps the default otherwise" {
     provide { std.sys.Env.Test } {
         let name: str = "KINDLE_RECIPES_TEST_BOOL"
@@ -555,7 +540,7 @@ test "env_bool reads usual spellings and keeps the default otherwise" {
     }
 }
 
-// F5: one readiness definition in pkg/settings; a subscription never counts.
+// One readiness definition in pkg/settings; a subscription never counts.
 test "ai_ready media_cleaner_ready and needs_ai_onboarding agree on API keys only" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -612,7 +597,7 @@ test "ai_ready media_cleaner_ready and needs_ai_onboarding agree on API keys onl
     }
 }
 
-// Audit break 17: removing one account's search key leaves another account's key.
+// Removing one account's search key leaves another account's key.
 test "remove_web_search_key is scoped to its user" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         setup()?
@@ -627,7 +612,7 @@ test "remove_web_search_key is scoped to its user" {
     }
 }
 
-// Audit break 19: DEL and the 4096-byte boundary are refused.
+// DEL and the 4096-byte boundary are refused.
 test "header_safe_key rejects DEL and over-length keys" {
     assert !header_safe_key("abc\u{7f}")
     let ok: str = "a".repeat(4096u64).clone()

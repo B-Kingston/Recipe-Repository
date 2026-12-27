@@ -28,7 +28,7 @@ pub fn access_of(route: u32) -> Access {
 /// Bodies up to this size are read before anyone is checked; larger ones need a live token, so a
 /// `Public` route takes no larger ones.
 pub const SMALL_BODY: u64 = 65_536
-/// The body limit of a `Session` or `Raw` route that names none (axum's default).
+/// The body limit of a `Session` or `Raw` route that names none.
 pub const DEFAULT_BODY: u64 = 2_097_152
 /// The transport's hard read ceiling: the largest route's logical limit (library import).
 /// `Web.Exchange.check_head` enforces each route's logical `body_plan` limit first.
@@ -37,7 +37,7 @@ pub const READ_BODY_CEILING: u64 = 71_303_168
 /// Registers a route whose handler runs on the worker pool. Without `max_body` the logical
 /// limit is [[DEFAULT_BODY]], or [[SMALL_BODY]] on a `Public` route, which may not have a
 /// higher one. The transport reads up to [[READ_BODY_CEILING]] so the handler can answer a
-/// too-large form with axum's own rejection (or ignore it, for a lenient form route).
+/// too-large form with [[body_limit_response]] (or ignore it, for a lenient form route).
 pub fn route(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32, max_body: Option<u64> = Option.None) fails { http.RouteConflict } {
     let bounded: bool = access_of(id) is .Public || access_of(id) is .RawOpen
     let cap: u64 = max_body ?? (if bounded { SMALL_BODY } else { DEFAULT_BODY })
@@ -47,7 +47,7 @@ pub fn route(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u
     })?
 }
 
-/// Registers a form route whose Rust extractor takes `Result<Form<_>, FormRejection>`
+/// Registers a form route that tolerates a refused form
 /// (the block move): a body over the normal 2 MiB form limit is read and ignored by the
 /// handler instead of refused before it.
 pub fn route_lenient_form(mut b: http.RouterBuilder, method: http.Method, pattern: str, id: u32) fails { http.RouteConflict } {
@@ -58,7 +58,7 @@ pub fn route_lenient_form(mut b: http.RouterBuilder, method: http.Method, patter
 }
 
 /// Registers a `GET` answered on the reactor thread: only for work without any waiting, such as
-/// `/healthz`. No database, file or lock another thread holds for long. A body is ignored, as by axum.
+/// `/healthz`. No database, file or lock another thread holds for long. A body is ignored.
 pub fn fast_get(mut b: http.RouterBuilder, pattern: str, id: u32) fails { http.RouteConflict } {
     b.add(.Get, pattern, id, http.RoutePolicy {
         max_body: .Some(SMALL_BODY), encoding: .Encoded, body_plan: http.BodyPlan.Buffer { max_bytes: .Some(SMALL_BODY) },
@@ -73,7 +73,7 @@ priv const SYNTHETIC_FEATURE: u32 = 1024u32
 priv const ROUTE_COUNT: u32 = 4096u32
 priv const METHOD_COUNT: u32 = 10u32
 
-/// A wrong method on a known path is answered through the layers of that path, as in Rust.
+/// A wrong method on a known path is answered through the layers of that path.
 /// Returns the 405 answer for a synthetic method route, or `None` for a real route.
 pub fn synthetic_wrong_method(route_id: u32) -> Option<http.Response> {
     let feature: u32 = (route_id >> 12u32) & 4095u32
@@ -268,7 +268,7 @@ pub fn add_routes(mut b: http.RouterBuilder) needs { Feature } fails { http.Rout
 @derive(std.Eq, std.Show)
 pub struct MenuAccount { pub id: str, pub username: str, pub initial: str }
 
-/// The header's account menu, as in `src/auth.rs`.
+/// The header's account menu.
 @derive(std.Eq, std.Show)
 pub struct AccountMenu {
     pub username: str,
@@ -295,22 +295,22 @@ pub fn Call.is_for(mut c: Call, feature: u32) -> bool { c.ctx.is_for(feature) }
 /// The feature's own number of the matched route.
 pub fn Call.route(c: Call) -> u32 { c.ctx.route_id() & 4095u32 }
 
-/// The decoded path parameter `{name}`; bytes that are not UTF-8 are refused as axum does.
+/// The decoded path parameter `{name}`; bytes that are not UTF-8 are refused.
 pub fn Call.param(c: Call, name: str) -> str fails { Error } {
     c.ctx.param(name) ?? fail Error.Rejected { status: 400u16, message: "Invalid URL: Invalid UTF-8 in `$name`" }
 }
 
-/// Axum's form content-type rule: after HTTP whitespace trimming the header value
+/// The form content-type rule: after HTTP whitespace trimming the header value
 /// starts with the exact lowercase media type. A charset or comma suffix is allowed;
 /// case changes are not.
 pub fn is_form_content_type(value: str) -> bool {
     value.starts_with("application/x-www-form-urlencoded")
 }
 
-/// Axum's `Bytes` body-limit rejection text.
+/// The body-limit rejection text.
 pub const BODY_LIMIT_MESSAGE: str = "Failed to buffer the request body: length limit exceeded"
 
-/// The 413 answer Axum's body extractor gives when a request body exceeds the route limit.
+/// The 413 answer when a request body exceeds the route limit.
 pub fn body_limit_response() -> http.Response {
     http.Response.text(413u16, BODY_LIMIT_MESSAGE.clone())
         .with_content_type("text/plain; charset=utf-8")
@@ -325,7 +325,7 @@ pub fn plan_body_limit(plan: http.BodyPlan) -> Option<u64> {
     }
 }
 
-/// The posted form. A body of another content type is refused as axum's `Form` does.
+/// The posted form. A body of another content type is refused.
 pub fn Call.form(c: Call) -> Form fails { Error } {
     let kind: str = c.ctx.header("Content-Type") ?? ""
     if !is_form_content_type(kind) {
@@ -344,7 +344,7 @@ pub fn Call.form(c: Call) -> Form fails { Error } {
 
 pub struct Form { priv fields: server.Fields }
 
-/// Validates the form the way serde's derived struct deserializer does: known fields
+/// Validates the form: known fields
 /// are checked for duplicates in wire order as they stream in, unknown fields are
 /// ignored, and required fields are then checked missing in struct order.
 pub fn Form.validate(f: Form, known: [str], required: [str]) fails { Error } {
@@ -378,9 +378,9 @@ priv fn validate_fields(fields: server.Fields, what: str, status: u16, known: [s
     }
 }
 
-/// A field the Rust struct marks `#[serde(default)]` or `Option`: the caller picks the default.
+/// An optional field: the caller picks the default.
 pub fn Form.get(f: Form, name: str) -> Option<str> { f.fields.get(name) }
-/// A field the Rust struct requires; a missing or repeated one is refused as axum's `Form` does.
+/// A required field; a missing or repeated one is refused.
 pub fn Form.need(f: Form, name: str) -> str fails { Error } {
     let all: Vec<str> = f.fields.all(name)
     if all.len() == 1u64 { return all[0].clone() }
@@ -454,7 +454,7 @@ priv fn signed_in(mut call: Call) -> server.Reply needs { Feature, Gate, ErrorPa
     }
 }
 
-/// The one request cycle, in the Rust order: htmx( same-origin( not-modified( sign-in( feature )))),
+/// The one request cycle, in this order: htmx( same-origin( not-modified( sign-in( feature )))),
 /// or the bare feature for a `Raw` route. The access level comes from the matched route, never from
 /// the path text. A wrong method goes through the layers of its path; an unknown path through none.
 pub fn answer(meta: http.RequestMeta, move req: http.Request, peer: Option<server.Peer>, trust_proxy: bool) -> server.Reply needs { Feature, Gate, ErrorPage, std.Log } {
@@ -474,7 +474,7 @@ pub fn answer(meta: http.RequestMeta, move req: http.Request, peer: Option<serve
     } else {
         web_layers(state, wanted, signed_in(mut call))
     }
-    // As from axum, `Allow` is on every answer to a wrong method, also on a 403 or a redirect.
+    // `Allow` is on every answer to a wrong method, also on a 403 or a redirect.
     let wrong: Option<http.Response> = match call.ctx.unmatched() {
         .Some(res) => .Some(res),
         .None => synthetic_wrong_method(call.ctx.route_id()),

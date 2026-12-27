@@ -1,14 +1,14 @@
-/// The Rust `keep_recipe_view` middleware, run from [[Gate.finish]] for every protected route.
+/// Keeping the recipe view across a POST, run from [[Gate.finish]] for every protected route.
 namespace web
 
 /// Keeps the cook on the view they posted from. The recipe page's forms answer with a
 /// redirect to the bare `/recipes/{id}`; when that was the page the form was posted from
 /// this puts the chart view, step and servings back on the Location. Works on every
-/// protected route, as Rust's middleware does.
+/// protected route.
 pub fn keep_recipe_view_response(call: Call, move res: http.Response) -> http.Response {
     let page: Option<(str, str)> = match call.ctx.method() {
         .Post => {
-            // Rust picks the first present header, then `.to_str().ok()`; a present but
+            // The first present header counts; a present but
             // non-ASCII HX-Current-URL does NOT fall back to Referer.
             let raw: Option<str> = if call.ctx.has_header("hx-current-url") {
                 call.ctx.header("hx-current-url")
@@ -94,7 +94,7 @@ fn parse_i64(text: str) -> Option<i64> {
     .Some(acc)
 }
 
-/// The checked view parts of a recipe page's query, in Rust's fixed order:
+/// The checked view parts of a recipe page's query, in a fixed order:
 /// `?view=chart&step=N&serves=N` or any part of it, else empty.
 pub fn recipe_view_query(query: str) -> str {
     let parts: Vec<str> = []

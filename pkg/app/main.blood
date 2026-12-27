@@ -178,7 +178,7 @@ priv fn search_backfill_scheduler() needs { Stop, base.Settings, embed.Embedding
 
 /// Binds a non-blocking IPv4 or IPv6 TCP listener (the same options as `http.BoundServer.bind`,
 /// including an ephemeral port when `port == 0`). `http.ServerConfig` only carries IPv4; binding
-/// the socket here lets `[::]` keep the kernel's dual-stack default like Rust's listener.
+/// the socket here lets `[::]` keep the kernel's dual-stack default.
 priv fn bind_http(host: server.Ip, port: u16, move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
     let addr: std.sys.SocketAddr = socket_addr_of(host, port)
     let fd: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -275,7 +275,7 @@ pub fn run_wired(
         pages.Pages.ErrorPage,
         base.Settings.Fixed(config.clone()),
         accounts.RateLimits.Memory,
-        // Passwords: pkg/secure's Argon2id service (Rust argon2 defaults).
+        // Passwords: pkg/secure's Argon2id service.
         secure.Crypto.Live,
         accounts.Passwords.Secure,
         groups.GroupLeaveHook,
@@ -484,7 +484,7 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
         }
         let level: std.log.Level = log_level_from(std.sys.Env.var("RUST_LOG") ?? "kindle_recipes=info")
         let db_path: str = database_path(cfg.database_url)
-        // Rust does not create a missing database directory.
+        // A missing database directory is not created.
         let slash: u64 = db_path.len()
         for i in 0u64..db_path.len() { if db_path.byte(i) == '/' { slash = i } }
         let db_dir: str = if slash < db_path.len() { if slash == 0u64 { "/" } else { db_path[0u64..slash].clone() } } else { "." }
@@ -574,7 +574,7 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
                         return 1u8
                     },
                 }
-                // Rust's startup takes a write lock (migrations), so a database held exclusively by
+                // Startup takes a write lock (migrations), so a database held exclusively by
                 // another process fails to start rather than serving reads until later.
                 let writable: Result<(), sql.Error> = try { sql.tx_write(|mut _tx: sql.Tx| -> () {})? }
                 match writable {

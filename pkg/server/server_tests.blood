@@ -319,7 +319,6 @@ test "a same-origin header that is not text is refused, not read as absent" {
     }
 }
 
-/// From `src/tests/htmx.rs`: a_flash_survives_responses_that_are_not_its_page,
 /// htmx_errors_land_in_the_main_column, a_form_shown_again_keeps_the_address_bar.
 test "the flash is cleared by its page only, and htmx headers follow method and status" {
     let flashed: HtmxState = HtmxState { htmx: false, had_flash: true, get: true }
@@ -332,7 +331,6 @@ test "the flash is cleared by its page only, and htmx headers follow method and 
     assert plain.header("hx-retarget") is .None && plain.header("hx-push-url") is .None
 }
 
-/// From `src/tests/htmx.rs`: flash_reads_only_short_lowercase_keys.
 test "flash_reads_only_short_lowercase_keys" {
     assert flash_key(["cleaner_saved"]) == "cleaner_saved"
     for forged in ["<script>", "Saved", "", "a%20b", "a;b", "a\r\nb"] {
@@ -372,7 +370,6 @@ test "only a 200 becomes a 304, and a cookie already set is not added again" {
     assert response_header_all(other, "Set-Cookie") == ["ss=1; Path=/", "s=old; Path=/"]
 }
 
-/// From `src/tests/auth.rs`: addresses_are_bucketed_per_ipv4_address_and_ipv6_64.
 test "addresses_are_bucketed_per_ipv4_address_and_ipv6_64" {
     assert t_bucket("192.0.2.1") == "192.0.2.1"
     assert t_bucket("::ffff:192.0.2.1") == "192.0.2.1"

@@ -10,7 +10,7 @@ pub const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000i64
 /// SHA-256 in lowercase hex, as `sessions.token_hash` stores it.
 pub fn token_hash(token: str) -> str { web.token_hash(token) }
 
-/// `str` as Rust's `str::trim` does (Unicode whitespace).
+/// Whether a Resend key and a usable public base URL are both configured.
 pub fn mail_recovery_enabled(config: base.Config) -> bool {
     let key_on: bool = match config.resend_api_key {
         .Some(k) => trim(k) != "",
@@ -23,7 +23,7 @@ pub fn mail_recovery_enabled(config: base.Config) -> bool {
     }
 }
 
-/// `src/mail.rs::public_base_url`: non-blank, parses as http(s) with a non-empty host.
+/// Non-blank http(s) URL with a non-empty host.
 priv fn valid_public_base_url(url: str) -> bool {
     let rest: str = if url.starts_with("http://") {
         url[7u64..url.len()].clone()
@@ -151,7 +151,7 @@ pub fn signed_in_user(ctx: server.Ctx) -> Option<str> needs { sql.Db, std.sys.Cl
     .Some(sessions[0u64].user_id.clone())
 }
 
-/// Whether a session was extended within the last 24 hours (Rust `extended_recently`).
+/// Whether a session was extended within the last 24 hours.
 pub fn extended_recently(expires_at: str) -> bool needs { std.sys.Clock } {
     let parsed: std.time.Timestamp = try { std.time.parse_rfc3339(expires_at)? } catch {
         std.Malformed { .. } => return false,
@@ -326,14 +326,14 @@ pub fn login_redirect(ctx: server.Ctx) -> server.Reply {
     server.full_page_redirect(ctx, "/login?next=${encode_query_value(target)}")
 }
 
-/// Loads every session hash into `web.LiveTokens` before the server listens (Rust's
-/// LiveTokens contract: load all rows at start; add/remove in step with every change).
 @derive(sql.Row)
 priv struct SessionHashOwnerRow {
     priv token_hash: str,
     priv user_id: str,
 }
 
+/// Loads every session hash into `web.LiveTokens` before the server listens (load all
+/// rows at start; add and remove in step with every change).
 pub fn load_live_tokens() -> u64 needs { sql.Db, web.LiveTokens, std.sys.Clock } fails { sql.Error } {
     let rows: Vec<SessionHashOwnerRow> = sql.query_as<SessionHashOwnerRow>("SELECT token_hash,user_id FROM sessions", [])?
     let expired: Vec<str> = expired_session_hashes(base.stamp())?
@@ -346,8 +346,8 @@ pub fn load_live_tokens() -> u64 needs { sql.Db, web.LiveTokens, std.sys.Clock }
     live
 }
 
-/// Removes expired session hashes from `web.LiveTokens` (the session rows stay for Rust's
-/// sign-in cleanup, but dead tokens must stop admitting large uploads). Called by the hourly
+/// Removes expired session hashes from `web.LiveTokens` (the session rows stay for
+/// the sign-in cleanup, but dead tokens must stop admitting large uploads). Called by the hourly
 /// prune loop.
 pub fn prune_live_tokens() -> u64 needs { sql.Db, web.LiveTokens, std.sys.Clock } fails { sql.Error } {
     let expired: Vec<str> = expired_session_hashes(base.stamp())?

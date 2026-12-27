@@ -47,7 +47,6 @@ priv fn req_ctx(raw: str) -> server.Ctx {
     }
 }
 
-/// From `src/tests/display.rs`: automatic_mode_uses_eink_only_on_a_kindle.
 test "automatic mode uses e-ink only on a Kindle" {
     assert parse_mode("auto") == .Some(.Auto)
     assert chosen_mode_of([]) is .Auto
@@ -58,7 +57,6 @@ test "automatic mode uses e-ink only on a Kindle" {
     assert is_kindle_of(.Some("kInDlE"))
 }
 
-/// From `src/tests/display.rs`: a_saved_mode_overrides_the_browser_check.
 test "a saved mode overrides the browser check" {
     assert uses_eink_for(chosen_mode_of(["eink"]), .Some(DESKTOP.clone()))
     assert !uses_eink_for(chosen_mode_of(["colour"]), .Some(KINDLE.clone()))
@@ -69,7 +67,6 @@ test "a saved mode overrides the browser check" {
     assert chosen_mode(ctx) is .Eink && uses_eink(ctx)
 }
 
-/// From `src/tests/display.rs`: display_css_imports_the_eink_sheet_only_in_eink_mode.
 test "display_css imports the e-ink sheet only in e-ink mode" {
     let eink_ctx: server.Ctx = req_ctx("GET /display.css HTTP/1.1\r\nHost: x\r\nCookie: recipe_display=eink\r\nUser-Agent: $DESKTOP\r\n\r\n")
     let eink: http.Response = display_css(eink_ctx)
@@ -83,7 +80,6 @@ test "display_css imports the e-ink sheet only in e-ink mode" {
     assert display_css_body(false) == ""
 }
 
-/// From `src/tests/display.rs`: display_css_is_served_without_signing_in.
 test "display_css is served without signing in, and healthz and static work" {
     provide {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
@@ -115,7 +111,6 @@ test "display_css is served without signing in, and healthz and static work" {
     }
 }
 
-/// From `src/tests/display.rs`: saving_a_mode_sets_or_clears_the_cookie.
 test "saving a mode sets or clears the cookie" {
     provide {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
@@ -148,7 +143,6 @@ test "saving a mode sets or clears the cookie" {
     }
 }
 
-/// From `src/tests/display.rs`: display_page_checks_the_saved_mode.
 test "display page checks the saved mode" {
     provide {
         std.sys.SystemFs, std.os.Libc, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live,
