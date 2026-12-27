@@ -7,13 +7,6 @@ priv const R_LIBRARY_VIEW: u32 = 2
 priv const R_FILING: u32 = 3
 priv const R_LIBRARY_SORT: u32 = 4
 
-fn sql_failure(e: sql.Error) -> web.Error {
-    match e {
-        sql.Error.NotFound => web.Error.NotFound,
-        _ => web.Error.Internal("database: $e"),
-    }
-}
-
 /// Trims a raw `?q=` value and caps it at 200 characters.
 pub fn normalize_query(raw: str) -> str {
     let trimmed: str = scale.trim_unicode(raw)
@@ -36,7 +29,7 @@ pub fn update_library_view(call: web.Call) -> server.Reply needs { sql.Db, std.s
     }
     try {
         settings.set_app_setting(call.session.user_id, VIEW_SETTING, view)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     server.Reply.redirect("/")
 }
 
@@ -70,7 +63,7 @@ pub fn update_filing(call: web.Call) -> server.Reply needs { sql.Db } fails { we
     let recipe_id: str = call.param("id")?
     try {
         library.set_recipe_pin(call.session.user_id, recipe_id, folder, cuisine)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     server.Reply.redirect("/recipes/$recipe_id")
 }
 
@@ -144,11 +137,11 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
     web.validate_query(fields, ["q", "folder"], [])?
     let raw_q: str = fields.get("q") ?? ""
     let query: str = normalize_query(raw_q)
-    let saved: str = try { saved_view(user_id)? } catch { e => fail sql_failure(e) }
+    let saved: str = try { saved_view(user_id)? } catch { e => fail base.sql_failure(e) }
     let view: Option<Shelf> = Shelf.from_key(saved)
-    let in_group: bool = try { library.in_group(user_id)? } catch { e => fail sql_failure(e) }
+    let in_group: bool = try { library.in_group(user_id)? } catch { e => fail base.sql_failure(e) }
     let group_view: bool = in_group && saved == VIEW_GROUP
-    let cards: Vec<library.LibraryCard> = try { library.library_cards(user_id)? } catch { e => fail sql_failure(e) }
+    let cards: Vec<library.LibraryCard> = try { library.library_cards(user_id)? } catch { e => fail base.sql_failure(e) }
     let total: u64 = cards.len()
     let open: Option<(Shelf, Folder)> = if query == "" {
         match fields.get("folder") {
@@ -167,7 +160,7 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
         let outcome: SearchResult = Search.find(user_id, query)
         // A query that names a folder lists that folder's recipes first.
         if match_query(query) is .Some((shelf, folder)) {
-            let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail sql_failure(e) }
+            let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail base.sql_failure(e) }
             recipes = take_folder(mut cards, filed, folder.slug)
         }
         let by_id: Map<str, library.LibraryCard> = Map.new<str, library.LibraryCard>()
@@ -178,7 +171,7 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
         results = true
         notice = outcome.notice
     } else if open is .Some((shelf, folder)) {
-        let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail sql_failure(e) }
+        let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail base.sql_failure(e) }
         recipes = take_folder(mut cards, filed, folder.slug)
         open_folder = .Some(views.OpenFolder { shelf: shelf.label(), name: folder.name, slug: folder.slug })
     } else {
@@ -191,12 +184,12 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
             _ => "",
         }
         if group_view {
-            recipes = try { library.group_cards(user_id)? } catch { e => fail sql_failure(e) }
+            recipes = try { library.group_cards(user_id)? } catch { e => fail base.sql_failure(e) }
             sort_a_to_z(mut recipes)
         } else {
             match view {
                 .Some(shelf) if total > 0u64 => {
-                    let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail sql_failure(e) }
+                    let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail base.sql_failure(e) }
                     stack_rows = stacks(shelf, filed, mut cards)
                 },
                 _ => {
@@ -208,13 +201,13 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
     }
     try {
         library.attach_ingredients(user_id, mut recipes)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     library.stamp_added(mut recipes)
     let update: Option<views.ModelUpdate> = .None
     if query == "" && open_folder is .None {
         let found: Option<model_updates.Update> = try {
             model_updates.pending(user_id)?
-        } catch { e => fail sql_failure(e) }
+        } catch { e => fail base.sql_failure(e) }
         if found is .Some(u) {
             update = .Some(views.ModelUpdate { current: u.current, newer: u.newer, rebuild: u.rebuild })
         }
@@ -245,7 +238,7 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
 }
 
 pub fn library_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter, pages.Pages } fails { web.Error } {
-    let onboarding: bool = try { settings.needs_ai_onboarding(call.session.user_id)? } catch { e => fail sql_failure(e) }
+    let onboarding: bool = try { settings.needs_ai_onboarding(call.session.user_id)? } catch { e => fail base.sql_failure(e) }
     if onboarding {
         return server.Reply.redirect("/onboarding")
     }

@@ -399,7 +399,7 @@ test "computed: plate initials and the servings links" {
         assert as_str(field(view.to_value(), "rim_facts")) == ""
     }
     // The count shown joins the choices even when the picker did not offer it.
-    let asked = Scale { original: .Some(16), serves: .Some(7), factor: 0.4375, query: "&serves=7", options: [4, 8, 16, 24, 32] }
+    let asked = Scale { original: .Some(16), serves: .Some(7), query: "&serves=7", options: [4, 8, 16, 24, 32] }
     let links = field(asked.to_value(), "links")
     let shown: [i64; 6] = [4, 7, 8, 16, 24, 32]
     for i in 0u64..6u64 {

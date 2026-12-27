@@ -139,6 +139,20 @@ pub fn UtcTime.format_rfc3339(t: UtcTime) -> str {
     out
 }
 
+/// `t` in UTC as every stored timestamp is written: chrono's `to_rfc3339`.
+pub fn stamp_of(t: std.time.Timestamp) -> str {
+    let at = std.time.utc(t)
+    UtcTime {
+        year: at.date.year,
+        month: at.date.month.to_u64().to_u8(),
+        day: at.date.day.to_u64().to_u8(),
+        hour: at.time.hour.to_u64().to_u8(),
+        minute: at.time.minute.to_u64().to_u8(),
+        second: at.time.second.to_u64().to_u8(),
+        nano: at.time.nano.to_u64(),
+    }.format_rfc3339()
+}
+
 /// The short English month name as chrono `%b` prints it.
 pub fn short_month(month: u8) -> str {
     match month {

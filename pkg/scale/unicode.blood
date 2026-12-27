@@ -131,6 +131,14 @@ pub fn lower_unicode(s: str) -> str {
     out
 }
 
+/// Rust `str::to_uppercase` (full Unicode 16.0 mappings).
+pub fn upper_unicode(s: str) -> str {
+    if s.is_ascii() { return std.text.ascii_upper_str(s) }
+    let out: str = ""
+    for cp: u32 in s.chars() { out.push(upper_unicode_char(cp)) }
+    out
+}
+
 /// Owned copy of a borrowed string slice.
 pub fn own_view(s: view str) -> str {
     let out: str = ""

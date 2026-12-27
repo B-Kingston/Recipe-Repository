@@ -211,24 +211,6 @@ pub layer PrototypeCache.Live: PrototypeCache needs { embed.Embeddings, SidecarH
     }
 }
 
-/// Readiness marker for the live search wiring. The default reports not ready so a build that
-/// forgets the live layer cannot silently pretend searches and folders work; `main` refuses to
-/// start while any required hook is not ready.
-pub shareable service SearchRuntime default SearchRuntime.Missing {
-    fn ready() -> bool;
-}
-
-pub layer SearchRuntime.Missing: SearchRuntime {
-    fn ready() -> bool { false }
-}
-
-/// Names of required search hooks whose provided layer is not ready.
-pub fn missing_hooks() -> Vec<str> needs { SearchRuntime } {
-    let out: Vec<str> = []
-    if !SearchRuntime.ready() { out.push("SearchRuntime") }
-    out
-}
-
 pub fn configured_embedder() -> Option<embed.Embedder> needs { base.Settings } {
     embed.from_url(base.Settings.config().embedding_url)
 }
@@ -332,12 +314,10 @@ priv fn sort_live(user_id: str) -> home.SortResult needs {
 }
 
 /// The live `home.Search` and `home.Sorter` layers over this package and the sidecar.
-pub layer Library.Live: home.Search, home.Sorter, SearchRuntime needs {
+pub layer Library.Live: home.Search, home.Sorter needs {
     base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings,
     SidecarHealth, web.Jobs, std.Log,
 } {
-    fn ready() -> bool { true }
-
     fn find(user_id: str, query: str) -> home.SearchResult { find_live(user_id, query) }
 
     fn vectors(user_id: str) -> Map<str, Vec<f32>> { vectors_live(user_id) }

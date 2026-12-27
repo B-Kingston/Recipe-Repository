@@ -20,7 +20,7 @@ does not compile. Nothing is checked at start-up.
 | `groups.SettingsPage` (`groups/feature.blood`) | Render the Settings page with the group block and extras | `setup.SettingsPageHandler` | `setup/settings.blood` |
 | `setup.EndpointModels` (`setup/service.blood`) | List the models of a configured endpoint and check its key | `aiworker.EndpointModels.Live` | `aiworker/live.blood` |
 | `setup.DevicesPanel` (`setup/service.blood`) | Settings → Devices data and pairing form | `syncapi.DevicesPanel` | `syncapi/devices.blood` |
-| `search.SearchRuntime` (`search/runtime.blood`) | Search, sorting and folder/cuisine prototypes over `embed` + index store | `search.Library.Live` | `search/runtime.blood` |
+| `home.Search`, `home.Sorter` (`home/search.blood`, `home/sorter.blood`) | Search, sorting and folder/cuisine prototypes over `embed` + index store | `search.Library.Live` | `search/runtime.blood` |
 | `photos.PhotoJobs` (`photos/jobs.blood`) | Start recipe thumbnail/moment jobs and advertise capabilities | `MediaPhotoJobs` | `app/media_hooks.blood` + `mediapages` |
 | `recipes.RecipeHooks` (`recipes/hooks.blood`) | Recipe-page data seam: notes/filing/moments/thumbnail state and refresh; chat is built only by `chat.load_panel` | `MediaRecipeHooks` → `recipes.RecipeHooks.Library` | `mediapages/work.blood` wrapping `recipes/hooks.blood` |
 

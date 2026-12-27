@@ -1,6 +1,5 @@
-/// The embedding-backed Sort now action. `Sorter.None` is the default without a
-/// sidecar: no button, and a direct POST answers sort_failed. `pkg/search` has
-/// the live layer.
+/// The embedding-backed Sort now action; `pkg/search` has the live layer. `Sorter.None` acts as
+/// without a sidecar (no button, a POST answers sort_failed), for tests only.
 namespace home
 
 @derive(Copy, std.Eq, std.Show)
@@ -14,10 +13,10 @@ pub enum SortResult {
 }
 
 /// What `POST /library/sort` needs.
-pub shareable service Sorter default Sorter.None {
+pub shareable service Sorter {
     /// Whether a sidecar is configured, so Not sorted yet shows Sort now.
     fn available() -> bool;
-    /// Runs the sort for one account; the default without a sidecar fails.
+    /// Runs the sort for one account; fails without a sidecar.
     fn sort(user_id: str) -> SortResult;
 }
 

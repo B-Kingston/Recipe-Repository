@@ -11,13 +11,6 @@ priv const R_EXPORT_ONE: u32 = 4
 const FORMAT: str = "recipe-repository"
 const VERSION: u64 = 1u64
 
-fn sql_failure(e: sql.Error) -> web.Error {
-    match e {
-        sql.Error.NotFound => web.Error.NotFound,
-        _ => web.Error.Internal("database: $e"),
-    }
-}
-
 fn bytes_vec(d: [u8]) -> Vec<u8> {
     let v: Vec<u8> = Vec.with_capacity<u8>(d.len)
     for b in d { v.push(b) }
@@ -1114,7 +1107,7 @@ priv fn json_download(filename: str, entries: Vec<library.RecipeData>) -> server
 pub fn export_all(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let entries: Vec<library.RecipeData> = try {
         library.export_library_data(call.session.user_id)?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     let stamp: str = library.stamp_now()
     let date: str = stamp[0u64..10u64].clone()
     json_download("recipes-$date.json", entries)
@@ -1122,7 +1115,7 @@ pub fn export_all(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock 
 
 pub fn export_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let id: str = call.param("id")?
-    let data: library.RecipeData = try { library.recipe_data(call.session.user_id, id)? } catch { e => fail sql_failure(e) }
+    let data: library.RecipeData = try { library.recipe_data(call.session.user_id, id)? } catch { e => fail base.sql_failure(e) }
     let stem: str = file_stem(data.title)
     json_download("$stem.json", [data])
 }
@@ -1137,7 +1130,7 @@ pub fn page(call: web.Call) -> server.Reply needs { sql.Db, pages.Pages, site.He
 }
 
 priv fn library_data_page(call: web.Call, notice: str, errors: Vec<str>) -> server.Reply needs { sql.Db, pages.Pages, site.HealthDetail } fails { web.Error } {
-    let ids: Vec<str> = try { library.library_ids(call.session.user_id)? } catch { e => fail sql_failure(e) }
+    let ids: Vec<str> = try { library.library_ids(call.session.user_id)? } catch { e => fail base.sql_failure(e) }
     let health: site.HealthStatus = site.HealthDetail.health()
     let view: views.LibraryDataView = views.LibraryDataView {
         account_menu: .None,
@@ -1150,16 +1143,8 @@ priv fn library_data_page(call: web.Call, notice: str, errors: Vec<str>) -> serv
     pages.Pages.library_data(call, move view, 200u16)?
 }
 
-priv fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
-    let content_type: str = ctx.header("Content-Type") ?? ""
-    match (try { multipart.boundary_of(content_type)? }) {
-        .Ok(b) => b,
-        .Err(_) => fail web.Error.Rejected { status: 400u16, message: multipart.INVALID_BOUNDARY_MESSAGE },
-    }
-}
-
 pub fn import(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, photos.Images, pages.Pages, site.HealthDetail, web.Jobs } fails { web.Error } {
-    let boundary: str = boundary_for(call.ctx)?
+    let boundary: str = photos.boundary_for(call.ctx)?
     let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.import())
     let upload: Vec<u8> = []
     let done: bool = false
@@ -1199,7 +1184,7 @@ pub fn import(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std
     }
     try {
         save(call.session.user_id, normalized.view_of())?
-    } catch { e => fail sql_failure(e) }
+    } catch { e => fail base.sql_failure(e) }
     server.flash_redirect("/settings/library-data#library-data-import", "library_imported")
 }
 

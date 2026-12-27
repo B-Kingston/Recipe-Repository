@@ -87,7 +87,6 @@ test "home.Search and home.Sorter live layers answer search, vectors, prototypes
         IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline,
         web.JobHooks.None, web.Jobs.Memory, SidecarHealth.Open, PrototypeCache.Live, search.Library.Live,
     } {
-        assert SearchRuntime.ready() && missing_hooks().len() == 0u64
         TestIndexCtrl.reset()
         embed.TestCtrl.reset()
         let now: str = "2026-01-01T00:00:00+00:00"
@@ -238,9 +237,3 @@ test "one recipe that always fails runs the background job once and never loops"
     }
 }
 
-test "the missing search runtime layer is not ready" {
-    provide { SearchRuntime.Missing } {
-        assert !SearchRuntime.ready()
-        assert missing_hooks() == ["SearchRuntime"]
-    }
-}

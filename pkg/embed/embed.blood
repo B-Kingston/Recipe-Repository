@@ -137,28 +137,6 @@ pub fn Embedder.embed_cancelled(e: Embedder, inputs: Vec<Input>, cancel: std.tas
     vectors
 }
 
-/// Waits until the sidecar embeds a probe text, retrying every 30 s for up to half an hour.
-pub fn Embedder.wait_until_ready(e: Embedder) -> bool needs { Embeddings, std.sys.Clock, std.Log } {
-    let attempt: u32 = 1u32
-    while attempt <= STARTUP_ATTEMPTS {
-        let probe: Vec<Input> = [Input.Text(query("ready"))]
-        let failure: str = try {
-            let _ = e.embed(probe)?;
-            ""
-        } catch { Error { message } => message }
-        if failure == "" { return true }
-        std.Log.warn("Embedding service is not ready", [
-            std.log.Field.Uint("attempt", attempt.to_u64()),
-            std.log.Field.Str("error", failure),
-        ])
-        if attempt < STARTUP_ATTEMPTS {
-            std.sys.Clock.sleep(std.time.Duration { ns: STARTUP_RETRY_NS.to_i64() })
-        }
-        attempt = attempt + 1u32
-    }
-    false
-}
-
 priv fn quiet_nan(x: f32) -> f32 {
     std.f32.from_bits(x.to_bits() | 0x0040_0000u32)
 }

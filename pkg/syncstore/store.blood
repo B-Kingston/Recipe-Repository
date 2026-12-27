@@ -559,7 +559,7 @@ priv const DAY_NS: i64 = 86_400_000_000_000i64
 
 /// `t` as `YYYY-MM-DDTHH:MM:SS+00:00`, the form `sync_docs.deleted_at` stores.
 priv fn seconds_stamp(t: std.time.Timestamp) -> str {
-    library.stamp_of(std.time.Timestamp { ns: std.i64.div_floor(t.ns, 1_000_000_000i64) * 1_000_000_000i64 })
+    scale.stamp_of(std.time.Timestamp { ns: std.i64.div_floor(t.ns, 1_000_000_000i64) * 1_000_000_000i64 })
 }
 
 /// Prunes tombstones older than 180 days, recording each account's highest pruned
@@ -568,7 +568,7 @@ priv fn seconds_stamp(t: std.time.Timestamp) -> str {
 pub fn prune(now: str) -> u64 needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let at: std.time.Timestamp = try { std.time.parse_rfc3339(now)? } catch { std.Malformed { .. } => std.sys.Clock.wall() }
     let cutoff: str = seconds_stamp(std.time.Timestamp { ns: at.ns - TOMBSTONE_DAYS * DAY_NS })
-    let upload_cutoff: str = library.stamp_of(std.time.Timestamp { ns: at.ns - DAY_NS })
+    let upload_cutoff: str = scale.stamp_of(std.time.Timestamp { ns: at.ns - DAY_NS })
     tx_write_web<u64, web.Error>(|mut tx: sql.Tx| -> u64 {
         provide { sql.InTx(tx.id()) } {
             let rows: Vec<HorizonRow> = q_all(sql"

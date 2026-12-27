@@ -5,39 +5,8 @@ namespace base
 /// Every stored timestamp has this form, and they are compared as text.
 pub fn stamp() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall()) }
 
-/// `t` in UTC with 0, 3, 6 or 9 fraction digits, then `+00:00` (chrono's `to_rfc3339`, the form
-/// existing databases hold).
-pub fn stamp_of(t: std.time.Timestamp) -> str {
-    let dt = std.time.utc(t)
-    let out: str = std.time.format_date(dt.date)
-    out.push("T")
-    push_two(mut out, dt.time.hour.to_u64())
-    out.push(":")
-    push_two(mut out, dt.time.minute.to_u64())
-    out.push(":")
-    push_two(mut out, dt.time.second.to_u64())
-    let nano = dt.time.nano.to_u64()
-    if nano > 0 {
-        out.push(".")
-        if nano % 1_000_000 == 0 {
-            push_padded(mut out, nano / 1_000_000, 3)
-        } else if nano % 1000 == 0 {
-            push_padded(mut out, nano / 1000, 6)
-        } else {
-            push_padded(mut out, nano, 9)
-        }
-    }
-    out.push("+00:00")
-    out
-}
-
-priv fn push_two(mut out: str, n: u64) { push_padded(mut out, n, 2) }
-
-priv fn push_padded(mut out: str, n: u64, width: u64) {
-    let digits: str = "$n"
-    for _ in digits.len()..width { out.push("0") }
-    out.push(digits)
-}
+/// `t` in the form of [[stamp]].
+pub fn stamp_of(t: std.time.Timestamp) -> str { scale.stamp_of(t) }
 
 /// A new random (version 4) UUID as text.
 pub fn new_id() -> str needs { std.sys.Random } fails { web.Error } {

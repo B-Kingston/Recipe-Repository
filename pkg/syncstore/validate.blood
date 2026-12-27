@@ -421,7 +421,7 @@ pub fn clamped_timestamp(text: str) -> Option<str> needs { std.sys.Clock } {
     let limit: i64 = std.i64.div_floor(now.ns, 1_000_000_000i64) + 86_400i64
     let seconds: i64 = epoch_seconds(stamp)
     let ahead: bool = seconds > limit || (seconds == limit && stamp.nano > 0u64)
-    .Some(if ahead { library.stamp_of(now) } else { stamp.format_rfc3339() })
+    .Some(if ahead { scale.stamp_of(now) } else { stamp.format_rfc3339() })
 }
 
 /// Seconds since 1970; a leap second (`:60`) counts as the next second.

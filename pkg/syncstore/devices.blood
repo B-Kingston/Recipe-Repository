@@ -202,8 +202,8 @@ pub fn count_devices(user_id: str) -> i64 needs { sql.Db } fails { web.Error } {
 /// only its hash with a 10-minute expiry, and return the code.
 pub fn create_pair_code(user_id: str) -> CreatedPairCode needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
     let now: std.time.Timestamp = std.sys.Clock.wall()
-    let now_text: str = library.stamp_of(now)
-    let expires_at: str = library.stamp_of(std.time.Timestamp { ns: now.ns + PAIR_MINUTES * 60i64 * 1_000_000_000i64 })
+    let now_text: str = scale.stamp_of(now)
+    let expires_at: str = scale.stamp_of(std.time.Timestamp { ns: now.ns + PAIR_MINUTES * 60i64 * 1_000_000_000i64 })
     tx_write_web<CreatedPairCode, web.Error>(|mut tx: sql.Tx| -> CreatedPairCode {
         provide { sql.InTx(tx.id()) } {
             let _ = q_exec(sql"DELETE FROM sync_pair_codes WHERE user_id = $user_id")?
