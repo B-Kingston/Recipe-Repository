@@ -111,13 +111,6 @@ pub fn update_session_expiry(token_hash: str, expires_at: str) -> i64 needs { sq
     sql.exec("UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2", [sql.text(expires_at), sql.text(token_hash)])?
 }
 
-pub fn all_session_hashes() -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions", [])?
-    let out: Vec<str> = Vec.with_capacity(rows.len())
-    for r in rows { out.push(r.token_hash.clone()) }
-    out
-}
-
 pub fn session_hashes_for_user(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions WHERE user_id = ?1", [sql.text(user_id)])?
     let out: Vec<str> = Vec.with_capacity(rows.len())
@@ -134,10 +127,6 @@ pub fn expired_session_hashes(now: str) -> Vec<str> needs { sql.Db } fails { sql
 
 pub fn delete_expired_sessions(now: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.exec("DELETE FROM sessions WHERE expires_at <= ?1", [sql.text(now)])?
-}
-
-pub fn delete_sessions_for_user(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(user_id)])?
 }
 
 /// Users in `ids`, ordered by `username COLLATE NOCASE, username` (Rust `load_account_menu`).

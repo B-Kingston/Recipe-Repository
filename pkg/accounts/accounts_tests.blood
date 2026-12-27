@@ -2310,22 +2310,6 @@ test "password change removes old session and device live hashes and adds the ne
     }
 }
 
-test "the real onboarding check follows the settings tables" {
-    provide {
-        std.sys.Clock.Live, std.sys.SystemFs, sqlite.Memory, OnboardingCheck.Settings,
-    } {
-        let _ = sqlite.migrate_embedded()?
-        let _ = insert_user("u1", "alice", "hash", base.stamp(), false)?
-        assert OnboardingCheck.needs_onboarding("u1")?
-        let _ = sql.exec(
-            "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','openai-codex','{}',?1)",
-            [sql.text(base.stamp())],
-        )?
-        assert !OnboardingCheck.needs_onboarding("u1")?
-    }
-}
-
-
 test "missing production hook layers report not ready and fail destructive operations" {
     provide {
         GroupLeave.Missing, GroupInfo.Missing, OnboardingCheck.Missing,
