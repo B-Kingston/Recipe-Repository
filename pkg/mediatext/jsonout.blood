@@ -252,7 +252,7 @@ pub fn parse_json_output(bytes: [u8]) -> std.json.Value fails { JsonOutputError 
         std.Malformed { .. } => .None,
     }
     if raw_opt is .Some(raw) {
-        if serde_json_syntax_error_view(raw) is .None {
+        if serde_json_syntax_error(raw) is .None {
             return pj_parse_valid(raw)
         }
     }
@@ -265,11 +265,11 @@ pub fn parse_json_output(bytes: [u8]) -> std.json.Value fails { JsonOutputError 
         // Known safe divergence from Rust (review item 10): the original slices
         // `&text[start..=end]` and panics when `}` precedes `{`. Return the serde error for an
         // empty slice instead of trapping.
-        let message: str = serde_json_syntax_error_view("") ?? "EOF while parsing a value at line 1 column 0"
+        let message: str = serde_json_syntax_error("") ?? "EOF while parsing a value at line 1 column 0"
         fail JsonOutputError.Malformed { message: message }
     }
     let piece: view str = text[start..end + 1]
-    if serde_json_syntax_error_view(piece) is .Some(message) {
+    if serde_json_syntax_error(piece) is .Some(message) {
         fail JsonOutputError.Malformed { message: message }
     }
     pj_parse_valid(piece)
@@ -320,7 +320,7 @@ pub fn parse_transcript_segments(value: std.json.Value) -> Vec<TranscriptSegment
         }
         let text: str = match text_opt { .Some(t) => t, .None => "" }
         let start_opt: Option<f64> = match obj_field(entry, "start") {
-            .Some(sv2) => json_f64_view(sv2),
+            .Some(sv2) => json_f64(sv2),
             .None => .None,
         }
         let valid: bool = false
@@ -333,7 +333,7 @@ pub fn parse_transcript_segments(value: std.json.Value) -> Vec<TranscriptSegment
         kept_chars = std.u64.wrapping_add(kept_chars, std.text.char_count(text))
         if kept_chars > TRANSCRIPT_MAX_CHARS { break }
         let end_opt: Option<f64> = match obj_field(entry, "end") {
-            .Some(ev) => json_f64_view(ev),
+            .Some(ev) => json_f64(ev),
             .None => .None,
         }
         let end: f64 = match end_opt {
@@ -392,7 +392,7 @@ pub fn parse_probe_json(value: std.json.Value) -> VideoProbe fails { ProbeError 
                 }
                 let parsed: Option<f64> = match from_text {
                     .Some(f) => .Some(f),
-                    .None => json_f64_view(dur),
+                    .None => json_f64(dur),
                 }
                 match parsed {
                     .Some(f) => if std.f64.is_finite(f) && f > 0.0 { .Some(f) } else { .None },

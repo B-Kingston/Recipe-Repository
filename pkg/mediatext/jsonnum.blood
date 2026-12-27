@@ -216,26 +216,10 @@ priv fn scan_serde_number(b: [u8], pos0: u64) -> NumScan fails { NumErr } {
     jn_number_start(positive, b, p)?
 }
 
-priv fn trim_ascii_ws(s: view str) -> view str {
-    let n: u64 = s.len()
-    let a: u64 = 0
-    while a < n {
-        let c: u8 = s.byte(a)
-        if c == 32 || c == 9 || c == 10 || c == 13 { a += 1 } else { break }
-    }
-    let b: u64 = n
-    while b > a {
-        let c: u8 = s.byte(b - 1)
-        if c == 32 || c == 9 || c == 10 || c == 13 { b -= 1 } else { break }
-    }
-    s[a..b]
-}
-
 priv fn serde_number_f64_view(text: view str) -> Option<f64> {
-    let t: view str = trim_ascii_ws(text)
-    let n: u64 = t.len()
+    let n: u64 = text.len()
     if n == 0 { return Option.None }
-    let b: [u8] = t
+    let b: [u8] = text
     try {
         let scan: NumScan = scan_serde_number(b, 0)?
         if scan.end == n { Option.Some(scan.value) } else { Option.None }
@@ -244,22 +228,8 @@ priv fn serde_number_f64_view(text: view str) -> Option<f64> {
     }
 }
 
-/// Parses one JSON number token as serde_json 1.0.151 (without `float_roundtrip`) sees it.
-/// JSON whitespace around the token is accepted and ignored; anything else outside it is not.
-pub fn serde_json_number_f64(text: str) -> Option<f64> {
-    serde_number_f64_view(text)
-}
-
 /// A JSON value's number as f64 using serde_json's exact parser.
-pub fn json_f64(value: std.json.Value) -> Option<f64> {
-    match value {
-        .Number { value: n } => serde_number_f64_view(n.text),
-        _ => Option.None,
-    }
-}
-
-/// Internal borrowed-Value form used by the media parsers to avoid copying JSON values.
-priv fn json_f64_view(value: view std.json.Value) -> Option<f64> {
+pub fn json_f64(value: view std.json.Value) -> Option<f64> {
     match value {
         .Number { value: n } => serde_number_f64_view(n.text),
         _ => Option.None,

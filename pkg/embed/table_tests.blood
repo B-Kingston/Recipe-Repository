@@ -76,9 +76,7 @@ test "embed mutation tables: JSON escaping, response ordering and readable error
         ("\u{001f}", "\\u001f"),
     ]
     for (raw, expected) in cases {
-        let out: str = ""
-        push_json_string(mut out, raw)
-        assert out == "\"$expected\""
+        assert request_json([Input.Text(raw.clone())]) == "{\"encoding_format\":\"float\",\"input\":[\"$expected\"]}"
     }
     let body: str = request_json([Input.Text("a\\b")])
     assert body.contains("\"a\\\\b\"")

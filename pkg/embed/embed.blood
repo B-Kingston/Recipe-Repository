@@ -163,8 +163,7 @@ priv fn quiet_nan(x: f32) -> f32 {
     std.f32.from_bits(x.to_bits() | 0x0040_0000u32)
 }
 
-/// One rounded f32 multiply, with the NaN payload Rust's baseline x86 code returns
-/// (the right operand when both are NaN) and without FMA contraction.
+/// One rounded f32 multiply without FMA contraction, keeping the left operand's NaN payload.
 pub fn mul(a: f32, b: f32) -> f32 {
     let a_nan: bool = std.f32.is_nan(a)
     let b_nan: bool = std.f32.is_nan(b)
@@ -186,19 +185,7 @@ pub fn add(a: f32, b: f32) -> f32 {
     std.f32.black_box(a + b)
 }
 
-/// One rounded f32 subtract, without FMA contraction.
-pub fn sub(a: f32, b: f32) -> f32 {
-    let a_nan: bool = std.f32.is_nan(a)
-    let b_nan: bool = std.f32.is_nan(b)
-    if a_nan {
-        if b_nan { return quiet_nan(b) }
-        return quiet_nan(a)
-    }
-    if b_nan { return quiet_nan(b) }
-    std.f32.black_box(a - b)
-}
-
-/// Scales a vector to unit length (a zero vector stays zero). Rust's `sum::<f32>()` starts at -0.0.
+/// Scales a vector to unit length (a zero vector stays zero). The sum starts at -0.0.
 pub fn normalize(mut vector: Vec<f32>) {
     let sum: f32 = -0.0f32
     let finite: bool = true
@@ -212,9 +199,7 @@ pub fn normalize(mut vector: Vec<f32>) {
     }
     let norm: f32 = sum.sqrt()
     if norm > 0.0f32 {
-        for i in 0..vector.len() {
-            vector[i] = vector[i] / norm
-        }
+        for x in mut vector { x = x / norm }
     }
 }
 
@@ -268,32 +253,6 @@ pub fn dot4(query: [f32], a: [f32], b: [f32], c: [f32], d: [f32]) -> (f32, f32, 
     (r0, r1, r2, r3)
 }
 
-/// Little-endian f32 bytes for a BLOB column.
-pub fn to_blob(vector: [f32]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity<u8>(vector.len() * 4u64)
-    for v in vector {
-        let bits: u32 = v.to_bits()
-        out.push((bits & 255u32).to_u8())
-        out.push(((bits >> 8u32) & 255u32).to_u8())
-        out.push(((bits >> 16u32) & 255u32).to_u8())
-        out.push(((bits >> 24u32) & 255u32).to_u8())
-    }
-    out
-}
-
-/// Reads a stored vector; `None` when the BLOB is not a full vector.
-pub fn from_blob(bytes: [u8]) -> Option<Vec<f32>> {
-    if bytes.len() != DIMENSIONS * 4u64 { return .None }
-    let out: Vec<f32> = Vec.with_capacity<f32>(DIMENSIONS)
-    let at: u64 = 0u64
-    while at < bytes.len() {
-        let bits: u32 = std.bytes.load_u32_le(bytes, at)
-        out.push(std.f32.from_bits(bits))
-        at += 4u64
-    }
-    .Some(out)
-}
-
 /// First `limit` characters of `text`.
 pub fn take_chars(text: str, limit: u64) -> str {
     let out: str = ""
@@ -308,56 +267,14 @@ pub fn take_chars(text: str, limit: u64) -> str {
     out
 }
 
-/// Appends `s` as a JSON string exactly as serde_json writes one.
-pub fn push_json_string(mut out: str, s: str) {
-    out.push("\"")
-    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
-    let at: u64 = 0u64
-    while at < s.len() {
-        let b: u8 = s.byte(at)
-        if b == '"' {
-            out.push("\\\"")
-            at += 1u64
-        } else if b == '\\' {
-            out.push("\\\\")
-            at += 1u64
-        } else if b == '\n' {
-            out.push("\\n")
-            at += 1u64
-        } else if b == '\r' {
-            out.push("\\r")
-            at += 1u64
-        } else if b == '\t' {
-            out.push("\\t")
-            at += 1u64
-        } else if b == 8u8 {
-            out.push("\\b")
-            at += 1u64
-        } else if b == 12u8 {
-            out.push("\\f")
-            at += 1u64
-        } else if b < 0x20u8 {
-            out.push("\\u00")
-            out.push_byte(hex[(b >> 4u8).to_u64()] & 127u8)
-            out.push_byte(hex[(b & 15u8).to_u64()] & 127u8)
-            at += 1u64
-        } else {
-            let d: std.text.Decoded = std.text.decode_char(s, at)
-            out.push(s[at..at + d.len])
-            at += d.len
-        }
-    }
-    out.push("\"")
-}
-
-/// The exact request JSON bytes for one batch: serde_json's sorted-key compact JSON.
+/// The request body for one batch: compact JSON with sorted keys.
 pub fn request_json(inputs: [Input]) -> str {
     let out: str = ""
     out.push("{\"encoding_format\":\"float\",\"input\":[")
     for i in 0..inputs.len() {
         if i > 0u64 { out.push(",") }
         match inputs[i] {
-            .Text(text) => push_json_string(mut out, text),
+            .Text(text) => out.push(std.json.encode(text)),
             .Image(jpeg) => {
                 out.push("{\"content\":[{\"image_url\":{\"url\":\"data:image/jpeg;base64,")
                 out.push(std.enc.base64_str(jpeg, std.enc.Base64.Standard))
@@ -411,7 +328,7 @@ pub fn parse_response(bytes: [u8], expected: u64) -> Vec<Vec<f32>> fails { Error
     let doc: std.json.Doc = try {
         std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject })?
     } catch {
-        e => fail Error { message: "embedding service sent invalid JSON: ${json_error_text(e)}" },
+        e => fail Error { message: "embedding service sent invalid JSON: invalid data" },
     }
     let root: std.json.DocNode = doc.root()
     let data: std.json.DocNode = match root.get("data") {
@@ -441,7 +358,7 @@ pub fn parse_response(bytes: [u8], expected: u64) -> Vec<Vec<f32>> fails { Error
         }
         rows.push(RawRow { index, vector: move vector })
     }
-    // Rust's sort_by_key is stable, so rows with equal indexes keep reply order.
+    // Stable, so rows with equal indexes keep reply order.
     rows.sort_by_key(|row: RawRow| -> u64 { row.index })
     validate_vectors(rows, expected)?
 }
@@ -461,11 +378,7 @@ pub fn endpoint_url(base_url: str) -> str {
     "$base/v1/embeddings"
 }
 
-priv fn json_error_text(e: std.json.Bad) -> str {
-    "invalid data"
-}
-
-/// Rust `reqwest::StatusCode` Display: "500 Internal Server Error", "599 <unknown status code>".
+/// A status with its reason phrase: "500 Internal Server Error", "599 <unknown status code>".
 pub fn status_display(code: u16) -> str {
     let reason: str = match code {
         100u16 => "Continue", 101u16 => "Switching Protocols", 102u16 => "Processing", 103u16 => "Early Hints",
@@ -629,14 +542,6 @@ pub fn synthetic_vector(text: str, model: u64) -> Vec<f32> {
     let v: Vec<f32> = move out
     normalize(mut v)
     v
-}
-
-priv fn number_u64(text: str) -> u64 {
-    try { std.json.decode<u64>(text.clone())? } catch { std.json.Bad { .. } => 0u64 }
-}
-
-priv fn number_f64(text: str) -> Option<f64> {
-    try { Option.Some(std.json.decode<f64>(text.clone())?) } catch { std.json.Bad { .. } => Option.None }
 }
 
 priv fn input_key(input: Input) -> str {

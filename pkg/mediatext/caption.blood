@@ -48,10 +48,6 @@ pub fn string_field(value: std.json.Value, field: str) -> Option<str> {
     }
 }
 
-priv fn value_f64(value: view std.json.Value) -> Option<f64> {
-    json_f64(value)
-}
-
 priv fn obj_field(value: view std.json.Value, key: str) -> Option<view std.json.Value> {
     std.json.Value.get_view(value, key)
 }
@@ -72,7 +68,7 @@ pub fn whole_seconds(seconds: f64) -> Option<u64> {
 
 pub fn metadata_duration(metadata: std.json.Value) -> Option<u64> {
     match obj_field(metadata, "duration") {
-        .Some(v) => match value_f64(v) {
+        .Some(v) => match json_f64(v) {
             .Some(f) => whole_seconds(f),
             .None => .None,
         },

@@ -1,0 +1,16 @@
+namespace library;
+
+test "vectors round-trip through little-endian BLOBs and partial ones are refused" {
+    let short_blob = to_blob([1.0f32, -2.0f32])
+    assert short_blob.len() == 8u64
+    assert from_blob(short_blob) is .None
+    let full: Vec<f32> = []
+    for i in 0..EMBEDDING_DIMENSIONS { full.push((i % 7u64).to_f32() - 3.0f32) }
+    let blob = to_blob(full)
+    assert blob.len() == EMBEDDING_DIMENSIONS * 4u64
+    match from_blob(blob) {
+        .Some(vector) => assert vector.len() == EMBEDDING_DIMENSIONS && vector[0u64] == -3.0f32 && vector[6u64] == 3.0f32,
+        .None => assert false,
+    }
+    assert from_blob(b"short") is .None
+}

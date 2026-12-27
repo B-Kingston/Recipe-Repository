@@ -77,11 +77,7 @@ pub struct SlotCapture {
 }
 
 /// One engine frame result read into rows.
-pub fn frame_rows(frame: std.json.Value) -> Vec<OcrRow> {
-    frame_rows_view(frame)
-}
-
-priv fn frame_rows_view(frame: view std.json.Value) -> Vec<OcrRow> {
+pub fn frame_rows(frame: view std.json.Value) -> Vec<OcrRow> {
     let rows: Vec<OcrRow> = Vec.new()
     let lines_opt: Option<view std.json.Value> = obj_field(frame, "lines")
     if lines_opt is .Some(lines_val) {
@@ -98,7 +94,7 @@ priv fn frame_rows_view(frame: view std.json.Value) -> Vec<OcrRow> {
                 }
                 if text_opt is .Some(ts) {
                     let score: Option<f64> = match obj_field(line, "score") {
-                        .Some(sv) => json_f64_view(sv),
+                        .Some(sv) => json_f64(sv),
                         .None => .None,
                     }
                     rows.push(OcrRow { text: ts, score: score })
@@ -134,12 +130,8 @@ priv fn frame_rows_view(frame: view std.json.Value) -> Vec<OcrRow> {
 }
 
 /// Reads one engine frame result. `None` when the frame carries no text at all.
-pub fn frame_capture(frame: std.json.Value) -> Option<SlotCapture> {
-    frame_capture_view(frame)
-}
-
-priv fn frame_capture_view(frame: view std.json.Value) -> Option<SlotCapture> {
-    let rows: Vec<OcrRow> = frame_rows_view(frame)
+pub fn frame_capture(frame: view std.json.Value) -> Option<SlotCapture> {
+    let rows: Vec<OcrRow> = frame_rows(frame)
     let raw: str = ""
     let i: u64 = 0
     let kept: u64 = 0
@@ -1711,10 +1703,10 @@ pub fn clean_ocr_batch(value: std.json.Value, default_step_seconds: f64) -> Vec<
     let index: u64 = 0
     while index < count {
         if arr_elem(frames, index) is .Some(frame) {
-            if frame_capture_view(frame) is .Some(capture) {
+            if frame_capture(frame) is .Some(capture) {
                 if capture.cleaned is .Some(cleaned) {
                     let sec_opt: Option<f64> = match obj_field(frame, "seconds") {
-                        .Some(sv) => json_f64_view(sv),
+                        .Some(sv) => json_f64(sv),
                         .None => Option.None,
                     }
                     let seconds: f64 = match sec_opt {
