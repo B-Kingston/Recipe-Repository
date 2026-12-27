@@ -159,3 +159,29 @@ priv fn fake_header(req: https.Request, name: str) -> str {
     }
     ""
 }
+
+/// Counts structural tokens outside JSON strings.
+fn json_structure_tokens(bytes: [u8]) -> u64 {
+    let count: u64 = 0u64
+    let in_string: bool = false
+    let escaped: bool = false
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if in_string {
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { in_string = false }
+        } else if b == '"' { in_string = true }
+        else if b == '{' || b == '[' || b == ',' || b == ':' {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool(),
+        .None => .None,
+    }
+}

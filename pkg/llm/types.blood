@@ -188,13 +188,6 @@ pub fn Content.tool_result(tool_use_id: str, text: str, is_error: bool) -> Conte
 pub fn Content.tool_result_parts(tool_use_id: str, move content: Vec<Content>, is_error: bool) -> Content {
     .ToolResult { tool_use_id: tool_use_id.clone(), is_error, content }
 }
-pub fn Content.provider(kind: str, move json: std.json.Value) -> Content {
-    .Provider { kind: kind.clone(), json }
-}
-pub fn Content.refusal(text: str) -> Content { .Refusal { text: text.clone() } }
-pub fn Content.thinking(text: str, signature: str) -> Content {
-    .Thinking { text: text.clone(), signature: signature.clone() }
-}
 
 pub fn Message.user(text: str) -> Message {
     Message { role: Role.User, content: [Content.Text { text: text.clone() }] }
@@ -279,7 +272,6 @@ pub fn Error.new(kind: ErrorKind, message: str, retryable: bool) -> Error {
     Error { kind, message: message.clone(), retryable }
 }
 
-pub fn Error.auth(message: str) -> Error { Error.new(ErrorKind.Auth, message, false) }
 pub fn Error.config(message: str) -> Error { Error.new(ErrorKind.Config, message, false) }
 pub fn Error.input(message: str) -> Error { Error.new(ErrorKind.Input, message, false) }
 /// Output validation failures are worth one retry (Node worker code "output").

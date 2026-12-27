@@ -48,7 +48,7 @@ test "parse_retry_after reads integer seconds" {
 }
 
 test "retry plan honors retry-after, attempts and the deadline" {
-    let p: RetryPolicy = RetryPolicy.default()
+    let p: RetryPolicy = RetryPolicy {}
     assert p.delay_ms(1u64, Option.None) == 500u64
     assert p.delay_ms(2u64, Option.None) == 1_000u64
     assert p.delay_ms(1u64, Option.Some(7_000u64)) == 7_000u64
@@ -128,7 +128,7 @@ test "content helpers build the shared blocks" {
     assert reply.tool_calls()[0].name == "look"
     assert !Reply { stop: .EndTurn }.is_refusal()
     assert Reply { stop: .Refusal }.is_refusal()
-    assert Reply { stop: .EndTurn, content: [Content.text("no"), Content.refusal("no")] }.is_refusal()
+    assert Reply { stop: .EndTurn, content: [Content.text("no"), Content.Refusal { text: "no" }] }.is_refusal()
 }
 
 test "http_error maps statuses without ever adding secrets" {

@@ -710,7 +710,6 @@ priv layer ScriptedModel(move replies: Vec<ModelReply>): llm.Model, ModelCtrl {
         }
     }
     fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } { [] }
-    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {}
     fn seen() -> Vec<SeenRequest> {
         std.sync.Shared.with_mutex<ModelState, Vec<SeenRequest>>(store, |mut st: ModelState| -> Vec<SeenRequest> { st.seen.clone() })
     }

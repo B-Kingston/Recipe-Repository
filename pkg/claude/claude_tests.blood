@@ -249,12 +249,12 @@ test "list_models follows pagination and check rejects a bad key" {
         assert seen[0].headers[1].name == "anthropic-version"
         assert seen[0].headers[2].name == "User-Agent"
         assert seen[0].body.len() == 0u64
-        llm.check()?
+        let _ = llm.list_models()?
     }
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, https.Https.Stub(https.StubConfig.empty()), Api(ApiOptions.new("bad-key").attempts(1u64)) } {
         https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
             reply_text(401u16, "authentication_error"))
-        let result: Result<(), llm.Error> = try { llm.check()?; .Ok(()) } catch { e => .Err(e) }
+        let result: Result<(), llm.Error> = try { let _ = llm.list_models()?; .Ok(()) } catch { e => .Err(e) }
         match result {
             .Err(e) => assert e.kind is .Auth,
             .Ok(_) => assert false,

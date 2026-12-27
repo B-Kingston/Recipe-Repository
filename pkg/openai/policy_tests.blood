@@ -124,7 +124,7 @@ test "Responses list_models and check use the native models endpoint" {
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Responses(simple_responses_options("", "sk-test")) } {
         let models: Vec<str> = llm.list_models()?
         assert models == ["gpt-5.6-luna", "gpt-5"]
-        llm.check()?
+        let _ = llm.list_models()?
         let seen: Vec<https.Request> = FakeCtrl.requests()
         assert seen.len() == 2u64
         assert seen[0].url == "https://api.openai.com/v1/models"

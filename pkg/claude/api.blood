@@ -10,10 +10,6 @@ pub layer Api(options: ApiOptions): llm.Model needs { https.Https, std.sys.Clock
     fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } {
         list_models_with(options, cancel)?
     }
-
-    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {
-        let _ = list_models_with(options, cancel)?
-    }
 }
 
 priv fn config_error(message: str) -> llm.Error {

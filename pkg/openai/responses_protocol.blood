@@ -120,7 +120,7 @@ pub fn build_responses_body(
         }
     }
     if token_limit > 0u64 {
-        entries.push(("max_output_tokens", j_u64(token_limit)))
+        entries.push(("max_output_tokens", std.json.Value.from_u64(token_limit)))
     }
     match options.store {
         .Some(v) => entries.push(("store", j_bool(v))),

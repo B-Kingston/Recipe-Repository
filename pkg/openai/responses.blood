@@ -34,11 +34,6 @@ pub layer Responses(options: Options): llm.Model needs { https.Https, std.sys.Cl
         let _ = resolve_responses(options)?
         list_models(options, cancel)?
     }
-
-    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {
-        let _ = resolve_responses(options)?
-        check_models(options, cancel)?
-    }
 }
 
 /// Resolves and enforces the native OpenAI endpoint.

@@ -4,14 +4,14 @@ priv fn test_reply_json(content: str) -> str {
     std.json.encode(j_obj([
         ("model", j_str("test-model")),
         ("choices", j_arr([j_obj([
-            ("index", j_u64(0u64)),
+            ("index", std.json.Value.from_u64(0u64)),
             ("finish_reason", j_str("stop")),
             ("message", j_obj([
                 ("role", j_str("assistant")),
                 ("content", j_str(content)),
             ])),
         ])])),
-        ("usage", j_obj([("prompt_tokens", j_u64(10u64)), ("completion_tokens", j_u64(4u64))])),
+        ("usage", j_obj([("prompt_tokens", std.json.Value.from_u64(10u64)), ("completion_tokens", std.json.Value.from_u64(4u64))])),
     ]))
 }
 
@@ -239,13 +239,13 @@ test "model list variants: models field, name field, and the Fireworks account f
 test "check proves the key through the models list" {
     let replies: Vec<FakeOutcome> = [fake_json_reply(r#"{"data":[]}"#)]
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies), Chat(simple_options("openrouter", "", "sk-or-test")) } {
-        llm.check()?
+        let _ = llm.list_models()?
         let seen: Vec<https.Request> = FakeCtrl.requests()
         assert seen[0].url == "https://openrouter.ai/api/v1/models"
     }
     let replies2: Vec<FakeOutcome> = [fake_reply(401u16, "no")]
     provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeHttps(replies2), Chat(simple_options("openrouter", "", "sk-or-test")) } {
-        let err: llm.Error = try { llm.check()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
+        let err: llm.Error = try { let _ = llm.list_models()?; llm.Error.new(llm.ErrorKind.Config, "", false) } catch { e => e }
         assert err.kind is .Auth
     }
 }

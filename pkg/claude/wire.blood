@@ -88,8 +88,8 @@ priv fn claude_generation(model_id: str) -> Option<Generation> {
 priv fn find_generation(id: str, named: bool) -> Option<Generation> {
     let at: u64 = 0u64
     while at < id.len() {
-        match find_lower(id, "claude-", at) {
-            .Some(pos) => {
+        match id.find_from("claude-", at) ?? id.len() {
+            pos if pos < id.len() => {
                 let parsed: Option<Generation> = if named {
                     parse_named(id, pos + 7u64)
                 } else {
@@ -100,31 +100,15 @@ priv fn find_generation(id: str, named: bool) -> Option<Generation> {
                     .None => at = pos + 7u64,
                 }
             },
-            .None => break,
+            _ => break,
         }
     }
     Option.None
 }
-priv fn find_lower(s: str, needle: str, from: u64) -> Option<u64> {
-    if from >= s.len() { return Option.None }
-    let found: Option<u64> = try {
-        Option.Some(s.find_from(needle, from)?)
-    } catch {
-        std.NotFound { .. } => Option.None,
-    }
-    match found {
-        .Some(pos) => Option.Some(pos),
-        .None => Option.None,
-    }
-}
-
-priv fn lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { (b.to_u64() + 32u64).to_u8() } else { b }
-}
 
 priv fn lower_at(s: str, i: u64) -> u8 {
     if i >= s.len() { return 0u8 }
-    lower_byte(s.byte(i))
+    std.text.ascii_lower(s.byte(i))
 }
 
 priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
@@ -239,11 +223,6 @@ priv fn thinking_plan(model_id: str, effort: llm.Effort) -> ThinkingPlan {
 }
 
 priv fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
-priv fn j_u64(n: u64) -> std.json.Value {
-    let s: str = ""
-    s.push_u64(n)
-    .Number { value: std.json.Number { text: s } }
-}
 priv fn j_bool(b: bool) -> std.json.Value { .Bool { value: b } }
 priv fn obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     let b: std.json.ObjectBuilder = std.json.object()
@@ -342,14 +321,14 @@ priv fn request_body(req: llm.Request, raw_continuation: Vec<std.json.Value>) ->
     let max_tokens: u64 = if req.max_tokens > 0u64 { req.max_tokens } else { plan.max_tokens }
     let entries: Vec<(str, std.json.Value)> = []
     entries.push(("model", j_str(req.model)))
-    entries.push(("max_tokens", j_u64(max_tokens)))
+    entries.push(("max_tokens", std.json.Value.from_u64(max_tokens)))
     // Anthropic rejects max_tokens <= budget_tokens; a caller override smaller
     // than an enabled budget still sends the caller's value.
     match plan.mode {
         .Adaptive => entries.push(("thinking", obj([("type", j_str("adaptive"))]))),
         .Enabled { budget_tokens } => entries.push(("thinking", obj([
             ("type", j_str("enabled")),
-            ("budget_tokens", j_u64(budget_tokens)),
+            ("budget_tokens", std.json.Value.from_u64(budget_tokens)),
         ]))),
     }
     let format: std.json.Value = match req.output {
@@ -399,7 +378,7 @@ priv fn request_body(req: llm.Request, raw_continuation: Vec<std.json.Value>) ->
             ("name", j_str("web_search")),
         ]
         if req.search.max_uses > 0u64 {
-            search.push(("max_uses", j_u64(req.search.max_uses)))
+            search.push(("max_uses", std.json.Value.from_u64(req.search.max_uses)))
         }
         tools.push(obj(search))
     }
@@ -438,7 +417,7 @@ priv fn parse_stop(value: Option<std.json.Value>) -> ParsedStop {
 }
 
 priv fn u64_field(v: std.json.Value, key: str) -> u64 {
-    match aiwire_like_field(v, key) {
+    match field(v, key) {
         .Some(x) => match x {
             .Number { value } => {
                 let parsed: Option<u64> = try {
@@ -457,35 +436,26 @@ priv fn u64_field(v: std.json.Value, key: str) -> u64 {
     }
 }
 
-priv fn aiwire_like_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    match v {
-        .Object { keys, values } => {
-            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
-            let i: u64 = n
-            while i > 0u64 {
-                let idx: u64 = i - 1u64
-                if keys.get(idx) == key { return Option.Some(values.get(idx).clone()) }
-                i -= 1u64
-            }
-            Option.None
-        },
-        _ => Option.None,
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => Option.Some(x.to_owned()),
+        .None => Option.None,
     }
 }
 
 priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
-    match aiwire_like_field(v, key) {
+    match field(v, key) {
         .Some(.Str { value }) => Option.Some(value),
         _ => Option.None,
     }
 }
 
 priv fn parse_usage(data: std.json.Value) -> llm.Usage {
-    let u: std.json.Value = match aiwire_like_field(data, "usage") {
+    let u: std.json.Value = match field(data, "usage") {
         .Some(x) => x,
         .None => .Null,
     }
-    let thinking: u64 = match aiwire_like_field(u, "output_tokens_details") {
+    let thinking: u64 = match field(u, "output_tokens_details") {
         .Some(d) => u64_field(d, "thinking_tokens"),
         .None => 0u64,
     }
@@ -503,9 +473,9 @@ priv fn parse_reply(data: std.json.Value, requested_model: str) -> ApiReply {
     let raw_blocks: Vec<std.json.Value> = []
     let citations: Vec<llm.Citation> = []
     let searched: bool = false
-    let stop: ParsedStop = parse_stop(aiwire_like_field(data, "stop_reason"))
+    let stop: ParsedStop = parse_stop(field(data, "stop_reason"))
     let blocks: Vec<std.json.Value> = []
-    match aiwire_like_field(data, "content") {
+    match field(data, "content") {
         .Some(.List { items }) => {
             for i in 0..items.len() { blocks.push(items.get(i).clone()) }
         },
@@ -520,7 +490,7 @@ priv fn parse_reply(data: std.json.Value, requested_model: str) -> ApiReply {
                     .Some(text) => content.push(llm.Content.Text { text }),
                     .None => (),
                 }
-                match aiwire_like_field(block, "citations") {
+                match field(block, "citations") {
                     .Some(.List { items }) => {
                         for i in 0..items.len() {
                             add_citation(mut citations, items.get(i).clone(), "web_search_result_location")
@@ -532,7 +502,7 @@ priv fn parse_reply(data: std.json.Value, requested_model: str) -> ApiReply {
             .Some(k) if k == "tool_use" => {
                 let id: str = str_field(block, "id") ?? ""
                 let name: str = str_field(block, "name") ?? ""
-                let input: std.json.Value = aiwire_like_field(block, "input") ?? .Null
+                let input: std.json.Value = field(block, "input") ?? .Null
                 content.push(llm.Content.ToolUse { id, name, input })
             },
             .Some(k) if k == "thinking" => {
@@ -545,7 +515,7 @@ priv fn parse_reply(data: std.json.Value, requested_model: str) -> ApiReply {
             },
             .Some(k) if k == "web_search_tool_result" => {
                 searched = true
-                match aiwire_like_field(block, "content") {
+                match field(block, "content") {
                     .Some(.List { items }) => {
                         for i in 0..items.len() {
                             add_citation(mut citations, items.get(i).clone(), "web_search_result")
@@ -600,7 +570,7 @@ priv fn add_citation(mut citations: Vec<llm.Citation>, v: std.json.Value, want_t
 /// Model ids from one Models API page: data[].id, first occurrence wins.
 priv fn parse_models_page(data: std.json.Value) -> (Vec<str>, Option<str>) {
     let unique: Vec<str> = []
-    match aiwire_like_field(data, "data") {
+    match field(data, "data") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 match str_field(items.get(i).clone(), "id") {
@@ -611,7 +581,7 @@ priv fn parse_models_page(data: std.json.Value) -> (Vec<str>, Option<str>) {
         },
         _ => (),
     }
-    let has_more: bool = match aiwire_like_field(data, "has_more") {
+    let has_more: bool = match field(data, "has_more") {
         .Some(.Bool { value }) => value,
         _ => false,
     }

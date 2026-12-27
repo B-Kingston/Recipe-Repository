@@ -502,12 +502,3 @@ pub fn check_base_url(spec: str, configured: str) -> UrlCheck {
     }
     .Ok { base, allow_private: private }
 }
-
-/// Whether an endpoint spec/base pair is allowed to use hosted web search (Rust
-/// `endpoint_has_web_search`): only `openai` at the native address, or `anthropic`
-/// (handled by pkg/claude). Kept as data lookup here for callers.
-pub fn endpoint_has_web_search(spec: str, base_url: str) -> bool {
-    if spec == "openai" { return is_native_openai(base_url) }
-    if spec == "anthropic" { return trim_slashes(base_url) == "https://api.anthropic.com" }
-    false
-}

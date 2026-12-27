@@ -81,8 +81,8 @@ pub fn build_chat_body(
     }
     if token_limit > 0u64 {
         match compat.token_field {
-            .MaxTokens => entries.push(("max_tokens", j_u64(token_limit))),
-            .MaxCompletionTokens => entries.push(("max_completion_tokens", j_u64(token_limit))),
+            .MaxTokens => entries.push(("max_tokens", std.json.Value.from_u64(token_limit))),
+            .MaxCompletionTokens => entries.push(("max_completion_tokens", std.json.Value.from_u64(token_limit))),
         }
     }
 

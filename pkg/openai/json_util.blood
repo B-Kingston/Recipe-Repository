@@ -14,25 +14,6 @@ priv const JSON_OPTIONS: std.json.ParseOptions = std.json.ParseOptions {
 priv const MAX_JSON_STRUCTURE_TOKENS: u64 = 131_072u64;
 pub const MAX_MODEL_LIST_STRUCTURE_TOKENS: u64 = 524_288u64;
 
-/// Counts structural tokens outside JSON strings.
-pub fn json_structure_tokens(bytes: [u8]) -> u64 {
-    let count: u64 = 0u64
-    let in_string: bool = false
-    let escaped: bool = false
-    for i in 0..bytes.len() {
-        let b: u8 = bytes[i]
-        if in_string {
-            if escaped { escaped = false }
-            else if b == '\\' { escaped = true }
-            else if b == '"' { in_string = false }
-        } else if b == '"' { in_string = true }
-        else if b == '{' || b == '[' || b == ',' || b == ':' {
-            count += 1u64
-        }
-    }
-    count
-}
-
 priv fn json_structure_within_limit(bytes: [u8], limit: u64) -> bool {
     let count: u64 = 0u64
     let in_string: bool = false
@@ -80,12 +61,6 @@ pub fn j_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
 pub fn j_bool(b: bool) -> std.json.Value { .Bool { value: b } }
 pub fn j_null() -> std.json.Value { .Null }
 
-pub fn j_u64(n: u64) -> std.json.Value {
-    let s: str = ""
-    s.push_u64(n)
-    .Number { value: std.json.Number { text: s } }
-}
-
 pub fn j_obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
     let ob: std.json.ObjectBuilder = std.json.object()
     for e in entries { ob.push(e.0, e.1) }
@@ -124,13 +99,6 @@ pub fn field_str(v: std.json.Value, key: str) -> Option<str> {
 pub fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
     match v.get_view(key) {
         .Some(x) => x.as_u64(),
-        .None => .None,
-    }
-}
-
-pub fn field_bool(v: std.json.Value, key: str) -> Option<bool> {
-    match v.get_view(key) {
-        .Some(x) => x.as_bool(),
         .None => .None,
     }
 }

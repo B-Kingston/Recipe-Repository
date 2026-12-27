@@ -35,10 +35,6 @@ pub layer Chat(options: Options): llm.Model needs { https.Https, std.sys.Clock, 
     fn list_models(cancel: Option<std.tasks.CancelToken>) -> Vec<str> fails { llm.Error } {
         list_models(options, cancel)?
     }
-
-    fn check(cancel: Option<std.tasks.CancelToken>) fails { llm.Error } {
-        check_models(options, cancel)?
-    }
 }
 
 /// Structured-output levels for a request: Text needs only PromptOnly; Json steps down

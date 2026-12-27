@@ -587,8 +587,3 @@ pub fn list_models(options: Options, cancel: Option<std.tasks.CancelToken>) -> V
     out
 }
 
-/// Proves the key works by listing models.
-pub fn check_models(options: Options, cancel: Option<std.tasks.CancelToken>) needs { https.Https, std.sys.Clock, std.tasks.Tasks } fails { llm.Error } {
-    let _ = list_models(options, cancel)?
-}
-
