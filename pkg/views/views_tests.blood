@@ -260,6 +260,13 @@ test "computed: sharing join, short run id, scale links and filing summary match
         cuisine: FilingChoice { pinned: "other", automatic: "French", options: fo },
     }
     assert as_str(field(filing2.to_value(), "summary")) == ""
+    for (folder, cuisine, shown) in [("Desserts & sweets", "Other", "Desserts & sweets"), ("Other", "French", "French")] {
+        let one = Filing {
+            folder: FilingChoice { pinned: "", automatic: folder.clone(), options: [] },
+            cuisine: FilingChoice { pinned: "", automatic: cuisine.clone(), options: [] },
+        }
+        assert as_str(field(one.to_value(), "summary")) == shown
+    }
 }
 
 test "computed: version newest, step numbers, group flags, urls not SafeHtml" {

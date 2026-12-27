@@ -143,7 +143,6 @@ test "src/tests/folders.rs a recipe can be pinned to any folder of its shelf but
     assert Shelf.Dishes.pinnable("thai") is .None
     assert Shelf.Dishes.pinnable("other") is .None
     assert Shelf.Cuisines.pinnable("unsorted") is .None
-    assert Shelf.Cuisines.folder("unsorted") is .Some(f) && f.slug == "unsorted"
 }
 
 // src/tests/folders.rs: folder_links_resolve_on_either_shelf
@@ -169,7 +168,7 @@ test "src/tests/folders.rs stacks follow the shelf order with unsorted last" {
     }
     cards.push(card("b", "Shakshuka"))
     filed.insert("b", "breakfast")
-    let result: Vec<views.Stack> = stacks(Shelf.Dishes, filed, cards.view_of())
+    let result: Vec<views.Stack> = stacks(Shelf.Dishes, filed, mut cards)
     let names: Vec<str> = []
     for stack in result { names.push(stack.slug.clone()) }
     assert names.len() == 3u64 && names[0u64] == "breakfast" && names[1u64] == "desserts" && names[2u64] == "unsorted"
@@ -181,8 +180,6 @@ test "src/tests/folders.rs stacks follow the shelf order with unsorted last" {
     assert desserts.titles[2u64] == "brownies"
     assert desserts.titles[3u64] == "Custard"
     assert desserts.more == 2u64
-    assert stack_layers(desserts.count) == 2u64
-    assert stack_layers(result[0u64].count) == 0u64
 }
 
 priv fn setup_db() needs { sql.Db } fails { sql.Error } {
@@ -263,11 +260,12 @@ test "src/tests/folders.rs pinning checks the folder and the owner and leaves th
         let versions: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipe_versions WHERE recipe_id='soup'", [])?
         assert versions == 0i64
         let shown: views.Filing = filing("u1", "soup")?
-        assert filing_summary(shown) == "Soups & stews · Thai"
+        assert shown.folder.pinned == "soups" && shown.cuisine.pinned == "thai"
         let cleared: http.TestRes = http.call_exchange(post_form("/recipes/soup/filing", TOKEN1, "folder=&cuisine="))
         assert cleared.status == 303u16
         let shown2: views.Filing = filing("u1", "soup")?
-        assert filing_summary(shown2) == ""
+        assert shown2.folder.pinned == "" && shown2.cuisine.pinned == ""
+        assert shown2.folder.automatic == "" && shown2.cuisine.automatic == ""
         let other: bool = try { let _ = filing("u2", "soup")?; true } catch { sql.Error.NotFound => false, e => fail e }
         assert !other
     }
@@ -354,7 +352,7 @@ test "folder stacks sort A to Z stably for equal keys" {
     filed.insert("1", "desserts")
     filed.insert("2", "desserts")
     filed.insert("3", "desserts")
-    let result: Vec<views.Stack> = stacks(Shelf.Dishes, filed, cards.view_of())
+    let result: Vec<views.Stack> = stacks(Shelf.Dishes, filed, mut cards)
     assert result.len() == 1u64
     let titles: Vec<str> = result[0u64].titles
     assert titles.len() == 3u64
@@ -376,30 +374,6 @@ test "filing trims folder and cuisine before checking them" {
         let cuisine: str = sql.scalar<str>("SELECT cuisine FROM recipes WHERE id='soup'", [])?
         assert folder == "soups" && cuisine == "thai"
     }
-}
-
-test "filing summary leaves out Other on either shelf" {
-    let none: Vec<views.FilingOption> = []
-    let other_only: views.Filing = views.Filing {
-        folder: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
-        cuisine: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
-    }
-    assert filing_summary(other_only) == ""
-    let folder_only: views.Filing = views.Filing {
-        folder: views.FilingChoice { pinned: "", automatic: "Desserts & sweets", options: none.clone() },
-        cuisine: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
-    }
-    assert filing_summary(folder_only) == "Desserts & sweets"
-    let cuisine_only: views.Filing = views.Filing {
-        folder: views.FilingChoice { pinned: "", automatic: "Other", options: none.clone() },
-        cuisine: views.FilingChoice { pinned: "", automatic: "French", options: none.clone() },
-    }
-    assert filing_summary(cuisine_only) == "French"
-    let both: views.Filing = views.Filing {
-        folder: views.FilingChoice { pinned: "", automatic: "Desserts & sweets", options: none.clone() },
-        cuisine: views.FilingChoice { pinned: "", automatic: "French", options: none },
-    }
-    assert filing_summary(both) == "Desserts & sweets · French"
 }
 
 test "Search.None answers no results, vectors or prototypes" {

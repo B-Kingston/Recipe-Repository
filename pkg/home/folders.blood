@@ -1,4 +1,4 @@
-/// Folders, cuisines, filing and library view: the pure parts of `src/folders.rs`.
+/// Folders, cuisines, filing and the library view setting.
 namespace home
 
 @derive(Copy, Eq, Show)
@@ -72,30 +72,16 @@ pub fn Shelf.pinnable(shelf: Shelf, slug: str) -> Option<Folder> {
     }
 }
 
-/// The folder with this slug, Not sorted yet included.
-pub fn Shelf.folder(shelf: Shelf, slug: str) -> Option<Folder> {
-    if slug == UNSORTED.slug { return .Some(UNSORTED.clone()) }
-    shelf.pinnable(slug)
+/// The shelf a saved library view files by; None files A to Z.
+pub fn Shelf.from_key(key: str) -> Option<Shelf> {
+    if key == VIEW_FOLDERS { .Some(.Dishes) }
+    else if key == VIEW_CUISINES { .Some(.Cuisines) }
+    else { .None }
 }
 
-/// The user's library view: None files A to Z.
-pub fn library_view(user_id: str) -> Option<Shelf> needs { sql.Db } fails { sql.Error } {
-    match settings.app_setting(user_id, VIEW_SETTING)? {
-        .Some(value) => {
-            if value == VIEW_FOLDERS { .Some(.Dishes) }
-            else if value == VIEW_CUISINES { .Some(.Cuisines) }
-            else { .None }
-        },
-        .None => .None,
-    }
-}
-
-/// Whether the user's saved library view is the Group view (applied only in a group).
-pub fn group_view_selected(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    match settings.app_setting(user_id, VIEW_SETTING)? {
-        .Some(value) => value == VIEW_GROUP,
-        .None => false,
-    }
+/// The user's saved library view: one of the `VIEW_*` keys.
+pub fn saved_view(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    settings.app_setting(user_id, VIEW_SETTING)? ?? VIEW_AZ
 }
 
 /// The folder an open-folder link (`/?folder=`) names: a dish folder or a cuisine
@@ -105,38 +91,19 @@ pub fn resolve(slug: str, view: Option<Shelf>) -> Option<(Shelf, Folder)> {
         let shelf: Shelf = match view { .Some(s) => s, .None => .Dishes }
         return .Some((shelf, UNSORTED.clone()))
     }
-    match Shelf.Dishes.pinnable(slug) {
-        .Some(f) => return .Some((.Dishes, f)),
-        .None => (),
-    }
-    match Shelf.Cuisines.pinnable(slug) {
-        .Some(f) => return .Some((.Cuisines, f)),
-        .None => (),
-    }
+    if Shelf.Dishes.pinnable(slug) is .Some(f) { return .Some((.Dishes, f)) }
+    if Shelf.Cuisines.pinnable(slug) is .Some(f) { return .Some((.Cuisines, f)) }
     .None
 }
 
-/// Rust `search::tokens`: split on non-alphanumeric, lower-case, drop stopwords, stem.
+/// The words of a search: alphanumeric runs, lower-cased and stemmed, without stopwords.
 pub fn tokens(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let word: str = ""
-    for cp: u32 in text.chars() {
-        if scale.char_is_alphanumeric(cp) {
-            word.push(std.text.from_scalar(cp))
-        } else {
-            flush_word(word.clone(), mut out)
-            word = ""
-        }
+    for word in scale.split_alphanumeric_words(text) {
+        let lower: str = scale.lower_unicode(word)
+        if !stopword(lower) { out.push(stem(lower)) }
     }
-    flush_word(word.clone(), mut out)
     out
-}
-
-priv fn flush_word(move word: str, mut out: Vec<str>) {
-    if word == "" { return }
-    let lower: str = scale.lower_unicode(word)
-    if stopword(lower) { return }
-    out.push(stem(lower))
 }
 
 priv fn stopword(word: str) -> bool {
@@ -155,10 +122,7 @@ fn stem(word: str) -> str {
         w = w[0u64..w.len() - 1u64].clone()
     }
     if std.text.char_count(w) > 3u64 && w.ends_with("y") {
-        let head: str = w[0u64..w.len() - 1u64].clone()
-        let replaced: str = "$head"
-        replaced.push("i")
-        w = replaced
+        w = "${w[0u64..w.len() - 1u64]}i"
     }
     w
 }
@@ -303,18 +267,14 @@ pub fn file_recipe(
     vector: Option<Vec<f32>>,
     prototypes: Option<Prototypes>,
 ) -> str {
-    match shelf.pinnable(pinned) {
-        .Some(folder) => return folder.slug.clone(),
-        .None => (),
-    }
+    if shelf.pinnable(pinned) is .Some(folder) { return folder.slug.clone() }
     match automatic(shelf, vector, prototypes) {
         .Some(folder) => folder.slug.clone(),
         .None => UNSORTED.slug.clone(),
     }
 }
 
-/// The library page's card conversion and helpers live in `home.blood`; `shelve` is
-/// used by the page and by search that names a folder.
+/// The folder slug of each of the user's recipes on a shelf.
 pub fn shelve(user_id: str, shelf: Shelf) -> Map<str, str> needs { sql.Db, Search } fails { sql.Error } {
     let pins = library.recipe_pins(user_id)?
     let vectors: Map<str, Vec<f32>> = Search.vectors(user_id)
@@ -322,12 +282,8 @@ pub fn shelve(user_id: str, shelf: Shelf) -> Map<str, str> needs { sql.Db, Searc
     let out: Map<str, str> = Map.new<str, str>()
     for pin in pins {
         let pinned: str = match shelf { .Dishes => pin.folder.clone(), .Cuisines => pin.cuisine.clone() }
-        let vector: Option<Vec<f32>> = match vectors.lookup(pin.id) {
-            .Some(v) => .Some(v.clone()),
-            .None => .None,
-        }
-        let slug: str = file_recipe(shelf, pinned, vector, prototypes)
-        out.insert(move pin.id.clone(), move slug.clone())
+        let slug: str = file_recipe(shelf, pinned, vectors.remove(pin.id), prototypes)
+        out.insert(pin.id.clone(), slug)
     }
     out
 }
@@ -337,22 +293,16 @@ pub fn shelve(user_id: str, shelf: Shelf) -> Map<str, str> needs { sql.Db, Searc
 pub fn stacks(
     shelf: Shelf,
     filed: Map<str, str>,
-    cards: [library.LibraryCard],
+    mut cards: Vec<library.LibraryCard>,
 ) -> Vec<views.Stack> {
-    let sorted: Vec<library.LibraryCard> = []
-    for card in cards { sorted.push(card.clone()) }
-    sort_a_to_z(mut sorted)
-    let sorted_view: [library.LibraryCard] = sorted.view_of()
+    sort_a_to_z(mut cards)
     let out: Vec<views.Stack> = []
     let folders: Vec<Folder> = shelf.folders()
     folders.push(UNSORTED.clone())
     for folder in folders {
         let titles: Vec<str> = []
-        for card in sorted_view {
-            match filed.lookup(card.id.clone()) {
-                .Some(slug) => if slug == folder.slug { titles.push(card.title.clone()) },
-                .None => (),
-            }
+        for card in cards {
+            if filed.lookup(card.id) is .Some(slug) && slug == folder.slug { titles.push(card.title.clone()) }
         }
         if titles.len() == 0u64 { continue }
         let top: Vec<str> = []
@@ -360,34 +310,6 @@ pub fn stacks(
         for i in 0u64..limit { top.push(titles[i].clone()) }
         let more: u64 = if titles.len() > STACK_TITLES { titles.len() - STACK_TITLES } else { 0u64 }
         out.push(views.Stack { slug: folder.slug.clone(), name: folder.name.clone(), count: titles.len(), titles: top, more })
-    }
-    out
-}
-
-/// Papers showing under a stack's top ticket: one per further recipe, up to two.
-pub fn stack_layers(count: u64) -> u64 {
-    if count <= 1u64 { 0u64 } else if count - 1u64 > 2u64 { 2u64 } else { count - 1u64 }
-}
-
-/// The folder the recipe page shows as current for a choice.
-pub fn filing_choice_shown(choice: views.FilingChoice) -> str {
-    for option in choice.options {
-        if option.slug == choice.pinned { return option.name.clone() }
-    }
-    choice.automatic.clone()
-}
-
-/// "Desserts & sweets · French", or empty when neither is known.
-pub fn filing_summary(f: views.Filing) -> str {
-    let folder: str = filing_choice_shown(f.folder)
-    let cuisine: str = filing_choice_shown(f.cuisine)
-    let out: str = ""
-    if folder != "" && folder != OTHER_CUISINE.name {
-        out.push(folder)
-    }
-    if cuisine != "" && cuisine != OTHER_CUISINE.name {
-        if out.len() > 0u64 { out.push(" · ") }
-        out.push(cuisine)
     }
     out
 }

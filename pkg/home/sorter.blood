@@ -1,9 +1,6 @@
-/// The embedding-backed Sort now action. `Sorter.None` is the default without
-/// a sidecar: no button, and a direct POST answers sort_failed, as Rust does
-/// without EMBEDDING_URL. Connect a layer to `pkg/embed` and `pkg/search` later:
-///   available() -> embed.from_url(EMBEDDING_URL) is Some
-///   sort(user_id) -> search.refresh_user(embedder, user_id), prototypes, and
-///                    Sorted when 0 remain, Waiting when some remain, Failed on error.
+/// The embedding-backed Sort now action. `Sorter.None` is the default without a
+/// sidecar: no button, and a direct POST answers sort_failed. `pkg/search` has
+/// the live layer.
 namespace home
 
 @derive(Copy, std.Eq, std.Show)
@@ -16,7 +13,7 @@ pub enum SortResult {
     Failed,
 }
 
-/// Narrow seam for `POST /library/sort` until `pkg/search` is wired here.
+/// What `POST /library/sort` needs.
 pub shareable service Sorter default Sorter.None {
     /// Whether a sidecar is configured, so Not sorted yet shows Sort now.
     fn available() -> bool;
