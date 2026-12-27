@@ -2,33 +2,21 @@
 /// embedding/ranking) that the feature packages provide.
 namespace media;
 
-/// Longest request or description text kept from a tool/caption.
-pub const MAX_IMPORT_URL_CHARS: u64 = 2_000u64;
+/// Longest request notes and description text kept from a tool or caption.
 pub const MAX_IMPORT_NOTES_CHARS: u64 = 4_000u64;
-pub const MAX_CLEANED_RECIPE_CHARS: u64 = 24_000u64;
 pub const DESCRIPTION_MAX_CHARS: u64 = 20_000u64;
 /// Raw cap for one tool invocation's stdout or stderr.
 pub const COMMAND_OUTPUT_MAX_BYTES: u64 = 8_388_608u64;
 pub const HTML_MAX_BYTES: u64 = 4_194_304u64;
 /// Local analysis never looks past this many seconds of a video.
 pub const MAX_MEDIA_SECONDS: u64 = 300u64;
-pub const MAX_MEDIA_JOB_SECONDS: u64 = 600u64;
 pub const MAX_MEDIA_JOB_NS: u64 = 600_000_000_000u64;
-pub const MAX_DOWNLOAD_BYTES: u64 = 60u64 * 1024u64 * 1024u64;
 pub const MAX_DOWNLOAD_DIR_BYTES: u64 = 160u64 * 1024u64 * 1024u64;
 pub const MAX_FRAMES_BYTES: u64 = 128u64 * 1024u64 * 1024u64;
-pub const STALE_WORKDIR_AGE_NS: u64 = 21_600_000_000_000u64;
 
-/// OCR constants mirrored from mediatext (kept here for the frame planner).
-pub const OCR_MAX_FRAME_JOBS: u64 = mediatext.OCR_MAX_FRAME_JOBS;
+/// OCR constants from mediatext (kept here for the frame planner).
 pub const OCR_SAMPLE_HZ: f64 = mediatext.OCR_SAMPLE_HZ;
 pub const OCR_FRAME_WIDTH: u64 = mediatext.OCR_FRAME_WIDTH;
-
-/// One line appended to a media run's progress feed.
-pub struct DebugEvent {
-    pub kind: str,
-    pub payload: std.json.Value,
-}
 
 /// Progress sink supplied by the page/feature wiring. `topic` is the run/job id.
 pub shareable service DebugEvents default DebugEvents.None {
@@ -228,20 +216,13 @@ pub fn jbool(v: std.json.Value, key: str) -> Option<bool> {
     }
 }
 
-pub fn jf64(v: std.json.Value, key: str) -> Option<f64> {
-    match jget(v, key) {
-        .Some(x) => x.as_f64(),
-        .None => .None,
-    }
-}
-
 pub fn jarray(v: std.json.Value, key: str) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = Vec.new()
     match jget(v, key) {
         .Some(x) => {
             if x is std.json.Value.List { .. } {
                 for i in 0..x.len() {
-                    match std.json.Value.at_view(x.clone(), i) {
+                    match std.json.Value.at_view(x, i) {
                         .Some(item) => out.push(item.to_owned()),
                         .None => (),
                     }
@@ -251,16 +232,6 @@ pub fn jarray(v: std.json.Value, key: str) -> Vec<std.json.Value> {
         .None => (),
     }
     out
-}
-
-pub fn jstr_view(v: std.json.Value, key: str) -> Option<str> {
-    match std.json.Value.get_view(v, key) {
-        .Some(field) => match field {
-            std.json.Value.Str { value } => .Some(value.clone()),
-            _ => .None,
-        },
-        .None => .None,
-    }
 }
 
 /// Runtime values the media tools read from the process environment. The production

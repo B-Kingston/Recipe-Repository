@@ -163,8 +163,8 @@ test "metrics_land_in_sane_ranges_for_real_frames" {
 }
 
 priv fn ffmpeg_available() -> bool needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock,
+    proc.Observer
 } {
     let args: Vec<str> = ["-version"]
     match run_tool("ffmpeg", args.view_of(), 10_000_000_000u64, 1024u64) {
@@ -173,7 +173,7 @@ priv fn ffmpeg_available() -> bool needs {
     }
 }
 
-priv fn encode_fixture(path: str) -> () needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks , proc.Observer } {
+priv fn encode_fixture(path: str) -> () needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, proc.Observer } {
     let args: Vec<str> = [
         "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=12", "-pix_fmt", "yuv420p", path.clone(),
     ]
@@ -206,11 +206,9 @@ test "real_video_yields_diverse_decodable_candidates" {
         assert probe.width == 640u32 && probe.height == 360u32
         let warnings: Vec<str> = Vec.new()
         let deadline: u64 = deadline_after_secs(120u64)
-        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
         let candidates: Vec<library.ThumbCandidate> = extract_thumbnails_impl(
-            video, probe, root, [], Option.Some { value: 12u64 }, "", false, mut warnings, deadline, "", cancel,
+            video, probe, root, [], Option.Some { value: 12u64 }, "", false, mut warnings, deadline,
         )
-        std.tasks.CancelSource.close(move cancel)
         assert !candidates.is_empty()
         assert candidates.len() <= MAX_THUMBNAILS
         for c in candidates {
@@ -265,12 +263,10 @@ test "rotated_phone_video_is_cropped_in_display_orientation" {
         }
         assert probe.width == 360u32 && probe.height == 640u32
         let warnings: Vec<str> = Vec.new()
-        let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
         let candidates = extract_thumbnails_impl(
             rotated, probe, root, [], Option.Some { value: 12u64 }, "", false, mut warnings,
-            deadline_after_secs(120u64), "", cancel,
+            deadline_after_secs(120u64),
         )
-        std.tasks.CancelSource.close(move cancel)
         assert !candidates.is_empty()
         for c in candidates { assert c.jpeg[0] == 0xFFu8 && c.jpeg[1] == 0xD8u8 }
     }

@@ -94,8 +94,8 @@ test "metadata only extraction emits description and no extras" {
         let debug: MediaDebug = MediaDebug.new("extract-meta-job", 0u64, std.path.join(root, "frames"))
         let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), MAX_MEDIA_JOB_NS)
         let extras_plan_none: VideoExtras = VideoExtras.none()
-        let script: str = script_path()
-        let out = extract_in_workdir_with(
+        let fake: MediaEnvValues = MediaEnvValues { ytdlp: script_path() }
+        let out = provide { MediaEnv.Fixed(fake) } { extract_in_workdir(
             "extract-meta-job",
             "https://www.instagram.com/p/${token}/".clone(),
             PageMetadata { title: "", description: "Fallback description" },
@@ -104,8 +104,7 @@ test "metadata only extraction emits description and no extras" {
             debug,
             extras_plan_none,
             deadline,
-            script,
-        )
+        ) }
         let extracted = match out {
             std.Result.Ok { value: v } => v,
             std.Result.Err { error: _ } => { assert false; ExtractedWork {

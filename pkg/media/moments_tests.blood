@@ -172,22 +172,6 @@ test "short_audio_still_gets_one_window" {
     assert windows.len() == 1u64 && windows[0].0 == 0.0f64
 }
 
-// src/tests/moments.rs: stills_spread_over_an_audio_window_and_around_a_frame
-test "stills_spread_over_an_audio_window_and_around_a_frame" {
-    let available: Vec<u64> = Vec.new()
-    for n in 0..21u64 { available.push(n * 2u64) }
-    let audio = library.StepMoment { step_index: 0u64, seconds: 18u64, source: library.MomentKind.Audio }
-    assert stills_around(available, audio) == [20u64, 24u64, 28u64]
-    let frame = library.StepMoment { step_index: 0u64, seconds: 10u64, source: library.MomentKind.Frame }
-    assert stills_around(available, frame) == [8u64, 10u64, 12u64]
-    let end = library.StepMoment { step_index: 0u64, seconds: 40u64, source: library.MomentKind.Frame }
-    assert stills_around(available, end) == [38u64, 40u64]
-}
-
-test "moment clock formats minutes and seconds" {
-    assert clock(0u64) == "0:00" && clock(65u64) == "1:05" && clock(600u64) == "10:00"
-}
-
 // H4 regression: ragged score rows truncate to the previous row like Rust's zip.
 test "align monotonic truncates ragged rows instead of trapping" {
     let scores: Vec<Vec<f32>> = [
@@ -195,13 +179,6 @@ test "align monotonic truncates ragged rows instead of trapping" {
         [0.0f32, 0.0f32, 0.0f32, 1.0f32],
     ]
     assert align_monotonic(scores) == [0u64, 0u64]
-}
-
-// H5 regression: the signed i64 distance key uses wrapping abs like Rust release.
-test "stills around handles the i64 minimum key like Rust" {
-    let available: Vec<u64> = [9u64, 12u64, 1u64, 11u64, 25u64, 16u64, 6u64]
-    let moment = library.StepMoment { step_index: 0u64, seconds: 9_223_372_036_854_775_808u64, source: library.MomentKind.Audio }
-    assert stills_around(available, moment) == [25u64, 6u64]
 }
 
 // Mutation regression: spread samples are centred across the full range.

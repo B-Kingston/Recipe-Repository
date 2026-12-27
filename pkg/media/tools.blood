@@ -78,7 +78,7 @@ pub fn run_process_raw(
     timeout_ns: u64,
     max_output_bytes: u64,
 ) -> std.Result<ToolRun, std.sys.IoError> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, proc.Observer
 } {
     let cmd: std.sys.Command = std.sys.command(program)
     for i in 0..args.len() {
@@ -252,7 +252,7 @@ pub fn run_tool(
     timeout_ns: u64,
     max_output_bytes: u64,
 ) -> std.Result<CommandOutput, str> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, proc.Observer
 } {
     if proc.Observer.work_stopped() {
         return std.Result.Err { error: "$program was stopped" }
@@ -260,7 +260,7 @@ pub fn run_tool(
     let run: ToolRun = match run_process_raw(program, args, timeout_ns, max_output_bytes) {
         std.Result.Ok { value: r } => r,
         std.Result.Err { error: e } => {
-            let detail: str = io_error_text(e.kind, e.path)
+            let detail: str = io_error_text(e.kind)
             return std.Result.Err { error: "could not run $program: $detail" }
         },
     }
@@ -289,7 +289,7 @@ pub fn run_ffmpeg(
     timeout_ns: u64,
     max_output_bytes: u64,
 ) -> std.Result<CommandOutput, str> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, proc.Observer
 } {
     let full: Vec<str> = Vec.with_capacity(args.len() + 6u64)
     full.push("-nostdin")
@@ -310,7 +310,7 @@ pub fn directory_size(path: str) -> std.Result<u64, str> needs { std.sys.Fs } {
     }
     let list: Vec<std.sys.DirEntry> = match entries {
         std.Result.Ok { value: v } => v,
-        std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind, e.path.clone()) },
+        std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind) },
     }
     let total: u64 = 0u64
     for i in 0..list.len() {
@@ -329,7 +329,7 @@ pub fn directory_size(path: str) -> std.Result<u64, str> needs { std.sys.Fs } {
             }
             match st {
                 std.Result.Ok { value: info } => total = std.u64.saturating_add(total, info.len),
-                std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind, e.path.clone()) },
+                std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind) },
             }
         }
     }

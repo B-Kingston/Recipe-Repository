@@ -85,7 +85,12 @@ priv fn create_private_dir(move path: str) -> TempDir needs { std.sys.Fs } fails
             // A failed create can still have made the directory (a lost reply). Remove it
             // unless it was an existing-name conflict, so a failed upload leaves no tree.
             if !(error.kind is std.sys.IoKind.Exists) {
-                let _ = try std.sys.Fs.remove_tree(path)
+                let _removed: bool = try {
+                    std.sys.Fs.remove_tree(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
             }
             fail error
         },

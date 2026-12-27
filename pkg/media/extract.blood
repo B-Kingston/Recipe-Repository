@@ -1,6 +1,6 @@
 /// The extraction pipeline: yt-dlp download/metadata, cookie file, ffprobe, audio
 /// extraction and Whisper, OCR frame sampling and RapidOCR, warning/event ordering,
-/// and the downstream extras plan. Mirrors `src/media.rs`.
+/// and the downstream extras plan.
 namespace media;
 
 /// A bounded transcript result.
@@ -74,8 +74,7 @@ pub fn thumbs_enabled() -> bool needs { MediaEnv } {
     MediaEnv.values().thumbnails_enabled
 }
 
-/// Owner-only scratch directory; creates missing parents with mode 0700 like Rust's
-/// `DirBuilder::new().recursive(true).mode(0o700)`.
+/// Owner-only scratch directory; creates missing parents with mode 0700.
 pub fn create_private_dir(path: str) -> std.Result<(), std.sys.IoError> needs { std.sys.Fs } {
     let exists: bool = try {
         std.sys.Fs.exists(path)?
@@ -116,29 +115,20 @@ pub fn create_private_dir(path: str) -> std.Result<(), std.sys.IoError> needs { 
     }
 }
 
-/// Creates a fresh private directory in `dir` and maps the error as Rust does.
-pub fn create_media_workdir_in(dir: str) -> std.Result<proc.TempDir, web.Error> needs {
-    std.sys.Fs, std.sys.Random, std.sys.Clock, proc.Observer,
+/// Creates a fresh private media work directory in the configured temp directory.
+pub fn create_media_workdir() -> std.Result<proc.TempDir, web.Error> needs {
+    std.sys.Fs, std.sys.Random, std.sys.Clock, proc.Observer, MediaEnv,
 } {
+    let tmp: str = MediaEnv.values().temp_dir
     let made: std.Result<proc.TempDir, std.sys.IoError> = try {
-        std.Result.Ok(proc.TempDir.create_media_in(dir)?)
+        std.Result.Ok(proc.TempDir.create_media_in(tmp)?)
     } catch {
         e => std.Result.Err { error: e },
     }
     match made {
         std.Result.Ok { value: d } => std.Result.Ok { value: d },
-        std.Result.Err { error: e } => {
-            let detail: str = io_error_text(e.kind, e.path.clone())
-            std.Result.Err { error: web.Error.Internal("Could not create the media work directory: $detail") }
-        },
+        std.Result.Err { error: e } => std.Result.Err { error: web.Error.Internal("Could not create the media work directory: ${io_error_text(e.kind)}") },
     }
-}
-
-pub fn create_media_workdir() -> std.Result<proc.TempDir, web.Error> needs {
-    std.sys.Fs, std.sys.Random, std.sys.Clock, proc.Observer, MediaEnv,
-} {
-    let tmp: str = MediaEnv.values().temp_dir
-    create_media_workdir_in(tmp)
 }
 
 pub fn close_workdir(move d: proc.TempDir) needs { std.sys.Fs, proc.Observer } {
@@ -150,10 +140,6 @@ pub fn emit_phase(d: MediaDebug, phase: str, state: str) needs { std.sys.Clock, 
     ob.push("phase", std.json.Value.Str { value: phase.clone() })
     ob.push("state", std.json.Value.Str { value: state.clone() })
     d.event("phase", ob.finish())
-}
-
-pub fn emit_phase_quiet(d: MediaDebug, phase: str, state: str) needs { std.sys.Clock, DebugEvents } {
-    emit_phase(d, phase, state)
 }
 
 priv fn emit_message(d: MediaDebug, kind: str, message: str) needs { std.sys.Clock, DebugEvents } {
@@ -192,10 +178,10 @@ pub fn append_cookie_args(mut args: Vec<str>, mut warnings: Vec<str>) needs { st
     }
 }
 
-/// ffprobe arguments and parse; errors match `probe_video`.
+/// Probes the video's dimensions, frame rate and duration with ffprobe.
 pub fn probe_video(path: str) -> std.Result<mediatext.VideoProbe, str> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock,
+    proc.Observer
 } {
     let args: [str; 8] = [
         "-v", "error",
@@ -237,8 +223,8 @@ pub fn fetch_metadata(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Option<std.json.Value> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock,
+    proc.Observer
 } {
     let timeout: u64 = match remaining_timeout(deadline_ns, 45_000_000_000u64) {
         Option.Some { value: t } => t,
@@ -289,8 +275,8 @@ pub fn run_download_tool(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Option<CommandOutput> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock,
+    proc.Observer
 } {
     let output_template: str = std.path.join(workdir, "video.%(ext)s")
     let args: Vec<str> = Vec.with_capacity(32u64)
@@ -333,8 +319,7 @@ pub fn run_download_tool(
     }
 }
 
-/// Rust `Path::extension` on a single file name: `None` for a name with no dot
-/// or only a leading dot (`.mp4`), otherwise the text after the last dot.
+/// The text after the last dot of a file name; `None` without a dot or with only a leading one.
 priv fn file_extension(name: str) -> Option<str> {
     let dot_opt: Option<u64> = try { Option.Some(std.text.rfind(name, ".")?) } catch { std.NotFound { .. } => Option.None }
     match dot_opt {
@@ -385,11 +370,10 @@ pub fn find_downloaded_video(workdir: str, mut warnings: Vec<str>) -> Option<str
         warnings.push("The downloader returned no usable video file.")
         return Option.None
     }
-    let vpath: str = match video { Option.Some { value: v } => v, Option.None => return Option.None }
     if !within_budget(workdir, MAX_DOWNLOAD_DIR_BYTES, "the downloaded video", mut warnings) {
         return Option.None
     }
-    Option.Some { value: vpath }
+    video
 }
 
 pub fn fetch_video_and_metadata(
@@ -400,14 +384,12 @@ pub fn fetch_video_and_metadata(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> (Option<std.json.Value>, Option<str>) needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
+    proc.Observer
 } {
     let metadata: Option<std.json.Value> = Option.None
     let video: Option<str> = Option.None
-    let dl: Option<CommandOutput> = run_download_tool(ytdlp, source_url, workdir, cookies, true, mut warnings, deadline_ns)
-    if dl is Option.Some {
-        let output: CommandOutput = match dl { Option.Some { value: o } => o, Option.None => CommandOutput { stdout: [] } }
+    if run_download_tool(ytdlp, source_url, workdir, cookies, true, mut warnings, deadline_ns) is Option.Some { value: output } {
         let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try {
             std.Result.Ok(mediatext.parse_json_output(output.stdout.view_of())?)
         } catch {
@@ -432,8 +414,8 @@ pub fn download_video(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Option<str> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs, MediaEnv,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, MediaEnv,
+    proc.Observer
 } {
     let cookies: Vec<str> = Vec.new()
     append_cookie_args(mut cookies, mut warnings)
@@ -450,8 +432,8 @@ pub fn extract_audio(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Option<str> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
+    proc.Observer
 } {
     let audio_path: str = std.path.join(workdir, "audio.wav")
     let args: Vec<str> = Vec.with_capacity(12u64)
@@ -503,14 +485,14 @@ pub fn extract_frames(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Option<FrameSample> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
+    proc.Observer
 } {
     let frames_dir: str = std.path.join(workdir, "frames")
     match create_private_dir(frames_dir) {
         std.Result.Ok { value: _ } => (),
         std.Result.Err { error } => {
-            warnings.push("Could not create temporary OCR frames: ${io_error_text(error.kind, error.path)}")
+            warnings.push("Could not create temporary OCR frames: ${io_error_text(error.kind)}")
             return Option.None
         },
     }
@@ -567,7 +549,7 @@ pub fn transcribe_audio(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Transcript needs {
-    std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, web.Jobs, std.sys.Fs, Workers, MediaEnv,
+    std.sys.Clock, std.sys.ProcSys, Workers, MediaEnv
 } {
     let env: MediaEnvValues = MediaEnv.values()
     let model: str = env.whisper_model.clone()
@@ -602,7 +584,7 @@ pub fn list_ocr_frames(frames_dir: str, mut warnings: Vec<str>) -> Vec<str> need
         Option.Some(std.sys.Fs.list(frames_dir)?)
     } catch {
         e => {
-            warnings.push("OCR frames could not be read: ${io_error_text(e.kind, e.path.clone())}")
+            warnings.push("OCR frames could not be read: ${io_error_text(e.kind)}")
             Option.None
         },
     }
@@ -638,7 +620,7 @@ pub fn read_frames(
     mut warnings: Vec<str>,
     deadline_ns: u64,
 ) -> Option<Vec<Option<mediatext.SlotCapture>>> needs {
-    std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, web.Jobs, std.sys.Fs, Workers,
+    std.sys.Clock, std.sys.ProcSys, Workers
 } {
     let req: std.json.ObjectBuilder = std.json.object()
     req.push("command", std.json.Value.Str { value: "ocr" })
@@ -698,9 +680,9 @@ pub fn retain_frames(jobs: Vec<OcrFrame>, d: MediaDebug, mut warnings: Vec<str>)
             std.Result.Err { error: e } => {
                 proc.Observer.log_warn("Could not retain an OCR frame for the debugger", [
                     ("path", jobs[slot].path.clone()),
-                    ("error", io_error_text(e.kind, e.path)),
+                    ("error", io_error_text(e.kind)),
                 ])
-                warnings.push("An OCR frame could not be retained: ${io_error_text(e.kind, e.path)}")
+                warnings.push("An OCR frame could not be retained: ${io_error_text(e.kind)}")
                 names.push("")
             },
         }
@@ -723,7 +705,7 @@ pub fn read_video_text(
     deadline_ns: u64,
     debug: MediaDebug,
 ) -> Vec<mediatext.OcrSnippet> needs {
-    std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, web.Jobs, std.sys.Fs, Workers, DebugEvents, proc.Observer,
+    std.sys.Clock, std.sys.ProcSys, std.sys.Fs, Workers, DebugEvents, proc.Observer
 } {
     let jobs: Vec<OcrFrame> = plan_ocr_jobs(sample, frame_rate, mut warnings)
     if jobs.is_empty() { return Vec.new() }
@@ -755,7 +737,7 @@ pub fn read_video_text(
     for slot in 0..jobs.len() {
         let cap_ob: std.json.ObjectBuilder = std.json.object()
         cap_ob.push("slot", std.json.Value.from_u64(slot))
-        let secs: u64 = job_rounded_seconds(jobs[slot].seconds)
+        let secs: u64 = whole_seconds(jobs[slot].seconds)
         cap_ob.push("seconds", std.json.Value.from_u64(secs))
         let image: Option<str> = if slot < retained.len() && retained[slot].len() > 0u64 { Option.Some { value: retained[slot].clone() } } else { Option.None }
         cap_ob.push("image", match image { Option.Some { value: v } => std.json.Value.Str { value: v }, Option.None => .Null })
@@ -793,11 +775,6 @@ pub fn read_video_text(
     outcome.snippets
 }
 
-priv fn job_rounded_seconds(seconds: f64) -> u64 {
-    let r: f64 = std.f64.round(seconds)
-    if !std.f64.is_finite(r) || r <= 0.0f64 { 0u64 } else if r >= 18_446_744_073_709_551_615.0f64 { std.u64.MAX } else { r.to_u64() }
-}
-
 pub fn run_audio_lane(
     job: str,
     video_path: str,
@@ -805,8 +782,8 @@ pub fn run_audio_lane(
     debug: MediaDebug,
     deadline_ns: u64,
 ) -> AudioLane needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs, Workers, DebugEvents, MediaEnv,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, Workers, DebugEvents, MediaEnv,
+    proc.Observer
 } {
     let warnings: Vec<str> = Vec.new()
     let seen: u64 = 0u64
@@ -824,7 +801,6 @@ pub fn run_audio_lane(
     ob.push("transcript", std.json.Value.Str { value: transcript.text.clone() })
     debug.event("audio", ob.finish())
     emit_phase(debug, "audio", "done")
-    let _ = job
     AudioLane { transcript, audio_path, warnings }
 }
 
@@ -837,8 +813,8 @@ pub fn run_ocr_lane(
     debug: MediaDebug,
     deadline_ns: u64,
 ) -> OcrLane needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs, Workers, DebugEvents,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, Workers, DebugEvents,
+    proc.Observer
 } {
     let warnings: Vec<str> = Vec.new()
     let seen: u64 = 0u64
@@ -852,7 +828,6 @@ pub fn run_ocr_lane(
     }
     flush_new_warnings(warnings, mut seen, debug)
     emit_phase(debug, "ocr", "done")
-    let _ = job
     OcrLane { snippets, warnings }
 }
 
@@ -865,8 +840,8 @@ priv fn announce_description(debug: MediaDebug, title: str, description: str, du
     emit_phase(debug, "description", "done")
 }
 
-/// The Rust `extract_in_directory`: runs the requested channels in `workdir`, returns the
-/// evidence and the optional extras plan on the same workdir. No slot is acquired here.
+/// Runs the requested channels in `workdir` and returns the evidence and the optional extras
+/// plan on the same workdir. No slot is acquired here.
 pub fn extract_in_workdir(
     job: str,
     source_url: str,
@@ -878,26 +853,9 @@ pub fn extract_in_workdir(
     deadline_ns: u64,
 ) -> std.Result<ExtractedWork, web.Error> needs {
     std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, std.sys.Fs,
-    std.sys.Random, proc.Observer, web.Jobs, Workers, DebugEvents, Ranker, MediaEnv,
+    proc.Observer, Workers, DebugEvents, Ranker, MediaEnv
 } {
-    let program: str = MediaEnv.values().ytdlp
-    extract_in_workdir_with(job, source_url, page, channels, workdir, debug, extras, deadline_ns, program)
-}
-
-pub fn extract_in_workdir_with(
-    job: str,
-    source_url: str,
-    page: PageMetadata,
-    channels: mediatext.MediaChannels,
-    workdir: str,
-    debug: MediaDebug,
-    extras: VideoExtras,
-    deadline_ns: u64,
-    ytdlp: str,
-) -> std.Result<ExtractedWork, web.Error> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, std.sys.Fs,
-    std.sys.Random, proc.Observer, web.Jobs, Workers, DebugEvents, Ranker, MediaEnv,
-} {
+    let ytdlp: str = MediaEnv.values().ytdlp
     let warnings: Vec<str> = Vec.new()
     let seen: u64 = 0u64
     let cookies: Vec<str> = Vec.new()
@@ -921,11 +879,11 @@ pub fn extract_in_workdir_with(
         debug.event("download", ob.finish())
         emit_phase(debug, "download", "done")
     }
-    let duration_seconds: Option<u64> = Option.None
+    let mut_duration: Option<u64> = Option.None
     let mut_title: str = page.title.clone()
     let mut_desc: str = page.description.clone()
     if metadata is Option.Some {
-        let m: std.json.Value = match metadata.clone() { Option.Some { value: v } => v, Option.None => .Null }
+        let m: std.json.Value = metadata.clone() ?? .Null
         if channels.description {
             match mediatext.string_field(m, "title") {
                 Option.Some { value: v } => if mediatext.uni_trim(mut_title).len() == 0u64 { mut_title = mediatext.bounded_text(v, DESCRIPTION_MAX_CHARS) },
@@ -936,16 +894,15 @@ pub fn extract_in_workdir_with(
                 Option.None => (),
             }
         }
-        duration_seconds = mediatext.metadata_duration(m)
+        mut_duration = mediatext.metadata_duration(m)
     }
     mut_title = mediatext.account_title(mut_title, mut_desc)
-    let mut_duration: Option<u64> = duration_seconds
     let mut_transcript: Transcript = Transcript {}
     let mut_ocr: Vec<mediatext.OcrSnippet> = Vec.new()
     let mut_audio_path: Option<str> = Option.None
     let mut_probe: Option<mediatext.VideoProbe> = Option.None
     if video is Option.Some {
-        let video_path: str = match video.clone() { Option.Some { value: v } => v, Option.None => "" }
+        let video_path: str = video.clone() ?? ""
         scope {
             let audio_debug: MediaDebug = debug.duplicate()
             let audio_job: str = job.clone()
@@ -960,18 +917,14 @@ pub fn extract_in_workdir_with(
                 std.Result.Ok { value: p } => mut_probe = Option.Some { value: p },
                 std.Result.Err { error } => warnings.push("Video properties could not be probed: $error"),
             }
-            let probed_duration: Option<f64> = match mut_probe { Option.Some { value: p } => p.duration_seconds, Option.None => Option.None }
-            mut_duration = mediatext.resolve_duration(mut_duration, probed_duration)
-            if mut_duration is Option.Some {
-                let d: u64 = match mut_duration { Option.Some { value: v } => v, Option.None => 0u64 }
-                if d > MAX_MEDIA_SECONDS {
-                    warnings.push("The video is $d seconds long; local analysis is limited to the first 300 seconds.")
-                }
+            let probe_duration: Option<f64> = match mut_probe { Option.Some { value: p } => p.duration_seconds, Option.None => Option.None }
+            mut_duration = mediatext.resolve_duration(mut_duration, probe_duration)
+            if mut_duration is Option.Some { value: d } && d > MAX_MEDIA_SECONDS {
+                warnings.push("The video is $d seconds long; local analysis is limited to the first 300 seconds.")
             }
             flush_new_warnings(warnings, mut seen, debug)
             announce_description(debug, mut_title, mut_desc, mut_duration)
             let frame_rate: f64 = match mut_probe { Option.Some { value: p } => p.frame_rate, Option.None => 30.0f64 }
-            let probe_duration: Option<f64> = match mut_probe { Option.Some { value: p } => p.duration_seconds, Option.None => Option.None }
             let ocr_debug: MediaDebug = debug.duplicate()
             let ocr_job: str = job.clone()
             let ocr_video: str = video_path.clone()
@@ -981,22 +934,13 @@ pub fn extract_in_workdir_with(
                     run_ocr_lane(ocr_job, ocr_video, ocr_work, frame_rate, probe_duration, ocr_debug, deadline_ns)
                 } else { OcrLane {} }
             }
-            let audio_lane: AudioLane = audio_task.join_ok()
-            if channels.audio {
-                flush_new_warnings(warnings, mut seen, debug)
-                let AudioLane { transcript: lane_t, audio_path: lane_a, warnings: lane_w } = audio_lane
-                for w in lane_w { warnings.push(w.clone()) }
-                mut_transcript = lane_t
-                mut_audio_path = lane_a
-            }
-            let ocr_lane: OcrLane = ocr_task.join_ok()
-            if channels.ocr {
-                seen = warnings.len()
-                flush_new_warnings(warnings, mut seen, debug)
-                let OcrLane { snippets: lane_s, warnings: lane_w } = ocr_lane
-                for w in lane_w { warnings.push(w.clone()) }
-                mut_ocr = lane_s
-            }
+            let AudioLane { transcript, audio_path, warnings: audio_warnings } = audio_task.join_ok()
+            for w in audio_warnings { warnings.push(w.clone()) }
+            mut_transcript = transcript
+            mut_audio_path = audio_path
+            let OcrLane { snippets, warnings: ocr_warnings } = ocr_task.join_ok()
+            for w in ocr_warnings { warnings.push(w.clone()) }
+            mut_ocr = snippets
             seen = warnings.len()
         }
     } else {
@@ -1064,7 +1008,7 @@ pub fn extract_in_workdir_with(
     let want_thumbs: bool = extras.thumbnails && thumbs_enabled() && mut_probe is Option.Some
     let want_moments: bool = extras.moments && Ranker.configured()
     let plan: Option<ExtrasJob> = if video is Option.Some && (want_thumbs || want_moments) {
-        let vpath: str = match video { Option.Some { value: v } => v, Option.None => "" }
+        let vpath: str = video ?? ""
         let ocr_seconds: Vec<u64> = Vec.with_capacity(evidence.ocr.len())
         for i in 0..evidence.ocr.len() { ocr_seconds.push(evidence.ocr[i].timestamp_seconds) }
         Option.Some { value: ExtrasJob {
@@ -1085,13 +1029,12 @@ pub fn extract_in_workdir_with(
 /// Runs the extras half: dish-photo candidates then step moments, with warnings logged
 /// and phase events emitted. `cancel` is the staged-cancel flag (set when nobody wants it).
 pub fn capture_extras(
-    job: str,
     plan: ExtrasJob,
     workdir: str,
     cancel: std.tasks.CancelSource,
 ) -> VideoExtrasOutput needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, web.Jobs, std.sys.Fs,
-    std.sys.Random, proc.Observer, Workers, DebugEvents, Ranker,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
+    proc.Observer, DebugEvents, Ranker
 } {
     let observer: MediaDebug = plan.debug.duplicate()
     let warnings: Vec<str> = Vec.new()
@@ -1100,21 +1043,20 @@ pub fn capture_extras(
     if std.tasks.CancelSource.is_cancelled(cancel) || proc.Observer.work_stopped() { return output }
     if plan.thumbnails && plan.probe is Option.Some {
         emit_phase(observer, "thumbnails", "running")
-        let probe: mediatext.VideoProbe = match plan.probe { Option.Some { value: p } => p, Option.None => mediatext.VideoProbe { width: 0u32, height: 0u32, frame_rate: 0.0f64, duration_seconds: Option.None } }
-        let thumbs: Vec<library.ThumbCandidate> = extract_thumbnails_impl(
-            plan.video_path, probe, workdir, plan.ocr_seconds, plan.duration_seconds,
-            "", Ranker.configured(), mut warnings, plan.deadline_ns, job, cancel,
-        )
-        output.thumbnails = thumbs
+        if plan.probe is Option.Some { value: probe } {
+            output.thumbnails = extract_thumbnails_impl(
+                plan.video_path, probe, workdir, plan.ocr_seconds, plan.duration_seconds,
+                "", Ranker.configured(), mut warnings, plan.deadline_ns,
+            )
+        }
         flush_new_warnings(warnings, mut seen, observer)
         emit_phase(observer, "thumbnails", "done")
     }
     if plan.moments && !proc.Observer.work_stopped() && !std.tasks.CancelSource.is_cancelled(cancel) && Ranker.configured() {
         emit_phase(observer, "moments", "running")
-        let pool: library.MomentPool = capture_moments_impl(
-            plan.video_path, plan.audio_path, workdir, mut warnings, plan.deadline_ns, job, cancel,
+        output.moments = capture_moments_impl(
+            plan.video_path, plan.audio_path, workdir, mut warnings, plan.deadline_ns, cancel,
         )
-        output.moments = pool
         flush_new_warnings(warnings, mut seen, observer)
         emit_phase(observer, "moments", "done")
     }
@@ -1189,12 +1131,50 @@ pub fn extract_social_evidence_debug(
     match extracted.extras {
         Option.Some { value: plan } => {
             let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
-            out = capture_extras(job, plan, path, cancel)
+            out = capture_extras(plan, path, cancel)
             std.tasks.CancelSource.close(move cancel)
         },
         Option.None => (),
     }
     std.Result.Ok { value: MediaExtraction { evidence: extracted.evidence, extras: out } }
+}
+
+priv fn log_redownload_warnings(warnings: Vec<str>, purpose: str) needs { proc.Observer } {
+    for warning in warnings {
+        proc.Observer.log_warn("Video re-download warning", [("warning", warning.clone()), ("purpose", purpose.clone())])
+    }
+}
+
+/// Downloads the video again for `purpose`. A cancelled job or a failed download logs the
+/// warnings and returns the error to show.
+priv fn redownload_video(
+    job: str,
+    source_url: str,
+    workdir: str,
+    mut warnings: Vec<str>,
+    deadline_ns: u64,
+    purpose: str,
+) -> std.Result<str, web.Error> needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, MediaEnv,
+    proc.Observer
+} {
+    let video: Option<str> = download_video(MediaEnv.values().ytdlp, source_url, workdir, mut warnings, deadline_ns)
+    if job_cancelled(job) {
+        log_redownload_warnings(warnings, purpose)
+        return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
+    }
+    match video {
+        Option.Some { value: path } => std.Result.Ok { value: path },
+        Option.None => {
+            let message: str = if warnings.is_empty() {
+                "The video could not be downloaded for $purpose."
+            } else {
+                warnings[warnings.len() - 1u64].clone()
+            }
+            log_redownload_warnings(warnings, purpose)
+            std.Result.Err { error: web.Error.BadRequest(message) }
+        },
+    }
 }
 
 /// Re-downloads a social video and returns fresh dish-photo candidates (no evidence channels).
@@ -1204,7 +1184,7 @@ pub fn extract_fresh_thumbnail_candidates(
     dish_hint: str,
 ) -> std.Result<Vec<library.ThumbCandidate>, web.Error> needs {
     std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random,
-    std.tasks.Tasks, proc.Observer, web.Jobs, Workers, Ranker, DebugEvents, MediaEnv,
+    proc.Observer, web.Jobs, Ranker, MediaEnv
 } {
     let source_url: str = try { canonical_social_url(raw_url)? } catch { e => return std.Result.Err { error: e } }
     if !acquire_media_slot(job) {
@@ -1227,40 +1207,20 @@ pub fn extract_fresh_thumbnail_candidates(
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
-    let video: Option<str> = download_video(MediaEnv.values().ytdlp, source_url, workdir, mut warnings, deadline)
-    if job_cancelled(job) {
-        for i in 0..warnings.len() {
-            proc.Observer.log_warn("Video re-download warning", [("warning", warnings[i].clone()), ("purpose", "frame picking")])
-        }
-        return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
-    }
-    let video_path: str = match video {
-        Option.Some { value: v } => v,
-        Option.None => {
-            let message: str = match warnings.len() {
-                0u64 => "The video could not be downloaded for frame picking.",
-                _ => warnings[warnings.len() - 1u64].clone(),
-            }
-            for i in 0..warnings.len() {
-                proc.Observer.log_warn("Video re-download warning", [("warning", warnings[i].clone()), ("purpose", "frame picking")])
-            }
-            return std.Result.Err { error: web.Error.BadRequest(message) }
-        },
+    let video_path: str = match redownload_video(job, source_url, workdir, mut warnings, deadline, "frame picking") {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => return std.Result.Err { error },
     }
     let probe: mediatext.VideoProbe = match probe_video(video_path) {
         std.Result.Ok { value: p } => p,
         std.Result.Err { error } => return std.Result.Err { error: web.Error.BadRequest("Video dimensions could not be probed: $error") },
     }
-    let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let empty_ocr: Vec<u64> = Vec.new()
     let thumbs: Vec<library.ThumbCandidate> = extract_thumbnails_impl(
         video_path, probe, workdir, empty_ocr, Option.None, dish_hint, Ranker.configured(),
-        mut warnings, deadline, job, cancel,
+        mut warnings, deadline,
     )
-    std.tasks.CancelSource.close(move cancel)
-    for i in 0..warnings.len() {
-        proc.Observer.log_warn("Video re-download warning", [("warning", warnings[i].clone()), ("purpose", "frame picking")])
-    }
+    log_redownload_warnings(warnings, "frame picking")
     std.Result.Ok { value: thumbs }
 }
 
@@ -1270,7 +1230,7 @@ pub fn extract_fresh_moment_pool(
     raw_url: str,
 ) -> std.Result<library.MomentPool, web.Error> needs {
     std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Random,
-    std.tasks.Tasks, proc.Observer, web.Jobs, Workers, Ranker, DebugEvents, MediaEnv,
+    proc.Observer, web.Jobs, Ranker, MediaEnv
 } {
     let source_url: str = try { canonical_social_url(raw_url)? } catch { e => return std.Result.Err { error: e } }
     if !acquire_media_slot(job) {
@@ -1293,34 +1253,16 @@ pub fn extract_fresh_moment_pool(
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
-    let video: Option<str> = download_video(MediaEnv.values().ytdlp, source_url, workdir, mut warnings, deadline)
-    if job_cancelled(job) {
-        for i in 0..warnings.len() {
-            proc.Observer.log_warn("Video re-download warning", [("warning", warnings[i].clone()), ("purpose", "step moments")])
-        }
-        return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
-    }
-    let video_path: str = match video {
-        Option.Some { value: v } => v,
-        Option.None => {
-            let message: str = match warnings.len() {
-                0u64 => "The video could not be downloaded for step moments.",
-                _ => warnings[warnings.len() - 1u64].clone(),
-            }
-            for i in 0..warnings.len() {
-                proc.Observer.log_warn("Video re-download warning", [("warning", warnings[i].clone()), ("purpose", "step moments")])
-            }
-            return std.Result.Err { error: web.Error.BadRequest(message) }
-        },
+    let video_path: str = match redownload_video(job, source_url, workdir, mut warnings, deadline, "step moments") {
+        std.Result.Ok { value: v } => v,
+        std.Result.Err { error } => return std.Result.Err { error },
     }
     let audio_path: Option<str> = extract_audio(video_path, workdir, mut warnings, deadline)
     let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let pool: library.MomentPool = capture_moments_impl(
-        video_path, audio_path, workdir, mut warnings, deadline, job, cancel,
+        video_path, audio_path, workdir, mut warnings, deadline, cancel,
     )
     std.tasks.CancelSource.close(move cancel)
-    for i in 0..warnings.len() {
-        proc.Observer.log_warn("Video re-download warning", [("warning", warnings[i].clone()), ("purpose", "step moments")])
-    }
+    log_redownload_warnings(warnings, "step moments")
     std.Result.Ok { value: pool }
 }

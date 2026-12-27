@@ -258,7 +258,7 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error: e } => {
                 try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-                let detail: str = media.io_error_text(e.kind, e.path)
+                let detail: str = media.io_error_text(e.kind)
                 fail web.Error.Internal("Could not create the debug directory: $detail")
             },
         }
@@ -351,7 +351,7 @@ pub fn start_import(
     match media.create_private_dir(frames_dir) {
         std.Result.Ok { value: _ } => (),
         std.Result.Err { error: e } => {
-            let detail: str = media.io_error_text(e.kind, e.path)
+            let detail: str = media.io_error_text(e.kind)
             fail web.Error.Internal("Could not create the import progress directory: $detail")
         },
     }
@@ -419,7 +419,7 @@ pub fn start_recompute_job(
     recipe_id: str,
     title: str,
     video_url: str,
-) -> bool needs { web.Jobs, std.sys.Random, media.MediaEnv } {
+) -> bool needs { web.Jobs, std.sys.Random } {
     let key: str = "thumbnails/${recipe_id}"
     if web.Jobs.busy(key) { return false }
     let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }
@@ -437,7 +437,7 @@ pub fn start_moments_job(
     user_id: str,
     recipe_id: str,
     video_url: str,
-) -> bool needs { web.Jobs, std.sys.Random, media.MediaEnv } {
+) -> bool needs { web.Jobs, std.sys.Random } {
     let key: str = "moments/${recipe_id}"
     if web.Jobs.busy(key) { return false }
     let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }

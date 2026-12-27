@@ -7,7 +7,6 @@ pub const AUDIO_WINDOW_SECONDS: f64 = 12.0f64;
 pub const AUDIO_HOP_SECONDS: f64 = 6.0f64;
 pub const AUDIO_MIN_WINDOW_SECONDS: f64 = 4.0f64;
 pub const STILL_INTERVAL_SECONDS: u64 = 2u64;
-pub const STILL_WIDTH: u32 = 360u32;
 pub const MAX_STILLS_BYTES: u64 = 24u64 * 1024u64 * 1024u64;
 pub const MAX_FRAME_VECTORS: u64 = 40u64;
 pub const CAPTURE_EMBED_CHUNK: u64 = 8u64;
@@ -15,8 +14,6 @@ pub const AUDIO_MIN_MEAN_LIFT: f32 = 0.06f32;
 pub const AUDIO_MIN_STEP_LIFT: f32 = 0.045f32;
 pub const FRAME_MIN_MEAN_LIFT: f32 = 0.05f32;
 pub const FRAME_MIN_STEP_LIFT: f32 = 0.05f32;
-pub const AUDIO_STILL_OFFSETS: [i64; 3] = [2i64, 6i64, 10i64];
-pub const FRAME_STILL_OFFSETS: [i64; 3] = [-2i64, 0i64, 2i64];
 
 priv fn f64bits_total_cmp(a: f64, b: f64) -> std.Ordering {
     let ba: i64 = std.f64.to_bits(a).to_i64()
@@ -212,19 +209,10 @@ priv fn channel_indices(pool: Vec<library.MomentVector>, want: library.MomentKin
     for i in 0..pool.len() {
         if pool[i].kind == want { out.push(i) }
     }
-    // Insertion sort by seconds total_cmp.
-    for i in 1u64..out.len() {
-        let cur: u64 = out[i]
-        let j: u64 = i
-        while j > 0u64 {
-            let prev: u64 = out[j - 1u64]
-            if f64bits_total_cmp(pool[prev].seconds, pool[cur].seconds) == std.Ordering.Greater {
-                out[j] = prev
-                j -= 1u64
-            } else { break }
-        }
-        out[j] = cur
-    }
+    out.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let by_time: std.Ordering = f64bits_total_cmp(pool[a].seconds, pool[b].seconds)
+        if by_time == std.Ordering.Equal { std.Ord.cmp(a, b) } else { by_time }
+    })
     out
 }
 
@@ -309,7 +297,7 @@ pub fn match_steps(steps: Vec<Vec<f32>>, pool: Vec<library.MomentVector>) -> Vec
             Option.Some { value: idx } => {
                 let m: library.MomentVector = pool[idx]
                 earliest = m.seconds
-                let secs: u64 = max_round_seconds(m.seconds)
+                let secs: u64 = whole_seconds(m.seconds)
                 moments.push(library.StepMoment { step_index, seconds: secs, source: m.kind })
             },
             Option.None => (),
@@ -330,59 +318,15 @@ priv fn latest_spoken(pool: Vec<library.MomentVector>, spoken: Vec<Option<u64>>,
     1.7976931348623157e308f64
 }
 
-priv fn max_round_seconds(seconds: f64) -> u64 {
-    let positive: f64 = if seconds > 0.0f64 { seconds } else { 0.0f64 }
-    let r: f64 = std.f64.round(positive)
-    if std.f64.is_nan(r) || r <= 0.0f64 { 0u64 }
-    else if r >= 18_446_744_073_709_551_615.0f64 { std.u64.MAX }
-    else { r.to_u64() }
-}
-
-pub fn stills_around(available: Vec<u64>, moment: library.StepMoment) -> Vec<u64> {
-    let offsets: [i64; 3] = match moment.source {
-        library.MomentKind.Audio => AUDIO_STILL_OFFSETS,
-        library.MomentKind.Frame => FRAME_STILL_OFFSETS,
-    }
-    let picked: Vec<u64> = Vec.new()
-    for k in 0..3u64 {
-        let target: i64 = moment.seconds.to_i64().wrapping_add(offsets[k])
-        let best: Option<u64> = Option.None
-        let best_diff: i64 = std.i64.MAX
-        for i in 0..available.len() {
-            let sec: u64 = available[i]
-            let raw_diff: i64 = sec.to_i64().wrapping_sub(target)
-            let diff_i: i64 = if raw_diff == std.i64.MIN { std.i64.MIN } else if raw_diff < 0i64 { 0i64.wrapping_sub(raw_diff) } else { raw_diff }
-            if best is Option.None || diff_i < best_diff {
-                best_diff = diff_i
-                best = Option.Some { value: sec }
-            }
-        }
-        match best {
-            Option.Some { value: sec } => if !picked.contains(sec) { picked.push(sec) },
-            Option.None => (),
-        }
-    }
-    picked
-}
-
-pub fn clock(seconds: u64) -> str {
-    let mins: u64 = seconds / 60u64
-    let secs: u64 = seconds % 60u64
-    let out: str = "$mins:"
-    if secs < 10u64 { out.push("0") }
-    out.push_u64(secs)
-    out
-}
-
 /// Extracts one still every two seconds into `workdir/moments`.
 fn extract_stills(video: str, workdir: str, deadline_ns: u64) -> std.Result<Vec<library.MomentStill>, str> needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, web.Jobs,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs,
+    proc.Observer
 } {
     let dir: str = std.path.join(workdir, "moments")
     match create_private_dir(dir) {
         std.Result.Ok { value: _ } => (),
-        std.Result.Err { error } => return std.Result.Err { error: io_error_text(error.kind, error.path) },
+        std.Result.Err { error } => return std.Result.Err { error: io_error_text(error.kind) },
     }
     let timeout: u64 = match remaining_timeout(deadline_ns, 90_000_000_000u64) {
         Option.Some { value: t } => t,
@@ -405,7 +349,7 @@ fn extract_stills(video: str, workdir: str, deadline_ns: u64) -> std.Result<Vec<
     let entries_res: std.Result<Vec<std.sys.DirEntry>, str> = try {
         std.Result.Ok(std.sys.Fs.list(dir)?)
     } catch {
-        e => std.Result.Err { error: io_error_text(e.kind, e.path.clone()) },
+        e => std.Result.Err { error: io_error_text(e.kind) },
     }
     let entries: Vec<std.sys.DirEntry> = match entries_res { std.Result.Ok { value: e } => e, std.Result.Err { error } => return std.Result.Err { error } }
     let names: Vec<str> = Vec.new()
@@ -425,7 +369,7 @@ fn extract_stills(video: str, workdir: str, deadline_ns: u64) -> std.Result<Vec<
         }
         let jpeg: Vec<u8> = match jpeg_res {
             std.Result.Ok { value: b } => b,
-            std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind, e.path.clone()) },
+            std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind) },
         }
         total = total.wrapping_add(jpeg.len())
         if total > MAX_STILLS_BYTES { break }
@@ -434,12 +378,9 @@ fn extract_stills(video: str, workdir: str, deadline_ns: u64) -> std.Result<Vec<
     std.Result.Ok { value: stills }
 }
 
-fn clone_embed_input(e: EmbedInput) -> EmbedInput {
-    match e {
-        EmbedInput.Text(v) => EmbedInput.Text(v.clone()),
-        EmbedInput.Image(v) => EmbedInput.Image(v.clone()),
-        EmbedInput.Audio(v) => EmbedInput.Audio(v.clone()),
-    }
+/// Whether capture must stop: cancelled, the work was stopped or the deadline passed.
+priv fn capture_stopped(cancel: std.tasks.CancelSource, deadline_ns: u64) -> bool needs { std.sys.Clock, proc.Observer } {
+    std.tasks.CancelSource.is_cancelled(cancel) || proc.Observer.work_stopped() || std.sys.Clock.now() >= deadline_ns
 }
 
 priv fn embed_chunked(
@@ -450,14 +391,11 @@ priv fn embed_chunked(
     let vectors: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
     let at: u64 = 0u64
     while at < inputs.len() {
-        if std.tasks.CancelSource.is_cancelled(cancel) || proc.Observer.work_stopped() || std.sys.Clock.now() >= deadline_ns { break }
+        if capture_stopped(cancel, deadline_ns) { break }
         let end: u64 = std.u64.saturating_add(at, CAPTURE_EMBED_CHUNK)
         let end: u64 = if end < inputs.len() { end } else { inputs.len() }
         let chunk: Vec<EmbedInput> = Vec.with_capacity(end - at)
-        for i in at..end {
-            // Rebuild the chunk from the inputs without consuming the tail.
-            chunk.push(clone_input_at(inputs, i))
-        }
+        for i in at..end { chunk.push(inputs[i].clone()) }
         match embed_cancellable(chunk, deadline_ns) {
             std.Result.Ok { value: vs } => for i in 0..vs.len() { vectors.push(vs[i].clone()) },
             std.Result.Err { error } => return std.Result.Err { error },
@@ -467,14 +405,6 @@ priv fn embed_chunked(
     std.Result.Ok { value: vectors }
 }
 
-priv fn clone_input_at(inputs: Vec<EmbedInput>, i: u64) -> EmbedInput {
-    match inputs[i] {
-        EmbedInput.Text(v) => EmbedInput.Text(v.clone()),
-        EmbedInput.Image(v) => EmbedInput.Image(v.clone()),
-        EmbedInput.Audio(v) => EmbedInput.Audio(v.clone()),
-    }
-}
-
 /// Captures the stills and embedding vectors of a video; failures only add warnings.
 pub fn capture_moments_impl(
     video: str,
@@ -482,11 +412,10 @@ pub fn capture_moments_impl(
     workdir: str,
     mut warnings: Vec<str>,
     deadline_ns: u64,
-    job: str,
     cancel: std.tasks.CancelSource,
 ) -> library.MomentPool needs {
-    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks, std.sys.Fs, web.Jobs, Ranker,
-    proc.Observer,
+    std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, Ranker,
+    proc.Observer
 } {
     let pool: library.MomentPool = library.MomentPool { vectors: [], stills: [] }
     match extract_stills(video, workdir, deadline_ns) {
@@ -494,8 +423,7 @@ pub fn capture_moments_impl(
         std.Result.Err { error } => warnings.push("Step moment stills were not captured: $error"),
     }
     let frames: Vec<u64> = spread(pool.stills.len(), MAX_FRAME_VECTORS)
-    let stopped: bool = std.tasks.CancelSource.is_cancelled(cancel) || proc.Observer.work_stopped() || std.sys.Clock.now() >= deadline_ns
-    if frames.len() > 0u64 && !stopped {
+    if frames.len() > 0u64 && !capture_stopped(cancel, deadline_ns) {
         let inputs: Vec<EmbedInput> = Vec.with_capacity(frames.len())
         for i in 0..frames.len() {
             inputs.push(EmbedInput.Image(pool.stills[frames[i]].jpeg.clone()))
@@ -515,9 +443,8 @@ pub fn capture_moments_impl(
             std.Result.Err { error } => warnings.push("Video frames were not embedded: $error"),
         }
     }
-    let stopped2: bool = std.tasks.CancelSource.is_cancelled(cancel) || proc.Observer.work_stopped() || std.sys.Clock.now() >= deadline_ns
-    if audio is Option.Some && !stopped2 {
-        let apath: str = match audio { Option.Some { value: a } => a, Option.None => return pool }
+    let apath: str = audio ?? ""
+    if apath.len() > 0u64 && !capture_stopped(cancel, deadline_ns) {
         let bytes_res: std.Result<Vec<u8>, std.sys.IoError> = try {
             std.Result.Ok(std.sys.Fs.read(apath)?)
         } catch {
@@ -546,13 +473,11 @@ pub fn capture_moments_impl(
                 },
                 std.Result.Err { error } => warnings.push("Audio windows were not readable: $error"),
             },
-            std.Result.Err { error: e } => warnings.push("Audio windows were not readable: ${io_error_text(e.kind, e.path.clone())}"),
+            std.Result.Err { error: e } => warnings.push("Audio windows were not readable: ${io_error_text(e.kind)}"),
         }
     }
-    let stopped3: bool = std.tasks.CancelSource.is_cancelled(cancel) || proc.Observer.work_stopped() || std.sys.Clock.now() >= deadline_ns
-    if stopped3 && !std.tasks.CancelSource.is_cancelled(cancel) {
+    if capture_stopped(cancel, deadline_ns) && !std.tasks.CancelSource.is_cancelled(cancel) {
         warnings.push("The media deadline passed during step-moment capture; some moments may be missing.")
     }
-    let _ = job
     pool
 }
