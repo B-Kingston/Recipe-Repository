@@ -208,6 +208,7 @@ test "src/tests/ai.rs an overlong request is refused on the card" {
         seed_user(U1)?
         let long: str = repeat_a(4_001u64)
         let res: http.TestRes = http.call_exchange(post_form("/ai/generate", U1, "prompt=$long"))
+        assert body_of(res).contains("Links are researched, a reel is read from the video, and you review the draft before it is saved.")
         assert body_of(res).contains("Keep the request under 4000 characters.")
         // CR is not counted; the request reaches the AI setup check.
         let mut_body: str = "ab%0D%0A"
