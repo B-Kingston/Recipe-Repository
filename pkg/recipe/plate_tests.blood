@@ -1,0 +1,90 @@
+namespace recipe;
+
+// src/tests/recipes.rs: recipe_plates_without_a_photo_show_the_first_letter_or_digit
+test "src/tests/recipes.rs plate names are one or two short words" {
+    assert clean_plate_name("  Pad   thai ") == "Pad thai"
+    assert clean_plate_name("Soft wholemeal roti") == ""
+    assert clean_plate_name("Supercalifragilistic") == ""
+}
+
+// src/tests/recipes.rs: a_chat_proposal_that_only_drops_the_plate_name_changes_nothing
+test "src/tests/recipes.rs a_chat_proposal_that_only_drops_the_plate_name_changes_nothing" {
+    let before = Snapshot {
+        schema_version: 1u8,
+        title: "Roti",
+        plate_name: .Some("Roti"),
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+    let same = Proposal {
+        title: "Roti",
+        description: "",
+        servings: .None,
+        prep_minutes: .None,
+        cook_minutes: .None,
+        ingredients: [],
+        steps: [],
+    }
+    assert !same.changes(before)
+}
+
+test "library order helpers" {
+    assert file_letter("a b") == "A"
+    assert file_letter("123") == "#"
+    assert file_letter("é") == "#"
+    assert a_to_z_key("Äpfel").0 == "#"
+    assert a_to_z_key("Zebra").0 == "Z"
+}
+
+test "view block scaling and proposal snapshot helpers" {
+    let s = scale.Scale.for_recipe(.Some(4i64), .Some(2i64))
+    assert s.quantity("200", "g") == "100"
+    assert s.line("200 g flour") == "100 g flour"
+    let vb = ViewBlock.from_block(Block { id: "i", section: "ingredient", position: 0i64, text: "flour", quantity: "200", unit: "g", optional: 1i64 }, .Some("i"), s)
+    assert vb.shown_quantity == "100 g" && vb.editing && vb.optional
+    let vb2 = ViewBlock.from_block(Block { id: "i", section: "ingredient", position: 0i64, text: "flour", quantity: "200", unit: "g", optional: 0i64 }, .None, scale.Scale.none())
+    assert vb2.shown_quantity == "200 g" && !vb2.editing && !vb2.optional
+
+    let proposal = Proposal {
+        title: "T",
+        description: "d",
+        servings: .Some(2i64),
+        prep_minutes: .Some(1i64),
+        cook_minutes: .Some(2i64),
+        ingredients: [ProposedIngredient { from: .Some(0u64), name: "x", quantity: "1", unit: "g", optional: true }],
+        steps: [ProposedStep { from: .None, text: "s", ingredients: ["1 g x"] }],
+    }
+    let snap = proposal.snapshot()
+    assert snap.schema_version == 1u8
+    assert snap.plate_name == .Some("")
+    assert snap.ingredients[0].name == "x" && snap.ingredients[0].optional
+    assert snap.steps[0].ingredients == ["1 g x"]
+    let before = snap.clone()
+    before.plate_name = .Some("Roti")
+    assert !proposal.changes(before)
+    let changed = before.clone()
+    changed.description = "other"
+    assert proposal.changes(changed)
+}
+
+test "plate name and filing boundaries match Rust" {
+    // P3: 16-character plate names fit; 17 do not.
+    assert clean_plate_name("abcdefghijklmnop") == "abcdefghijklmnop"
+    assert clean_plate_name("abcdefghijklmnopq") == ""
+    assert clean_plate_name("éééééééééééééééé") == "éééééééééééééééé"
+    assert clean_plate_name("ééééééééééééééééé") == ""
+    assert clean_plate_name("Pad thai") == "Pad thai"
+    assert clean_plate_name("one two three") == ""
+    // P7: a_to_z_key lower-cases the title.
+    assert a_to_z_key("Zebra") == ("Z", "zebra")
+    assert a_to_z_key("ÄPFEL") == ("#", "äpfel")
+    // T1: Block.optional is optional != 0, so negative is true.
+    assert !Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: 0i64 })
+    assert Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: 1i64 })
+    assert Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: -1i64 })
+    assert Block.optional(Block { id: "", section: "ingredient", position: 0i64, text: "", quantity: "", unit: "", optional: 2i64 })
+}

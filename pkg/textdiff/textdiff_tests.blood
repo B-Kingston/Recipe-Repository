@@ -1,0 +1,476 @@
+/// Tests ported from `src/tests/chat.rs` plus regression tests for malformed
+/// proposals, labels, summaries, validation and every mutation break.
+namespace textdiff
+
+priv fn snapshot() -> recipe.Snapshot {
+    let ingredients: Vec<recipe.SnapshotIngredient> = [recipe.SnapshotIngredient {
+        name: "eggs",
+        quantity: "6",
+        unit: "",
+        optional: false,
+    }]
+    let steps: Vec<recipe.SnapshotStep> = [recipe.SnapshotStep {
+        text: "Crack in the eggs.",
+        ingredients: ["6 eggs"],
+    }]
+    recipe.Snapshot {
+        schema_version: 1u8,
+        title: "Shakshuka",
+        plate_name: .Some(""),
+        description: "Eggs in sauce",
+        servings: .Some(4i64),
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(25i64),
+        ingredients,
+        steps,
+    }
+}
+
+/// Copies the snapshot into a proposal whose items all keep their origins.
+priv fn proposal_over(before: recipe.Snapshot) -> recipe.Proposal {
+    let ingredients: Vec<recipe.ProposedIngredient> = []
+    let at = 0u64
+    for item in before.ingredients {
+        ingredients.push(recipe.ProposedIngredient {
+            from: .Some(at),
+            name: item.name.clone(),
+            quantity: item.quantity.clone(),
+            unit: item.unit.clone(),
+            optional: item.optional,
+        })
+        at += 1
+    }
+    let steps: Vec<recipe.ProposedStep> = []
+    at = 0
+    for step in before.steps {
+        steps.push(recipe.ProposedStep {
+            from: .Some(at),
+            text: step.text.clone(),
+            ingredients: step.ingredients.clone(),
+        })
+        at += 1
+    }
+    recipe.Proposal {
+        title: before.title.clone(),
+        description: before.description.clone(),
+        servings: before.servings,
+        prep_minutes: before.prep_minutes,
+        cook_minutes: before.cook_minutes,
+        ingredients,
+        steps,
+    }
+}
+
+priv fn some_view(p: recipe.ChatProposal, stale: bool) -> ProposalView {
+    match proposal_view(p, stale) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            ProposalView { details: [], ingredients: [], steps: [], summary: "", stale: false }
+        }
+    }
+}
+
+priv fn text_segment(kind: SegmentKind, text: str) -> Segment {
+    Segment { kind, text: text.clone() }
+}
+
+test "src/tests/chat.rs word_diffs_mark_only_the_changed_words" {
+    assert word_diff("Bake at 180C for 25 minutes.", "Bake at 160C for 30 minutes.") == [
+        text_segment(.Same, "Bake at"),
+        text_segment(.Del, "180C"),
+        text_segment(.Ins, "160C"),
+        text_segment(.Same, "for"),
+        text_segment(.Del, "25"),
+        text_segment(.Ins, "30"),
+        text_segment(.Same, "minutes."),
+    ]
+    assert word_diff("", "Serve.") == [text_segment(.Ins, "Serve.")]
+    assert word_diff("same words", "same words") == [text_segment(.Same, "same words")]
+}
+
+test "src/tests/chat.rs the_view_shows_moves_and_puts_removed_items_where_they_were" {
+    let before = snapshot()
+    before.steps = []
+    for text in ["One.", "Two.", "Three."] {
+        before.steps.push(recipe.SnapshotStep { text: text.clone(), ingredients: [] })
+    }
+    let after = proposal_over(before)
+    let moved_steps: Vec<recipe.ProposedStep> = [
+        after.steps[2].clone(),
+        after.steps[0].clone(),
+    ]
+    after.steps = moved_steps
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    let steps: Vec<(ItemKind, str, str)> = []
+    for change in view.steps {
+        steps.push((change.kind, change.place.clone(), change.moved_from.clone()))
+    }
+    assert steps == [
+        (.Moved, "Step 1", "was step 3"),
+        (.Removed, "Was step 2", ""),
+    ]
+    assert view.summary == "2 steps"
+    assert view.details.is_empty() && view.ingredients.is_empty()
+}
+
+test "src/tests/chat.rs long_and_unicode_texts_diff_without_losing_words" {
+    let long: str = ""
+    for at in 0..401u64 {
+        long.push("w${at} ")
+    }
+    let runs = word_diff(long, "short")
+    assert runs.len() == 2
+    assert runs[0].kind == .Del && runs[1].kind == .Ins
+    let joined = runs[0].text.split(" ")
+    assert joined.len() == 401
+    assert word_diff("Add ½ tsp crème fraîche 🥚", "Add 1 tsp crème fraîche 🥚") == [
+        text_segment(.Same, "Add"),
+        text_segment(.Del, "½"),
+        text_segment(.Ins, "1"),
+        text_segment(.Same, "tsp crème fraîche 🥚"),
+    ]
+}
+
+test "src/tests/chat.rs dropping_a_repeated_step_line_shows_as_a_deletion" {
+    let before = snapshot()
+    before.steps[0].ingredients = ["6 eggs", "6 eggs"]
+    let after = proposal_over(before)
+    after.steps[0].ingredients = ["6 eggs"]
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    let has_del: bool = false
+    for line in view.steps[0].uses {
+        if line.kind == .Del { has_del = true }
+    }
+    assert has_del
+}
+
+test "src/tests/chat.rs model_labels_are_tidied_or_dropped" {
+    assert model_label(" made vegan. ") == "Made vegan"
+    assert model_label("Serves 6") == "Serves 6"
+    assert model_label("Eggs → tofu") == "Eggs → tofu"
+    assert model_label("Swapped the eggs for tofu") == ""
+    assert model_label("Extraordinarilylongsingleword") == ""
+    assert model_label("   ") == ""
+}
+
+test "src/tests/chat.rs change_summaries_name_what_differs" {
+    let before = snapshot()
+    let after = snapshot()
+    assert change_summary(before, after) == "Recipe saved"
+    after.servings = .Some(6i64)
+    assert change_summary(before, after) == "Servings changed"
+    after.ingredients[0].quantity = "9"
+    assert change_summary(before, after) == "Servings and ingredients changed"
+    after.steps[0].text = "Crack in 9 eggs."
+    assert change_summary(before, after) == "Recipe changed"
+    assert divider_label("Serves 6", before, after) == "Serves 6"
+    assert divider_label("", before, after) == "Recipe changed"
+}
+
+test "src/tests/chat.rs proposals_must_change_something_and_name_real_distinct_items" {
+    let before = snapshot()
+    let same = proposal_over(before)
+    assert !valid_proposal(before, same)
+    let ok = same.clone()
+    ok.servings = .Some(8i64)
+    assert valid_proposal(before, ok)
+    let bad = ok.clone()
+    bad.ingredients[0].from = .Some(5u64)
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    bad.ingredients.push(bad.ingredients[0].clone())
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    bad.steps[0].text = "  "
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    bad.title = ""
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    bad.ingredients[0].name = std.text.repeat("x", 5000u64)
+    assert !valid_proposal(before, bad)
+    let _ = same.clone()
+}
+
+test "src/tests/chat.rs proposals_past_the_size_and_number_limits_are_refused" {
+    let before = snapshot()
+    let ok = proposal_over(before)
+    ok.steps[0].text = std.text.repeat("é", 4000u64)
+    assert valid_proposal(before, ok)
+    let bad = ok.clone()
+    bad.steps[0].text = std.text.repeat("é", 4001u64)
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    bad.steps[0].ingredients = [std.text.repeat("x", 4001u64)]
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    for at in 0..200u64 {
+        bad.ingredients.push(recipe.ProposedIngredient {
+            from: .None,
+            name: "item ${at}",
+            quantity: "",
+            unit: "",
+            optional: false,
+        })
+    }
+    assert !valid_proposal(before, bad)
+    for servings in [-1i64, 100_001i64] {
+        let bad = ok.clone()
+        bad.servings = .Some(servings)
+        assert !valid_proposal(before, bad)
+    }
+    let bad = ok.clone()
+    bad.cook_minutes = .Some(-5i64)
+    assert !valid_proposal(before, bad)
+    let bad = ok.clone()
+    bad.description = std.text.repeat("d", 4001u64)
+    assert !valid_proposal(before, bad)
+}
+
+test "m1 out of range origins make proposal_view unavailable instead of invented" {
+    let before = snapshot()
+    let after = proposal_over(before)
+    let bad_ing = after.clone()
+    bad_ing.ingredients[0].from = .Some(5u64)
+    assert proposal_view(recipe.ChatProposal { before: before.clone(), after: bad_ing }, false).is_none()
+
+    let bad_ing = after.clone()
+    bad_ing.ingredients[0].from = .Some(std.u64.MAX)
+    assert proposal_view(recipe.ChatProposal { before: before.clone(), after: bad_ing }, false).is_none()
+
+    let bad_step = after.clone()
+    bad_step.steps[0].from = .Some(3u64)
+    assert proposal_view(recipe.ChatProposal { before: before.clone(), after: bad_step }, false).is_none()
+
+    let bad_step = after.clone()
+    bad_step.steps[0].from = .Some(std.u64.MAX)
+    assert proposal_view(recipe.ChatProposal { before: before.clone(), after: bad_step }, false).is_none()
+
+    let boundary = after.clone()
+    boundary.steps[0].from = .Some(0u64)
+    assert proposal_view(recipe.ChatProposal { before: before.clone(), after: boundary }, false) is .Some(_)
+}
+
+test "src/tests/chat.rs a_ready_proposal_lists_its_changes_under_accept_and_deny pure part" {
+    let ingredients: Vec<recipe.SnapshotIngredient> = [
+        recipe.SnapshotIngredient { name: "eggs", quantity: "6", unit: "", optional: false },
+        recipe.SnapshotIngredient { name: "onion", quantity: "1", unit: "", optional: false },
+    ]
+    let steps: Vec<recipe.SnapshotStep> = [
+        recipe.SnapshotStep { text: "Simmer the onion in the sauce.", ingredients: ["1 onion"] },
+        recipe.SnapshotStep { text: "Crack in the eggs and cover.", ingredients: ["6 eggs"] },
+    ]
+    let before = recipe.Snapshot {
+        schema_version: 1u8,
+        title: "Shakshuka",
+        plate_name: .Some(""),
+        description: "Eggs in sauce",
+        servings: .Some(4i64),
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(25i64),
+        ingredients,
+        steps,
+    }
+    let after = recipe.Proposal {
+        title: "Shakshuka",
+        description: "Eggs in sauce",
+        servings: .Some(6i64),
+        prep_minutes: .Some(10i64),
+        cook_minutes: .Some(25i64),
+        ingredients: [
+            recipe.ProposedIngredient { from: .Some(0u64), name: "firm tofu", quantity: "400", unit: "g", optional: false },
+            recipe.ProposedIngredient { from: .None, name: "salt", quantity: "1", unit: "tsp", optional: false },
+        ],
+        steps: [
+            recipe.ProposedStep { from: .Some(0u64), text: "Simmer the onion in the sauce.", ingredients: ["1 onion"] },
+            recipe.ProposedStep { from: .Some(1u64), text: "Crumble in the tofu and cover.", ingredients: ["400 g firm tofu", "1 tsp salt"] },
+            recipe.ProposedStep { from: .None, text: "Serve with bread.", ingredients: [] },
+        ],
+    }
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.summary == "1 detail · 3 ingredients · 2 steps"
+    assert view.details[0].name == .Servings
+    assert view.details[0].before == "4" && view.details[0].after == "6"
+    assert view.ingredients[0].kind == .Changed && view.ingredients[0].place == ""
+    assert view.ingredients[0].words[0].kind == .Del && view.ingredients[0].words[0].text == "6 eggs"
+    assert view.ingredients[0].words[1].kind == .Ins && view.ingredients[0].words[1].text == "400 g firm tofu"
+    assert view.ingredients[1].kind == .Added && view.ingredients[1].words[0].text == "1 tsp salt"
+    assert view.ingredients[2].kind == .Removed && view.ingredients[2].words[0].text == "1 onion"
+    assert view.steps[0].kind == .Changed && view.steps[0].place == "Step 2"
+    assert view.steps[0].words[0].kind == .Del && view.steps[0].words[0].text == "Crack"
+    assert view.steps[0].words[1].kind == .Ins && view.steps[0].words[1].text == "Crumble"
+    assert view.steps[1].kind == .Added && view.steps[1].place == "Step 3"
+}
+
+test "src/tests/chat.rs model_text_in_answers_and_proposals_is_escaped pure part" {
+    let before = snapshot()
+    let after = proposal_over(before)
+    after.title = "Shakshuka <script>alert(1)</script>"
+    after.description = "\"><svg onload=alert(1)>"
+    after.ingredients[0].name = "eggs <script>alert(1)</script>"
+    after.steps[0].text = "<script>alert(1)</script> Simmer."
+    after.steps[0].ingredients = ["<script>alert(1)</script>"]
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.details[0].after == "Shakshuka <script>alert(1)</script>"
+    assert view.details[1].after == "\"><svg onload=alert(1)>"
+    assert view.ingredients[0].words[0].kind == .Same && view.ingredients[0].words[0].text == "6 eggs"
+    assert view.ingredients[0].words[1].kind == .Ins && view.ingredients[0].words[1].text == "<script>alert(1)</script>"
+    assert view.steps[0].uses[0].kind == .Del && view.steps[0].uses[0].text == "6 eggs"
+    assert view.steps[0].uses[1].kind == .Ins && view.steps[0].uses[1].text == "<script>alert(1)</script>"
+    assert view.summary == "2 details · 1 ingredient · 1 step"
+}
+
+test "proposal_view trims leading/trailing spaces, details, place, stale and labels" {
+    let before = snapshot()
+    let after = proposal_over(before)
+    // Whitespace-only changes do not show a detail.
+    after.title = "  Shakshuka\u{a0}"
+    after.description = "\tEggs in sauce "
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.details.is_empty() && view.summary == ""
+    assert !view.stale
+
+    let after = proposal_over(before)
+    after.title = "  New title  "
+    after.description = "  New description  "
+    after.servings = .Some(6i64)
+    after.prep_minutes = .Some(12i64)
+    after.cook_minutes = .None
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, true)
+    assert view.stale
+    assert view.details.len() == 5u64
+    assert view.details[0].name == .Title && view.details[0].before == "Shakshuka" && view.details[0].after == "New title"
+    assert view.details[1].name == .Description && view.details[1].before == "Eggs in sauce" && view.details[1].after == "New description"
+    assert view.details[2].name == .Servings && view.details[2].before == "4" && view.details[2].after == "6"
+    assert view.details[3].name == .Prep && view.details[3].before == "10 min" && view.details[3].after == "12 min"
+    assert view.details[4].name == .Cook && view.details[4].before == "25 min" && view.details[4].after == "none"
+    assert view.summary == "5 details"
+
+    let after = proposal_over(before)
+    after.description = "   "
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.details[0].name == .Description && view.details[0].before == "Eggs in sauce" && view.details[0].after == "none"
+}
+
+test "proposal_view ingredient place, moves, duplicate origins, edited+moved and plural summary" {
+    let before = snapshot()
+    let after = proposal_over(before)
+    after.title = "New"
+    after.ingredients.push(recipe.ProposedIngredient {
+        from: .None, name: "salt", quantity: "1", unit: "tsp", optional: false,
+    })
+    after.steps[0].text = "Crack in the eggs and season."
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.summary == "1 detail · 1 ingredient · 1 step"
+    assert view.ingredients[0].kind == .Added
+    assert view.ingredients[0].place == ""
+    assert view.steps[0].kind == .Changed
+    assert view.steps[0].place == "Step 1"
+
+    // Duplicate origins: only the latest keeps its place in the LIS; the
+    // earlier duplicate is shown as moved, with "moved" for an ingredient.
+    let before = snapshot()
+    let after = proposal_over(before)
+    after.ingredients = [
+        recipe.ProposedIngredient { from: .Some(0u64), name: "eggs", quantity: "6", unit: "", optional: false },
+        recipe.ProposedIngredient { from: .Some(0u64), name: "eggs", quantity: "6", unit: "", optional: false },
+    ]
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.ingredients.len() == 1u64
+    assert view.ingredients[0].kind == .Moved
+    assert view.ingredients[0].moved_from == "moved"
+    assert view.ingredients[0].words == [text_segment(.Same, "6 eggs")]
+
+    // A reordered and edited step is Changed, not just Moved, and records
+    // its old step number in lowercase.
+    let before = snapshot()
+    before.steps = []
+    for text in ["One.", "Two.", "Three."] {
+        before.steps.push(recipe.SnapshotStep { text: text.clone(), ingredients: [] })
+    }
+    let after = proposal_over(before)
+    after.steps = [
+        recipe.ProposedStep { from: .Some(2u64), text: "Three changed.", ingredients: [] },
+        recipe.ProposedStep { from: .Some(0u64), text: "One.", ingredients: [] },
+    ]
+    let view = some_view(recipe.ChatProposal { before: before.clone(), after }, false)
+    assert view.steps[0].kind == .Changed
+    assert view.steps[0].moved_from == "was step 3"
+    assert view.steps[1].kind == .Removed && view.steps[1].place == "Was step 2"
+}
+
+test "word_diff honors 400-word boundary, tie break and unicode whitespace" {
+    let old: str = ""
+    let new: str = ""
+    for at in 0..400u64 {
+        old.push("w${at}")
+        if at + 1 < 400u64 { old.push(" ") }
+        if at == 399u64 { new.push("changed") } else { new.push("w${at}") }
+        if at + 1 < 400u64 { new.push(" ") }
+    }
+    let runs = word_diff(old, new)
+    assert runs.len() == 3u64
+    assert runs[0].kind == .Same && runs[1].kind == .Del && runs[2].kind == .Ins
+    assert runs[1].text == "w399" && runs[2].text == "changed"
+
+    assert word_diff("a b", "b a") == [
+        text_segment(.Del, "a"),
+        text_segment(.Same, "b"),
+        text_segment(.Ins, "a"),
+    ]
+    assert word_diff("a\u{a0}b\u{3000}c", "a b c") == [text_segment(.Same, "a b c")]
+}
+
+test "uses_diff keeps equal fast path, marks kinds and repeated lines" {
+    assert uses_diff(["6 eggs"], ["6 eggs"]).is_empty()
+    assert uses_diff([], []).is_empty()
+    assert uses_diff(["a"], ["b"]) == [
+        text_segment(.Del, "a"),
+        text_segment(.Ins, "b"),
+    ]
+    assert uses_diff(["6 eggs", "6 eggs"], ["6 eggs"]) == [
+        text_segment(.Same, "6 eggs"),
+        text_segment(.Del, "6 eggs"),
+    ]
+    assert uses_diff(["a"], ["a", "a"]) == [
+        text_segment(.Same, "a"),
+        text_segment(.Ins, "a"),
+    ]
+}
+
+test "ingredient_line trims parts, drops empties and marks optional" {
+    assert ingredient_line("eggs", "6", "g", false) == "6 g eggs"
+    assert ingredient_line("  eggs ", " 6 ", " ", false) == "6 eggs"
+    assert ingredient_line("eggs", "", "", true) == "eggs (optional)"
+    assert ingredient_line("", "", "", true) == " (optional)"
+}
+
+test "src/tests/chat.rs labels_and_clip pure helpers" {
+    assert sentence_case("") == ""
+    assert sentence_case("hello world") == "Hello world"
+    assert sentence_case("ßeta") == "SSeta"
+    assert sentence_case("éclair") == "Éclair"
+    assert clip("abc", 3u64) == "abc"
+    assert clip("abcd", 4u64) == "abcd"
+    assert clip("abcde", 4u64) == "abc…"
+    assert clip("é😀x", 2u64) == "é…"
+    assert clip("abc", 0u64) == "…"
+    assert clip("abc", 1u64) == "…"
+    assert clip("é😀", 2u64) == "é😀"
+}
+
+test "enum string mappings match templates and Rust static strings" {
+    assert SegmentKind.as_str(.Same) == "same"
+    assert SegmentKind.as_str(.Ins) == "ins"
+    assert SegmentKind.as_str(.Del) == "del"
+    assert ItemKind.as_str(.Added) == "added"
+    assert ItemKind.as_str(.Removed) == "removed"
+    assert ItemKind.as_str(.Changed) == "changed"
+    assert ItemKind.as_str(.Moved) == "moved"
+    assert DetailName.as_str(.Title) == "Title"
+    assert DetailName.as_str(.Description) == "Description"
+    assert DetailName.as_str(.Servings) == "Servings"
+    assert DetailName.as_str(.Prep) == "Prep"
+    assert DetailName.as_str(.Cook) == "Cook"
+}

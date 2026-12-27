@@ -1,0 +1,26 @@
+/// The embedding-backed Sort now action; `pkg/search` has the live layer. `Sorter.None` acts as
+/// without a sidecar (no button, a POST answers sort_failed), for tests only.
+namespace home
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SortResult {
+    /// Every recipe has a vector and the prototypes are ready.
+    Sorted,
+    /// Some recipes are still being indexed in the background.
+    Waiting,
+    /// No sidecar or the embedding service failed.
+    Failed,
+}
+
+/// What `POST /library/sort` needs.
+pub shareable service Sorter {
+    /// Whether a sidecar is configured, so Not sorted yet shows Sort now.
+    fn available() -> bool;
+    /// Runs the sort for one account; fails without a sidecar.
+    fn sort(user_id: str) -> SortResult;
+}
+
+pub layer Sorter.None: Sorter {
+    fn available() -> bool { false }
+    fn sort(_user_id: str) -> SortResult { SortResult.Failed }
+}

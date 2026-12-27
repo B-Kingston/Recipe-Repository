@@ -1,0 +1,218 @@
+/// Private temporary directories, and the start-up sweep of leftovers.
+namespace proc;
+
+/// Names of subscription auth files; `remove_leftover_temp_files` removes regular files whose
+/// names start with this.
+priv const TEMP_AUTH_FILE_PREFIX: str = "kindle-recipes-auth-";
+
+/// Names the app gives scratch directory trees; the sweep removes directories whose names
+/// start with any of these.
+priv const TEMP_DIR_PREFIXES: [str; 2] = ["kindle-recipes-media-", "kindle-recipes-upload-"];
+
+/// The system temporary directory: `TMPDIR` (non-empty) or `/tmp` on POSIX.
+pub fn system_temp_dir() -> str needs { std.sys.Env } {
+    std.sys.temp_dir_for(std.path.host_flavor())
+}
+
+/// Media scratch directories older than this are swept before a new media work directory.
+priv const STALE_WORKDIR_AGE_NS: u64 = 21_600_000_000_000u64;
+
+/// Prefix of a media import scratch directory.
+pub const MEDIA_DIR_PREFIX: str = "kindle-recipes-media-";
+
+/// Creation mode passed straight to mkdir (the process umask may only remove bits).
+priv const PRIVATE_DIR_MODE: u32 = 0o700u32;
+
+priv fn uuid_errno(e: std.os.Errno, label: str) -> std.sys.IoError {
+    std.sys.io_of(e.code, label)
+}
+
+priv fn unique_leaf(prefix: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let id: std.Uuid = try {
+        std.Uuid.v4()?
+    } catch {
+        e => fail uuid_errno(e, "tmp"),
+    }
+    let text: str = std.Uuid.text(id)
+    let out: str = std.text.with_capacity(std.u64.saturating_add(prefix.len, text.len))
+    out.push(prefix)
+    out.push(text)
+    out
+}
+
+priv fn remove_tree_quiet(label: str, path: str) -> bool needs { std.sys.Fs, Observer } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                Observer.cleanup_failed(label, path, kind)
+            }
+            false
+        },
+    }
+}
+
+/// A private scratch directory created with mode `0700` and an unpredictable name. Linear:
+/// every normal path consumes it with [[TempDir.close_quiet]] (usually in a `defer`), which
+/// removes the whole tree. A crash leaves it for [[remove_leftover_temp_files]].
+pub linear struct TempDir {
+    priv path: str,
+}
+
+/// The path of `d`.
+pub fn TempDir.path(d: TempDir) -> str {
+    d.path.clone()
+}
+
+/// Creates `dir/<prefix><uuid>` with mode `0700`.
+pub fn TempDir.create_in(dir: str, prefix: str) -> TempDir needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let name: str = unique_leaf(prefix)?
+    let path: str = std.path.join(dir, name)
+    create_private_dir(move path)?
+}
+
+priv fn create_private_dir(move path: str) -> TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(path, PRIVATE_DIR_MODE)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => Result.Err(std.sys.io(kind, "tmp")),
+    }
+    match made {
+        Result.Err { error } => {
+            // A failed create can still have made the directory (a lost reply). Remove it
+            // unless it was an existing-name conflict, so a failed upload leaves no tree.
+            if !(error.kind is std.sys.IoKind.Exists) {
+                let _removed: bool = try {
+                    std.sys.Fs.remove_tree(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            fail error
+        },
+        Result.Ok { value: () } => (),
+    }
+    TempDir { path }
+}
+
+/// Creates a private scratch directory in the system temporary directory.
+pub fn TempDir.create(prefix: str) -> TempDir needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { std.sys.IoError } {
+    TempDir.create_in(system_temp_dir(), prefix)?
+}
+
+/// Sweeps old `prefix` directories in `dir`, then creates a fresh media scratch directory.
+pub fn TempDir.create_media_in(dir: str) -> TempDir needs { std.sys.Fs, std.sys.Random, std.sys.Clock, Observer } fails { std.sys.IoError } {
+    let _ = cleanup_stale_workdirs(dir, MEDIA_DIR_PREFIX, STALE_WORKDIR_AGE_NS)
+    TempDir.create_in(dir, MEDIA_DIR_PREFIX)?
+}
+
+/// Removes `d` and everything inside it, ignoring failure (for `defer`).
+pub fn TempDir.close_quiet(move d: TempDir) -> bool needs { std.sys.Fs, Observer } {
+    TempDir.close_quiet_as("TempDir.close", move d)
+}
+
+/// [[TempDir.close_quiet]] with the cleanup-failure message named by the caller.
+pub fn TempDir.close_quiet_as(label: str, move d: TempDir) -> bool needs { std.sys.Fs, Observer } {
+    let TempDir { path } = move d
+    remove_tree_quiet(label, path)
+}
+
+/// Removes what an earlier run of the app left in `dir`: regular auth files and real
+/// media/upload scratch directories, matched by name prefix. Entries are judged by their own
+/// type (lstat), so a planted symlink is never followed. Missing `dir` is not an error. Returns
+/// how many entries were removed.
+pub fn remove_leftover_temp_files(dir: str) -> u64 needs { std.sys.Fs, Observer } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let prefixes: [str] = TEMP_DIR_PREFIXES
+    let removed: u64 = 0u64
+    for entry in entries {
+        let name: str = entry.name
+        let path: str = std.path.join(dir, name)
+        let st: Result<std.sys.Stat, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.stat(path)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match st {
+            Result.Ok { value: info } => {
+                if info.kind is std.sys.FileKind.File && name.starts_with(TEMP_AUTH_FILE_PREFIX) {
+                    let ok: bool = try {
+                        std.sys.Fs.remove(path)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            Observer.cleanup_failed("remove_leftover_temp_files", path, kind)
+                            false
+                        },
+                    }
+                    if ok { removed = removed.wrapping_add(1u64) }
+                } else if info.kind is std.sys.FileKind.Dir {
+                    let matched: bool = for prefix in prefixes {
+                        if name.starts_with(prefix) { break true }
+                    } else { false }
+                    if matched {
+                        let ok: bool = try {
+                            std.sys.Fs.remove_tree(path)?
+                            true
+                        } catch {
+                            std.sys.IoError { kind, .. } => {
+                                Observer.cleanup_failed("remove_leftover_temp_files", path, kind)
+                                false
+                            },
+                        }
+                        if ok { removed = removed.wrapping_add(1u64) }
+                    }
+                }
+            },
+            Result.Err { .. } => (),
+        }
+    }
+    removed
+}
+
+
+/// Removes `prefix` directories in `dir` whose modification time is older than `age_ns`.
+/// Entries are judged by lstat and only real directories are considered; missing `dir` is not an
+/// error. Returns how many directories were removed.
+priv fn cleanup_stale_workdirs(dir: str, prefix: str, age_ns: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, Observer } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let removed: u64 = 0u64
+    for entry in entries {
+        let name: str = entry.name
+        if !name.starts_with(prefix) { continue }
+        let path: str = std.path.join(dir, name)
+        let info: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !(info.kind is std.sys.FileKind.Dir) { continue }
+        let diff: i64 = now_ns.wrapping_sub(info.modified.ns)
+        if diff <= 0i64 { continue }
+        if diff.to_u64() <= age_ns { continue }
+        let ok: bool = try {
+            std.sys.Fs.remove_tree(path)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                Observer.cleanup_failed("Could not remove stale media work directory", path, kind)
+                false
+            },
+        }
+        if ok { removed = removed.wrapping_add(1u64) }
+    }
+    removed
+}

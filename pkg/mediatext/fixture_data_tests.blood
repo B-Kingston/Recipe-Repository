@@ -1,0 +1,341 @@
+namespace mediatext;
+
+priv const FIX_MISO: str = r#"{"gate": {"enabled": true, "checked": 65, "skipped": 0}, "frames": [{"text": "FOOD THAT HEALS\nCreamy Miso Protein Pasta", "score": 0.98, "lines": [{"text": "FOOD THAT HEALS", "score": 0.963}, {"text": "Creamy Miso Protein Pasta", "score": 0.997}], "skipped": false, "seconds": 0.0}, {"text": "FOOD THAT HEALS\nCreamy Miso Protein Pasta", "score": 0.985, "lines": [{"text": "FOOD THAT HEALS", "score": 0.975}, {"text": "Creamy Miso Protein Pasta", "score": 0.995}], "skipped": false, "seconds": 0.266667}, {"text": "ORGANIC\nMISO\nPASTE\nFOOD THAT HEALS\nCreamy MisoProtain Fasta", "score": 0.9776, "lines": [{"text": "ORGANIC", "score": 1.0}, {"text": "MISO", "score": 0.999}, {"text": "PASTE", "score": 1.0}, {"text": "FOOD THAT HEALS", "score": 0.942}, {"text": "Creamy MisoProtain Fasta", "score": 0.947}], "skipped": false, "seconds": 0.8}, {"text": "ORGANIC\nMISO\nPASTE\nFOOD THAT HEALS", "score": 0.9838, "lines": [{"text": "ORGANIC", "score": 1.0}, {"text": "MISO", "score": 1.0}, {"text": "PASTE", "score": 1.0}, {"text": "FOOD THAT HEALS", "score": 0.935}], "skipped": false, "seconds": 1.33333}, {"text": "FOOD THAT HEALS\nCreamy Miso Protein Pasta", "score": 0.97, "lines": [{"text": "FOOD THAT HEALS", "score": 0.948}, {"text": "Creamy Miso Protein Pasta", "score": 0.992}], "skipped": false, "seconds": 1.86667}, {"text": "FOOD THAT HEALS\nCreamy Miso Protein Pasta", "score": 0.9925, "lines": [{"text": "FOOD THAT HEALS", "score": 0.986}, {"text": "Creamy Miso Protein Pasta", "score": 0.999}], "skipped": false, "seconds": 2.4}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 2.93333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 3.46667}, {"text": "ALLPURPOSE\nKIKKOMAN\nOrganic\nSoySauce\nEnge Nutritional VEGA\nKENWOOD Yutaka STILKFU with\nORSANEC", "score": 0.9496, "lines": [{"text": "ALLPURPOSE", "score": 0.979}, {"text": "KIKKOMAN", "score": 1.0}, {"text": "Organic", "score": 0.996}, {"text": "SoySauce", "score": 0.999}, {"text": "Enge Nutritional VEGA", "score": 0.9607}, {"text": "KENWOOD Yutaka STILKFU with", "score": 0.9325}, {"text": "ORSANEC", "score": 0.78}], "skipped": false, "seconds": 4.0}, {"text": "ALL\u00b7PURPOSE\nKIKKOMAN\nOrganio\nSoySauce\nP M&S\nnge\nKENWOOD with", "score": 0.9574, "lines": [{"text": "ALL\u00b7PURPOSE", "score": 0.945}, {"text": "KIKKOMAN", "score": 1.0}, {"text": "Organio", "score": 0.882}, {"text": "SoySauce", "score": 0.999}, {"text": "P M&S", "score": 0.877}, {"text": "nge", "score": 0.999}, {"text": "KENWOOD with", "score": 1.0}], "skipped": false, "seconds": 4.53333}, {"text": "ALL-PURPOSE\nKIKKOMAN\nOrganic\nSoySauce\nKENWOOD", "score": 0.9914, "lines": [{"text": "ALL-PURPOSE", "score": 0.972}, {"text": "KIKKOMAN", "score": 1.0}, {"text": "Organic", "score": 0.986}, {"text": "SoySauce", "score": 0.999}, {"text": "KENWOOD", "score": 1.0}], "skipped": false, "seconds": 5.06667}, {"text": "ALL-PURPOSE\nKIKKOMAN\nOrganic\nSoySauce\nEnge Nutritional VEGA\nKENWOOD with", "score": 0.9735, "lines": [{"text": "ALL-PURPOSE", "score": 0.973}, {"text": "KIKKOMAN", "score": 1.0}, {"text": "Organic", "score": 0.888}, {"text": "SoySauce", "score": 1.0}, {"text": "Enge Nutritional VEGA", "score": 0.981}, {"text": "KENWOOD with", "score": 0.999}], "skipped": false, "seconds": 5.6}, {"text": "SILKEN TOFU Yutak", "score": 0.8783, "lines": [{"text": "SILKEN TOFU Yutak", "score": 0.8783}], "skipped": false, "seconds": 6.13333}, {"text": "SILKEN TOFU HONR N-OFU Yutak", "score": 0.8653, "lines": [{"text": "SILKEN TOFU HONR N-OFU Yutak", "score": 0.8653}], "skipped": false, "seconds": 6.66667}, {"text": "KIKKOMAN\nSoy Snuce Organto\nEngevita VEGAN\nKENWOOD", "score": 0.9835, "lines": [{"text": "KIKKOMAN", "score": 1.0}, {"text": "Soy Snuce Organto", "score": 0.9355}, {"text": "Engevita VEGAN", "score": 0.9985}, {"text": "KENWOOD", "score": 1.0}], "skipped": false, "seconds": 7.2}, {"text": "SEASON\nALL-PURPOSE\nKIKKOMA\nOVER 300 YEARS OF EXC Soy Sauc Organic\nNu\nKENWOOD", "score": 0.9684, "lines": [{"text": "SEASON", "score": 0.841}, {"text": "ALL-PURPOSE", "score": 0.996}, {"text": "KIKKOMA", "score": 1.0}, {"text": "OVER 300 YEARS OF EXC Soy Sauc Organic", "score": 0.9767}, {"text": "Nu", "score": 0.997}, {"text": "KENWOOD", "score": 1.0}], "skipped": false, "seconds": 7.73333}, {"text": "Engevita VEGAN\nwith B12\nKENWOOD", "score": 0.9845, "lines": [{"text": "Engevita VEGAN", "score": 0.9995}, {"text": "with B12", "score": 0.954}, {"text": "KENWOOD", "score": 1.0}], "skipped": false, "seconds": 8.26667}, {"text": "MOLDI\nEngevita VEGAN\nwith B12\nKENWOOD", "score": 0.9396, "lines": [{"text": "MOLDI", "score": 0.826}, {"text": "Engevita VEGAN", "score": 0.9995}, {"text": "with B12", "score": 0.933}, {"text": "KENWOOD", "score": 1.0}], "skipped": false, "seconds": 8.8}, {"text": "GLUTEN FREE\nEngevita' VEGAN\nwith B12\nWINGS\nKENWOOD", "score": 0.9636, "lines": [{"text": "GLUTEN FREE", "score": 0.9995}, {"text": "Engevita' VEGAN", "score": 0.9635}, {"text": "with B12", "score": 1.0}, {"text": "WINGS", "score": 0.855}, {"text": "KENWOOD", "score": 1.0}], "skipped": false, "seconds": 9.33333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 9.86667}, {"text": "and stews. PASTE MISO ORGANIC taste 2024 great\nUnpasteurised I Gluten free", "score": 0.9562, "lines": [{"text": "and stews. PASTE MISO ORGANIC taste 2024 great", "score": 0.9843}, {"text": "Unpasteurised I Gluten free", "score": 0.928}], "skipped": false, "seconds": 10.4}, {"text": "and stews. PASTE MISO ORGANIC taste \u2605\u2605 2024 great\n, marinades", "score": 0.9594, "lines": [{"text": "and stews. PASTE MISO ORGANIC taste \u2605\u2605 2024 great", "score": 0.9579}, {"text": ", marinades", "score": 0.961}], "skipped": false, "seconds": 10.9333}, {"text": "taste", "score": 0.934, "lines": [{"text": "taste", "score": 0.934}], "skipped": false, "seconds": 11.4667}, {"text": "taste", "score": 0.999, "lines": [{"text": "taste", "score": 0.999}], "skipped": false, "seconds": 12.0}, {"text": "800\n400\n200", "score": 1.0, "lines": [{"text": "800", "score": 1.0}, {"text": "400", "score": 1.0}, {"text": "200", "score": 1.0}], "skipped": false, "seconds": 12.5333}, {"text": "800\n400\n200\n1-P", "score": 0.9975, "lines": [{"text": "800", "score": 1.0}, {"text": "400", "score": 1.0}, {"text": "200", "score": 1.0}, {"text": "1-P", "score": 0.99}], "skipped": false, "seconds": 13.0667}, {"text": "800\n400\n200", "score": 1.0, "lines": [{"text": "800", "score": 1.0}, {"text": "400", "score": 1.0}, {"text": "200", "score": 1.0}], "skipped": false, "seconds": 13.6}, {"text": "M&S\n-FOOD-\nGarlic Granules\nadd an easy intense garlic flavour to any dish\nKENWOOD", "score": 0.9823, "lines": [{"text": "M&S", "score": 1.0}, {"text": "-FOOD-", "score": 0.991}, {"text": "Garlic Granules", "score": 0.976}, {"text": "add an easy intense garlic flavour to any dish", "score": 0.9467}, {"text": "KENWOOD", "score": 0.998}], "skipped": false, "seconds": 14.1333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 14.6667}, {"text": "intnse\n1", "score": 0.8655, "lines": [{"text": "intnse", "score": 0.731}, {"text": "1", "score": 1.0}], "skipped": false, "seconds": 15.2}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 15.7333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 16.2667}, {"text": "KENWOOD Yutaka ORSONC", "score": 0.93, "lines": [{"text": "KENWOOD Yutaka ORSONC", "score": 0.93}], "skipped": false, "seconds": 16.8}, {"text": "KENWOOD Yutaka PRSONIC", "score": 0.9237, "lines": [{"text": "KENWOOD Yutaka PRSONIC", "score": 0.9237}], "skipped": false, "seconds": 17.3333}, {"text": "Yutaka ORSONC", "score": 0.863, "lines": [{"text": "Yutaka ORSONC", "score": 0.863}], "skipped": false, "seconds": 17.8667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 18.4}, {"text": "A\nKENWOOD\nYutaka", "score": 0.9923, "lines": [{"text": "A", "score": 0.979}, {"text": "KENWOOD", "score": 1.0}, {"text": "Yutaka", "score": 0.998}], "skipped": false, "seconds": 18.9333}, {"text": "A\nKENWOOD\nYutaka", "score": 0.991, "lines": [{"text": "A", "score": 0.974}, {"text": "KENWOOD", "score": 1.0}, {"text": "Yutaka", "score": 0.999}], "skipped": false, "seconds": 19.4667}, {"text": "KENWOOD\nYutaka", "score": 0.9965, "lines": [{"text": "KENWOOD", "score": 1.0}, {"text": "Yutaka", "score": 0.993}], "skipped": false, "seconds": 20.0}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 20.5333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 21.0667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 21.6}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 22.1333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 22.6667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 23.2}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 23.7333}, {"text": "Yutaka ORGANIC MISO PASTE\nYutaka", "score": 0.9999, "lines": [{"text": "Yutaka ORGANIC MISO PASTE", "score": 0.9998}, {"text": "Yutaka", "score": 1.0}], "skipped": false, "seconds": 24.2667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 24.8}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 25.3333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 25.8667}, {"text": "ORGANIC\nMISO", "score": 0.9995, "lines": [{"text": "ORGANIC", "score": 1.0}, {"text": "MISO", "score": 0.999}], "skipped": false, "seconds": 26.4}, {"text": "ORGANIC\nMISO", "score": 0.9995, "lines": [{"text": "ORGANIC", "score": 1.0}, {"text": "MISO", "score": 0.999}], "skipped": false, "seconds": 26.9333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 27.4667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 28.0}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 28.5333}, {"text": "ORGANIC t\u00e1ste\nMISO\nPASTE", "score": 0.9805, "lines": [{"text": "ORGANIC t\u00e1ste", "score": 0.9415}, {"text": "MISO", "score": 1.0}, {"text": "PASTE", "score": 1.0}], "skipped": false, "seconds": 29.0667}, {"text": "ORGANIC taste\nMISO\nPASTE", "score": 0.981, "lines": [{"text": "ORGANIC taste", "score": 0.943}, {"text": "MISO", "score": 1.0}, {"text": "PASTE", "score": 1.0}], "skipped": false, "seconds": 29.6}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 30.1333}, {"text": "ORGANIC\nMISO\nPASTE", "score": 0.9997, "lines": [{"text": "ORGANIC", "score": 1.0}, {"text": "MISO", "score": 0.999}, {"text": "PASTE", "score": 1.0}], "skipped": false, "seconds": 30.6667}, {"text": "MISTE", "score": 0.995, "lines": [{"text": "MISTE", "score": 0.995}], "skipped": false, "seconds": 31.2}, {"text": "MISOTE", "score": 0.89, "lines": [{"text": "MISOTE", "score": 0.89}], "skipped": false, "seconds": 31.7333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 32.2667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 32.8}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 33.3333}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 33.8667}]}"#;
+
+priv const FIX_RICE: str = r#"{"gate": {"enabled": true, "checked": 81, "skipped": 0}, "frames": [{"text": "Rice & skewers", "score": 0.995, "lines": [{"text": "Rice & skewers", "score": 0.995}], "skipped": false, "seconds": 0.0}, {"text": "Place 6 tomatoes in a lightly\noiled pan", "score": 0.9795, "lines": [{"text": "Place 6 tomatoes in a lightly", "score": 0.991}, {"text": "oiled pan", "score": 0.968}], "skipped": false, "seconds": 0.266667}, {"text": "Place 6 tomatoes in a lightly\noiled pan", "score": 0.98, "lines": [{"text": "Place 6 tomatoes in a lightly", "score": 0.981}, {"text": "oiled pan", "score": 0.979}], "skipped": false, "seconds": 0.8}, {"text": "Place 6 tomatoes in a lightly\noiledpan", "score": 0.9935, "lines": [{"text": "Place 6 tomatoes in a lightly", "score": 0.987}, {"text": "oiledpan", "score": 1.0}], "skipped": false, "seconds": 1.33333}, {"text": "Place 6 tomatoes in a lightly\noiledpan", "score": 0.9965, "lines": [{"text": "Place 6 tomatoes in a lightly", "score": 0.993}, {"text": "oiledpan", "score": 1.0}], "skipped": false, "seconds": 1.86667}, {"text": "Place 6 tomatoes in a lightly\noiled pan", "score": 0.9775, "lines": [{"text": "Place 6 tomatoes in a lightly", "score": 0.994}, {"text": "oiled pan", "score": 0.961}], "skipped": false, "seconds": 2.4}, {"text": "With a diced onion in the\nmiddle", "score": 0.9985, "lines": [{"text": "With a diced onion in the", "score": 0.997}, {"text": "middle", "score": 1.0}], "skipped": false, "seconds": 2.93333}, {"text": "With a diced onion in the\nmiddle", "score": 0.999, "lines": [{"text": "With a diced onion in the", "score": 0.998}, {"text": "middle", "score": 1.0}], "skipped": false, "seconds": 3.46667}, {"text": "With a diced onion in the\nmiddle", "score": 0.999, "lines": [{"text": "With a diced onion in the", "score": 0.998}, {"text": "middle", "score": 1.0}], "skipped": false, "seconds": 4.0}, {"text": "A head of garlic", "score": 0.992, "lines": [{"text": "A head of garlic", "score": 0.992}], "skipped": false, "seconds": 4.53333}, {"text": "A head of garlic", "score": 0.999, "lines": [{"text": "A head of garlic", "score": 0.999}], "skipped": false, "seconds": 5.06667}, {"text": "A bit of chili", "score": 0.989, "lines": [{"text": "A bit of chili", "score": 0.989}], "skipped": false, "seconds": 5.6}, {"text": "& let them cook on low for 10\nminutes", "score": 0.9895, "lines": [{"text": "& let them cook on low for 10", "score": 0.979}, {"text": "minutes", "score": 1.0}], "skipped": false, "seconds": 6.13333}, {"text": "& let them cook on low for 10\nminutes", "score": 0.999, "lines": [{"text": "& let them cook on low for 10", "score": 0.998}, {"text": "minutes", "score": 1.0}], "skipped": false, "seconds": 6.66667}, {"text": "& let them cook on low for 10\nminutes", "score": 0.9945, "lines": [{"text": "& let them cook on low for 10", "score": 0.989}, {"text": "minutes", "score": 1.0}], "skipped": false, "seconds": 7.2}, {"text": "& let them cook on low for 10\nminutes", "score": 0.9985, "lines": [{"text": "& let them cook on low for 10", "score": 0.997}, {"text": "minutes", "score": 1.0}], "skipped": false, "seconds": 7.73333}, {"text": "Till the tomatoes are soft", "score": 0.981, "lines": [{"text": "Till the tomatoes are soft", "score": 0.981}], "skipped": false, "seconds": 8.26667}, {"text": "Till the tomatoes are soft", "score": 0.999, "lines": [{"text": "Till the tomatoes are soft", "score": 0.999}], "skipped": false, "seconds": 8.8}, {"text": "& you can easily remove the\nskin", "score": 0.9895, "lines": [{"text": "& you can easily remove the", "score": 0.979}, {"text": "skin", "score": 1.0}], "skipped": false, "seconds": 9.33333}, {"text": "& you can easily remove the\nskin", "score": 0.9885, "lines": [{"text": "& you can easily remove the", "score": 0.977}, {"text": "skin", "score": 1.0}], "skipped": false, "seconds": 9.86667}, {"text": "& you can easily remove the\nskin", "score": 0.997, "lines": [{"text": "& you can easily remove the", "score": 0.994}, {"text": "skin", "score": 1.0}], "skipped": false, "seconds": 10.4}, {"text": "Mash everything very well", "score": 1.0, "lines": [{"text": "Mash everything very well", "score": 1.0}], "skipped": false, "seconds": 10.9333}, {"text": "Mash everything very well", "score": 0.981, "lines": [{"text": "Mash everything very well", "score": 0.981}], "skipped": false, "seconds": 11.4667}, {"text": "Mash everything very well", "score": 0.982, "lines": [{"text": "Mash everything very well", "score": 0.982}], "skipped": false, "seconds": 12.0}, {"text": "Till you get the most\namazingly aromatic mix", "score": 0.988, "lines": [{"text": "Till you get the most", "score": 0.976}, {"text": "amazingly aromatic mix", "score": 1.0}], "skipped": false, "seconds": 12.5333}, {"text": "Till you get the most\namazingly aromatic mix", "score": 0.9965, "lines": [{"text": "Till you get the most", "score": 0.993}, {"text": "amazingly aromatic mix", "score": 1.0}], "skipped": false, "seconds": 13.0667}, {"text": "Till you get the most\namazingly aromatic mix", "score": 1.0, "lines": [{"text": "Till you get the most", "score": 1.0}, {"text": "amazingly aromatic mix", "score": 1.0}], "skipped": false, "seconds": 13.6}, {"text": "Till you get the most\namazingly aromatic mix", "score": 0.9885, "lines": [{"text": "Till you get the most", "score": 0.983}, {"text": "amazingly aromatic mix", "score": 0.994}], "skipped": false, "seconds": 14.1333}, {"text": "Till you get the most\namazingly aromatic mix", "score": 1.0, "lines": [{"text": "Till you get the most", "score": 1.0}, {"text": "amazingly aromatic mix", "score": 1.0}], "skipped": false, "seconds": 14.6667}, {"text": "Till you get the most\namazingly aromatic mix", "score": 0.999, "lines": [{"text": "Till you get the most", "score": 0.998}, {"text": "amazingly aromatic mix", "score": 1.0}], "skipped": false, "seconds": 15.2}, {"text": "Season with a hefty pinch of\nsalt", "score": 1.0, "lines": [{"text": "Season with a hefty pinch of", "score": 1.0}, {"text": "salt", "score": 1.0}], "skipped": false, "seconds": 15.7333}, {"text": "Season with a hefty pinch of\nsalt", "score": 0.9955, "lines": [{"text": "Season with a hefty pinch of", "score": 0.991}, {"text": "salt", "score": 1.0}], "skipped": false, "seconds": 16.2667}, {"text": "A tsp of black pepper", "score": 0.99, "lines": [{"text": "A tsp of black pepper", "score": 0.99}], "skipped": false, "seconds": 16.8}, {"text": "A tsp of black pepper", "score": 0.997, "lines": [{"text": "A tsp of black pepper", "score": 0.997}], "skipped": false, "seconds": 17.3333}, {"text": "Chicken stock powder", "score": 0.997, "lines": [{"text": "Chicken stock powder", "score": 0.997}], "skipped": false, "seconds": 17.8667}, {"text": "Chicken stock powder", "score": 1.0, "lines": [{"text": "Chicken stock powder", "score": 1.0}], "skipped": false, "seconds": 18.4}, {"text": "Chicken stock powder", "score": 1.0, "lines": [{"text": "Chicken stock powder", "score": 1.0}], "skipped": false, "seconds": 18.9333}, {"text": "&a tbsp of smoked paprika", "score": 0.991, "lines": [{"text": "&a tbsp of smoked paprika", "score": 0.991}], "skipped": false, "seconds": 19.4667}, {"text": "& a tbsp of smoked paprika", "score": 0.977, "lines": [{"text": "& a tbsp of smoked paprika", "score": 0.977}], "skipped": false, "seconds": 20.0}, {"text": "& a tbsp of smoked paprika", "score": 0.999, "lines": [{"text": "& a tbsp of smoked paprika", "score": 0.999}], "skipped": false, "seconds": 20.5333}, {"text": "Once it takes that deep red\ncolor", "score": 0.9935, "lines": [{"text": "Once it takes that deep red", "score": 0.987}, {"text": "color", "score": 1.0}], "skipped": false, "seconds": 21.0667}, {"text": "Once it takes that deep red\ncolor", "score": 0.9955, "lines": [{"text": "Once it takes that deep red", "score": 0.991}, {"text": "color", "score": 1.0}], "skipped": false, "seconds": 21.6}, {"text": "Once it takes that deep red\ncolor", "score": 0.9995, "lines": [{"text": "Once it takes that deep red", "score": 0.999}, {"text": "color", "score": 1.0}], "skipped": false, "seconds": 22.1333}, {"text": "Add 2 cups of long grain\ncooked white rice", "score": 0.986, "lines": [{"text": "Add 2 cups of long grain", "score": 0.975}, {"text": "cooked white rice", "score": 0.997}], "skipped": false, "seconds": 22.6667}, {"text": "Add 2 cups of long grain\ncooked white rice", "score": 0.986, "lines": [{"text": "Add 2 cups of long grain", "score": 0.995}, {"text": "cooked white rice", "score": 0.977}], "skipped": false, "seconds": 23.2}, {"text": "Add 2 cups of long grain\ncooked white rice", "score": 0.9675, "lines": [{"text": "Add 2 cups of long grain", "score": 0.961}, {"text": "cooked white rice", "score": 0.974}], "skipped": false, "seconds": 23.7333}, {"text": "Add 2 cups of long grain\ncooked white rice", "score": 0.9985, "lines": [{"text": "Add 2 cups of long grain", "score": 0.997}, {"text": "cooked white rice", "score": 1.0}], "skipped": false, "seconds": 24.2667}, {"text": "That doesn't easily break", "score": 0.98, "lines": [{"text": "That doesn't easily break", "score": 0.98}], "skipped": false, "seconds": 24.8}, {"text": "That doesn't easily break", "score": 0.992, "lines": [{"text": "That doesn't easily break", "score": 0.992}], "skipped": false, "seconds": 25.3333}, {"text": "That doesn't easily break", "score": 0.997, "lines": [{"text": "That doesn't easily break", "score": 0.997}], "skipped": false, "seconds": 25.8667}, {"text": "REAP$1-1-186308\nJust like Canary", "score": 0.9275, "lines": [{"text": "REAP$1-1-186308", "score": 0.88}, {"text": "Just like Canary", "score": 0.975}], "skipped": false, "seconds": 26.4}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 26.9333}, {"text": "Fold the rice with the'mix", "score": 0.966, "lines": [{"text": "Fold the rice with the'mix", "score": 0.966}], "skipped": false, "seconds": 27.4667}, {"text": "Fold the rice with the mix", "score": 0.992, "lines": [{"text": "Fold the rice with the mix", "score": 0.992}], "skipped": false, "seconds": 28.0}, {"text": "Fold the rice with the mix", "score": 1.0, "lines": [{"text": "Fold the rice with the mix", "score": 1.0}], "skipped": false, "seconds": 28.5333}, {"text": "Place it on the serving plate", "score": 0.995, "lines": [{"text": "Place it on the serving plate", "score": 0.995}], "skipped": false, "seconds": 29.0667}, {"text": "Place it on the serving plate", "score": 0.989, "lines": [{"text": "Place it on the serving plate", "score": 0.989}], "skipped": false, "seconds": 29.6}, {"text": "Place it on the serving plate", "score": 0.993, "lines": [{"text": "Place it on the serving plate", "score": 0.993}], "skipped": false, "seconds": 30.1333}, {"text": "Top it with a massive bunch of\nspring onions", "score": 0.9955, "lines": [{"text": "Top it with a massive bunch of", "score": 0.992}, {"text": "spring onions", "score": 0.999}], "skipped": false, "seconds": 30.6667}, {"text": "Top it with a massive bunch of\nspring onions", "score": 0.991, "lines": [{"text": "Top it with a massive bunch of", "score": 0.984}, {"text": "spring onions", "score": 0.998}], "skipped": false, "seconds": 31.2}, {"text": "Top it with a massive bunch of\nspring onions", "score": 0.9895, "lines": [{"text": "Top it with a massive bunch of", "score": 0.982}, {"text": "spring onions", "score": 0.997}], "skipped": false, "seconds": 31.7333}, {"text": "Top it with a massive bunch of\nspring onions", "score": 0.988, "lines": [{"text": "Top it with a massive bunch of", "score": 0.982}, {"text": "spring onions", "score": 0.994}], "skipped": false, "seconds": 32.2667}, {"text": "And some leftover BBQ\nskewers", "score": 0.996, "lines": [{"text": "And some leftover BBQ", "score": 0.992}, {"text": "skewers", "score": 1.0}], "skipped": false, "seconds": 32.8}, {"text": "And some leftover BBQ\nskewers", "score": 0.999, "lines": [{"text": "And some leftover BBQ", "score": 0.998}, {"text": "skewers", "score": 1.0}], "skipped": false, "seconds": 33.3333}, {"text": "I got addicted to this recipe as\nit's easy", "score": 0.996, "lines": [{"text": "I got addicted to this recipe as", "score": 0.995}, {"text": "it's easy", "score": 0.997}], "skipped": false, "seconds": 33.8667}, {"text": "I got addicted to this recipe as\nit's easy", "score": 0.9935, "lines": [{"text": "I got addicted to this recipe as", "score": 0.993}, {"text": "it's easy", "score": 0.994}], "skipped": false, "seconds": 34.4}, {"text": "I got addicted to this recipe as\nit's easy", "score": 0.9875, "lines": [{"text": "I got addicted to this recipe as", "score": 0.983}, {"text": "it's easy", "score": 0.992}], "skipped": false, "seconds": 34.9333}, {"text": "I got addicted to this recipe as\nit's easy", "score": 0.996, "lines": [{"text": "I got addicted to this recipe as", "score": 0.997}, {"text": "it's easy", "score": 0.995}], "skipped": false, "seconds": 35.4667}, {"text": "Quick", "score": 1.0, "lines": [{"text": "Quick", "score": 1.0}], "skipped": false, "seconds": 36.0}, {"text": "& uses all the leftovers in the\nfridge", "score": 0.994, "lines": [{"text": "& uses all the leftovers in the", "score": 0.988}, {"text": "fridge", "score": 1.0}], "skipped": false, "seconds": 36.5333}, {"text": "& uses all the leftovers in the\nfridge", "score": 0.993, "lines": [{"text": "& uses all the leftovers in the", "score": 0.986}, {"text": "fridge", "score": 1.0}], "skipped": false, "seconds": 37.0667}, {"text": "& uses all the leftovers in the\nfridge", "score": 0.9975, "lines": [{"text": "& uses all the leftovers in the", "score": 0.995}, {"text": "fridge", "score": 1.0}], "skipped": false, "seconds": 37.6}, {"text": "& uses all the leftovers in the\nfridge", "score": 0.9965, "lines": [{"text": "& uses all the leftovers in the", "score": 0.993}, {"text": "fridge", "score": 1.0}], "skipped": false, "seconds": 38.1333}, {"text": "Serve it with any sauce you\nlike", "score": 0.9995, "lines": [{"text": "Serve it with any sauce you", "score": 0.999}, {"text": "like", "score": 1.0}], "skipped": false, "seconds": 38.6667}, {"text": "Serve it with any sauce you\nlike", "score": 0.988, "lines": [{"text": "Serve it with any sauce you", "score": 0.976}, {"text": "like", "score": 1.0}], "skipped": false, "seconds": 39.2}, {"text": "Serve it with any sauce you\nlike", "score": 0.995, "lines": [{"text": "Serve it with any sauce you", "score": 0.99}, {"text": "like", "score": 1.0}], "skipped": false, "seconds": 39.7333}, {"text": "Thank me later", "score": 0.999, "lines": [{"text": "Thank me later", "score": 0.999}], "skipped": false, "seconds": 40.2667}, {"text": "Thank me later", "score": 0.971, "lines": [{"text": "Thank me later", "score": 0.971}], "skipped": false, "seconds": 40.8}, {"text": "& enjoy", "score": 0.96, "lines": [{"text": "& enjoy", "score": 0.96}], "skipped": false, "seconds": 41.3333}, {"text": "& enjoy", "score": 0.983, "lines": [{"text": "& enjoy", "score": 0.983}], "skipped": false, "seconds": 41.8667}, {"text": "", "score": 0.0, "lines": [], "skipped": false, "seconds": 42.4}]}"#;
+
+priv const FIX_RUN2: str = r#"{"engine": "paddleocr", "model": "PP-OCRv6_small", "model_size": "small", "lang": "en", "batch_size": 8, "frames": [{"text": "00:00:00.000 10000 Place 6 tomatoes in a lightly oiled pan", "score": 0.9935}, {"text": "00:00:00.000 1137 0 Place 6 tomatoes in a lightly oiled pan", "score": 0.9789}, {"text": "00:00:00.000 12740 Place 6 tomatoes in a lightlyoiled pan", "score": 0.9984}, {"text": "00:00:00.000 1411 0 Place 6 tomatoes in a lightly oiled pan", "score": 0.9794}, {"text": "00:00:00.000 1548 0 Cook on low for 10 minutes till soft", "score": 0.9824}, {"text": "00:00:00.000 1685 0 Cook on low for 10 minutes till soft", "score": 0.9668}, {"text": "00:00:00.000 1822 0 Cook on low for 10 minutes till soft", "score": 0.9783}, {"text": "00:00:00.000 1959 0 Cook on low for 10 minutes till soft", "score": 0.9691}, {"text": "00:00:00.000 2096 0 Mash everything into an aromatic mix", "score": 0.981}, {"text": "00:00:00.000 2233 0 Mash everything into an aromatic mix", "score": 0.9844}, {"text": "00:00:00.000 2370 0 Mash everything into an aromatic mix", "score": 0.9853}, {"text": "00:00:00.000 2507 0 Mash everything into an aromatic mix", "score": 0.9852}, {"text": "00:00:00.000 2644 0 Season with a hefty pinch of paprika", "score": 0.9868}, {"text": "00:00:00.000 2781 0 Season with a hefty pinch of paprika", "score": 0.9826}, {"text": "00:00:00.000 2918 0 Season with a hefty pinch of paprika", "score": 0.9816}, {"text": "00:00:00.000 3055 0 Season with a hefty pinch of paprika", "score": 0.9823}, {"text": "00:00:00.000 31920 Skewer the meatand grill over BBQ", "score": 0.999}, {"text": "00:00:00.000 3329 0 Skewer the meatand grill over BBQ", "score": 0.9748}, {"text": "00:00:00.000 3466 0 Skewer the meatand grill over BBQ", "score": 0.9785}, {"text": "00:00:00.000 3603 0 Skewer the meatand grill over BBQ", "score": 0.9866}, {"text": "00:00:00.000 3740 0 Serve with sauce alongside basmati rice", "score": 0.974}, {"text": "00:00:00.000 3877 0 Serve with sauce alongside basmati rice", "score": 0.9751}, {"text": "00:00:00.000 4014 0 Serve with sauce alongside basmati rice", "score": 0.9792}, {"text": "00:00:00.000 4151 0 Serve with sauce alongside basmati rice", "score": 0.9724}]}
+"#;
+
+priv const FIX_LIVE: str = r#"{"engine": "paddleocr", "model": "PP-OCRv6_small", "model_size": "small", "lang": "en", "batch_size": 8, "frames": [{"text": "Rice & skewers", "score": 0.9954}, {"text": "Place 6 tomatoes in a lightly oiled pan", "score": 0.9867}, {"text": "Place 6 tomatoes in a lightly oiledpan", "score": 0.9968}, {"text": "Place 6 tomatoes in a lightly oiled pan", "score": 0.973}, {"text": "Place 6 tomatoes in a lightly oiledpan", "score": 0.9925}, {"text": "Place 6 tomatoes in a lightly oiledpan", "score": 0.9928}, {"text": "With a diced onion in the middle", "score": 0.9983}, {"text": "With a diced onion in the middle", "score": 0.9997}, {"text": "With a diced onion in the middle", "score": 0.9989}, {"text": "A head of garlic", "score": 0.9921}, {"text": "A head of garlic", "score": 0.9987}, {"text": "A bit of chili", "score": 0.9996}, {"text": "A bit of chili", "score": 0.9993}, {"text": "& let them cook on low for 10 minutes", "score": 0.9861}, {"text": "& let them cook on low for 10 minutes", "score": 0.9901}, {"text": "& let them cook on low for 10 minutes", "score": 0.9949}, {"text": "& let them cook on low for 10 minutes", "score": 0.9904}, {"text": "Till the tomatoes are soft", "score": 0.9917}, {"text": "Till the tomatoes are soft", "score": 0.9982}, {"text": "& you can easily remove the", "score": 0.9994}, {"text": "& you can easily remove the", "score": 0.9809}, {"text": "& you can easily remove the", "score": 0.992}, {"text": "Mash everything very well", "score": 0.9998}, {"text": "Mash everything very well", "score": 0.9993}, {"text": "Mash everything very well", "score": 0.9815}, {"text": "Till you get the most amazingly aromatic mix", "score": 0.9879}, {"text": "Till you get the most amazingly aromatic mix", "score": 0.9985}, {"text": "Till you get the most amazingly aromatic mix", "score": 0.9999}, {"text": "Till you get the most amazingly aromatic mix", "score": 0.988}, {"text": "Till you get the most amazingly aromatic mix", "score": 0.9907}, {"text": "Till you get the most amazingly aromatic mix", "score": 0.9983}, {"text": "Season with a hefty pinch of", "score": 0.9867}, {"text": "Season with a hefty pinch of", "score": 0.9987}, {"text": "Season with a hefty pinch of", "score": 0.9981}, {"text": "A tsp of black pepper", "score": 0.979}, {"text": "A tsp of black pepper", "score": 0.9982}, {"text": "Chicken stock powder", "score": 0.977}, {"text": "Chicken stock powder", "score": 0.9898}, {"text": "& a tbsp of smoked paprika", "score": 0.9799}, {"text": "&a tbsp of smoked paprika", "score": 0.9915}, {"text": "& a tbsp of smoked paprika", "score": 0.977}, {"text": "& a tbsp of smoked paprika", "score": 0.9898}, {"text": "Once it takes that deep red color", "score": 0.9998}, {"text": "Once it takes that deep red color", "score": 0.9991}, {"text": "Once it takes that deep red color", "score": 0.9994}, {"text": "Add 2 cups of long grain cooked white rice", "score": 0.9881}, {"text": "Add 2 cups of long grain cooked white rice", "score": 0.9844}, {"text": "Add 2 cups of long grain cooked white rice", "score": 0.9704}, {"text": "Add 2 cups of long grain cooked white rice", "score": 0.9892}, {"text": "Add 2 cups of long grain cooked white rice", "score": 0.9949}, {"text": "That doesn't easily break", "score": 0.9662}, {"text": "That doesn't easily break", "score": 0.9745}, {"text": "That doesn't easily break", "score": 0.9968}, {"text": "Just like Canary", "score": 0.9982}, {"text": "", "score": 0.0}, {"text": "Fold the rice with the mix", "score": 0.9915}, {"text": "Fold the rice with the mix", "score": 0.9923}, {"text": "Fold the rice with the mix", "score": 0.998}, {"text": "Place it on the serving plate", "score": 0.9946}, {"text": "Place it on the serving plate", "score": 0.9874}, {"text": "Place it on the serving plate", "score": 0.9912}, {"text": "Top it with a massive bunch of spring onions", "score": 0.9991}, {"text": "Top it with a massive bunch of spring onions", "score": 0.991}, {"text": "Top it with a massive bunch of spring onions", "score": 0.9899}, {"text": "Top it with a massive bunch of spring onions", "score": 0.9984}, {"text": "And some leftover BBQ skewers", "score": 0.9996}, {"text": "And some leftover BBQ skewers", "score": 0.9994}, {"text": "And some leftover BBQ skewers", "score": 0.9913}, {"text": "I got addicted to this recipe as it's easy", "score": 0.9951}, {"text": "I got addicted to this recipe as it's easy", "score": 0.9949}, {"text": "I got addicted to this recipe as it's easy", "score": 0.9979}, {"text": "I got addicted to this recipe as it's easy", "score": 0.9977}, {"text": "Quick", "score": 0.9998}, {"text": "& uses all the leftovers in the fridge", "score": 0.9978}, {"text": "& uses all the leftovers in the fridge", "score": 0.9978}, {"text": "& uses all the leftovers in the fridge", "score": 0.9922}, {"text": "& uses all the leftovers in the fridge", "score": 0.9964}, {"text": "Serve it with any sauce you", "score": 0.9987}, {"text": "Serve it with any sauce you", "score": 0.9839}, {"text": "Serve it with any sauce you", "score": 0.9993}, {"text": "Serve it with any sauce you", "score": 0.9994}, {"text": "Thank me later", "score": 0.9996}, {"text": "& enjoy", "score": 0.9334}, {"text": "& enjoy", "score": 0.9637}, {"text": "", "score": 0.0}, {"text": "", "score": 0.0}]}
+"#;
+
+priv const FIX_RAW: str = r#"[
+ {
+  "timestamp_seconds": 0,
+  "text": "in lightly"
+ },
+ {
+  "timestamp_seconds": 1,
+  "text": "tomatoesiin"
+ },
+ {
+  "timestamp_seconds": 1,
+  "text": "Wt! Hy AN 20"
+ },
+ {
+  "timestamp_seconds": 1,
+  "text": "Place tomatoesiin.a lightly. oiled pan"
+ },
+ {
+  "timestamp_seconds": 2,
+  "text": "6:tomatoesiin lightly"
+ },
+ {
+  "timestamp_seconds": 2,
+  "text": "ON 05 6:tomatoes in lightly"
+ },
+ {
+  "timestamp_seconds": 3,
+  "text": "in the"
+ },
+ {
+  "timestamp_seconds": 3,
+  "text": "iddle 57 mi"
+ },
+ {
+  "timestamp_seconds": 3,
+  "text": "٠5 ١٠١5 middle"
+ },
+ {
+  "timestamp_seconds": 4,
+  "text": "onion in ba NYS"
+ },
+ {
+  "timestamp_seconds": 4,
+  "text": "in the middle"
+ },
+ {
+  "timestamp_seconds": 4,
+  "text": "OT GanliC"
+ },
+ {
+  "timestamp_seconds": 5,
+  "text": "Zou AG 07 21 it li"
+ },
+ {
+  "timestamp_seconds": 6,
+  "text": "2310 ry FX DIT OT"
+ },
+ {
+  "timestamp_seconds": 6,
+  "text": "&sletithem cook for 10"
+ },
+ {
+  "timestamp_seconds": 7,
+  "text": "ath kK fi 10: cook on low Inu es."
+ },
+ {
+  "timestamp_seconds": 7,
+  "text": "low for10. 59 70"
+ },
+ {
+  "timestamp_seconds": 7,
+  "text": "low for"
+ },
+ {
+  "timestamp_seconds": 8,
+  "text": "oun Ww"
+ },
+ {
+  "timestamp_seconds": 8,
+  "text": "١١ We لك‎ 35 it &letithemicookon low for 10"
+ },
+ {
+  "timestamp_seconds": 8,
+  "text": "17 77 are soft"
+ },
+ {
+  "timestamp_seconds": 9,
+  "text": "AS Dy Till are soft 1000007"
+ },
+ {
+  "timestamp_seconds": 9,
+  "text": "AN fy 14 74 atoes are AS aw"
+ },
+ {
+  "timestamp_seconds": 9,
+  "text": "remove SS WS"
+ },
+ {
+  "timestamp_seconds": 10,
+  "text": "35 يد‎ remove the 72 75"
+ },
+ {
+  "timestamp_seconds": 10,
+  "text": "remove Fy skin"
+ },
+ {
+  "timestamp_seconds": 11,
+  "text": "ail عو 27 03 37 57 NX Ver 05 RA ANS"
+ },
+ {
+  "timestamp_seconds": 12,
+  "text": "SN Fig 29 05 كان‎ ‘oe"
+ },
+ {
+  "timestamp_seconds": 12,
+  "text": "Till you get the most‏ he RN 20"
+ },
+ {
+  "timestamp_seconds": 13,
+  "text": "53 مر Till you get the most amazingly aromatic mix"
+ },
+ {
+  "timestamp_seconds": 15,
+  "text": "55 فر‎ Season with hefty pinch of"
+ },
+ {
+  "timestamp_seconds": 16,
+  "text": "اانا‎ gs 72 Xs"
+ },
+ {
+  "timestamp_seconds": 16,
+  "text": "ng af .بو‎ 575"
+ },
+ {
+  "timestamp_seconds": 16,
+  "text": "للحيث‎ 03 bal"
+ },
+ {
+  "timestamp_seconds": 18,
+  "text": "We it 50 إن‎"
+ },
+ {
+  "timestamp_seconds": 19,
+  "text": "ot 70 yak ed 55"
+ },
+ {
+  "timestamp_seconds": 20,
+  "text": "ANS ef شي‎ 55 SAS 2-8"
+ },
+ {
+  "timestamp_seconds": 20,
+  "text": "13 we 0151110160 paprika ae 00"
+ },
+ {
+  "timestamp_seconds": 21,
+  "text": "35 ip, it deep red"
+ },
+ {
+  "timestamp_seconds": 21,
+  "text": "AS يذ‎ @nce,it takes that deep red"
+ },
+ {
+  "timestamp_seconds": 22,
+  "text": "57 ‘te رضم‎ ودح @nee it'takes that deep red"
+ },
+ {
+  "timestamp_seconds": 23,
+  "text": "26142 cups. of"
+ },
+ {
+  "timestamp_seconds": 23,
+  "text": "46 ij ra) rain of long’g AX long ne‏ white"
+ },
+ {
+  "timestamp_seconds": 23,
+  "text": "٠١ قم‎ 31 17 ad Ai cooked"
+ },
+ {
+  "timestamp_seconds": 24,
+  "text": "cups. أن‎ cups.of"
+ },
+ {
+  "timestamp_seconds": 24,
+  "text": "ad غر‎ white"
+ },
+ {
+  "timestamp_seconds": 24,
+  "text": "ke Hi white ooked white"
+ },
+ {
+  "timestamp_seconds": 25,
+  "text": "white rice"
+ },
+ {
+  "timestamp_seconds": 25,
+  "text": "١١ بي ay fy"
+ },
+ {
+  "timestamp_seconds": 25,
+  "text": "ilyabreak"
+ },
+ {
+  "timestamp_seconds": 26,
+  "text": "العلا‎ لا مخصول‎ الأرز‎ 69 إضافية في طون الحبة نارية‎ طول‎ أمريت‎ توج‎"
+ },
+ {
+  "timestamp_seconds": 27,
+  "text": "7و‎ Hon"
+ },
+ {
+  "timestamp_seconds": 28,
+  "text": "ot 57 rice with the 02 rice) wi كرا‎"
+ },
+ {
+  "timestamp_seconds": 28,
+  "text": "he Gr 32 53 27 71 with the mix"
+ },
+ {
+  "timestamp_seconds": 28,
+  "text": "the: hi icelwith"
+ },
+ {
+  "timestamp_seconds": 29,
+  "text": "Pe 5-2 Ay 00 72 42 4و‎ ‘Place «AW"
+ },
+ {
+  "timestamp_seconds": 30,
+  "text": "od, 53 Place fon th"
+ },
+ {
+  "timestamp_seconds": 30,
+  "text": "72 224+ Ss “aN"
+ },
+ {
+  "timestamp_seconds": 31,
+  "text": "it} with)"
+ },
+ {
+  "timestamp_seconds": 31,
+  "text": "Put With) assive"
+ },
+ {
+  "timestamp_seconds": 32,
+  "text": "bunchiof"
+ },
+ {
+  "timestamp_seconds": 32,
+  "text": "لع‎ massive bunch"
+ },
+ {
+  "timestamp_seconds": 32,
+  "text": "ثم ىق 75 اللين‎"
+ },
+ {
+  "timestamp_seconds": 33,
+  "text": "over BBQ)"
+ },
+ {
+  "timestamp_seconds": 33,
+  "text": "ty‏ 97 th) leftover, fe هي"
+ },
+ {
+  "timestamp_seconds": 34,
+  "text": "يك AG skewers شوى‎"
+ },
+ {
+  "timestamp_seconds": 34,
+  "text": "itis easy"
+ },
+ {
+  "timestamp_seconds": 35,
+  "text": "ae ١6 if 102 77 this AAA bas We"
+ },
+ {
+  "timestamp_seconds": 36,
+  "text": "75 29 31 JS 42 Sa 53 وه -Quick"
+ },
+ {
+  "timestamp_seconds": 37,
+  "text": "the left"
+ },
+ {
+  "timestamp_seconds": 37,
+  "text": "ridge"
+ },
+ {
+  "timestamp_seconds": 37,
+  "text": "ithe 72"
+ },
+ {
+  "timestamp_seconds": 38,
+  "text": "viii 41"
+ },
+ {
+  "timestamp_seconds": 38,
+  "text": "uses. 21١ leftovers in fridges 54 5-5"
+ },
+ {
+  "timestamp_seconds": 39,
+  "text": "oe 35 عد‎ Serve it sauce you whe’ 58 70 33 ye"
+ },
+ {
+  "timestamp_seconds": 39,
+  "text": "Serve ny sal ١7 35"
+ },
+ {
+  "timestamp_seconds": 39,
+  "text": "Serve it"
+ },
+ {
+  "timestamp_seconds": 40,
+  "text": "يهو\"‎ Serve any, you"
+ },
+ {
+  "timestamp_seconds": 40,
+  "text": "Serve, anyjsauce you"
+ },
+ {
+  "timestamp_seconds": 41,
+  "text": "وح وب‎"
+ },
+ {
+  "timestamp_seconds": 41,
+  "text": "ye io 21 53 سم 57"
+ }
+]"#;
+
+priv const FIX_PADDLE: str = r#"{"engine": "paddleocr", "model": "PP-OCRv6_small", "model_size": "small", "lang": "en", "batch_size": 8, "frames": [{"text": "00:00:00.000 Place 6 tomatoes in a lightly oiled pan", "score": 0.9939}, {"text": "00:00:00.500 Place 6 tomatoes in a lightly oiled pan", "score": 0.9965}, {"text": "00:00:00.000 Add a diced onion in the middle", "score": 0.9968}, {"text": "00:00:00.500 Add a diced onion in themiddle", "score": 0.9954}, {"text": "00:00:00.000 Cookon low for 10 minutes", "score": 0.9978}, {"text": "00:00:00.500 Cook on low for 10 minutes", "score": 0.9986}, {"text": "00:00:00.000 Mash everything verywell", "score": 0.9931}, {"text": "00:00:00.500 Mash everything verywell", "score": 0.9924}, {"text": "00:00:00.000 Add 1 tbsp paprika and mix", "score": 0.9969}, {"text": "00:00:00.500 Add 1 tbsp paprika and mix", "score": 0.9981}, {"text": "00:00:00.000 Skewer the meat for the grill", "score": 0.9893}, {"text": "00:00:00.500 Skewer the meat for the grill", "score": 0.9912}, {"text": "00:00:00.000 Serve with sauce youlike", "score": 0.9969}, {"text": "00:00:00.500 Serve with sauce youlike", "score": 0.998}, {"text": "00:00:00.000 2 cups cooked basmati rice", "score": 0.9951}, {"text": "00:00:00.500 2 cups cooked basmati rice", "score": 0.9957}]}
+"#;

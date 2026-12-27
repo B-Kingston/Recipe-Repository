@@ -1,0 +1,25 @@
+namespace base
+
+test "stamps are written as chrono writes them" {
+    assert stamp_of(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00+00:00"
+    assert stamp_of(std.time.Timestamp { ns: 1_792_102_267_120_000_000 }) == "2026-10-15T22:11:07.120+00:00"
+    assert stamp_of(std.time.Timestamp { ns: 1_792_102_267_000_120_000 }) == "2026-10-15T22:11:07.000120+00:00"
+    assert stamp_of(std.time.Timestamp { ns: 1_792_102_267_000_000_009 }) == "2026-10-15T22:11:07.000000009+00:00"
+}
+
+test "numbers parse as in Rust and never trap" {
+    assert parse_i64("9223372036854775807") == .Some(9_223_372_036_854_775_807)
+    assert parse_i64("-9223372036854775808") == .Some(-9_223_372_036_854_775_808)
+    assert parse_i64("+7") == .Some(7)
+    assert parse_i64("9223372036854775808") == .None
+    for bad in ["", "-", "+", "1 ", "1.0", "--1", "0x1", "١"] { assert parse_i64(bad) == .None }
+}
+
+test "form numbers give Rust's messages" {
+    assert (try { number(" 25 ")? }).ok() == .Some(.Some(25))
+    assert (try { number("  ")? }).ok() == .Some(.None)
+    match (try { number("-1")? }) {
+        .Err(e) => assert e == web.Error.BadRequest("Times and servings cannot be negative."),
+        .Ok(_) => assert false,
+    }
+}

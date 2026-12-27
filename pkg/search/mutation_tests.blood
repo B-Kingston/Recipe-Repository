@@ -1,0 +1,60 @@
+/// Table-driven regressions for search mutation breaks.
+namespace search
+
+test "mutation table: notes, addresses, phrases, ranking and keyword terms" {
+    // S2: singular and plural notes.
+    assert indexing_note(1u64) == "1 recipe is still being indexed, so results may be incomplete."
+    assert indexing_note(1u64) != "1 recipes are still being indexed, so results may be incomplete."
+    assert indexing_note(0u64) == "0 recipes are still being indexed, so results may be incomplete."
+    assert indexing_note(5u64) == "5 recipes are still being indexed, so results may be incomplete."
+    // S3: both http:// and https:// are dropped (with punctuation trimmed).
+    assert squash("see http://example.com/x and https://example.org/y") == "see and"
+    assert squash("(http://example.com/x)") == ""
+    assert squash("hello   world\nagain") == "hello world again"
+    // S6: an empty phrase never matches.
+    assert !has_phrase(["potato"], [])
+    assert !has_phrase([], [])
+    assert has_phrase(["potato", "soup"], ["potato"])
+    assert !has_phrase(["potato"], ["potato", "soup"])
+    // S7: equal scores sort by id ascending.
+    let a: library.Indexed = library.Indexed { id: "b", title: "Toast", vector: [1.0f32, 0.0f32] }
+    let b: library.Indexed = library.Indexed { id: "a", title: "Toast", vector: [1.0f32, 0.0f32] }
+    let entries: Vec<library.Indexed> = [a, b]
+    let scored: Vec<Scored> = vector_scores("zzz", [1.0f32, 0.0f32], entries.view_of())
+    assert scored.len() == 2u64 && scored[0u64].id == "a" && scored[1u64].id == "b"
+    // S8: a score exactly best - RELATIVE_CUTOFF is still included.
+    let cutoff_score: f32 = 1.0f32 - RELATIVE_CUTOFF
+    let best_entry: library.Indexed = library.Indexed { id: "best", title: "Best", vector: [1.0f32, 0.0f32] }
+    let edge_entry: library.Indexed = library.Indexed { id: "edge", title: "Edge", vector: [cutoff_score, 0.0f32] }
+    let two: Vec<library.Indexed> = [best_entry, edge_entry]
+    assert rank("zzz", [1.0f32, 0.0f32], two.view_of()) == ["best", "edge"]
+    // S9: title terms appear TITLE_WEIGHT (3) times.
+    let blocks: Vec<recipe.Block> = []
+    let terms: Vec<str> = keyword_terms("Chicken Soup", "", blocks)
+    assert terms == ["chicken", "soup", "chicken", "soup", "chicken", "soup"]
+}
+
+test "mutation table: folder prototype texts and memory block order" {
+    // Cuisine prototypes are "<topic> food" queries, dish prototypes "<topic>: <example>".
+    let texts: (Vec<str>, Vec<str>) = prototype_texts()
+    assert texts.0.len() == 120u64 && texts.1.len() == 14u64
+    assert texts.0[0u64] == embed.query("Breakfast and brunch: eggs benedict")
+    assert texts.0[119u64] == embed.query("Sauces and condiments: spice rub")
+    assert texts.1[0u64] == embed.query("Italian food")
+    assert texts.1[13u64] == embed.query("British food")
+    // Memory index blocks sort by section ascending, then position.
+    provide { IndexStore.Memory } {
+        TestIndexCtrl.reset()
+        TestIndexCtrl.add_recipe("r", "u1", "Toast", "", "t0")
+        TestIndexCtrl.add_block("s1", "r", "step", 1i64, "second", "", "", 0i64)
+        TestIndexCtrl.add_block("i1", "r", "ingredient", 1i64, "salt", "", "", 0i64)
+        TestIndexCtrl.add_block("s0", "r", "step", 0i64, "first", "", "", 0i64)
+        TestIndexCtrl.add_block("i0", "r", "ingredient", 0i64, "bread", "", "", 0i64)
+        let sources: Vec<library.IndexSource> = IndexStore.index_sources(.Some("u1"))?
+        assert sources.len() == 1u64
+        let blocks: Vec<recipe.Block> = sources[0u64].blocks.clone()
+        assert blocks.len() == 4u64
+        assert blocks[0u64].id == "i0" && blocks[1u64].id == "i1"
+        assert blocks[2u64].id == "s0" && blocks[3u64].id == "s1"
+    }
+}

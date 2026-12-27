@@ -1,0 +1,20 @@
+namespace recipe;
+
+pub fn ViewBlock.from_block(b: Block, edit: Option<str>, s: scale.Scale) -> ViewBlock {
+    let optional: bool = b.optional()
+    let editing: bool = match edit {
+        .Some(id) => id == b.id,
+        .None => false,
+    }
+    let shown: str = scale.trim_unicode("${s.quantity(b.quantity, b.unit)} ${b.unit}")
+    ViewBlock {
+        shown_quantity: shown,
+        id: b.id.clone(),
+        position: b.position,
+        text: b.text.clone(),
+        quantity: b.quantity.clone(),
+        unit: b.unit.clone(),
+        optional,
+        editing,
+    }
+}

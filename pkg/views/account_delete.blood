@@ -1,0 +1,21 @@
+/// Delete-account page (templates/account_delete.html).
+namespace views
+
+@derive(std.Json)
+pub struct AccountDeleteView {
+    pub account_menu: Option<AccountMenu>
+    pub username: str
+    pub sharing: Vec<str>
+}
+
+pub fn AccountDeleteView.to_value(move view: AccountDeleteView) -> html_template.Value {
+    let sharing_text: str = std.text.join(view.sharing, ", ")
+    let sharing: Vec<html_template.Value> = Vec.with_capacity(view.sharing.len())
+    for name in move view.sharing { sharing.push(v_str(name)) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("username", v_str(view.username)),
+        ("sharing", v_list(move sharing)),
+        ("sharing_text", v_str(sharing_text)),
+    ])
+}

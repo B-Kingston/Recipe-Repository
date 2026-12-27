@@ -1,0 +1,156 @@
+/// Pure draft helpers: prompt checks, moment stills and the job result envelope.
+namespace drafts;
+
+pub const MAX_PROMPT_CHARS: u64 = 4_000u64;
+pub const MAX_IMPORT_NOTES_CHARS: u64 = 4_000u64;
+pub const DRAFT_HOURS: i64 = 24i64;
+
+priv fn invalid_path_url(message: str) -> web.Error {
+    web.Error.Rejected { status: 400u16, message: "Invalid URL: $message" }
+}
+
+/// `{idx}` from the path, with the Path rejection text.
+pub fn parse_path_u64(raw: str) -> Result<u64, web.Error> {
+    if raw == "" {
+        return Result.Err { error: invalid_path_url("cannot parse integer from empty string") }
+    }
+    let negative: bool = raw.starts_with("-")
+    let start: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1u64 } else { 0u64 }
+    if start == raw.len() || negative {
+        return Result.Err { error: invalid_path_url("invalid digit found in string") }
+    }
+    let value: u64 = 0u64
+    for i in start..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return Result.Err { error: invalid_path_url("invalid digit found in string") }
+        }
+        let digit: u64 = (c - 48u8).to_u64()
+        let room: u64 = std.u64.MAX - digit
+        if value > room / 10u64 {
+            return Result.Err { error: invalid_path_url("number too large to fit in target type") }
+        }
+        value = value * 10u64 + digit
+    }
+    Result.Ok { value }
+}
+
+/// `{seconds}` from the path, with the Path rejection text.
+pub fn parse_path_i64(raw: str) -> Result<i64, web.Error> {
+    if raw == "" {
+        return Result.Err { error: invalid_path_url("cannot parse integer from empty string") }
+    }
+    let negative: bool = raw.starts_with("-")
+    let start: u64 = if raw.starts_with("-") || raw.starts_with("+") { 1u64 } else { 0u64 }
+    if start == raw.len() {
+        return Result.Err { error: invalid_path_url("invalid digit found in string") }
+    }
+    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let value: u64 = 0u64
+    for i in start..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return Result.Err { error: invalid_path_url("invalid digit found in string") }
+        }
+        let digit: u64 = (c - 48u8).to_u64()
+        if value > (limit - digit) / 10u64 {
+            let message: str = if negative { "number too small to fit in target type" } else { "number too large to fit in target type" }
+            return Result.Err { error: invalid_path_url(message) }
+        }
+        value = value * 10u64 + digit
+    }
+    if negative {
+        if value == 9223372036854775808u64 {
+            Result.Ok { value: std.i64.MIN }
+        } else {
+            Result.Ok { value: 0i64.wrapping_sub(value.to_i64()) }
+        }
+    } else {
+        Result.Ok { value: value.to_i64() }
+    }
+}
+
+/// Whether `prompt` is longer than the card's textarea allows, not counting carriage returns.
+pub fn check_prompt_length(prompt: str) -> Result<(), web.Error> {
+    let count: u64 = 0u64
+    for _c: u32 in prompt.chars() {
+        if _c != 13u32 { count += 1u64 }
+    }
+    if count > MAX_PROMPT_CHARS {
+        Result.Err { error: web.Error.BadRequest("Keep the request under 4000 characters.") }
+    } else {
+        Result.Ok { value: () }
+    }
+}
+
+/// Logs a failure shown on a page that renders its own notice, once, and answers the
+/// reader-facing text.
+pub fn shown_error(error: web.Error) -> str needs { std.Log } {
+    std.Log.error("request failed", [std.log.Field.Str("error", web.Error.detail(error))])
+    web.Error.user_message(error)
+}
+
+pub fn decode_generated(text: str) -> recipe.GeneratedRecipe fails { web.Error } {
+    try {
+        std.json.decode<recipe.GeneratedRecipe>(text)?
+    } catch {
+        _ => fail web.Error.Ai,
+    }
+}
+
+pub fn decode_sources(text: str) -> Vec<recipe.Source> fails { web.Error } {
+    try {
+        std.json.decode<Vec<recipe.Source>>(text)?
+    } catch {
+        _ => fail web.Error.Ai,
+    }
+}
+
+pub fn parse_evidence(evidence_json: str) -> Option<mediatext.MediaEvidence> fails { web.Error } {
+    if scale.trim_unicode(evidence_json).is_empty() { return Option.None }
+    try {
+        Option.Some(std.json.decode<mediatext.MediaEvidence>(evidence_json)?)
+    } catch {
+        _ => fail web.Error.Ai,
+    }
+}
+
+/// Flat JSON for the job result: success carries `id`, failure carries `kind` and `message`.
+pub fn encode_ok(id: str) -> str {
+    aiwire.canonical_json(aiwire.json_obj([
+        ("ok", aiwire.j_bool(true)),
+        ("id", aiwire.j_str(id)),
+    ]))
+}
+
+pub fn encode_error(move error: web.Error) -> str {
+    let (kind, message): (str, str) = match error {
+        .AiNotConfigured => ("not_configured", ""),
+        .AiAddressNotAllowed => ("address_not_allowed", ""),
+        .MediaCleanerNotConfigured => ("cleaner_not_configured", ""),
+        .AiLoginRefused(m) => ("login_refused", m.clone()),
+        .Ai => ("ai", ""),
+        .NotFound => ("not_found", ""),
+        .BadRequest(m) => ("bad_request", m.clone()),
+        .Internal(m) => ("internal", m.clone()),
+        .Rejected { status, message } => ("rejected", "$status:${message.clone()}"),
+        other => ("other", std.text.show(other)),
+    }
+    aiwire.canonical_json(aiwire.json_obj([
+        ("ok", aiwire.j_bool(false)),
+        ("kind", aiwire.j_str(kind)),
+        ("message", aiwire.j_str(message)),
+    ]))
+}
+
+pub fn decode_error(kind: str, message: str) -> web.Error {
+    if kind == "not_configured" { return web.Error.AiNotConfigured }
+    if kind == "address_not_allowed" { return web.Error.AiAddressNotAllowed }
+    if kind == "cleaner_not_configured" { return web.Error.MediaCleanerNotConfigured }
+    if kind == "login_refused" { return web.Error.AiLoginRefused(message.clone()) }
+    if kind == "ai" { return web.Error.Ai }
+    if kind == "not_found" { return web.Error.NotFound }
+    if kind == "bad_request" { return web.Error.BadRequest(message.clone()) }
+    if kind == "internal" { return web.Error.Internal(message.clone()) }
+    web.Error.Ai
+}

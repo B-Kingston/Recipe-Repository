@@ -1,0 +1,47 @@
+/// The AI worker service: replaceable in features and tests. `Live` runs the real
+/// provider clients through `pkg/aiclient`; `Unavailable` fails every call.
+namespace aiworker;
+
+/// The operations features use: generation, chat and media cleaning.
+pub shareable service Worker {
+    fn generate(input: GenerateInput) -> GenerateReply fails { web.Error };
+    fn chat(input: ChatInput) -> aiwire.ChatReply fails { web.Error };
+    fn clean(input: CleanInput) -> str fails { web.Error };
+}
+
+pub layer Worker.Unavailable: Worker {
+    fn generate(_input: GenerateInput) -> GenerateReply fails { web.Error } { fail web.Error.Ai }
+    fn chat(_input: ChatInput) -> aiwire.ChatReply fails { web.Error } { fail web.Error.Ai }
+    fn clean(_input: CleanInput) -> str fails { web.Error } { fail web.Error.Ai }
+}
+
+pub layer Worker.Live(timeouts: Timeouts): Worker needs {
+    sqlite.Db, base.Settings, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs, https.Https,
+} {
+    fn generate(input: GenerateInput) -> GenerateReply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = input.job.clone()
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        execute_generate(prepare_generate(input, timeouts)?)?
+
+        }}
+
+    fn chat(input: ChatInput) -> aiwire.ChatReply fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = input.job.clone()
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        execute_chat(prepare_chat(input, timeouts)?)?
+
+        }}
+
+    fn clean(input: CleanInput) -> str fails { web.Error } {
+        provide { sqlite.SqlDb } {
+        let job_id: str = input.job.clone()
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
+        defer web.Jobs.leave(job_id, web.Slot.Ai(""))
+        execute_clean(prepare_clean(input, timeouts)?)?
+
+        }}
+}

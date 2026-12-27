@@ -1,0 +1,13 @@
+/// Expired draft page (templates/draft_expired.html).
+namespace views
+
+@derive(std.Json)
+pub struct DraftExpiredView {
+    pub account_menu: Option<AccountMenu>
+}
+
+pub fn DraftExpiredView.to_value(move view: DraftExpiredView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+    ])
+}

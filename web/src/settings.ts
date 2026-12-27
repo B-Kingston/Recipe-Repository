@@ -9,12 +9,11 @@
 namespace Recipes {
   interface ModelList {
     models: string[];
-    selected?: string;
   }
 
-  // The server keeps a model listing for 15 minutes (ai::discover_models), so
-  // a list fetched within that time is still the current one: a save that
-  // swaps the panel in reuses it rather than asking again.
+  // The server keeps a model listing for 15 minutes, so a list fetched within
+  // that time is still the current one: a save that swaps the panel in reuses
+  // it rather than asking again.
   const LIST_FRESH_MS = 15 * 60 * 1000;
   const lists: { [source: string]: { at: number; data: ModelList } } = {};
 
@@ -22,9 +21,9 @@ namespace Recipes {
     return new Date().getTime();
   }
 
-  /** The model list for `source` ("pi", "claude", or an endpoint id), handed
-   * to `done` at once when a fresh one is kept, else fetched. Returns the
-   * request, or null when none was needed. */
+  /** The model list for the endpoint id `source`, handed to `done` at once
+   * when a fresh one is kept, else fetched. Returns the request, or null when
+   * none was needed. */
   function modelList(source: string, done: (data: ModelList | null) => void): XMLHttpRequest | null {
     const kept = lists[source];
     if (kept && now() - kept.at < LIST_FRESH_MS) {
@@ -37,14 +36,6 @@ namespace Recipes {
     });
   }
 
-  // Refresh (a subscription's check form) lists the models anew, so the
-  // lists kept here are dropped for the swapped-in panel to fetch again.
-  document.addEventListener("submit", (event) => {
-    const form = event.target as HTMLElement;
-    if (form.id === "check-codex") delete lists.pi;
-    if (form.id === "check-claude") delete lists.claude;
-  });
-
   function option(id: string, selected: boolean): HTMLOptionElement {
     const element = document.createElement("option");
     element.value = id;
@@ -53,16 +44,8 @@ namespace Recipes {
     return element;
   }
 
+  // Suggestions for a provider panel's free-text model field.
   function fill(panel: HTMLElement, data: ModelList): void {
-    const select = panel.querySelector("select");
-    if (select) {
-      const keep = select.value || data.selected || "";
-      const models = data.models.slice();
-      if (keep && models.indexOf(keep) === -1) models.unshift(keep);
-      select.innerHTML = "";
-      each(models, (id) => select.appendChild(option(id, id === keep)));
-      return;
-    }
     const list = panel.querySelector("datalist");
     if (!list || data.models.length === 0) return;
     list.innerHTML = "";
@@ -104,7 +87,7 @@ namespace Recipes {
     status.hidden = !text;
   }
 
-  function wireAutosave(form: HTMLFormElement, scope: string, canSave?: () => boolean): () => void {
+  function wireAutosave(form: HTMLFormElement, scope: string): () => void {
     form.className += " autosave-on";
     const status = form.querySelector("[data-autosave-status]") as HTMLElement | null;
     let timer = 0;
@@ -126,7 +109,6 @@ namespace Recipes {
       form.dispatchEvent(event);
     }
     return () => {
-      if (canSave && !canSave()) return;
       dirty = true;
       setAutosaveStatus(status, "Unsaved changes", false);
       if (timer) window.clearTimeout(timer);
@@ -148,9 +130,7 @@ namespace Recipes {
 
     function load(provider: string): void {
       const panel = panels[provider];
-      // A subscription that is not connected shows its sign-in link instead
-      // of a model field, so there is nothing to fill.
-      if (!panel || loaded[provider] || !panel.querySelector("select, datalist")) return;
+      if (!panel || loaded[provider]) return;
       loaded[provider] = true;
       modelList(provider, (data) => {
         if (!data || !data.models) { loaded[provider] = false; return; }
@@ -186,19 +166,7 @@ namespace Recipes {
     each(radios, (radio) => radio.addEventListener("change", sync));
     sync();
 
-    // Autosave, except while an unconnected subscription is picked: its
-    // panel has no model field yet (only the sign-in link), and the
-    // server would refuse Claude until it is connected.
-    const schedule = wireAutosave(form, "ai", () => {
-      let ok = true;
-      each(radios, (radio) => {
-        const input = radio as HTMLInputElement;
-        if (!input.checked || (input.value !== "pi" && input.value !== "claude")) return;
-        const panel = panels[input.value];
-        if (panel && !panel.querySelector("select")) ok = false;
-      });
-      return ok;
-    });
+    const schedule = wireAutosave(form, "ai");
     form.addEventListener("change", schedule);
     form.addEventListener("input", schedule);
   }
@@ -209,7 +177,7 @@ namespace Recipes {
     const provider = form.querySelector("#cleaner_provider") as HTMLSelectElement | null;
     const model = form.querySelector("#cleaner_model") as HTMLSelectElement | null;
     if (!provider || !model) return;
-    // R1: the model starts as plain text ("Provider's model") behind a
+    // The model starts as plain text ("Provider's model") behind a
     // toggle; choosing "Use provider's model" again clears the override
     // and saves that like any other change.
     const wrap = form.querySelector("[data-cleaner-modelwrap]") as HTMLElement | null;
@@ -225,7 +193,18 @@ namespace Recipes {
       if (!provider || !model) return;
       const source = provider.value || model.getAttribute("data-ai-provider") || "";
       const ticket = newest += 1;
-      if (request) request.abort();
+      if (request) {
+        request.abort();
+        request = null;
+      }
+      if (!source) {
+        const blank = option("", false);
+        blank.textContent = "Add an API key first.";
+        model.innerHTML = "";
+        model.appendChild(blank);
+        if (modelName) modelName.textContent = "Provider's model";
+        return;
+      }
       request = modelList(source, (data) => {
         if (ticket !== newest) return;
         request = null;
@@ -281,94 +260,6 @@ namespace Recipes {
     syncCustom();
   }
 
-  type TouchLike = Event & { touches?: ArrayLike<{ clientX: number }>; changedTouches?: ArrayLike<{ clientX: number }> };
-
-  // The Delete control's three-stop pill: tapping a label moves the radio
-  // with CSS alone; this adds dragging and swaps the confirm pill's label.
-  function cloudDelete(form: HTMLFormElement): void {
-    const radios = form.querySelectorAll('input[name="scope"]');
-    if (!radios.length) return;
-    const button = form.querySelector(".cloud-confirm-button") as HTMLButtonElement | null;
-    const labels: { [scope: string]: string } = {
-      cloud: form.getAttribute("data-confirm-cloud") || "",
-      local: form.getAttribute("data-confirm-local") || "",
-      all: form.getAttribute("data-confirm-all") || "",
-    };
-
-    function checked(): HTMLInputElement | null {
-      for (let index = 0; index < radios.length; index += 1) {
-        const radio = radios[index] as HTMLInputElement;
-        if (radio.checked) return radio;
-      }
-      return null;
-    }
-
-    function update(): void {
-      if (!button) return;
-      const current = checked();
-      if (!current) return;
-      const label = labels[current.value];
-      if (label) button.textContent = label;
-    }
-
-    function pointX(event: Event): number | null {
-      const touch = event as TouchLike;
-      const list = touch.touches && touch.touches.length ? touch.touches : touch.changedTouches;
-      if (list && list.length) return list[0].clientX;
-      const mouse = event as MouseEvent;
-      return typeof mouse.clientX === "number" ? mouse.clientX : null;
-    }
-
-    function selectAt(x: number): void {
-      const track = form.querySelector(".cloud-track") as HTMLElement | null;
-      if (!track) return;
-      const rect = track.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const ratio = (x - rect.left) / rect.width;
-      const index = ratio < 1 / 3 ? 0 : ratio < 2 / 3 ? 1 : 2;
-      const radio = radios[index] as HTMLInputElement;
-      if (!radio || radio.disabled) return;
-      if (!radio.checked) {
-        radio.checked = true;
-        update();
-      }
-    }
-
-    each(radios, (radio) => radio.addEventListener("change", update));
-    update();
-
-    let dragging = false;
-    function move(event: Event): void {
-      if (!dragging) return;
-      const x = pointX(event);
-      if (x !== null) selectAt(x);
-    }
-    function stop(): void {
-      if (!dragging) return;
-      dragging = false;
-      document.removeEventListener("mousemove", move);
-      document.removeEventListener("mouseup", stop);
-      document.removeEventListener("touchmove", move);
-      document.removeEventListener("touchend", stop);
-      document.removeEventListener("touchcancel", stop);
-    }
-    function begin(event: Event): void {
-      const target = event.target as HTMLElement | null;
-      if (target && /^(button|a|input)$/i.test(target.tagName) && target.tagName !== "INPUT") return;
-      const x = pointX(event);
-      if (x === null) return;
-      dragging = true;
-      selectAt(x);
-      document.addEventListener("mousemove", move);
-      document.addEventListener("mouseup", stop);
-      document.addEventListener("touchmove", move);
-      document.addEventListener("touchend", stop);
-      document.addEventListener("touchcancel", stop);
-    }
-    form.addEventListener("mousedown", begin);
-    form.addEventListener("touchstart", begin);
-  }
-
   onPage((root) => {
     each(within(root, "[data-provider-form]"), (form) => {
       if (firstTime(form, "provider")) providerForm(form as HTMLFormElement);
@@ -378,9 +269,6 @@ namespace Recipes {
     });
     each(within(root, "[data-add-provider]"), (form) => {
       if (firstTime(form, "add-provider")) addProviderForm(form as HTMLFormElement);
-    });
-    each(within(root, "[data-cloud-delete]"), (form) => {
-      if (firstTime(form, "cloud-delete")) cloudDelete(form as HTMLFormElement);
     });
     each(within(root, "[data-open-add-provider]"), (tile) => {
       if (!firstTime(tile, "open-add")) return;

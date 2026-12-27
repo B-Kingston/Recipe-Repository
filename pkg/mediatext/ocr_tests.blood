@@ -1,0 +1,708 @@
+namespace mediatext;
+
+priv fn ocr_scored_frame(rows: Vec<str>, scores: Vec<f64>) -> std.json.Value {
+    let text: str = ""
+    let lines: str = ""
+    let i: u64 = 0
+    while i < rows.len() {
+        if i > 0 {
+            text.push("\n")
+            lines.push(",")
+        }
+        text.push(rows[i].clone())
+        lines.push("{\"text\":")
+        lines.push(std.json.encode(rows[i].clone()))
+        lines.push(",\"score\":")
+        lines.push(std.json.encode(scores[i]))
+        lines.push("}")
+        i += 1
+    }
+    let body: str = "{\"text\":"
+    body.push(std.json.encode(text))
+    body.push(",\"lines\":[")
+    body.push(lines)
+    body.push("],\"skipped\":false}")
+    jv(body)
+}
+
+priv fn ocr_frame_of(rows: Vec<str>) -> std.json.Value {
+    let scores: Vec<f64> = Vec.with_capacity(rows.len())
+    let i: u64 = 0
+    while i < rows.len() {
+        scores.push(0.98)
+        i += 1
+    }
+    ocr_scored_frame(rows, scores)
+}
+
+priv fn ocr_held(rows: Vec<str>, samples: u64) -> Vec<std.json.Value> {
+    let frames: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < samples {
+        frames.push(ocr_frame_of(rows))
+        i += 1
+    }
+    frames
+}
+
+priv fn ocr_snippets_for(frames: Vec<std.json.Value>) -> Vec<OcrSnippet> {
+    let body: str = "{\"frames\":["
+    let i: u64 = 0
+    while i < frames.len() {
+        if i > 0 { body.push(",") }
+        body.push(frames[i].encode())
+        i += 1
+    }
+    body.push("]}")
+    clean_ocr_batch(jv(body), 0.5)
+}
+
+priv fn ocr_clean(raw: str) -> Option<str> {
+    let body: str = "{\"text\":"
+    body.push(std.json.encode(raw))
+    body.push("}")
+    let rows: Vec<OcrRow> = frame_rows(jv(body))
+    match clean_ocr_rows(rows) {
+        .Some(r) => Option.Some(r.plain()),
+        .None => Option.None,
+    }
+}
+
+priv fn ocr_looks_like_token(value: str) -> bool {
+    let pieces: Vec<str> = split_raw_ocr_token(value)
+    let i: u64 = 0
+    while i < pieces.len() {
+        if normalize_ocr_token(pieces[i].clone()) is .Some(_) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn ocr_assert_clean_tokens(text: str) {
+    let rows: Vec<str> = std.text.split(text, OCR_ROW_SEPARATOR)
+    let i: u64 = 0
+    while i < rows.len() {
+        let tokens: Vec<str> = scale.split_whitespace(rows[i].clone())
+        let j: u64 = 0
+        while j < tokens.len() {
+            let token: str = tokens[j].clone()
+            assert ocr_looks_like_token(token)
+            let has_alpha: bool = false
+            let at: u64 = 0
+            while at < token.len() {
+                let (cp, len) = decode_at(token, at)
+                if scale.char_is_alphabetic(cp) { has_alpha = true; break }
+                at += len
+            }
+            assert has_alpha || (is_numeric_ocr_token(token) && token.len() <= 3)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "planner keeps every frame extracted at the one hertz cadence" {
+    let picks = plan_ocr_indices(43)
+    assert picks.len() == 43
+    let i: u64 = 0
+    while i < 43 {
+        assert picks[i] == i
+        assert ocr_job_seconds(i, 30, 30.0) == i.to_f64()
+        i += 1
+    }
+    let picks2 = plan_ocr_indices(10)
+    assert picks2.len() == 10
+    let i2: u64 = 0
+    while i2 < 10 {
+        assert ocr_job_seconds(i2, 2, 2.0) == i2.to_f64()
+        i2 += 1
+    }
+}
+
+test "extract stride matches the planner budget without over thinning" {
+    assert ocr_extract_stride(Option.None) == 1
+    assert ocr_extract_stride(Option.Some(0.0)) == 1
+    assert ocr_extract_stride(Option.Some(std.f64.NAN)) == 1
+    assert ocr_extract_stride(Option.Some(43.0)) == 1
+    assert ocr_extract_stride(Option.Some(160.0)) == 1
+    assert ocr_extract_stride(Option.Some(160.5)) == 1
+    assert ocr_extract_stride(Option.Some(161.0)) == 2
+    assert ocr_extract_stride(Option.Some(300.0)) == 2
+    assert ocr_extract_stride(Option.Some(480.0)) == 2
+}
+
+test "planner thins a long clip evenly to the job budget" {
+    let picks = plan_ocr_indices(300)
+    assert picks.len() == 150
+    assert picks[0] == 0 && picks[1] == 2 && picks[2] == 4
+    let i: u64 = 1
+    while i < picks.len() {
+        assert picks[i - 1] < picks[i]
+        i += 1
+    }
+    let long = plan_ocr_indices(800)
+    assert long.len() == OCR_MAX_FRAME_JOBS
+    assert long[1] == 5
+    let j: u64 = 1
+    while j < long.len() {
+        assert long[j - 1] < long[j]
+        j += 1
+    }
+}
+
+test "frames read scored lines and fall back to newline text" {
+    let frame = jv("{\"text\":\"FOOD THAT HEALS\\nCreamy Miso Protein Pasta\",\"lines\":[{\"text\":\"FOOD THAT HEALS\",\"score\":0.96},{\"text\":\"Creamy Miso Protein Pasta\",\"score\":0.99}]}")
+    let rows = frame_rows(frame)
+    assert rows.len() == 2
+    assert rows[1].text == "Creamy Miso Protein Pasta"
+    assert rows[1].score == Option.Some { value: 0.99 }
+    let .Some(capture) = frame_capture(frame) else { assert false; return }
+    assert capture.raw == "FOOD THAT HEALS / Creamy Miso Protein Pasta"
+    let .Some(cleaned) = capture.cleaned else { assert false; return }
+    assert cleaned.display() == "FOOD THAT HEALS / Creamy Miso Protein Pasta"
+    let legacy = jv("{\"text\":\"Add 2 tbsp oil\\nCook on low\"}")
+    let rows2 = frame_rows(legacy)
+    assert rows2.len() == 2
+    assert rows2[0].score == Option.None
+    let .Some(legacy_capture) = frame_capture(legacy) else { assert false; return }
+    assert legacy_capture.raw == "Add 2 tbsp oil / Cook on low"
+    let skipped = jv("{\"text\":\"\",\"score\":0,\"lines\":[],\"skipped\":true}")
+    assert frame_capture(skipped) is .None
+}
+
+test "batch cleaner honours per frame seconds and contract a rows" {
+    let frames = ocr_held(["Creamy Miso Protein Pasta"], 2)
+    frames[0] = replace_json_seconds(frames[0].clone(), 12.4)
+    frames[1] = replace_json_seconds(frames[1].clone(), 12.9)
+    let later = ocr_held(["Place the rice on the serving plate"], 2)
+    later[0] = replace_json_seconds(later[0].clone(), 30.0)
+    later[1] = replace_json_seconds(later[1].clone(), 30.5)
+    let all: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < frames.len() {
+        all.push(frames[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < later.len() {
+        all.push(later[j].clone())
+        j += 1
+    }
+    all.push(jv("{\"text\":\"\",\"score\":0,\"lines\":[],\"skipped\":true}"))
+    let snippets = ocr_snippets_for(all)
+    assert snippets.len() == 2
+    assert snippets[0].timestamp_seconds == 12
+    assert snippets[1].timestamp_seconds == 30
+}
+
+priv fn replace_json_seconds(frame: std.json.Value, seconds: f64) -> std.json.Value {
+    // Rebuild with an added seconds key by serializing the existing object without its closing brace.
+    let text: str = frame.encode()
+    let cut: u64 = text.len() - 1
+    let body: str = text[0..cut].clone()
+    body.push(",\"seconds\":")
+    body.push(std.json.encode(seconds))
+    body.push("}")
+    jv(body)
+}
+
+test "rows of one card become one snippet joined with slashes" {
+    let snippets = ocr_snippets_for(ocr_held(["FOOD THAT HEALS", "Creamy Miso Protein Pasta"], 3))
+    assert snippets.len() == 1
+    assert snippets[0].text == "FOOD THAT HEALS / Creamy Miso Protein Pasta"
+}
+
+test "all caps cards need no allowlist" {
+    let snippets = ocr_snippets_for(ocr_held(["STEP 2 BLEND TOFU WITH MISO AND GARLIC"], 3))
+    assert snippets.len() == 1
+    assert snippets[0].text == "STEP 2 BLEND TOFU WITH MISO AND GARLIC"
+    let packaging = ocr_snippets_for(ocr_held(["ORGANIC MISO PASTE", "SILKEN TOFU"], 2))
+    assert packaging.len() == 1
+    assert packaging[0].text == "ORGANIC MISO PASTE / SILKEN TOFU"
+}
+
+test "one frame junk is not emitted" {
+    assert ocr_snippets_for([ocr_scored_frame(["sals d sdets"], [0.72])]).is_empty()
+    assert ocr_snippets_for([jv("{\"text\":\"sals d sdets\"}")]).is_empty()
+    let snippets = ocr_snippets_for([ocr_scored_frame(["Add 2 tbsp white miso", "sals d sdets"], [0.99, 0.72])])
+    assert snippets.len() == 1
+    assert snippets[0].text == "Add 2 tbsp white miso"
+    let frames = ocr_held(["Creamy Miso Protein Pasta"], 3)
+    frames.push(ocr_scored_frame(["sals d sdets"], [0.72]))
+    let sn2 = ocr_snippets_for(frames)
+    assert sn2.len() == 1
+    assert sn2[0].text == "Creamy Miso Protein Pasta"
+}
+
+test "uncertain rows need a second sample" {
+    let uncertain = ocr_scored_frame(
+        ["Add 2 tbsp white miso", "Engevita Nutritional Yeast"],
+        [0.99, 0.80],
+    )
+    let alone = ocr_snippets_for([uncertain.clone()])
+    assert alone[0].text == "Add 2 tbsp white miso"
+    let corroborated = ocr_snippets_for([uncertain.clone(), uncertain])
+    assert corroborated[0].text == "Add 2 tbsp white miso / Engevita Nutritional Yeast"
+}
+
+test "a misglued sample stays in the title chain" {
+    let title = "Creamy Miso Protein Pasta"
+    let frames = ocr_held([title.clone()], 2)
+    frames.push(ocr_frame_of(["Creamy MisoProtain Fasta"]))
+    let more = ocr_held([title.clone()], 2)
+    let k: u64 = 0
+    while k < more.len() {
+        frames.push(more[k].clone())
+        k += 1
+    }
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    assert snippets[0].text == title
+}
+
+test "different cards still split into separate snippets" {
+    let frames = ocr_held(["Creamy Miso Protein Pasta"], 2)
+    let f2 = ocr_held(["Season with a hefty pinch of salt"], 2)
+    let f3 = ocr_held(["Creamy Miso Protein Pasta", "FOOD THAT HEALS"], 2)
+    let x: u64 = 0
+    while x < f2.len() { frames.push(f2[x].clone()); x += 1 }
+    let y: u64 = 0
+    while y < f3.len() { frames.push(f3[y].clone()); y += 1 }
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 3
+    assert snippets[0].timestamp_seconds == 0 && snippets[0].text == "Creamy Miso Protein Pasta"
+    assert snippets[1].timestamp_seconds == 1 && snippets[1].text == "Season with a hefty pinch of salt"
+    assert snippets[2].timestamp_seconds == 2 && snippets[2].text == "Creamy Miso Protein Pasta / FOOD THAT HEALS"
+}
+
+priv fn ocr_str_list_contains(items: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == wanted { return true }
+        i += 1
+    }
+    false
+}
+
+test "progressive reveal keeps every row with its quantity" {
+    let rows = [
+        "200g pasta",
+        "300g silken tofu",
+        "2 tbsp white miso",
+        "1 tbsp soy sauce",
+        "3 tbsp nutritional yeast",
+        "1 tsp garlic granules",
+    ]
+    let frames: Vec<std.json.Value> = Vec.new()
+    let n: u64 = 1
+    while n <= rows.len() {
+        let mut_rows: Vec<str> = Vec.new()
+        let i: u64 = 0
+        while i < n {
+            mut_rows.push(rows[i].clone())
+            i += 1
+        }
+        frames.push(ocr_frame_of(mut_rows))
+        n += 1
+    }
+    let all_rows: Vec<str> = Vec.new()
+    let r: u64 = 0
+    while r < rows.len() {
+        all_rows.push(rows[r].clone())
+        r += 1
+    }
+    let held_frames = ocr_held(all_rows, 2)
+    let j: u64 = 0
+    while j < held_frames.len() {
+        frames.push(held_frames[j].clone())
+        j += 1
+    }
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    let expected: str = ""
+    let k: u64 = 0
+    while k < rows.len() {
+        if k > 0 { expected.push(" / ") }
+        expected.push(rows[k].clone())
+        k += 1
+    }
+    assert snippets[0].text == expected
+}
+
+test "one blurred sample does not cost a quantity" {
+    let card = ["300g silken tofu", "2 tbsp white miso", "1 tbsp soy sauce"]
+    let frames = ocr_held([card[0].clone(), card[1].clone(), card[2].clone()], 3)
+    frames.push(ocr_frame_of([card[0].clone(), card[1].clone(), "tbsp soy sauce"]))
+    let more = ocr_held([card[0].clone(), card[1].clone(), card[2].clone()], 2)
+    let i: u64 = 0
+    while i < more.len() { frames.push(more[i].clone()); i += 1 }
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    assert snippets[0].text == "300g silken tofu / 2 tbsp white miso / 1 tbsp soy sauce"
+}
+
+test "the template is the typical reading not the longest" {
+    let good = "Fold the rice with the mix"
+    let frames: Vec<std.json.Value> = [
+        ocr_frame_of([good.clone()]),
+        ocr_frame_of([good.clone()]),
+        ocr_frame_of(["Fold the rice with the'mix"]),
+        ocr_frame_of([good.clone()]),
+        ocr_frame_of([good.clone()]),
+        ocr_frame_of(["Fold the rice with the mix qzxv"]),
+    ]
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    assert snippets[0].text == good
+}
+
+test "a token only one sample saw is dropped" {
+    let snippets = ocr_snippets_for([
+        ocr_scored_frame(["Serve it with any sauce you like"], [0.97]),
+        ocr_scored_frame(["Serve it with any sauce you like xyzq"], [0.99]),
+    ])
+    assert snippets.len() == 1
+    assert snippets[0].text == "Serve it with any sauce you like"
+}
+
+test "a bare number stands on its neighbour not on unanimity" {
+    let frames = ocr_held(["Add 2 cups of rice"], 3)
+    frames.push(ocr_frame_of(["Add 3 cups of rice"]))
+    let snippets = ocr_snippets_for(frames)
+    assert snippets[0].text == "Add 2 cups of rice"
+    let disagree = ocr_snippets_for([
+        ocr_frame_of(["Add 2 cups of rice"]),
+        ocr_frame_of(["Add 3 cups of rice"]),
+    ])
+    assert disagree[0].text == "Add cups of rice"
+}
+
+test "rows need two samples but a single sample keeps its strong rows" {
+    let frames = ocr_held(["A head of garlic", "A bit of chili"], 2)
+    frames.push(ocr_frame_of(["A head of garlic", "A bit of chili", "Mash everything very well"]))
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    assert snippets[0].text == "A head of garlic / A bit of chili"
+    let single = ocr_snippets_for([ocr_frame_of(["A head of garlic", "A bit of chili", "Mash everything very well"])])
+    assert single[0].text == "A head of garlic / A bit of chili / Mash everything very well"
+}
+
+test "a row repeated inside a longer row is dropped" {
+    let snippets = ocr_snippets_for(ocr_held(["KENWOOD with", "KENWOOD", "Engevita VEGAN"], 2))
+    assert snippets[0].text == "KENWOOD with / Engevita VEGAN"
+}
+
+test "row wrapping differences do not split a card" {
+    let frames = ocr_held(["Place 6 tomatoes in a lightly", "oiled pan"], 2)
+    frames.push(ocr_frame_of(["Place 6 tomatoes in a lightly oiled pan"]))
+    let more = ocr_held(["Place 6 tomatoes in a lightly", "oiled pan"], 2)
+    let i: u64 = 0
+    while i < more.len() { frames.push(more[i].clone()); i += 1 }
+    let snippets = ocr_snippets_for(frames)
+    assert snippets.len() == 1
+    assert snippets[0].text == "Place 6 tomatoes in a lightly / oiled pan"
+}
+
+test "miso reel envelope gives one title and the packaging words" {
+    let snippets = clean_ocr_batch(jv(FIX_MISO), 0.5)
+    let titles: u64 = 0
+    let joined: str = ""
+    let i: u64 = 0
+    while i < snippets.len() {
+        if snippets[i].timestamp_seconds <= 2 {
+            titles += 1
+            assert snippets[i].text.contains("Creamy Miso Protein Pasta")
+        }
+        if i > 0 { joined.push("\n") }
+        joined.push(std.text.lower(snippets[i].text.clone()))
+        ocr_assert_clean_tokens(snippets[i].text.clone())
+        i += 1
+    }
+    assert titles == 1
+    assert joined.contains("organic miso paste")
+    assert joined.contains("silken tofu")
+    assert !joined.contains("本にがり使用")
+}
+
+test "caption reel envelope keeps every card and completes split rows" {
+    let snippets = clean_ocr_batch(jv(FIX_RICE), 0.5)
+    assert snippets.len() == 26
+    assert snippets[0].text == "Rice skewers"
+    let flat: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < snippets.len() {
+        let text: str = std.text.replace(snippets[i].text.clone(), " / ", " ")
+        flat.push(text)
+        ocr_assert_clean_tokens(snippets[i].text.clone())
+        i += 1
+    }
+    let cards = [
+        "Fold the rice with the mix",
+        "Season with a hefty pinch of salt",
+        "you can easily remove the skin",
+        "Serve it with any sauce you like",
+        "let them cook on low for 10 minutes",
+        "Place 6 tomatoes in a lightly oiled pan",
+        "Thank me later",
+    ]
+    let j: u64 = 0
+    while j < cards.len {
+        assert ocr_str_list_contains(flat, cards[j].clone())
+        j += 1
+    }
+}
+
+test "scrub strips counters but keeps quantities" {
+    assert ocr_clean("00:00:00.000 Place 6 tomatoes in a lightly oiled pan") == Option.Some { value: "Place 6 tomatoes in a lightly oiled pan" }
+    assert ocr_clean("1548 0 Cook on low for 10 minutes") == Option.Some { value: "Cook on low for 10 minutes" }
+    assert ocr_clean("Cook on low for 10 minutes") == Option.Some { value: "Cook on low for 10 minutes" }
+    assert ocr_clean("0151110160 paprika ae 00") == Option.None
+    assert ocr_clean("let them cook on low for 10\nminutes") == Option.Some { value: "let them cook on low for 10 minutes" }
+    assert ocr_clean("Step 2 blend the tofu") == Option.Some { value: "Step 2 blend the tofu" }
+    assert ocr_clean("-FOOD- Garlic Granules") == Option.Some { value: "FOOD Garlic Granules" }
+    assert ocr_clean("ALL-PURPOSE Soy Sauce") == Option.Some { value: "ALL-PURPOSE Soy Sauce" }
+}
+
+test "a number keeps whatever unit follows it" {
+    assert ocr_clean("1 cup flour\n1 cup sugar\n1 cup milk") == Option.Some { value: "1 cup flour 1 cup sugar 1 cup milk" }
+    let card = ["1 cup flour", "1 cup sugar", "1 cup milk"]
+    let snippets = ocr_snippets_for(ocr_held([card[0].clone(), card[1].clone(), card[2].clone()], 2))
+    assert snippets.len() == 1
+    assert snippets[0].text == "1 cup flour / 1 cup sugar / 1 cup milk"
+    let samples = [
+        "200 grams pasta",
+        "2 pounds beef",
+        "Marinate 2 hours",
+        "Rest 30 seconds",
+        "Bake at 180 degrees",
+        "Simmer 10min",
+    ]
+    let i: u64 = 0
+    while i < samples.len {
+        assert ocr_clean(samples[i].clone()) == Option.Some { value: samples[i].clone() }
+        i += 1
+    }
+}
+
+test "a negation survives the short word filter" {
+    assert ocr_clean("NO SUGAR needed") == Option.Some { value: "NO SUGAR needed" }
+    assert ocr_clean("no oil needed") == Option.Some { value: "no oil needed" }
+}
+
+test "vulgar fractions are quantities" {
+    assert ocr_clean("½ cup sugar") == Option.Some { value: "½ cup sugar" }
+    assert ocr_clean("1½ cups flour") == Option.Some { value: "1½ cups flour" }
+    assert ocr_clean("Add ¾tsp salt") == Option.Some { value: "Add ¾tsp salt" }
+    assert ocr_clean("Stir well ½") == Option.Some { value: "Stir well" }
+}
+
+test "gate accepts arabic and rejects digit soup" {
+    assert ocr_clean("\u{645}\u{644}\u{62d} \u{641}\u{644}\u{641}\u{644}") == Option.Some { value: "\u{645}\u{644}\u{62d} \u{641}\u{644}\u{641}\u{644}" }
+    let junk = [
+        "72 224+ Ss \u{201c}aN",
+        "13 we 0151110160 paprika ae 00",
+        "he Gr 32 53 27 71 with the mix",
+        "Pe 5-2 Ay 00 72 42 4\u{648} 'Place \u{ab}AW",
+        "viii 41",
+        "ithe 72",
+    ]
+    let i: u64 = 0
+    while i < junk.len {
+        assert ocr_clean(junk[i].clone()) == Option.None
+        i += 1
+    }
+}
+
+test "repairs caption joins and rejects isolated gibberish" {
+    assert ocr_clean("SHAOXING SAUCE") == Option.Some { value: "SHAOXING SAUCE" }
+    assert ocr_clean("MASTER SAUCE SAUCE") == Option.Some { value: "MASTER SAUCE" }
+    assert ocr_clean("Dickie MASTER") == Option.Some { value: "Dickie MASTER" }
+    assert ocr_clean("Serve salice with miolo") == Option.Some { value: "Serve salice with miolo" }
+    assert ocr_clean("200ML PEPPER") == Option.Some { value: "200ML PEPPER" }
+    assert ocr_clean("200ill PEPPER") == Option.Some { value: "PEPPER" }
+    assert ocr_clean("Place 6 tomatoes in a lightly oiledpan") == Option.Some { value: "Place 6 tomatoes in a lightly oiled pan" }
+    assert ocr_clean("Witha diced onion in themiddle") == Option.Some { value: "With a diced onion in the middle" }
+    let .Some(cleaned) = ocr_clean("REAP F11-10 6390 Just like Canary") else { assert false; return }
+    assert cleaned.ends_with("Just like Canary")
+    assert !cleaned.contains("F11") && !cleaned.contains("6390")
+    assert ocr_clean(":calab REAP 9 1-1-18-6308") == Option.Some { value: "calab REAP" }
+    let noise = ["loviaas 2L: uus", "Place", "GIBBERISH NOISE", "REAP SHUCE", ":calab REAP 9 1-1-18-6308"]
+    let i: u64 = 0
+    while i < noise.len {
+        let snippets = ocr_snippets_for([jv("{\"text\":\"${noise[i]}\"}")])
+        assert snippets.is_empty()
+        i += 1
+    }
+}
+
+test "full pipeline turns real engine frames into clean snippets" {
+    let snippets = clean_ocr_batch(jv(FIX_RUN2), 0.5)
+    let expected = [
+        (0u64, "Place 6 tomatoes in a lightly oiled pan"),
+        (2u64, "Cook on low for 10 minutes till soft"),
+        (4u64, "Mash everything into an aromatic mix"),
+        (6u64, "Season with a hefty pinch of paprika"),
+        (8u64, "Skewer the meat and grill over BBQ"),
+        (10u64, "Serve with sauce alongside basmati rice"),
+    ]
+    assert snippets.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert snippets[i].timestamp_seconds == expected[i].0
+        assert snippets[i].text == expected[i].1
+        ocr_assert_clean_tokens(snippets[i].text.clone())
+        i += 1
+    }
+}
+
+test "live real reel through production pipeline" {
+    let value = jv(FIX_LIVE)
+    let frames = obj_field(value.clone(), "frames") ?? std.json.Value.Null
+    assert frames.len() == 86
+    let rejected_count: u64 = 0
+    let fi: u64 = 0
+    while fi < 86 {
+        let frame = arr_elem(frames, fi) ?? std.json.Value.Null
+        let rejected: bool = match frame_capture(frame) {
+            .None => true,
+            .Some(capture) => capture.cleaned is .None,
+        }
+        if rejected { rejected_count += 1 }
+        fi += 1
+    }
+    assert rejected_count == 6
+    let snippets = clean_ocr_batch(value, 0.5)
+    assert snippets.len() == 26
+    assert snippets[0].text == "Rice skewers"
+    assert snippets[0].timestamp_seconds == 0
+    assert snippets[5].text == "let them cook on low for 10 minutes"
+    assert snippets[11].text == "A tsp of black pepper"
+    assert snippets[25].text == "Thank me later"
+    let joined_bad = ["oiledpan", "witha", "verywell", "meatand", "youlike"]
+    let i: u64 = 0
+    while i < snippets.len() {
+        let text: str = snippets[i].text.clone()
+        assert reading_is_useful(text)
+        assert has_real_words(text)
+        ocr_assert_clean_tokens(text)
+        let at: u64 = 0
+        while at < text.len() {
+            let (cp, len) = decode_at(text, at)
+            let ok: bool = scale.char_is_alphanumeric(cp) || scale.char_is_whitespace(cp) || cp == 39 || cp == 45 || cp == 47 || cp == 0xb0
+            assert ok
+            at += len
+        }
+        let tokens: Vec<str> = scale.split_whitespace(text)
+        let j: u64 = 0
+        while j < joined_bad.len {
+            let k: u64 = 0
+            while k < tokens.len() {
+                assert !std.text.eq_ignore_ascii_case(tokens[k].clone(), joined_bad[j].clone())
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "quality gate cleans captured production snippets" {
+    let snippets_opt: Option<Vec<OcrSnippet>> = try {
+        .Some(std.json.decode<Vec<OcrSnippet>>(FIX_RAW)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(snippets) = snippets_opt else { assert false; return }
+    assert snippets.len() == 81
+    let cleaned: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < snippets.len() {
+        match ocr_clean(snippets[i].text.clone()) {
+            .Some(text) => {
+                if standalone_reading_is_strong(text) { cleaned.push(text) }
+            },
+            .None => {}
+        }
+        i += 1
+    }
+    assert cleaned.len() < snippets.len()
+    let j: u64 = 0
+    while j < cleaned.len() {
+        let text: str = cleaned[j].clone()
+        assert reading_is_useful(text)
+        let tokens: Vec<str> = scale.split_whitespace(text)
+        let k: u64 = 0
+        while k < tokens.len() {
+            assert ocr_looks_like_token(tokens[k].clone())
+            k += 1
+        }
+        j += 1
+    }
+}
+
+test "gate cleans real paddle engine output" {
+    let value = jv(FIX_PADDLE)
+    let frames = obj_field(value, "frames") ?? std.json.Value.Null
+    assert frames.len() == 16
+    let first_frame = arr_elem(frames.clone(), 0) ?? std.json.Value.Null
+    let first_val = obj_field(first_frame, "text") ?? std.json.Value.Null
+    let first: str = match first_val.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+    assert first.contains("00:00:00.000")
+    assert ocr_clean(first) == Option.Some { value: "Place 6 tomatoes in a lightly oiled pan" }
+    let expected = [
+        "Place 6 tomatoes in a lightly oiled pan",
+        "Place 6 tomatoes in a lightly oiled pan",
+        "Add a diced onion in the middle",
+        "Add a diced onion in the middle",
+        "Cook on low for 10 minutes",
+        "Cook on low for 10 minutes",
+        "Mash everything very well",
+        "Mash everything very well",
+        "Add 1 tbsp paprika and mix",
+        "Add 1 tbsp paprika and mix",
+        "Skewer the meat for the grill",
+        "Skewer the meat for the grill",
+        "Serve with sauce you like",
+        "Serve with sauce you like",
+        "2 cups cooked basmati rice",
+        "2 cups cooked basmati rice",
+    ]
+    let i: u64 = 0
+    while i < 16 {
+        let frame = arr_elem(frames, i) ?? std.json.Value.Null
+        let tv = obj_field(frame, "text") ?? std.json.Value.Null
+        let raw: str = match tv.as_str_view() { .Some(s) => s.to_owned(), .None => "" }
+        assert ocr_clean(raw) == Option.Some { value: expected[i].clone() }
+        i += 1
+    }
+}
+
+test "rule eleven extremes on frame timing" {
+    let q = ocr_job_seconds(std.u64.MAX, std.u64.MAX, 30.0)
+    assert q == 1.0 / 30.0
+    assert ocr_job_seconds(std.u64.MAX, 1, std.f64.NAN) == std.u64.MAX.to_f64()
+    assert ocr_extract_stride(Option.Some(std.f64.MAX)) == 2
+    assert ocr_extract_stride(Option.Some(std.f64.NEG_INFINITY)) == 1
+    let frame = jv("{\"seconds\":1e300,\"text\":\"Creamy Miso Protein Pasta\"}")
+    let body: str = "{\"frames\":["
+    body.push(frame.encode())
+    body.push(",")
+    body.push(frame.encode())
+    body.push("]}")
+    let snippets = clean_ocr_batch(jv(body), 0.5)
+    assert snippets.len() == 1
+    assert snippets[0].timestamp_seconds == std.u64.MAX
+}
+
+test "clean ocr envelope pretty prints serde json shape" {
+    let empty: str = try { clean_ocr_envelope("{\"frames\":[]}")? } catch { std.json.Bad { .. } => { assert false; "" } }
+    assert empty == "[]\n"
+    let frame1: str = "{\"frames\":[{\"text\":\"2 tbsp oil\"},{\"text\":\"2 tbsp oil\"},{\"seconds\":2,\"text\":\"A\\nB\"}]}"
+    // First two single-sample frames are not strong (no anchor? oil is anchor, but one sample junk gate).
+    let out: str = try { clean_ocr_envelope(frame1)? } catch { std.json.Bad { .. } => { assert false; "" } }
+    // Compare the exact pretty JSON prefix; output is either [] or one/more objects.
+    assert out.starts_with("[")
+    assert out.ends_with("]\n")
+    let out2: str = try { clean_ocr_envelope("{\"frames\":[{\"text\":\"Creamy Miso Protein Pasta\"},{\"text\":\"Creamy Miso Protein Pasta\"}]}")? } catch { std.json.Bad { .. } => { assert false; "" } }
+    assert out2 == "[\n  {\n    \"timestamp_seconds\": 0,\n    \"text\": \"Creamy Miso Protein Pasta\"\n  }\n]\n"
+}

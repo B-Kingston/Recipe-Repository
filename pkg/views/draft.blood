@@ -1,0 +1,107 @@
+/// AI draft review page (templates/draft.html): generated recipe, evidence,
+/// thumbnails and step moments. Steps get their 1-based number for the shared
+/// step_ingredients partial.
+namespace views
+
+@derive(std.Json)
+pub struct DraftView {
+    pub account_menu: Option<AccountMenu>
+    pub id: str
+    pub recipe: recipe.GeneratedRecipe
+    pub sources: Vec<recipe.Source>
+    pub evidence: Option<mediatext.MediaEvidence>
+    pub thumbs: Vec<DraftThumbView>
+    pub step_moments: Vec<Option<recipe.MomentView>>
+    pub error: str
+    pub prompt: str
+}
+
+fn ingredient_value(move i: recipe.Ingredient) -> html_template.Value {
+    html_template.Value.map([
+        ("name", v_str(i.name)),
+        ("quantity", v_str(i.quantity)),
+        ("unit", v_str(i.unit)),
+        ("optional", v_bool(i.optional)),
+    ])
+}
+
+fn ocr_snippet_value(move o: mediatext.OcrSnippet) -> html_template.Value {
+    html_template.Value.map([
+        ("timestamp_seconds", v_uint(o.timestamp_seconds)),
+        ("text", v_str(o.text)),
+    ])
+}
+fn generated_step_value(move s: recipe.GeneratedStep, step_number: u64) -> html_template.Value {
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(s.ingredients.len())
+    for item in move s.ingredients { ingredients.push(v_str(item)) }
+    html_template.Value.map([
+        ("text", v_str(s.text)),
+        ("timer_seconds", v_int(s.timer_seconds)),
+        ("ingredients", v_list(move ingredients)),
+        ("step_number", v_uint(step_number)),
+    ])
+}
+fn generated_value(move r: recipe.GeneratedRecipe) -> html_template.Value {
+    let ingredients: Vec<html_template.Value> = Vec.with_capacity(r.ingredients.len())
+    for i in move r.ingredients { ingredients.push(ingredient_value(i)) }
+    let steps: Vec<html_template.Value> = Vec.with_capacity(r.steps.len())
+    let step_no: u64 = 0u64
+    for s in move r.steps {
+        step_no += 1u64
+        steps.push(generated_step_value(s, step_no))
+    }
+    html_template.Value.map([
+        ("title", v_str(r.title)),
+        ("plate_name", v_str(r.plate_name)),
+        ("description", v_str(r.description)),
+        ("prep_minutes", v_int(r.prep_minutes)),
+        ("cook_minutes", v_int(r.cook_minutes)),
+        ("servings", v_int(r.servings)),
+        ("ingredients", v_list(move ingredients)),
+        ("steps", v_list(move steps)),
+    ])
+}
+fn evidence_value(move e: mediatext.MediaEvidence) -> html_template.Value {
+    let href: html_template.Value = v_href_keep(e.source_url)
+    let ocr: Vec<html_template.Value> = Vec.with_capacity(e.ocr.len())
+    for o in move e.ocr { ocr.push(ocr_snippet_value(o)) }
+    let warnings: Vec<html_template.Value> = Vec.with_capacity(e.warnings.len())
+    for w in move e.warnings { warnings.push(v_str(w)) }
+    html_template.Value.map([
+        ("source_url", v_str(e.source_url)),
+        ("source_url_href", href),
+        ("title", v_str(e.title)),
+        ("description", v_str(e.description)),
+        ("duration_seconds", opt_u64(e.duration_seconds)),
+        ("audio_transcript", v_str(e.audio_transcript)),
+        ("ocr", v_list(move ocr)),
+        ("warnings", v_list(move warnings)),
+        ("cleaned_recipe_text", v_str(e.cleaned_recipe_text)),
+    ])
+}
+fn opt_media_evidence(move o: Option<mediatext.MediaEvidence>) -> html_template.Value {
+    match move o {
+        .Some(e) => evidence_value(e),
+        .None => html_template.Value.null(),
+    }
+}
+
+pub fn DraftView.to_value(move view: DraftView) -> html_template.Value {
+    let sources: Vec<html_template.Value> = Vec.with_capacity(view.sources.len())
+    for s in move view.sources { sources.push(source_value(s)) }
+    let thumbs: Vec<html_template.Value> = Vec.with_capacity(view.thumbs.len())
+    for t in move view.thumbs { thumbs.push(t.to_value()) }
+    let moments: Vec<html_template.Value> = Vec.with_capacity(view.step_moments.len())
+    for m in move view.step_moments { moments.push(opt_moment(m)) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("id", v_url_trusted(view.id)),
+        ("recipe", generated_value(view.recipe)),
+        ("sources", v_list(move sources)),
+        ("evidence", opt_media_evidence(view.evidence)),
+        ("thumbs", v_list(move thumbs)),
+        ("step_moments", v_list(move moments)),
+        ("error", v_str(view.error)),
+        ("prompt", v_str(view.prompt)),
+    ])
+}

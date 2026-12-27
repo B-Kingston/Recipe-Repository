@@ -1,0 +1,282 @@
+/// Devices and their tokens (only the token hash is stored) and pairing codes.
+namespace syncstore
+
+@derive(sql.Row)
+priv struct HashRow {
+    priv code_hash: str,
+}
+
+@derive(sql.Row)
+priv struct PairUserRow {
+    priv user_id: str,
+}
+
+/// A new secret: 32 random bytes in unpadded base64url (43 characters).
+pub fn new_token() -> str needs { std.sys.Random } fails { web.Error } {
+    let r: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(32u64)? }
+    let bytes: Vec<u8> = match r {
+        .Ok(v) => v,
+        .Err(e) => fail web.Error.Internal("no randomness for a token: $e"),
+    }
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// A device name: trimmed, not blank, one line, at most 80 scalars.
+pub fn device_name(raw: str) -> str fails { web.Error } {
+    let name: str = scale.trim_unicode(raw)
+    if name == "" {
+        fail web.Error.SyncInvalidRequest("Enter a name for this device.")
+    }
+    let at: u64 = 0u64
+    while at < name.len() {
+        let d: std.text.Decoded = std.text.decode_char(name, at)
+        let cp: u32 = d.c
+        if cp <= 31u32 || (cp >= 127u32 && cp <= 159u32) {
+            fail web.Error.SyncInvalidRequest("The device name must be on one line.")
+        }
+        at += d.len
+    }
+    if std.text.char_count(name) > MAX_DEVICE_NAME_CHARS {
+        fail web.Error.SyncInvalidRequest("Keep the device name under ${MAX_DEVICE_NAME_CHARS} characters.")
+    }
+    name
+}
+
+/// Whether `code` is exactly four ASCII digits.
+priv fn is_pair_code(code: str) -> bool {
+    if code.len() != 4u64 { return false }
+    for i in 0..4u64 {
+        let b: u8 = code.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// A random 4-digit pairing code, uniform over `0000`–`9999` by rejection sampling
+/// over the 2^32 range.
+priv fn new_pair_code() -> str needs { std.sys.Random } fails { web.Error } {
+    let limit: u64 = (std.u32.MAX.to_u64() / 10_000u64) * 10_000u64
+    loop {
+        let bytes: Vec<u8> = match (try { std.sys.Random.bytes(4u64)? }) {
+            .Ok(v) => v,
+            .Err(e) => fail web.Error.Internal("no randomness for a pair code: $e"),
+        }
+        let value: u64 = bytes[0].to_u64()
+            | (bytes[1].to_u64() << 8u64)
+            | (bytes[2].to_u64() << 16u64)
+            | (bytes[3].to_u64() << 24u64)
+        if value < limit {
+            let digits: str = "${value % 10_000u64}"
+            let code: str = std.text.repeat("0", 4u64 - digits.len())
+            code.push(digits)
+            return code
+        }
+    }
+}
+
+/// A new code whose hash is not among the live code hashes.
+priv fn choose_new_pair_code(taken: Set<str>) -> str needs { std.sys.Random } fails { web.Error } {
+    loop {
+        let code: str = new_pair_code()?
+        if !taken.contains(web.token_hash(code)) { return code }
+    }
+}
+
+/// A fresh UUID v4.
+priv fn fresh_id() -> str needs { std.sys.Random } fails { web.Error } {
+    match (try { std.Uuid.v4()? }) {
+        .Ok(id) => id.text(),
+        .Err(e) => fail web.Error.Internal("no randomness for an id: $e"),
+    }
+}
+
+/// A new device row and its one-time plaintext token.
+pub fn insert_device(user_id: str, name: str) -> DeviceToken needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let token: str = new_token()?
+    let id: str = fresh_id()?
+    let now: str = library.stamp_now()
+    let hash: str = web.token_hash(token)
+    let _ = q_exec(sql"
+        INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at)
+        VALUES($id,$user_id,$hash,$name,$now,$now)
+    ")?
+    DeviceToken { id, token }
+}
+
+/// Creates a device only while `user_id` still has `expected_hash` as its password
+/// hash, in the same statement that inserts the row. A concurrent password change
+/// or account reset wins either by making this insert match no row, or by deleting
+/// the row this insert created; the checked old password never leaves a live device.
+pub fn insert_device_checked(user_id: str, name: str, expected_hash: str) -> Option<DeviceToken> needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let token: str = new_token()?
+    let id: str = fresh_id()?
+    let now: str = library.stamp_now()
+    let hash: str = web.token_hash(token)
+    let inserted: i64 = q_exec(sql"
+        INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at)
+        SELECT $id,$user_id,$hash,$name,$now,$now
+        WHERE EXISTS (SELECT 1 FROM users WHERE id = $user_id AND password_hash = $expected_hash)
+    ")?
+    if inserted == 1i64 { .Some(DeviceToken { id, token }) } else { .None }
+}
+
+/// Adds a login/pairing device token to `LiveTokens`, but only if its row still exists.
+/// A concurrent password change or sign-out-everywhere may have committed between the
+/// insert and this registration; it removes the row's hash after commit, so add first
+/// and undo here when the row is already gone.
+pub fn register_device_live(token: DeviceToken) needs { sql.Db, web.LiveTokens } fails { web.Error } {
+    let hash: str = web.token_hash(token.token)
+    web.LiveTokens.add(.Device, hash)
+    match lookup_device(token.token)? {
+        .Some(device) => web.LiveTokens.set_owner(.Device, hash, device.user_id),
+        .None => web.LiveTokens.remove(.Device, hash),
+    }
+}
+
+/// Looks up a device by its plaintext token (against the stored hash), without
+/// updating `last_seen_at`.
+pub fn lookup_device(token: str) -> Option<SyncDevice> needs { sql.Db } fails { web.Error } {
+    let hash: str = web.token_hash(token)
+    q_opt(sql"SELECT id, user_id FROM sync_devices WHERE token_hash = $hash")?
+}
+
+/// The DB part of bearer auth: stamp `last_seen_at` and return the device in one
+/// writer statement. Returns `None` when the token is unknown.
+pub fn authenticate_device(token: str) -> Option<SyncDevice> needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    let hash: str = web.token_hash(token)
+    let now: str = library.stamp_now()
+    q_returning_opt(sql"UPDATE sync_devices SET last_seen_at = $now WHERE token_hash = $hash RETURNING id, user_id")?
+}
+
+/// `GET /v1/account`'s DB part: stamp `last_seen_at`, then count the account's
+/// devices on the same writer transaction so the count never waits for a stale
+/// WAL reader snapshot. `None` when the token is unknown.
+pub fn account_device_count(token: str) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    tx_write_web<Option<i64>, web.Error>(|mut tx: sql.Tx| -> Option<i64> {
+        provide { sql.InTx(tx.id()) } {
+            match authenticate_device(token)? {
+                .Some(device) => Option.Some(count_devices(device.user_id)?),
+                .None => Option.None,
+            }
+        }
+    })?
+}
+
+/// `GET /v1/devices`'s DB part: authenticate on the writer transaction, then read
+/// the device list through the same transaction.
+pub fn authenticate_device_list(token: str) -> Option<(SyncDevice, Vec<DeviceRow>)> needs { sql.Db, std.sys.Clock } fails { web.Error } {
+    tx_write_web<Option<(SyncDevice, Vec<DeviceRow>)>, web.Error>(|mut tx: sql.Tx| -> Option<(SyncDevice, Vec<DeviceRow>)> {
+        provide { sql.InTx(tx.id()) } {
+            match authenticate_device(token)? {
+                .Some(device) => {
+                    let list: Vec<DeviceRow> = list_devices(device.user_id)?
+                    Option.Some((device, list))
+                },
+                .None => Option.None,
+            }
+        }
+    })?
+}
+
+/// Deletes one device belonging to `user_id`; true when one row was removed.
+pub fn remove_device(user_id: str, id: str) -> bool needs { sql.Db } fails { web.Error } {
+    let removed: i64 = q_exec(sql"DELETE FROM sync_devices WHERE id = $id AND user_id = $user_id")?
+    removed > 0i64
+}
+
+/// Devices of one account in `ORDER BY created_at, id`.
+pub fn list_devices(user_id: str) -> Vec<DeviceRow> needs { sql.Db } fails { web.Error } {
+    q_all(sql"
+        SELECT id,name,created_at,last_seen_at,ignored_recipes FROM sync_devices
+        WHERE user_id = $user_id ORDER BY created_at, id
+    ")?
+}
+
+/// Number of linked devices of one account (`GET /v1/account` devices).
+pub fn count_devices(user_id: str) -> i64 needs { sql.Db } fails { web.Error } {
+    q_scalar<i64>(sql"SELECT COUNT(*) FROM sync_devices WHERE user_id = $user_id")?
+}
+
+/// `POST /settings/devices/pair`'s DB part: replace the account's code, drop expired
+/// codes and this account's invalidation notice, choose a fresh unused code, store
+/// only its hash with a 10-minute expiry, and return the code.
+pub fn create_pair_code(user_id: str) -> CreatedPairCode needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let now_text: str = scale.stamp_of(now)
+    let expires_at: str = scale.stamp_of(std.time.Timestamp { ns: now.ns + PAIR_MINUTES * 60i64 * 1_000_000_000i64 })
+    tx_write_web<CreatedPairCode, web.Error>(|mut tx: sql.Tx| -> CreatedPairCode {
+        provide { sql.InTx(tx.id()) } {
+            let _ = q_exec(sql"DELETE FROM sync_pair_codes WHERE user_id = $user_id")?
+            let _ = q_exec(sql"DELETE FROM sync_pair_codes WHERE expires_at <= $now_text")?
+            let _ = q_exec(sql"DELETE FROM sync_pair_invalidations WHERE user_id = $user_id")?
+            let rows: Vec<HashRow> = q_all(sql"SELECT code_hash FROM sync_pair_codes")?
+            let taken: Set<str> = Set.new<str>()
+            for i in 0..rows.len() { let _ = taken.insert(rows[i].code_hash.clone()) }
+            let taken_empty: bool = taken.is_empty()
+            let code: str = choose_new_pair_code(taken)?
+            let hash: str = web.token_hash(code)
+            let _ = q_exec(sql"
+                INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES($hash,$user_id,$expires_at)
+            ")?
+            CreatedPairCode { code, taken_empty }
+        }
+    })?
+}
+
+/// Consumes a valid code (one use) and creates a device in one transaction.
+/// Returns `None` when the code does not match a live row; the caller applies the
+/// attempt limits and global invalidation.
+pub fn pair_with_code(code_raw: str, raw_name: str) -> Option<DeviceToken> needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let name: str = device_name(raw_name)?
+    let now_text: str = library.stamp_now()
+    let code: str = scale.trim_unicode(code_raw)
+    if !is_pair_code(code) { return .None }
+    let hash: str = web.token_hash(code)
+    tx_write_web<Option<DeviceToken>, web.Error>(|mut tx: sql.Tx| -> Option<DeviceToken> {
+        provide { sql.InTx(tx.id()) } {
+            let row: Option<PairUserRow> = q_opt(sql"
+                SELECT user_id FROM sync_pair_codes WHERE code_hash = $hash AND expires_at > $now_text
+            ")?
+            match row {
+                .Some(found) => {
+                    let _ = q_exec(sql"DELETE FROM sync_pair_codes WHERE code_hash = $hash")?
+                    let device: DeviceToken = insert_device(found.user_id, name.clone())?
+                    .Some(device)
+                },
+                .None => .None,
+            }
+        }
+    })?
+}
+
+/// Whether any live pairing code exists at `now` (`pair` failure path).
+pub fn has_live_pair_codes(now: str) -> bool needs { sql.Db } fails { web.Error } {
+    q_scalar<i64>(sql"SELECT EXISTS(SELECT 1 FROM sync_pair_codes WHERE expires_at > $now)")? != 0i64
+}
+
+/// Too many wrong codes server-wide: mark every account with a live code as
+/// invalidated and delete all live codes, in one transaction. Returns the
+/// affected user ids in the order selected.
+pub fn invalidate_live_pair_codes(now: str) -> Vec<str> needs { sql.Db } fails { web.Error } {
+    tx_write_web<Vec<str>, web.Error>(|mut tx: sql.Tx| -> Vec<str> {
+        provide { sql.InTx(tx.id()) } {
+            let rows: Vec<PairUserRow> = q_all(sql"SELECT user_id FROM sync_pair_codes WHERE expires_at > $now")?
+            let users: Vec<str> = []
+            for row in rows {
+                let uid: str = row.user_id.clone()
+                let _ = q_exec(sql"
+                    INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES($uid,$now)
+                    ON CONFLICT(user_id) DO UPDATE SET invalidated_at = excluded.invalidated_at
+                ")?
+                users.push(uid)
+            }
+            let _ = q_exec(sql"DELETE FROM sync_pair_codes WHERE expires_at > $now")?
+            users
+        }
+    })?
+}
+
+/// Whether Settings should show the "Too many wrong codes..." notice for `user_id`.
+pub fn has_pair_invalidation(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
+    q_scalar<i64>(sql"SELECT EXISTS(SELECT 1 FROM sync_pair_invalidations WHERE user_id = $user_id)")? != 0i64
+}

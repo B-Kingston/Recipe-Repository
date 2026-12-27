@@ -1,0 +1,53 @@
+namespace mediatext;
+
+/// Which evidence channels a media import should process. Every channel defaults to on.
+@derive(Copy, Eq)
+pub struct MediaChannels {
+    pub description: bool = true
+    pub audio: bool = true
+    pub ocr: bool = true
+}
+
+pub fn MediaChannels.default() -> MediaChannels {
+    MediaChannels {}
+}
+
+/// An import with every channel disabled would only re-download the page.
+pub fn MediaChannels.any(c: MediaChannels) -> bool {
+    c.description || c.audio || c.ocr
+}
+
+/// One timed on-screen OCR card in the evidence.
+@derive(std.Json)
+pub struct OcrSnippet {
+    pub timestamp_seconds: u64
+    pub text: str
+}
+
+/// One timed stretch of speech from the transcription helper.
+@derive(std.Json)
+pub struct TranscriptSegment {
+    pub start_seconds: f64
+    pub end_seconds: f64
+    pub text: str
+}
+
+/// Evidence collected from a public Facebook or Instagram post before the AI draft is
+/// generated. Only bounded textual evidence is retained.
+@derive(std.Json)
+pub struct MediaEvidence {
+    pub source_url: str
+    pub title: str
+    pub description: str
+    pub duration_seconds: Option<u64>
+    pub audio_transcript: str
+    pub audio_segments: Vec<TranscriptSegment> = []
+    pub ocr: Vec<OcrSnippet>
+    pub warnings: Vec<str>
+    pub cleaned_recipe_text: str = ""
+}
+
+/// The attribution title for an evidence record (`MediaEvidence::source`'s title).
+pub fn MediaEvidence.source_title(e: MediaEvidence) -> str {
+    if scale.trim_unicode(e.title).is_empty() { "Social recipe video" } else { e.title.clone() }
+}

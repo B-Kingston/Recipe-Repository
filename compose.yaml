@@ -1,6 +1,8 @@
 services:
   recipes:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
       - "3000:3000"
     env_file:
@@ -9,12 +11,15 @@ services:
     environment:
       DATABASE_URL: sqlite:/data/recipes.sqlite3
       EMBEDDING_URL: ${EMBEDDING_URL-http://embeddings:8080}
-      # Cloud hub URL for Settings → Cloud sync. Unset hides the block.
-      # CLOUD_SYNC_URL=https://sync.example.com
     depends_on:
       - embeddings
     volumes:
       - recipe-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 6g
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/kindle-recipes", "--healthcheck"]

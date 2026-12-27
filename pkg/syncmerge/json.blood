@@ -1,0 +1,260 @@
+/// A JSON value that behaves like serde_json::Value with the default (BTreeMap) map:
+/// object members are sorted by key and duplicate keys keep the last value; numbers keep
+/// serde_json's PosInt/NegInt/Float kinds and its f64 parsing/formatting. `std.json.Value`
+/// keeps source order and number text, so it cannot stand in for this on the wire.
+namespace syncmerge
+
+/// A number in serde_json's representation: non-negative integer, negative integer, or a
+/// finite f64 stored by bit pattern.
+@derive(Copy, std.Eq)
+pub enum Number {
+    Pos(u64)
+    Neg(i64)
+    Float(u64)
+}
+
+@derive(std.Eq)
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Number { value: Number }
+    Str { value: str }
+    List { items: Vec<Value> }
+    Object { keys: Vec<str>, values: Vec<Value> }
+}
+
+/// The error from parsing JSON text. `at` is the byte offset where parsing stopped.
+@derive(std.Show)
+pub struct JsonError {
+    pub at: u64
+    pub message: str
+}
+
+/// Builds a non-negative or negative integer number from `n`.
+pub fn Value.from_i64(n: i64) -> Value {
+    if n >= 0 {
+        .Number { value: .Pos(n.to_u64()) }
+    } else {
+        .Number { value: .Neg(n) }
+    }
+}
+
+pub fn Value.from_str(s: str) -> Value { .Str { value: s.clone() } }
+
+/// Builds an object value, sorting keys and keeping the last value of a duplicate key.
+pub fn Value.object(pairs: Vec<(str, Value)>) -> Value {
+    let map: Map<str, Value> = Map.new<str, Value>()
+    for i in 0..pairs.len() {
+        map.insert(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    object_of(move map)
+}
+
+priv fn object_of(move map: Map<str, Value>) -> Value {
+    let entries: Vec<(str, Value)> = map.into_entries()
+    entries.sort_by { a, b =>
+        let (ka, _): (str, Value) = a
+        let (kb, _): (str, Value) = b
+        ka.cmp(kb)
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let values: Vec<Value> = Vec.new<Value>()
+    for entry in move entries {
+        let (k, v): (str, Value) = entry
+        keys.push(k)
+        values.push(move v)
+    }
+    .Object { keys, values }
+}
+
+/// Looks up `key` in an object value, returning the value last inserted for it.
+pub fn Value.get_view(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+/// `v` as a struct with these fields: an object as it is, or serde's struct-as-sequence
+/// form, an array of at most `names.len` values in field order.
+pub fn Value.record(v: Value, names: [str]) -> Option<Value> {
+    match v {
+        .Object { .. } => .Some(v.clone()),
+        .List { items } => {
+            if items.len() > names.len { return .None }
+            let pairs: Vec<(str, Value)> = []
+            for i in 0..items.len() { pairs.push((names[i].clone(), items[i].clone())) }
+            .Some(Value.object(pairs))
+        },
+        _ => .None,
+    }
+}
+
+/// Returns the string when `v` is a JSON string.
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// Returns the bool when `v` is a JSON boolean.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns the signed integer when `v` is an integer number in i64 range.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Number { value: .Pos(x) } => {
+            if x <= 9223372036854775807u64 { .Some(x.to_i64()) } else { .None }
+        },
+        .Number { value: .Neg(x) } => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Returns the array items when `v` is a JSON array.
+pub fn Value.as_array(v: Value) -> Option<Vec<Value>> {
+    match v {
+        .List { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+/// Reads a JSON number as serde_json does: an integer that fits keeps its kind, all else is an f64.
+priv fn parse_number(raw: [u8]) -> Value fails { JsonError } {
+    // Also refuses what is not a JSON number, such as `01`.
+    let .Some(f) = mediatext.serde_number_f64(raw) else {
+        fail JsonError { at: 0u64, message: "invalid number" }
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let whole: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    if whole is .Some(n) { return .Number { value: .Pos(n) } }
+    let signed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    // `-0` is the float -0.0.
+    if signed is .Some(n) && n < 0i64 { return .Number { value: .Neg(n) } }
+    .Number { value: .Float(f.to_bits()) }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing: std.json.Pull with surrogates rejected, canonicalized to serde_json::Value
+// ---------------------------------------------------------------------------
+
+priv fn read_value(mut p: std.json.Pull, depth: u64) -> Value fails { std.json.Bad, JsonError } {
+    let kind: std.json.Kind = p.peek_kind()?
+    if depth >= 127u64 && (kind is .Array | .Object) {
+        fail JsonError { at: p.offset(), message: "recursion limit exceeded" }
+    }
+    match kind {
+        .Null => {
+            p.read_null()?
+            .Null
+        },
+        .Bool => .Bool { value: p.read_bool()? },
+        .Str => .Str { value: p.read_str()? },
+        .Number => {
+            let raw: [u8] = p.read_raw()?
+            parse_number(raw)?
+        },
+        .Array => {
+            p.enter_array()?
+            let items: Vec<Value> = Vec.new<Value>()
+            while p.next_elem_kind()? is .Some(_) {
+                items.push(read_value(mut p, depth + 1u64)?)
+            }
+            .List { items }
+        },
+        .Object => {
+            p.enter_object()?
+            let map: Map<str, Value> = Map.new<str, Value>()
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+            while true {
+                let key_opt: Option<[u8]> = p.next_field_key_bytes(mut scratch)?
+                let .Some(kb) = key_opt else { break }
+                let key: str = try { std.text.from_utf8_slice(kb)? } catch { std.Malformed { .. } => fail JsonError { at: p.offset(), message: "invalid UTF-8 in key" } }
+                map.insert(key, read_value(mut p, depth + 1u64)?)
+            }
+            object_of(move map)
+        },
+    }
+}
+
+/// Parses one JSON value from `text`, skipping leading/trailing RFC 8259 whitespace.
+/// At most 127 nested containers are accepted (serde_json's recursion limit).
+pub fn parse_json(text: str) -> Value fails { JsonError } {
+    let bytes: [u8] = text
+    try {
+        let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+        let _kind: Option<std.json.Kind> = p.next_doc()?
+        let value: Value = read_value(mut p, 0u64)?
+        if !p.at_end() {
+            fail JsonError { at: p.offset(), message: "trailing characters" }
+        }
+        value
+    } catch {
+        std.json.Bad { at, expected, .. } => fail JsonError { at, message: "invalid JSON: expected ${expected}" },
+        e => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding matching serde_json's compact output
+// ---------------------------------------------------------------------------
+
+priv fn push_number(mut out: std.bytes.Bytes, num: Number) {
+    match num {
+        .Pos(x) => out.push_u64(x),
+        .Neg(x) => out.push_i64(x),
+        .Float(bits) => {
+            let f: f64 = std.f64.from_bits(bits)
+            let text: str = std.json.encode(f)
+            out.push_str(text)
+        },
+    }
+}
+
+/// Appends the compact JSON encoding of `v` to `out`.
+priv fn push_json(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => push_number(mut out, value),
+        .Str { value } => std.json.push_str(mut out, value),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys[i])
+                out.push_byte(':')
+                push_json(mut out, values[i])
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Encodes `v` as compact JSON text matching serde_json's compact output.
+pub fn Value.encode(v: Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_json(mut out, v)
+    out.to_str() ?? "null"
+}

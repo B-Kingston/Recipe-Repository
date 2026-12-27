@@ -1,0 +1,76 @@
+/// Error codes, and decoding generation and chat results.
+namespace aiwire;
+
+pub const CODE_AUTH: str = "auth";
+pub const CODE_CONFIGURATION: str = "configuration";
+pub const CODE_INPUT: str = "input";
+pub const CODE_OUTPUT: str = "output";
+pub const CODE_WORKER: str = "worker";
+
+/// The parsed recipe-generation reply after normalization.
+pub struct GeneratedReply {
+    pub recipe: recipe.GeneratedRecipe
+    pub sources: Vec<recipe.Source>
+}
+
+/// Removes non-http(s) sources and duplicate URLs, keeping the first occurrence.
+pub fn dedupe_sources(sources: Vec<recipe.Source>) -> Vec<recipe.Source> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<recipe.Source> = []
+    for s in sources {
+        if s.url.starts_with("https://") || s.url.starts_with("http://") {
+            if !seen.contains(s.url.clone()) {
+                let _ = seen.insert(s.url.clone())
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Why a generated recipe was refused, with only metadata safe to log.
+pub enum ParseFailure {
+    RecipeSchema { message: str }
+    Grounding
+    Validation { error: recipe.GeneratedError }
+}
+
+priv fn bad_message(e: std.json.Bad) -> str {
+    match e {
+        std.json.Bad { expected, .. } => expected.clone(),
+    }
+}
+
+/// Decodes and normalizes a generate reply, keeping the refusal reason for its log line:
+/// `recipe_value` against GeneratedRecipe, then dedupe_sources, grounding check and
+/// normalize_generated.
+pub fn parse_pi_response_detailed(recipe_value: std.json.Value, sources: Vec<recipe.Source>, require_grounding: bool) -> Result<GeneratedReply, ParseFailure> {
+    let recipe_raw: str = canonical_json(recipe_value)
+    let decoded: Result<recipe.GeneratedRecipe, std.json.Bad> = try {
+        std.json.decode<recipe.GeneratedRecipe>(recipe_raw)?
+    }
+    let recipe_out: recipe.GeneratedRecipe = match decoded {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ParseFailure.RecipeSchema { message: bad_message(e) }),
+    }
+    let deduped: Vec<recipe.Source> = dedupe_sources(sources)
+    if require_grounding && deduped.is_empty() {
+        return .Err(ParseFailure.Grounding)
+    }
+    let normalized: Result<(), recipe.GeneratedError> = recipe.normalize_generated(mut recipe_out)
+    match normalized {
+        .Ok(_) => (),
+        .Err(error) => return .Err(ParseFailure.Validation { error }),
+    }
+    .Ok(GeneratedReply { recipe: recipe_out, sources: deduped })
+}
+
+/// The recipe chat's reply line.
+@derive(Eq)
+pub struct ChatReply {
+    pub reply: str
+    pub label: str
+    pub offer: str
+    pub proposal: Option<recipe.Proposal>
+    pub sources: Vec<recipe.Source>
+}

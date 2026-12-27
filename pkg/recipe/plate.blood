@@ -1,0 +1,38 @@
+namespace recipe;
+
+/// The longest plate name that still reads in the plate's well.
+pub const PLATE_NAME_MAX: u64 = 16u64
+/// A plate name as stored: whitespace collapsed, at most two words and
+/// `PLATE_NAME_MAX` characters, else empty.
+pub fn clean_plate_name(name: str) -> str {
+    let words: Vec<str> = scale.split_whitespace(name)
+    let joined: str = std.text.join(words, " ")
+    if words.len() > 2u64 || std.text.char_count(joined) > PLATE_NAME_MAX { "" } else { joined }
+}
+
+/// The letter a title is filed under as a one-character string: its first
+/// alphanumeric ASCII letter upper-cased, or '#'.
+pub fn file_letter(title: str) -> str {
+    let at: u64 = 0u64
+    let n: u64 = title.len()
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(title, at)
+        let cp: u32 = d.c
+        if scale.char_is_alphanumeric(cp) {
+            if cp >= 97u32 && cp <= 122u32 {
+                return std.text.from_scalar(cp - 32u32)
+            }
+            if cp >= 65u32 && cp <= 90u32 {
+                return std.text.from_scalar(cp)
+            }
+            return "#"
+        }
+        at += d.len
+    }
+    "#"
+}
+
+/// The order the library files a title in: by letter, then lower-cased title.
+pub fn a_to_z_key(title: str) -> (str, str) {
+    (file_letter(title), scale.lower_unicode(title))
+}

@@ -1,0 +1,17 @@
+/// Strict JSON parsing, as serde_json::from_str::<Value> reads it.
+namespace settings;
+
+priv const JSON_OPTIONS: std.json.ParseOptions = std.json.ParseOptions {
+    max_depth: 127u64,
+    surrogates: .Reject,
+}
+
+/// Parses one JSON value from text, or None when the text is not valid JSON.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    try {
+        let doc: std.json.Doc = std.json.Doc.parse_bytes_with(text, JSON_OPTIONS)?
+        .Some(doc.root().to_value())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}

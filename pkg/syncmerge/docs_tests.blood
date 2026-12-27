@@ -1,0 +1,57 @@
+/// Document bodies and envelopes on the wire.
+namespace syncmerge
+
+priv fn recipe_of(text: str) -> RecipeBody fails { JsonError } { RecipeBody.from_value(parse_json(text)?)? }
+priv fn version_of(text: str) -> VersionBody fails { JsonError } { VersionBody.from_value(parse_json(text)?)? }
+priv fn note_of(text: str) -> NoteBody fails { JsonError } { NoteBody.from_value(parse_json(text)?)? }
+priv fn chat_of(text: str) -> ChatBody fails { JsonError } { ChatBody.from_value(parse_json(text)?)? }
+
+test "envelope and body codecs match serde_json shape and defaults" {
+    let env: Envelope = Envelope { id: "r1", kind: "recipe", rev: 7, deleted: false, blobs: ["b1"], body: parse_json("{\"z\":1,\"a\":2}")? }
+    assert envelopes_json([env]) == "[{\"blobs\":[\"b1\"],\"body\":{\"a\":2,\"z\":1},\"deleted\":false,\"id\":\"r1\",\"kind\":\"recipe\",\"rev\":7}]"
+
+    let rb: RecipeBody = recipe_of("{\"title\":\"Soup\",\"extra\":[1,2],\"servings\":null,\"ingredients\":[{\"id\":\"i1\",\"name\":\"salt\",\"unknown\":true}],\"photo\":null}")?
+    assert rb.title == "Soup" && rb.plate_name == "" && rb.serving_choices.len() == 0
+    assert rb.servings.is_none() && rb.prep_minutes.is_none() && rb.photo.is_none()
+    assert rb.ingredients.len() == 1 && rb.ingredients[0].name == "salt" && !rb.ingredients[0].optional
+    assert rb.to_value().encode() == "{\"chartJson\":\"\",\"cookMinutes\":null,\"createdAt\":\"\",\"cuisine\":\"\",\"description\":\"\",\"folder\":\"\",\"ingredients\":[{\"id\":\"i1\",\"name\":\"salt\",\"optional\":false,\"quantity\":\"\",\"unit\":\"\"}],\"photo\":null,\"plateName\":\"\",\"prepMinutes\":null,\"servingChoices\":[],\"servings\":null,\"sources\":[],\"steps\":[],\"title\":\"Soup\",\"updatedAt\":\"\"}"
+
+    let vb: VersionBody = version_of("{\"recipeId\":\"r\",\"number\":3,\"snapshot\":{\"z\":[1,2],\"a\":\"x\"}}")?
+    assert vb.number == 3 && vb.label == ""
+    assert vb.to_value().encode() == "{\"createdAt\":\"\",\"label\":\"\",\"number\":3,\"recipeId\":\"r\",\"snapshot\":{\"a\":\"x\",\"z\":[1,2]}}"
+
+    let nb: NoteBody = note_of("{\"recipeId\":\"r\",\"version\":null,\"body\":\"b\",\"photo\":\"p\"}")?
+    assert nb.version.is_none() && nb.chat_message_id.is_none()
+    assert nb.to_value().encode() == "{\"body\":\"b\",\"chatMessageId\":null,\"createdAt\":\"\",\"photo\":\"p\",\"recipeId\":\"r\",\"updatedAt\":\"\",\"version\":null}"
+
+    let cb: ChatBody = chat_of("{\"recipeId\":\"r\",\"proposal\":{\"b\":2,\"a\":1},\"sources\":[{\"url\":\"u\"}]}")?
+    assert cb.proposal.is_some() && cb.sources.len() == 1 && cb.sources[0].title == ""
+    assert cb.to_value().encode() == "{\"changeLabel\":\"\",\"changeState\":\"\",\"content\":\"\",\"createdAt\":\"\",\"proposal\":{\"a\":1,\"b\":2},\"proposalBase\":\"\",\"recipeId\":\"r\",\"role\":\"\",\"sources\":[{\"title\":\"\",\"url\":\"u\"}],\"status\":\"\"}"
+}
+
+test "typed decoding rejects wrong types" {
+    assert (try { let _ = recipe_of("{\"title\":null}")?; false } catch { JsonError { .. } => true })
+    assert (try { let _ = recipe_of("{\"servings\":1.0}")?; false } catch { JsonError { .. } => true })
+    assert (try { let _ = version_of("{\"number\":9223372036854775808}")?; false } catch { JsonError { .. } => true })
+}
+
+test "typed bodies read every field, and i64 extremes" {
+    let n: Value = parse_json("{\"recipeId\":\"r\",\"version\":2,\"body\":\"b\",\"photo\":\"p\",\"chatMessageId\":\"c\",\"createdAt\":\"1\",\"updatedAt\":\"2\"}")?
+    assert NoteBody.from_value(n)?.to_value() == n
+    let r: Value = parse_json("{\"title\":\"t\",\"plateName\":\"p\",\"description\":\"d\",\"servings\":1,\"servingChoices\":[2],\"prepMinutes\":3,\"cookMinutes\":4,\"folder\":\"f\",\"cuisine\":\"c\",\"ingredients\":[{\"id\":\"i\",\"name\":\"n\",\"quantity\":\"q\",\"unit\":\"u\",\"optional\":true}],\"steps\":[{\"id\":\"s\",\"text\":\"x\",\"ingredients\":[\"y\"]}],\"sources\":[{\"title\":\"a\",\"url\":\"b\"}],\"chartJson\":\"j\",\"photo\":\"h\",\"createdAt\":\"1\",\"updatedAt\":\"2\"}")?
+    assert RecipeBody.from_value(r)?.to_value() == r
+    assert version_of("{\"number\":9223372036854775807}")?.number == std.i64.MAX
+    assert version_of("{\"number\":-9223372036854775808}")?.number == std.i64.MIN
+    let rb: RecipeBody = recipe_of("{\"servings\":-9223372036854775808,\"prepMinutes\":9223372036854775807,\"servingChoices\":[-9223372036854775808,9223372036854775807]}")?
+    assert rb.servings == .Some(std.i64.MIN) && rb.prep_minutes == .Some(std.i64.MAX)
+    assert rb.serving_choices[0] == std.i64.MIN && rb.serving_choices[1] == std.i64.MAX
+    let env: Envelope = Envelope { id: "x", kind: "recipe", rev: std.i64.MIN, deleted: false, blobs: [], body: .Null }
+    assert envelopes_json([env]).contains("\"rev\":-9223372036854775808")
+}
+
+test "nested structs also read serde's array form, and no longer arrays" {
+    let rb: RecipeBody = recipe_of("{\"ingredients\":[[\"i\",\"salt\"]],\"steps\":[[\"s\",\"Cook.\",[\"salt\"]]],\"sources\":[[\"t\",\"u\"]]}")?
+    assert rb.ingredients[0].name == "salt" && rb.steps[0].ingredients[0] == "salt" && rb.sources[0].url == "u"
+    assert (try { let _ = recipe_of("{\"sources\":[[\"t\",\"u\",\"v\"]]}")?; false } catch { JsonError { .. } => true })
+    assert (try { let _ = RecipeBody.from_value(parse_json("[]")?)?; false } catch { JsonError { .. } => true })
+}

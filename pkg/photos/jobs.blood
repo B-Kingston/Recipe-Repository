@@ -1,0 +1,27 @@
+/// Starting dish-photo recompute and step-moment capture belongs to the media
+/// package; this is the service boundary the photo routes call. `None` answers
+/// the validation paths without starting work; the media package provides a
+/// live layer with the real extractor, its job slots and its embedder.
+namespace photos
+
+pub shareable service PhotoJobs {
+    /// `thumbs::enabled()` (THUMBNAILS_ENABLED, default true).
+    fn thumbs_enabled() -> bool;
+    /// Whether an embeddings sidecar is configured (EMBEDDING_URL).
+    fn embedder_available() -> bool;
+    /// The first source that is a supported social-video post, canonicalised.
+    fn social_source(sources: Vec<recipe.Source>) -> Option<str>;
+    /// Claims the recipe's recompute slot and starts the background job; false is
+    /// answered with the ordinary redirect too (the slot was already held).
+    fn start_recompute(user_id: str, recipe_id: str, title: str, video_url: str) -> bool;
+    /// Claims the recipe's moment slot and starts the background capture.
+    fn start_moments(user_id: str, recipe_id: str, video_url: str) -> bool;
+}
+
+pub layer PhotoJobs.None: PhotoJobs needs { base.Settings } {
+    fn thumbs_enabled() -> bool { base.Settings.config().thumbnails }
+    fn embedder_available() -> bool { base.Settings.config().embedding_url is .Some(_) }
+    fn social_source(sources: Vec<recipe.Source>) -> Option<str> { library.social_source_url(sources) }
+    fn start_recompute(_user_id: str, _recipe_id: str, _title: str, _video_url: str) -> bool { false }
+    fn start_moments(_user_id: str, _recipe_id: str, _video_url: str) -> bool { false }
+}

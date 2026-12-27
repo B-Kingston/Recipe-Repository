@@ -1,0 +1,10 @@
+Package {
+    name: "llm"
+    src: "."
+    caps: []
+    deps: []
+    batches: [
+        Batch { name: "llm", include: ["pkg/llm/*.blood"], exclude: ["pkg/llm/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/llm/*_tests.blood"] }
+    ]
+}

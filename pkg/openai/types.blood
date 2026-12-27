@@ -1,0 +1,37 @@
+/// Provider-layer options. Everything provider-specific comes from the provider
+/// table; a caller can set the retry policy and body cap.
+namespace openai;
+
+pub struct Options {
+    /// Provider record key: openai, openrouter, xai, deepseek, groq, together,
+    /// fireworks, cerebras, google, mistral or openai-compatible.
+    pub spec: str = "openai"
+    /// Empty uses the provider's documented base URL. Required for openai-compatible.
+    pub base_url: str = ""
+    /// API key (optional only for openai-compatible). Never shown by Show.
+    pub api_key: str = ""
+    /// Fireworks account id for the account models path (empty uses `fireworks`
+    /// for the public serverless catalogue; set the account id for private models).
+    pub fireworks_account: str = ""
+    /// The one-shot direct endpoint Responses generation call:
+    /// only effort/verbosity, with no default max_output_tokens, include or store.
+    pub responses_minimal: bool = false
+    /// Retry policy shared with pkg/llm.
+    pub retry: llm.RetryPolicy = llm.RetryPolicy { max_attempts: 3u64, base_delay_ms: 500u64, max_delay_ms: 30_000u64 }
+    /// Maximum response body bytes accepted (the live transport enforces the same
+    /// cap while reading; stub transports are checked after receipt too). 1 MiB
+    /// is ample for recipes (the live OpenRouter replies are ~105 KiB including
+    /// keep-alive whitespace) and bounds JSON DOM memory; model lists use up to 4 MiB.
+    pub max_response_bytes: u64 = 1_048_576u64
+}
+
+/// Never show the API key.
+impl std.Show for Options {
+    fn show(x: Self, mut s: str) {
+        s.push("Options { spec: ")
+        s.push(x.spec)
+        s.push(", base_url: ")
+        s.push(x.base_url)
+        s.push(", api_key: <redacted> }")
+    }
+}

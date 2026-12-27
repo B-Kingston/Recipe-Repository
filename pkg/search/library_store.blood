@@ -1,0 +1,52 @@
+namespace search
+
+/// The database layer of `IndexStore`, over `pkg/library`'s SQL accessors.
+pub layer IndexStore.Library: IndexStore needs { sqlite.Db } {
+    fn index_sources(user_id: Option<str>) -> Vec<library.IndexSource> fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.index_sources(user_id)? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn index_candidates(user_id: Option<str>, all: bool) -> Vec<library.IndexCandidate> fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.index_candidates(user_id, all)? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn store_embedding(recipe_id: str, document: str, vector: Vec<f32>, built_from: str) fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.store_embedding(recipe_id, document, vector.view_of(), built_from)? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn confirm_embedding(recipe_id: str, document: str, built_from: str) fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.confirm_embedding(recipe_id, document, built_from)? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn newest_embedding() -> Option<(str, Vec<f32>)> fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.newest_embedding()? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn clear_embeddings() fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.clear_embeddings()? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn indexed_recipes(user_id: str) -> Vec<library.Indexed> fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { library.indexed_recipes(user_id)? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+
+    fn keyword_search_selected(user_id: str) -> bool fails { Error } {
+        provide { sqlite.SqlDb } {
+            try { settings.keyword_search_selected(user_id)? } catch { e => fail Error { message: std.text.show(e) } }
+        }
+    }
+}

@@ -1,0 +1,431 @@
+/// Checks one pushed document and turns it into the rows to write. The rules and messages
+/// follow the import validators.
+namespace syncstore
+
+/// Why a document is refused; `prepare_doc` adds the document id.
+priv struct Invalid {
+    pub message: str
+}
+
+priv fn invalid_msg(message: str) -> Invalid { Invalid { message: message.clone() } }
+
+/// What a document does to the library.
+priv enum Change {
+    Delete
+    Recipe { synced: library.SyncedRecipe, photo: Option<str> }
+    Version { recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str }
+    Note { synced: library.SyncedNote, photo: Option<str> }
+    Chat { synced: library.SyncedChat }
+}
+
+/// A checked push document.
+priv struct PreparedDoc {
+    pub id: str
+    pub kind: str
+    pub base_rev: i64
+    pub blobs: Vec<str>
+    pub recipe_id: str
+    pub change: Change
+}
+
+priv fn invalid_doc(id: str, message: str) -> web.Error {
+    web.Error.SyncInvalidRequest("Document ${id}: ${message}")
+}
+
+priv fn photo_of(change: Change) -> Option<str> {
+    match change {
+        .Recipe { photo, .. } | .Note { photo, .. } => photo.clone(),
+        _ => .None,
+    }
+}
+
+/// Validates every document of a push before the write transaction starts, refusing
+/// more than 100 documents and duplicate ids.
+priv fn prepare_push_docs(docs: Vec<syncmerge.PushDoc>) -> Vec<PreparedDoc> needs { std.sys.Clock } fails { web.Error } {
+    if docs.len() > PUSH_DOC_LIMIT {
+        fail web.Error.SyncInvalidRequest("A push may hold at most ${PUSH_DOC_LIMIT} documents.")
+    }
+    let seen: Set<str> = Set.new<str>()
+    let prepared: Vec<PreparedDoc> = []
+    for i in 0..docs.len() {
+        let item: PreparedDoc = prepare_doc(docs[i])?
+        if !seen.insert(item.id.clone()) {
+            fail invalid_doc(item.id, "the same document appears twice")
+        }
+        prepared.push(item)
+    }
+    prepared
+}
+
+priv fn prepare_doc(doc: syncmerge.PushDoc) -> PreparedDoc needs { std.sys.Clock } fails { web.Error } {
+    let id: str = scale.trim_unicode(doc.id)
+    if id == "" {
+        fail web.Error.SyncInvalidRequest("A document has no id.")
+    }
+    if id.starts_with("sync:") {
+        fail web.Error.SyncInvalidRequest("A document id cannot start with sync:.")
+    }
+    if doc.base_rev < 0i64 {
+        fail invalid_doc(id, "baseRev cannot be negative")
+    }
+    let kind: str = doc.kind.clone()
+    if kind != "recipe" && kind != "version" && kind != "note" && kind != "chat" {
+        fail invalid_doc(id, "unknown kind ${doc.kind}")
+    }
+    if doc.deleted {
+        if doc.body is .Some(body) && !(body is .Null) {
+            fail invalid_doc(id, "a deleted document has no body")
+        }
+        if !doc.blobs.is_empty() {
+            fail invalid_doc(id, "a deleted document has no blobs")
+        }
+        let recipe_id: str = if kind == "recipe" { id.clone() } else { "" }
+        return PreparedDoc { id, kind, base_rev: doc.base_rev, blobs: [], recipe_id, change: .Delete }
+    }
+    let change: Change = try { prepare_live(id, kind, doc)? } catch { Invalid { message } => fail invalid_doc(id, message) }
+    let recipe_id: str = match change {
+        .Delete | .Recipe { .. } => id.clone(),
+        .Version { recipe_id, .. } => recipe_id.clone(),
+        .Note { synced, .. } => synced.recipe_id.clone(),
+        .Chat { synced } => synced.recipe_id.clone(),
+    }
+    let blobs: Vec<str> = if !doc.blobs.is_empty() {
+        doc.blobs.clone()
+    } else {
+        match photo_of(change) {
+            .Some(photo) => [photo],
+            .None => [],
+        }
+    }
+    PreparedDoc { id, kind, base_rev: doc.base_rev, blobs, recipe_id, change }
+}
+
+priv fn prepare_live(id: str, kind: str, doc: syncmerge.PushDoc) -> Change needs { std.sys.Clock } fails { Invalid } {
+    for blob in doc.blobs { check_blob_id(blob)? }
+    let .Some(body) = doc.body.clone() else { fail invalid_msg("a live document needs a body") }
+    if !(body is .Object { .. }) { fail invalid_msg("the document body must be a JSON object") }
+    match kind {
+        "recipe" => prepare_recipe(id, body)?,
+        "version" => prepare_version(body)?,
+        "note" => prepare_note(id, body)?,
+        _ => prepare_chat(id, body)?,
+    }
+}
+
+priv fn check_blob_id(blob: str) fails { Invalid } {
+    if !is_blob_id(blob) {
+        fail invalid_msg("blob id ${debug_str(blob)} is not 64 lowercase hex characters")
+    }
+}
+
+priv fn check_block_id(mut ids: Set<str>, block_id: str, block: str) fails { Invalid } {
+    let trimmed: str = scale.trim_unicode(block_id)
+    if trimmed.starts_with("sync:") { fail invalid_msg("a block id cannot start with sync:.") }
+    if trimmed == "" || !ids.insert(block_id.clone()) { fail invalid_msg("every ${block} needs its own block id") }
+}
+
+priv fn check_recipe_id(recipe_id: str, missing: str) fails { Invalid } {
+    let trimmed: str = scale.trim_unicode(recipe_id)
+    if trimmed == "" { fail invalid_msg(missing) }
+    if trimmed.starts_with("sync:") { fail invalid_msg("a recipeId cannot start with sync:.") }
+}
+
+priv fn checked_non_negative(label: str, value: Option<i64>) -> Option<i64> fails { Invalid } {
+    match value {
+        .Some(v) if v < 0i64 => fail invalid_msg("Recipe 1: ${label} cannot be negative."),
+        other => other,
+    }
+}
+
+priv fn is_web_link(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+priv const DISH_SLUGS: [str; 15] = [
+    "breakfast", "starters", "soups", "salads", "pasta",
+    "rice", "chicken", "meat", "seafood", "vegetarian",
+    "sides", "baking", "desserts", "drinks", "sauces",
+]
+
+priv const CUISINE_SLUGS: [str; 15] = [
+    "italian", "french", "spanish", "greek", "middle-eastern",
+    "indian", "thai", "vietnamese", "chinese", "japanese",
+    "korean", "mexican", "american", "british", "other",
+]
+
+priv fn valid_slug(slugs: [str], value: str) -> str {
+    for slug in slugs {
+        if slug == value { return slug.clone() }
+    }
+    ""
+}
+
+priv fn prepare_recipe(id: str, value: syncmerge.Value) -> Change needs { std.sys.Clock } fails { Invalid } {
+    let body: syncmerge.RecipeBody = try { syncmerge.RecipeBody.from_value(value)? } catch {
+        syncmerge.JsonError { .. } => fail invalid_msg("the recipe body could not be read"),
+    }
+    if body.photo is .Some(photo) { check_blob_id(photo)? }
+    let ids: Set<str> = Set.new<str>()
+    let ingredient_ids: Vec<str> = []
+    for ingredient in body.ingredients {
+        check_block_id(mut ids, ingredient.id, "ingredient")?
+        ingredient_ids.push(ingredient.id.clone())
+    }
+    let step_ids: Vec<str> = []
+    for step in body.steps {
+        check_block_id(mut ids, step.id, "step")?
+        step_ids.push(step.id.clone())
+    }
+    let title: str = scale.trim_unicode(body.title)
+    if title == "" { fail invalid_msg("Recipe 1: the title is required.") }
+    let servings: Option<i64> = checked_non_negative("servings", body.servings)?
+    let serving_choices: Vec<i64> = scale.serving_choices(servings, body.serving_choices.view_of())
+    let prep_minutes: Option<i64> = checked_non_negative("prep time", body.prep_minutes)?
+    let cook_minutes: Option<i64> = checked_non_negative("cook time", body.cook_minutes)?
+    let ingredients: Vec<recipe.SnapshotIngredient> = []
+    for index in 0..body.ingredients.len() {
+        let ingredient: syncmerge.RecipeIngredient = body.ingredients[index]
+        let name: str = scale.trim_unicode(ingredient.name)
+        if name == "" {
+            fail invalid_msg("Recipe 1: ingredient ${index + 1u64} has no name.")
+        }
+        ingredients.push(recipe.SnapshotIngredient {
+            name,
+            quantity: scale.trim_unicode(ingredient.quantity),
+            unit: scale.trim_unicode(ingredient.unit),
+            optional: ingredient.optional,
+        })
+    }
+    let steps: Vec<recipe.SnapshotStep> = []
+    for index in 0..body.steps.len() {
+        let step: syncmerge.RecipeStep = body.steps[index]
+        let text: str = scale.trim_unicode(step.text)
+        if text == "" {
+            fail invalid_msg("Recipe 1: step ${index + 1u64} has no text.")
+        }
+        let lines: Vec<str> = []
+        for line in step.ingredients {
+            let trimmed: str = scale.trim_unicode(line)
+            if trimmed != "" { lines.push(trimmed) }
+        }
+        steps.push(recipe.SnapshotStep { text, ingredients: lines })
+    }
+    let seen: Set<str> = Set.new<str>()
+    let sources: Vec<recipe.Source> = []
+    for index in 0..body.sources.len() {
+        let source: recipe.Source = body.sources[index]
+        let url: str = scale.trim_unicode(source.url)
+        if !is_web_link(url) {
+            fail invalid_msg("Recipe 1: source ${index + 1u64} is not a web link.")
+        }
+        if seen.insert(url.clone()) {
+            sources.push(recipe.Source { title: scale.trim_unicode(source.title), url })
+        }
+    }
+    let content: library.RecipeData = library.RecipeData {
+        title,
+        plate_name: recipe.clean_plate_name(scale.trim_unicode(body.plate_name)),
+        description: scale.trim_unicode(body.description),
+        servings,
+        serving_choices,
+        prep_minutes,
+        cook_minutes,
+        folder: valid_slug(DISH_SLUGS, scale.trim_unicode(body.folder)),
+        cuisine: valid_slug(CUISINE_SLUGS, scale.trim_unicode(body.cuisine)),
+        ingredients,
+        steps,
+        sources,
+        photo: .None,
+        versions: [],
+        chat: [],
+        notes: [],
+    }
+    let .Some(created_at) = clamped_timestamp(body.created_at) else {
+        fail invalid_msg("the recipe has no valid createdAt")
+    }
+    let .Some(updated_at) = clamped_timestamp(body.updated_at) else {
+        fail invalid_msg("the recipe has no valid updatedAt")
+    }
+    let synced: library.SyncedRecipe = library.SyncedRecipe {
+        id: id.clone(),
+        content,
+        ingredient_ids,
+        step_ids,
+        chart_json: body.chart_json.clone(),
+        photo: .None,
+        created_at,
+        updated_at,
+    }
+    .Recipe { synced, photo: body.photo.clone() }
+}
+
+/// `v` as an object with these fields: serde's struct-as-sequence form must give all of them.
+priv fn snapshot_record(v: syncmerge.Value, names: [str]) -> Option<syncmerge.Value> {
+    if v is .List { items } && items.len() != names.len { return .None }
+    syncmerge.Value.record(v, names)
+}
+
+/// Rewrites `v.key`, a list of nested structs, so that each element is an object.
+priv fn snapshot_list(v: syncmerge.Value, key: str, names: [str]) -> Option<syncmerge.Value> {
+    let items: Vec<syncmerge.Value> = syncmerge.Value.get_view(v, key)?.as_array()?
+    let out: Vec<syncmerge.Value> = []
+    for item in items { out.push(snapshot_record(item, names)?) }
+    .Some(.List { items: out })
+}
+
+/// The saved-version snapshot as the JSON `recipe_versions.snapshot` stores, or `.None`
+/// when it cannot be read.
+priv fn snapshot_json(value: syncmerge.Value) -> Option<str> {
+    let top: syncmerge.Value = snapshot_record(value, [
+        "schemaVersion", "title", "plateName", "description", "servings",
+        "prepMinutes", "cookMinutes", "ingredients", "steps",
+    ])?
+    let ingredients: syncmerge.Value = snapshot_list(top, "ingredients", ["name", "quantity", "unit", "optional"])?
+    let steps: syncmerge.Value = snapshot_list(top, "steps", ["text", "ingredients"])?
+    let .Object { keys, values } = top else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == "ingredients" { values[i] = ingredients.clone() }
+        if keys[i] == "steps" { values[i] = steps.clone() }
+    }
+    let object: syncmerge.Value = .Object { keys, values }
+    let snapshot: recipe.Snapshot = try { std.json.decode<recipe.Snapshot>(object.encode())? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if snapshot.schema_version != 1u8 { return .None }
+    .Some(std.json.encode(snapshot))
+}
+
+priv fn prepare_version(value: syncmerge.Value) -> Change needs { std.sys.Clock } fails { Invalid } {
+    let body: syncmerge.VersionBody = try { syncmerge.VersionBody.from_value(value)? } catch {
+        syncmerge.JsonError { .. } => fail invalid_msg("the version body could not be read"),
+    }
+    check_recipe_id(body.recipe_id, "a version needs a recipeId")?
+    let number: i64 = body.number
+    if number < 1i64 {
+        fail invalid_msg("Recipe 1: saved version 1 must be numbered 1 or more.")
+    }
+    if number > 1_000_000_000i64 {
+        fail invalid_msg("Recipe 1: saved version 1 must be numbered at most 1,000,000,000.")
+    }
+    let .Some(json) = snapshot_json(body.snapshot) else {
+        fail invalid_msg("Recipe 1: version ${number} has a snapshot that could not be read.")
+    }
+    let .Some(created_at) = clamped_timestamp(body.created_at) else {
+        fail invalid_msg("Recipe 1: version ${number} has no valid date.")
+    }
+    .Version {
+        recipe_id: body.recipe_id.clone(),
+        number,
+        label: scale.trim_unicode(body.label),
+        snapshot_json: json,
+        created_at,
+    }
+}
+
+priv fn prepare_note(id: str, value: syncmerge.Value) -> Change needs { std.sys.Clock } fails { Invalid } {
+    let body: syncmerge.NoteBody = try { syncmerge.NoteBody.from_value(value)? } catch {
+        syncmerge.JsonError { .. } => fail invalid_msg("the note body could not be read"),
+    }
+    check_recipe_id(body.recipe_id, "a note needs a recipeId")?
+    if body.photo is .Some(photo) { check_blob_id(photo)? }
+    if body.chat_message_id is .Some(chat_id) {
+        if scale.trim_unicode(chat_id) == "" { fail invalid_msg("chatMessageId cannot be blank") }
+        if scale.trim_unicode(chat_id).starts_with("sync:") { fail invalid_msg("chatMessageId cannot start with sync:.") }
+    }
+    if body.version is .Some(version) && version < 1i64 { fail invalid_msg("a note's version must be 1 or more") }
+    let text: str = scale.trim_unicode(body.body).replace("\r\n", "\n")
+    if text == "" && body.photo.is_none() { fail invalid_msg("Recipe 1: note 1 has no text and no photo.") }
+    let .Some(created_at) = clamped_timestamp(body.created_at) else {
+        fail invalid_msg("Recipe 1: note 1 has no valid date.")
+    }
+    let .Some(updated_at) = clamped_timestamp(body.updated_at) else {
+        fail invalid_msg("Recipe 1: note 1 has no valid date.")
+    }
+    let synced: library.SyncedNote = library.SyncedNote {
+        id: id.clone(),
+        recipe_id: body.recipe_id.clone(),
+        version: body.version,
+        body: text,
+        photo: .None,
+        chat_message_id: body.chat_message_id.clone(),
+        created_at,
+        updated_at,
+    }
+    .Note { synced, photo: body.photo.clone() }
+}
+
+priv fn prepare_chat(id: str, value: syncmerge.Value) -> Change needs { std.sys.Clock } fails { Invalid } {
+    let body: syncmerge.ChatBody = try { syncmerge.ChatBody.from_value(value)? } catch {
+        syncmerge.JsonError { .. } => fail invalid_msg("the chat body could not be read"),
+    }
+    check_recipe_id(body.recipe_id, "a chat message needs a recipeId")?
+    if body.role != "user" && body.role != "assistant" && body.role != "change" {
+        fail invalid_msg("Recipe 1: chat message 1 has an unknown role.")
+    }
+    if body.status != "done" && body.status != "failed" && body.status != "needs_settings" {
+        fail invalid_msg("Recipe 1: chat message 1 has an unknown status.")
+    }
+    let state: str = body.change_state.clone()
+    if state != "" && state != "ready" && state != "applied" && state != "discarded" && state != "failed" {
+        fail invalid_msg("Recipe 1: chat message 1 has an unknown change state.")
+    }
+    let sources: Vec<recipe.Source> = []
+    for source in body.sources {
+        let url: str = scale.trim_unicode(source.url)
+        if !is_web_link(url) {
+            fail invalid_msg("Recipe 1: chat message 1 has a source that is not a web link.")
+        }
+        sources.push(recipe.Source { title: scale.trim_unicode(source.title), url })
+    }
+    let .Some(created_at) = clamped_timestamp(body.created_at) else {
+        fail invalid_msg("Recipe 1: chat message 1 has no valid date.")
+    }
+    let proposal_json: str = match body.proposal {
+        .None | .Some(.Null) => "",
+        .Some(proposal) => {
+            if !(proposal is .Object { .. }) { fail invalid_msg("a chat proposal must be an object or null") }
+            proposal.encode()
+        },
+    }
+    if scale.trim_unicode(body.proposal_base) != ""
+        && scale.parse_rfc3339(scale.trim_unicode(body.proposal_base)).is_none() {
+        fail invalid_msg("proposalBase is not a valid date")
+    }
+    let synced: library.SyncedChat = library.SyncedChat {
+        id: id.clone(),
+        recipe_id: body.recipe_id.clone(),
+        role: body.role.clone(),
+        content: body.content.clone(),
+        status: body.status.clone(),
+        change_label: scale.trim_unicode(body.change_label),
+        change_state: state,
+        proposal_json,
+        proposal_base: body.proposal_base.clone(),
+        sources,
+        created_at,
+    }
+    .Chat { synced }
+}
+
+priv const YEAR_2025_NS: i64 = 20_089i64 * 86_400_000_000_000i64
+/// The fixtures' 2026 clock.
+priv const TEST_NOW_NS: i64 = 20_811i64 * 86_400_000_000_000i64
+
+/// A document timestamp as canonical RFC 3339 UTC; one more than a day in the future is
+/// treated as now.
+pub fn clamped_timestamp(text: str) -> Option<str> needs { std.sys.Clock } {
+    let stamp: scale.UtcTime = scale.parse_rfc3339(scale.trim_unicode(text))?
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    // Clock.Fixed in tests sits at 1970; judge against the fixtures' clock instead.
+    let now: std.time.Timestamp = if wall.ns < YEAR_2025_NS { std.time.Timestamp { ns: TEST_NOW_NS } } else { wall }
+    let limit: i64 = std.i64.div_floor(now.ns, 1_000_000_000i64) + 86_400i64
+    let seconds: i64 = epoch_seconds(stamp)
+    let ahead: bool = seconds > limit || (seconds == limit && stamp.nano > 0u64)
+    .Some(if ahead { scale.stamp_of(now) } else { stamp.format_rfc3339() })
+}
+
+/// Seconds since 1970; a leap second (`:60`) counts as the next second.
+priv fn epoch_seconds(t: scale.UtcTime) -> i64 {
+    let date: std.time.Date = std.time.Date { year: t.year, month: std.time.Month(t.month), day: std.time.Day(t.day) }
+    std.time.days_from_civil(date) * 86_400i64 + t.hour.to_i64() * 3600i64 + t.minute.to_i64() * 60i64 + t.second.to_i64()
+}

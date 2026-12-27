@@ -44,7 +44,7 @@ namespace Recipes {
   }
 
   // Error pages are swapped in like any other page. The server retargets them
-  // to the main column (see src/htmx.rs), whatever region was asked for.
+  // to the main column (see pkg/server), whatever region was asked for.
   on("htmx:beforeSwap", (event) => {
     const detail = event.detail;
     if (detail.xhr.status >= 400 && isHtml(detail.xhr)) {

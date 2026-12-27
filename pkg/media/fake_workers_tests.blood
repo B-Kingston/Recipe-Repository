@@ -1,0 +1,17 @@
+namespace media;
+
+/// Test layer: the transcription and OCR kinds run the supplied fake programs.
+layer Workers.TestSpec(transcribe: WorkerSpec, ocr: WorkerSpec): Workers needs {
+    std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, proc.Observer,
+} {
+    let transcribe_state: WorkerState = worker_state_new()
+    defer worker_state_close(move transcribe_state)
+    let ocr_state: WorkerState = worker_state_new()
+    defer worker_state_close(move ocr_state)
+    fn transcribe(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str> {
+        worker_request(transcribe_state, transcribe, request, timeout_ns)
+    }
+    fn ocr(request: std.json.Value, timeout_ns: u64) -> std.Result<std.json.Value, str> {
+        worker_request(ocr_state, ocr, request, timeout_ns)
+    }
+}

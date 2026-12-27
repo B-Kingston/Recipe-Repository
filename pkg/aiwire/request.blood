@@ -1,0 +1,103 @@
+/// The chat library shapes and the chat system prompt.
+namespace aiwire;
+
+@derive(Eq)
+pub struct ChatNote {
+    pub version: Option<i64>
+    pub created_at: str
+    pub text: str
+    pub has_photo: bool
+    pub photo: Option<str>
+}
+
+@derive(Eq)
+pub struct ChatVersion {
+    pub version: i64
+    pub label: str
+    pub created_at: str
+    pub recipe: recipe.Snapshot
+}
+
+@derive(Eq)
+pub struct ChatLibrary {
+    pub notes: Vec<ChatNote> = []
+    pub versions: Vec<ChatVersion> = []
+    pub current_version: Option<i64> = .None
+}
+
+priv fn opt_i64_json(v: Option<i64>) -> std.json.Value {
+    match v { .Some(n) => j_i64(n), .None => .Null }
+}
+
+pub fn snapshot_to_value(s: recipe.Snapshot) -> std.json.Value {
+    let ings: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ing in s.ingredients {
+        ings.push(json_obj([
+            ("name", j_str(ing.name)),
+            ("quantity", j_str(ing.quantity)),
+            ("unit", j_str(ing.unit)),
+            ("optional", j_bool(ing.optional)),
+        ]))
+    }
+    let steps: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for step in s.steps {
+        let lines: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for line in step.ingredients { lines.push(j_str(line)) }
+        steps.push(json_obj([
+            ("text", j_str(step.text)),
+            ("ingredients", .List { items: move lines }),
+        ]))
+    }
+    let entries: Vec<(str, std.json.Value)> = [
+        ("schemaVersion", j_u64(s.schema_version.to_u64())),
+        ("title", j_str(s.title)),
+        ("description", j_str(s.description)),
+        ("servings", opt_i64_json(s.servings)),
+        ("prepMinutes", opt_i64_json(s.prep_minutes)),
+        ("cookMinutes", opt_i64_json(s.cook_minutes)),
+        ("ingredients", .List { items: move ings }),
+        ("steps", .List { items: move steps }),
+    ]
+    match s.plate_name {
+        .Some(p) => {
+            entries.push(("plateName", j_str(p)))
+        }
+        .None => (),
+    }
+    canonical_value(json_obj(entries))
+}
+
+/// The chat library as the log shows it: note text and whether a photo was sent, never bytes.
+pub fn chat_library_log(library: ChatLibrary) -> std.json.Value {
+    let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for note in library.notes {
+        notes.push(json_obj([
+            ("version", opt_i64_json(note.version)),
+            ("createdAt", j_str(note.created_at)),
+            ("text", j_str(note.text)),
+            ("hasPhoto", j_bool(note.has_photo)),
+            ("photoSent", j_bool(note.photo.is_some())),
+        ]))
+    }
+    let versions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for version in library.versions { versions.push(j_i64(version.version)) }
+    canonical_value(json_obj([
+        ("notes", .List { items: move notes }),
+        ("versions", .List { items: move versions }),
+        ("currentVersion", opt_i64_json(library.current_version)),
+    ]))
+}
+
+/// The chat system prompt with the cook's measurement rule appended.
+pub fn chat_system_prompt(rule: Option<str>) -> str {
+    match rule {
+        .Some(r) => {
+            let out: str = prompts.CHAT_SYSTEM_PROMPT.clone()
+            out.push("\n\n")
+            out.push(r)
+            out.push(" Apply this to amounts you add or change; convert existing ones only when asked.")
+            out
+        }
+        .None => prompts.CHAT_SYSTEM_PROMPT.clone(),
+    }
+}

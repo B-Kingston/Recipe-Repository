@@ -1,0 +1,350 @@
+{{template "base" .}}{{define "title"}}{{$.recipe.title}} · Recipe Repository{{end}}{{define "content"}}
+<a class="back-link" href="/"><span aria-hidden="true">←</span> Recipes</a>
+{{template "version_tabs" .}}
+<article class="recipe-sheet">
+<header class="page-header">
+  
+  {{if $.read_only}}
+  <div class="hero-plate">
+  {{else}}
+  
+  <a class="hero-plate photo-plate-trigger" href="{{link "/recipes/" $.recipe.id "#dish-photo"}}" data-photo-trigger aria-label="{{if $.has_photo}}Change dish photo{{else}}Add dish photo{{end}}">
+  {{end}}
+    <div class="plate-disc">
+      <div class="plate-well">
+        <span class="plate-initial" aria-hidden="true" style="font-size: {{$.plate_text_scale}}em">{{$.plate_text}}</span>
+        {{if $.has_photo}}<img class="plate-photo" src="{{link "/recipes/" $.recipe.id "/thumbnail"}}" alt="Dish photo">{{end}}
+      </div>
+    </div>
+    {{if (or (ne $.rim_title "") (ne $.rim_facts ""))}}
+    <svg class="plate-rim-text" viewBox="0 0 240 240" aria-hidden="true" focusable="false">
+      <defs>
+        <path id="rim-top" d="M 21,120 A 99,99 0 0 1 219,120"/>
+        <path id="rim-bottom" d="M 8,120 A 112,112 0 0 0 232,120"/>
+      </defs>
+      {{if (ne $.rim_title "")}}<text font-size="13.5"><textPath href="#rim-top" xlink:href="#rim-top" startOffset="50%" text-anchor="middle">{{$.rim_title}}</textPath></text>{{end}}
+      {{if (ne $.rim_facts "")}}<text class="rim-facts" font-size="11"><textPath href="#rim-bottom" xlink:href="#rim-bottom" startOffset="50%" text-anchor="middle">{{$.rim_facts}}</textPath></text>{{end}}
+    </svg>
+    {{end}}
+  {{if $.read_only}}
+  </div>
+  {{else}}
+  </a>
+  {{end}}
+  <div class="page-header-copy">
+    <h1>{{$.recipe.title}}</h1>
+    {{if (ne $.recipe.description "")}}<p class="deck">{{$.recipe.description}}</p>{{end}}
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-info">
+  
+  <div class="recipe-facts">
+    {{if (ne $.scale.original nil)}}
+    <nav class="serves-picker" aria-label="Scale to servings" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+      <span class="serves-picker-label">Serves</span>
+      {{range $.scale.links}}
+      <a class="serves-choice{{if .active}} is-active{{end}}" href="{{link "/recipes/" $.recipe.id}}?{{if $.chart_view}}view=chart&{{if (ne $.chart.detail nil)}}step={{$.chart.detail.step}}&{{end}}{{end}}serves={{.serves}}"{{if .active}} aria-current="true"{{end}}{{if .as_written}} title="As written"{{end}}>{{.serves}}</a>
+      {{end}}
+    </nav>
+    {{end}}
+    {{if (or (ne $.prep_value "") (ne $.cook_value ""))}}
+    <dl class="fact-list">
+      {{if (ne $.prep_value "")}}<div><dt>Prep</dt><dd>{{$.prep_value}} min</dd></div>{{end}}
+      {{if (ne $.cook_value "")}}<div><dt>Cook</dt><dd>{{$.cook_value}} min</dd></div>{{end}}
+    </dl>
+    {{end}}
+  </div>
+  
+  {{if (ne $.scale.original nil)}}{{if $.scale.is_scaled}}<p class="muted serves-note">Amounts scaled from {{$.scale.original}} servings. Pan size and cooking times may need adjusting.</p>{{end}}{{end}}
+  
+  <div class="recipe-meta">
+    {{if $.read_only}}<p class="shared-by">Shared by {{$.shared_by}}</p>{{end}}
+    {{template "recipe_sources" .}}
+    
+    {{if (ne $.filing nil)}}
+    <details class="source-disclosure filing-disclosure">
+      <summary><svg class="filing-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 3.5h4.5l1.5 1.8h7v8.2h-13z"/></svg>{{if (ne $.filing.summary "")}}{{$.filing.summary}}{{else}}Folder{{end}}</summary>
+      <form class="source-popover filing-form" method="post" action="{{link "/recipes/" $.recipe.id "/filing"}}" hx-target="closest .filing-disclosure" hx-select=".filing-disclosure" hx-swap="outerHTML show:none" hx-push-url="false">
+        <label>Folder
+          <select name="folder">
+            <option value="">Automatic{{if (ne $.filing.folder.automatic "")}} ({{$.filing.folder.automatic}}){{end}}</option>
+            {{range $.filing.folder.options}}<option value="{{.slug}}"{{if (eq .slug $.filing.folder.pinned)}} selected{{end}}>{{.name}}</option>{{end}}
+          </select>
+        </label>
+        <label>Cuisine
+          <select name="cuisine">
+            <option value="">Automatic{{if (ne $.filing.cuisine.automatic "")}} ({{$.filing.cuisine.automatic}}){{end}}</option>
+            {{range $.filing.cuisine.options}}<option value="{{.slug}}"{{if (eq .slug $.filing.cuisine.pinned)}} selected{{end}}>{{.name}}</option>{{end}}
+          </select>
+        </label>
+        <p class="actions"><button class="primary compact">Save</button></p>
+      </form>
+    </details>
+    {{end}}
+  </div>
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    {{if (and (not $.chart_view) (gt (len $.steps) 0))}}<a class="button primary" href="{{link "/recipes/" $.recipe.id "?view=chart&step=1" $.scale.query}}" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">Start cooking</a>{{end}}
+    {{if $.read_only}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/copy"}}" data-busy-label="Saving…">
+      <button class="quiet">Save a copy to my library</button>
+    </form>
+    {{else}}
+    
+    <details class="action-menu" data-action-menu>
+      <summary class="button quiet action-menu-toggle" title="More actions" aria-label="More actions"><span aria-hidden="true">⋯</span></summary>
+      <div class="action-menu-panel">
+        
+        {{if (ne $.share nil)}}
+        <form method="post" action="{{link "/recipes/" $.recipe.id "/share"}}" hx-target="closest .action-menu" hx-select=".action-menu" hx-swap="outerHTML show:none" hx-push-url="false">
+          <input type="hidden" name="shared" value="{{if $.share}}off{{else}}on{{end}}">
+          <button class="share-pill{{if $.share}} is-shared{{end}}" aria-pressed="{{$.share}}">{{if $.share}}&#10003; Shared with group{{else}}Share with group{{end}}</button>
+        </form>
+        {{end}}
+        <a href="{{link "/recipes/" $.recipe.id "?edit_meta=1" $.scale.query "#recipe-details"}}">Edit</a>
+        <a href="{{link "/recipes/" $.recipe.id "/export"}}" hx-boost="false">Export</a>
+        <a class="danger-link" href="{{link "/recipes/" $.recipe.id "/delete"}}">Delete</a>
+      </div>
+    </details>
+    {{end}}
+  </div>
+  
+  <nav class="view-toggle" aria-label="Recipe view" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+    <a class="view-tab{{if (not $.chart_view)}} is-active{{end}}" data-recipe-view="standard" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}"{{if (not $.chart_view)}} aria-current="page"{{end}}>Card</a>
+    <a class="view-tab{{if $.chart_view}} is-active{{end}}" data-recipe-view="chart" href="{{link "/recipes/" $.recipe.id "?view=chart" $.scale.query}}"{{if $.chart_view}} aria-current="page"{{end}}>Flow chart</a>
+  </nav>
+</div>
+
+{{if $.chart_view}}{{if (ne $.chat nil)}}{{template "recipe_chat" .}}{{end}}{{end}}
+
+{{if (not $.chart_view)}}
+{{if (and $.edit_meta (not $.read_only))}}
+<form id="recipe-details" class="panel form-panel recipe-details-form" method="post" action="{{link "/recipes/" $.recipe.id}}">
+  <p class="eyebrow">Edit recipe details</p>
+  <label>Title<input name="title" value="{{$.recipe.title}}" required maxlength="180"></label>
+  <label>Plate name<input name="plate_name" value="{{$.recipe.plate_name}}" maxlength="16" pattern="\s*\S+(\s+\S+)?\s*" title="One or two words" placeholder="One or two words, like “Roti”"></label>
+  <label>Description<textarea name="description" maxlength="1000">{{$.recipe.description}}</textarea></label>
+  <div class="two-col">
+    <label>Servings<input name="servings" type="number" min="0" value="{{$.servings_value}}"></label>
+    <div class="two-col">
+      <label>Prep minutes<input name="prep_minutes" type="number" min="0" value="{{$.prep_value}}"></label>
+      <label>Cook minutes<input name="cook_minutes" type="number" min="0" value="{{$.cook_value}}"></label>
+    </div>
+  </div>
+  <p class="actions"><button class="primary">Save details</button><a class="button quiet" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}">Cancel</a></p>
+</form>
+{{end}}
+
+<div class="card-body">
+<div class="card-side">
+{{if (ne $.chat nil)}}{{template "recipe_chat" .}}
+{{else}}
+{{end}}<section class="recipe-section ingredients-section">
+  <h2 class="section-label">Ingredients</h2>
+  {{if (not $.ingredients)}}<p class="muted empty-section">No ingredients yet.{{if (not $.read_only)}} Add the first one below.{{end}}</p>{{end}}
+  <ul class="ingredient-list">
+    {{range $.ingredients}}
+    <li>
+      {{if $.read_only}}
+      <div class="ingredient-row">
+        <span class="ingredient-qty">{{.shown_quantity}}</span>
+        <span class="block-text">{{.text}}{{if .optional}} <em>(optional)</em>{{end}}</span>
+      </div>
+      {{else}}
+      <a class="block-link ingredient-row" data-edit-block="{{.id}}" hx-boost="false" href="{{link "/recipes/" $.recipe.id "?edit=" .id $.scale.query "#edit-" .id}}">
+        <span class="ingredient-qty">{{.shown_quantity}}</span>
+        <span class="block-text">{{.text}}{{if .optional}} <em>(optional)</em>{{end}}</span>
+      </a>
+      <form id="edit-{{.id}}" class="edit-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks/" .id}}" hx-swap="innerHTML show:none" {{if (not .editing)}}hidden{{end}}>
+        <label>Name<input name="text" value="{{.text}}" required></label>
+        <label class="inline">Quantity <input name="quantity" value="{{.quantity}}"></label>
+        <label class="inline">Unit <input name="unit" value="{{.unit}}"></label>
+        <label><input type="checkbox" name="optional" {{if .optional}}checked{{end}}> Optional</label>
+        <p class="actions"><button>Save</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .id "/move/up"}}" aria-label="Move ingredient up">↑</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .id "/move/down"}}" aria-label="Move ingredient down">↓</button><a class="button quiet" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}" data-edit-cancel="{{.id}}" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .id "/delete"}}" data-confirm="Delete this ingredient? This cannot be undone.">Delete ingredient</button></p>
+      </form>
+      {{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{if (not $.read_only)}}
+  <details class="add-block"{{if (not $.ingredients)}} open{{end}}>
+    <summary>Add ingredient</summary>
+    <form class="add-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks"}}" data-busy-label="Adding…" hx-swap="innerHTML show:none">
+      <input type="hidden" name="section" value="ingredient">
+      <label>Name<input name="text" required placeholder="e.g. plain flour"></label>
+      <label class="inline">Quantity <input name="quantity" placeholder="200"></label>
+      <label class="inline">Unit <input name="unit" placeholder="g"></label>
+      <label><input type="checkbox" name="optional"> Optional</label>
+      <p class="actions"><button class="primary">Add ingredient</button></p>
+    </form>
+  </details>
+  {{end}}
+</section>
+</div>
+
+<section class="recipe-section method-section">
+  <h2 class="section-label">Method</h2>
+  {{if (not $.steps)}}<p class="muted empty-section">No steps yet.{{if (not $.read_only)}} Add the first one below.{{end}}</p>{{end}}
+  <ol class="step-list">
+  {{range $.steps}}
+  <li class="step-group">
+    <article class="block step-block">
+      {{if $.read_only}}
+      <p class="block-link block-static"><span class="block-index">{{(add .block.position 1)}}</span><span class="block-text">{{.block.text}}</span></p>
+      {{else}}
+      <a class="block-link" data-edit-block="{{.block.id}}" hx-boost="false" href="{{link "/recipes/" $.recipe.id "?edit=" .block.id $.scale.query "#edit-" .block.id}}">
+        <span class="block-index">{{(add .block.position 1)}}</span><span class="block-text">{{.block.text}}</span>
+      </a>
+      <form id="edit-{{.block.id}}" class="edit-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks/" .block.id}}" hx-swap="innerHTML show:none" {{if (not .block.editing)}}hidden{{end}}>
+        <label>Step<textarea name="text" required>{{.block.text}}</textarea></label>
+        <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="500 ml water">{{.ingredients_text}}</textarea></label>
+        <p class="actions"><button>Save</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .block.id "/move/up"}}" aria-label="Move step up">↑</button><button class="move" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .block.id "/move/down"}}" aria-label="Move step down">↓</button><a class="button quiet" href="{{link "/recipes/" $.recipe.id $.scale.page_query}}" data-edit-cancel="{{.block.id}}" hx-boost="false">Cancel</a></p>
+        <p class="actions edit-danger"><button class="danger" formaction="{{link "/recipes/" $.recipe.id "/blocks/" .block.id "/delete"}}" data-confirm="Delete this step? This cannot be undone.">Delete step</button></p>
+      </form>
+      {{end}}
+    </article>
+    {{template "step_ingredients" .}}
+    {{if (ne .moment nil)}}{{template "step_moment" .moment}}{{else}}{{end}}
+  </li>
+  {{end}}
+  </ol>
+  {{if $.moments_pending}}
+  
+  <p class="muted step-moments-note" data-moments-pending="{{$.recipe.id}}">Finding step moments in the video… <a href="{{link "/recipes/" $.recipe.id $.scale.page_query}}">Check again</a><span hidden hx-get="{{link "/recipes/" $.recipe.id $.scale.page_query}}" hx-trigger="every 3s" hx-target="body" hx-swap="innerHTML show:none" hx-indicator="this" data-swap-when-gone="[data-moments-pending]" data-poll-unless-editing></span></p>
+  {{else if $.can_find_moments}}
+  <form class="step-moments-note" method="post" action="{{link "/recipes/" $.recipe.id "/moments/capture"}}" data-busy-label="Starting…" hx-swap="innerHTML show:none">
+    <p class="muted">This recipe has no video step moments yet.</p>
+    <button class="compact">Find step moments in the video</button>
+  </form>
+  {{end}}
+  {{if (not $.read_only)}}
+  <details class="add-block"{{if (not $.steps)}} open{{end}}>
+    <summary>Add step</summary>
+    <form class="add-form" method="post" action="{{link "/recipes/" $.recipe.id "/blocks"}}" data-busy-label="Adding…" hx-swap="innerHTML show:none">
+      <input type="hidden" name="section" value="step">
+      <label>Step<textarea name="text" required placeholder="e.g. Whisk the eggs until pale"></textarea></label>
+      <label>Ingredients used <span class="field-help">(one exact amount per line)</span><textarea class="compact-textarea" name="step_ingredients" placeholder="2 eggs"></textarea></label>
+      <p class="actions"><button class="primary">Add step</button></p>
+    </form>
+  </details>
+  {{end}}
+</section>
+</div>
+
+{{if (ne $.notes nil)}}{{template "recipe_notes" $.notes}}{{end}}
+
+{{if (not $.read_only)}}
+<section class="thumb-manage" id="dish-photo"{{if (eq $.thumb_state "pending")}} data-thumb-pending="{{$.recipe.id}}"{{end}}>
+  <h2 class="section-label">Dish photo</h2>
+  {{if (eq $.thumb_state "pending")}}
+  
+  <p class="muted">Picking new frames from the video… <a href="{{link "/recipes/" $.recipe.id}}">Check again</a><span hidden hx-get="{{link "/recipes/" $.recipe.id}}" hx-trigger="every 3s" hx-target="closest .thumb-manage" hx-select=".thumb-manage" hx-swap="outerHTML show:none" hx-indicator="this" data-swap-when-gone="[data-thumb-pending]" data-poll-unless-editing></span></p>
+  {{else if (eq $.thumb_state "choosing")}}
+  <p class="muted">Fresh frames from the video are ready. Pick one, or discard them.</p>
+  <form method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/choose"}}" hx-swap="innerHTML show:none">
+    <div class="thumb-options">
+      {{range $i, $option := $.thumb_options}}
+      <label class="thumb-option">
+        <input type="radio" name="choice" value="{{.index}}"{{if (eq $i 0)}} checked{{end}}>
+        <img src="{{link "/recipes/" $.recipe.id "/candidate/" .index}}" alt="Frame about {{.seconds}} seconds into the video">
+        <span>~{{.seconds}}s</span>
+      </label>
+      {{end}}
+    </div>
+    <p class="actions"><button class="primary">Save choice</button></p>
+  </form>
+  <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/discard"}}" hx-swap="innerHTML show:none"><button>Discard these frames</button></form>
+  {{else}}
+  {{if (not $.has_photo)}}<p class="muted">No dish photo yet. Upload one{{if $.can_pick_video_frames}}, or pick frames from the video{{end}}.</p>{{end}}
+  <div class="thumb-actions">
+    
+    <form class="inline thumb-upload" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/upload"}}" enctype="multipart/form-data" hx-boost="false">
+      <input type="file" name="image" accept="image/jpeg,image/png,image/webp" required aria-label="Photo file">
+      <button class="compact">Upload photo</button>
+    </form>
+    {{if $.can_pick_video_frames}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/recompute"}}" hx-swap="innerHTML show:none"><button class="compact">Pick new frames from the video</button></form>
+    {{end}}
+    {{if $.has_photo}}
+    <form class="inline" method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/remove"}}" hx-swap="innerHTML show:none"><button class="compact danger">Remove photo</button></form>
+    {{end}}
+  </div>
+  {{end}}
+</section>
+{{end}}
+{{else}}
+
+<section class="chart-view" hx-target=".paper" hx-select=".paper" hx-swap="outerHTML show:none" hx-replace-url="true">
+  <div class="chart-heading">
+    <div><p class="eyebrow">Cooking flow</p><h2>Ingredients into actions</h2></div>
+    {{if (eq $.chart.detail nil)}}{{if (gt $.chart.step_count 0)}}<a class="button primary" href="{{link "/recipes/" $.recipe.id "?view=chart&step=1" $.scale.query}}">Start cooking</a>{{end}}
+    {{else}}<a class="button" href="{{link "/recipes/" $.recipe.id "?view=chart" $.scale.query}}">Exit</a>{{end}}
+  </div>
+  <p class="chart-help">Select an action to focus its ingredients, instruction, and timer.</p>
+  <div class="chart-scroll" tabindex="0" role="region" aria-label="Cooking-flow chart">
+    <div class="chart-table" role="group" aria-label="Recipe ingredients and cooking stages" style="--chart-steps: {{$.chart.step_count}}; --chart-rows: {{(len $.chart.leaves)}}">
+      {{range $.chart.leaves}}
+      <div class="chart-leaf{{if .active}} is-active{{end}}{{if .dimmed}} is-dimmed{{end}}" style="grid-column: 1; grid-row: {{(add .row 1)}}">{{.label}}</div>
+      {{end}}
+      {{range $.chart.cells}}
+      <a class="chart-cell{{if .active}} is-active{{end}}{{if .dimmed}} is-dimmed{{end}}" href="{{.href}}"{{if .active}} aria-current="step"{{end}} style="grid-column: {{(add .step 1)}}; grid-row: {{(add .row 1)}} / span {{.span}}"><span>{{.label}}</span></a>
+      {{end}}
+    </div>
+  </div>
+  {{if (gt (len $.chart.unlinked) 0)}}<p class="chart-unlinked"><strong>Ingredients not linked to a step:</strong>{{range $.chart.unlinked}} <span>{{.}}</span>{{end}}</p>{{end}}
+  {{if (eq $.chart.detail nil)}}
+  {{if (gt $.chart.step_count 0)}}
+  <p class="chart-overview">Choose any segment above, or start at step 1.</p>
+  {{else}}
+  <p class="chart-overview">Add method steps on the card to see how ingredients flow into each action.</p>
+  {{end}}
+  {{else}}
+  <article class="chart-detail" data-chart-detail data-timer-seconds="{{$.chart.detail.timer_seconds}}">
+    <p class="eyebrow">Step {{$.chart.detail.step}}</p>
+    <h3>{{$.chart.detail.text}}</h3>
+    {{if (gt (len $.chart.detail.additions) 0)}}<p class="chart-additions"><strong>Add:</strong>{{range $.chart.detail.additions}} <span>{{.}}</span>{{end}}</p>{{end}}
+    {{if (ne $.chart.detail.moment nil)}}{{template "step_moment" $.chart.detail.moment}}{{else}}{{end}}
+    {{if (gt $.chart.detail.timer_seconds 0)}}<p class="chart-timer"><span data-timer-value>{{(div $.chart.detail.timer_seconds 60)}}:{{if (lt (mod $.chart.detail.timer_seconds 60) 10)}}0{{end}}{{(mod $.chart.detail.timer_seconds 60)}}</span> timer</p>{{end}}
+    <p class="visually-hidden" aria-live="polite" data-timer-announce></p>
+    <p class="chart-controls">
+      {{if $.chart.detail.has_previous}}<a class="button" data-chart-back href="{{$.chart.detail.previous_href}}">← Back</a>{{else}}<span class="button is-disabled">← Back</span>{{end}}
+      {{if $.chart.detail.has_next}}<a class="button primary" data-chart-next href="{{$.chart.detail.next_href}}">Next →</a>{{else}}<span class="button is-disabled">Next →</span>{{end}}
+      <a class="button" href="{{link "/recipes/" $.recipe.id "?view=chart" $.scale.query}}">Exit</a>
+    </p>
+  </article>
+  {{end}}
+</section>
+{{end}}
+<section class="print-standard" aria-label="Printable recipe">
+  <h2>Ingredients</h2>
+  <ul>{{range $.ingredients}}<li>{{if (ne .shown_quantity "")}}{{.shown_quantity}} {{end}}{{.text}}</li>{{end}}</ul>
+  <h2>Method</h2>
+  <ol>{{range $.steps}}<li>{{.block.text}}</li>{{end}}</ol>
+</section>
+</article>
+{{if (not $.read_only)}}
+
+<div class="photo-prompt" data-photo-prompt role="dialog" aria-modal="true" aria-labelledby="photo-prompt-title" hidden>
+  <div class="photo-prompt-card">
+    <h2 id="photo-prompt-title">{{if $.has_photo}}Change dish photo{{else}}Add dish photo{{end}}</h2>
+    <p class="muted">Choose an image from your device, or take a new photo.</p>
+    <form method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/upload"}}" enctype="multipart/form-data" hx-boost="false">
+      <label class="button primary photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/jpeg,image/png,image/webp" data-photo-file>
+        <span>Upload image</span>
+      </label>
+    </form>
+    <form method="post" action="{{link "/recipes/" $.recipe.id "/thumbnail/upload"}}" enctype="multipart/form-data" hx-boost="false">
+      <label class="button photo-prompt-option">
+        <input class="visually-hidden" type="file" name="image" accept="image/*" capture="environment" data-photo-file>
+        <span>Take photo</span>
+      </label>
+    </form>
+    <button class="quiet photo-prompt-cancel" type="button" data-photo-close>Cancel</button>
+  </div>
+</div>
+{{end}}
+{{end}}

@@ -1,0 +1,15 @@
+/// `textdiff`: pure chat diffing, proposal view, validation and labels. No
+/// capabilities; `textdiff_tests` holds the ported and regression tests.
+Package {
+    name: "textdiff"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "recipe", source: .Path { path: "../recipe" } },
+        Dep { name: "scale", source: .Path { path: "../scale" } },
+    ]
+    batches: [
+        Batch { name: "textdiff", include: ["pkg/textdiff/*.blood"], exclude: ["pkg/textdiff/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/textdiff/*_tests.blood"] }
+    ]
+}

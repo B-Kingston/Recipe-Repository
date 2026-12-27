@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server:
+    name: Server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BANDAGE_VERSION: v0.2.0
+      BANDAGE_SHA256: 43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@0d07ddcf89721ce27cff19f8a346029fc0f28937 # v0.0.22
+      - name: Install Clang, lld and what the tests run
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld ffmpeg python3-pil
+      - name: Install bandage
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/bandage.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/anveld-dev/bandage/releases/download/$BANDAGE_VERSION/bandage-linux-x86_64.tar.gz"
+          echo "$BANDAGE_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" bandage
+      - run: blood pkg fetch
+      - run: blood check
+      - name: Lint
+        run: find pkg -name '*.blood' ! -name '*_tests.blood' -print0 | xargs -0 blood lint
+      - name: Dead code, duplication and complexity
+        run: '"$RUNNER_TEMP/bandage"'
+      - name: Test
+        # The largest import tests take over a minute in a normal build. An optimised one refuses
+        # the tests that simulate time.
+        run: blood test --timeout 300
+
+  web:
+    name: Browser code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          docker run --rm -v "$PWD":/app -w /app node:22.23.4-bookworm-slim \
+            sh -c 'npm ci && npm run typecheck && npm run build:web'
+
+  image:
+    name: Production image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t recipes .
+      - name: Start it and wait for /healthz
+        run: |
+          set -euo pipefail
+          docker run -d --name recipes -p 3000:3000 recipes
+          for _ in $(seq 30); do
+            if curl -fsS http://127.0.0.1:3000/healthz; then exit 0; fi
+            sleep 1
+          done
+          docker logs recipes
+          exit 1

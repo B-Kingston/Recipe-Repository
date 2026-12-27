@@ -1,0 +1,49 @@
+/// Video import progress page (templates/media_import_run.html).
+namespace views
+
+@derive(std.Json)
+pub struct ImportSourceView {
+    pub key: str
+    pub label: str
+    pub state: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct MediaImportRunView {
+    pub account_menu: Option<AccountMenu>
+    pub run_id: str
+    pub finished: bool
+    pub draft_url: Option<str>
+    pub use_description: bool
+    pub use_audio: bool
+    pub use_ocr: bool
+    pub evidence: DebugUrlView
+    pub sources: Vec<ImportSourceView>
+    pub retry_url: str
+}
+
+pub fn ImportSourceView.to_value(move s: ImportSourceView) -> html_template.Value {
+    html_template.Value.map([
+        ("key", v_str(s.key)),
+        ("label", v_str(s.label)),
+        ("state", v_str(s.state)),
+        ("detail", v_str(s.detail)),
+    ])
+}
+pub fn MediaImportRunView.to_value(move view: MediaImportRunView) -> html_template.Value {
+    let sources: Vec<html_template.Value> = Vec.with_capacity(view.sources.len())
+    for s in move view.sources { sources.push(s.to_value()) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("run_id", v_url_trusted(view.run_id)),
+        ("finished", v_bool(view.finished)),
+        ("draft_url", opt_filtered_url(view.draft_url)),
+        ("use_description", v_bool(view.use_description)),
+        ("use_audio", v_bool(view.use_audio)),
+        ("use_ocr", v_bool(view.use_ocr)),
+        ("evidence", view.evidence.to_value()),
+        ("sources", v_list(move sources)),
+        ("retry_url", v_url_filtered(view.retry_url)),
+    ])
+}

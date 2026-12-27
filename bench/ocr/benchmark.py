@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Benchmark production RapidOCR on one frame set.
 
-The screenshots are selected by src/media.rs and uniformly thinned to at most
+The screenshots are selected by pkg/media and uniformly thinned to at most
 160 frames. RapidOCR's tiny ONNX models are run once for the complete set.
 
 Example (inside the media Docker image):

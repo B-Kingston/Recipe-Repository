@@ -1,0 +1,200 @@
+namespace secure;
+
+/// Sanitised cryptography failure. It never carries password, salt, tag or other secret bytes.
+/// `Busy` means no Argon2 work was done (permit queue full): it is not a failed sign-in and must
+/// not count against sign-in rate limits (answer 503 instead).
+@derive(Copy, std.Eq, std.Show)
+pub enum CryptoError {
+    Argon2Parameters,
+    Argon2Failed,
+    MalformedPhc,
+    UnsupportedPhc,
+    InputTooLong,
+    InvalidBase64,
+    RandomFailed,
+    Busy,
+}
+
+/// Password hashing with Argon2id over Blood's `std.crypto`, with a live layer that bounds
+/// concurrent Argon2 calls.
+///
+/// `hash_password` produces a `$argon2id$v=19$m=19456,t=2,p=1$...$...` PHC string.
+/// `verify_password_checked` returns false for a wrong password or any malformed/unsupported PHC
+/// string and never treats input as a trap; it fails only with `Busy` when the waiting queue is
+/// full (neither a failure nor a rate-limit hit).
+pub shareable service Crypto {
+    fn hash_password(password: str) -> str fails { CryptoError };
+    /// Checks `password` against a stored PHC hash, surfacing `CryptoError.Busy` when too many
+    /// sign-ins are already queued.
+    fn verify_password_checked(password: str, stored: str) -> bool fails { CryptoError };
+    /// Sign-in check with a dummy Argon2 cost for an unknown account (`None`).
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { CryptoError };
+}
+
+/// Observability for the live layer's Argon2 concurrency bound.
+pub shareable service CryptoStats {
+    fn in_flight() -> u64;
+    fn max_in_flight() -> u64;
+    /// Callers currently queued for an Argon2 permit.
+    fn waiting() -> u64;
+}
+
+/// Concurrent Argon2 operations (19 MiB each at the password hashing default).
+pub const ARGON2_DEFAULT_MAX_CONCURRENT: u64 = 2u64;
+/// Largest Argon2 memory cost this package accepts (256 MiB), before working memory allocation.
+pub const ARGON2_MAX_MEM_KIB: u32 = 262_144u32;
+/// Largest iteration count this package accepts.
+pub const ARGON2_MAX_ITERATIONS: u32 = 16u32;
+/// Largest parallelism this package accepts.
+pub const ARGON2_MAX_PARALLELISM: u32 = 16u32;
+/// Largest Argon2 output length this package accepts.
+pub const ARGON2_MAX_OUT_LEN: u64 = 64u64;
+/// Largest accepted salt input length.
+pub const ARGON2_MAX_SALT_LEN: u64 = 64u64;
+/// Largest accepted password/secret/AAD length (1 MiB).
+pub const INPUT_MAX_BYTES: u64 = 1_048_576u64;
+
+/// Password hashing parameters matching `argon2` crate 0.5 `Argon2::default()`.
+pub const PASSWORD_MEM_KIB: u32 = 19_456u32;
+pub const PASSWORD_ITERATIONS: u32 = 2u32;
+pub const PASSWORD_PARALLELISM: u32 = 1u32;
+pub const PASSWORD_SALT_BYTES: u64 = 16u64;
+pub const PASSWORD_TAG_BYTES: u64 = 32u64;
+
+/// Most sign-in callers that may wait for an Argon2 permit before `Busy`.
+pub const MAX_WAITING_ARGON2: u64 = 16u64;
+
+priv fn update_max(max_seen: std.sync.Atomic<u64>, cur: u64) {
+    loop (seen: u64 = std.sync.Atomic.load(max_seen, std.sync.Ordering.Acquire)) {
+        if cur <= seen { break }
+        let (_, won) = std.sync.Atomic.compare_exchange(max_seen, seen, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if won { break }
+        continue(seen)
+    }
+}
+
+priv fn begin_gate(
+    sem: std.sync.Semaphore,
+    waiters: std.sync.Atomic<u64>,
+    active: std.sync.Atomic<u64>,
+    max_seen: std.sync.Atomic<u64>,
+) fails { CryptoError } {
+    let queued: u64 = std.sync.Atomic.fetch_add(waiters, 1u64, std.sync.Ordering.Acquire).wrapping_add(1u64)
+    if queued > MAX_WAITING_ARGON2 {
+        let _ = std.sync.Atomic.fetch_sub(waiters, 1u64, std.sync.Ordering.Release)
+        fail CryptoError.Busy
+    }
+    defer { let _ = std.sync.Atomic.fetch_sub(waiters, 1u64, std.sync.Ordering.Release) }
+    sem.acquire(1u64)
+    let cur: u64 = std.sync.Atomic.fetch_add(active, 1u64, std.sync.Ordering.Acquire).wrapping_add(1u64)
+    update_max(max_seen, cur)
+}
+
+priv fn end_gate(sem: std.sync.Semaphore, active: std.sync.Atomic<u64>) {
+    let _ = std.sync.Atomic.fetch_sub(active, 1u64, std.sync.Ordering.Release)
+    sem.release(1u64)
+}
+
+pub layer Crypto.Live: Crypto, CryptoStats needs { std.sys.Random } {
+    let sem: std.sync.Semaphore = std.sync.Semaphore.new(ARGON2_DEFAULT_MAX_CONCURRENT)
+    let waiters: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let max_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn hash_password(password: str) -> str fails { CryptoError } {
+        begin_gate(sem, waiters, active, max_seen)?
+        defer end_gate(sem, active)
+        hash_password_core(password)?
+    }
+
+    fn verify_password_checked(password: str, stored: str) -> bool fails { CryptoError } {
+        begin_gate(sem, waiters, active, max_seen)?
+        defer end_gate(sem, active)
+        verify_password_core(password, stored)
+    }
+
+    fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { CryptoError } {
+        begin_gate(sem, waiters, active, max_seen)?
+        defer end_gate(sem, active)
+        match stored {
+            .Some(hash) => verify_password_core(password, hash),
+            .None => verify_or_dummy_core(password),
+        }
+    }
+
+    fn in_flight() -> u64 {
+        std.sync.Atomic.load(active, std.sync.Ordering.Acquire)
+    }
+    fn max_in_flight() -> u64 {
+        std.sync.Atomic.load(max_seen, std.sync.Ordering.Acquire)
+    }
+    fn waiting() -> u64 {
+        std.sync.Atomic.load(waiters, std.sync.Ordering.Acquire)
+    }
+}
+
+priv const UNKNOWN_USER_SALT: [u8; 16] = [0u8; 16];
+
+priv fn verify_or_dummy_core(password: str) -> bool {
+    let computed: Vec<u8> = try {
+        argon2_core(
+            password,
+            UNKNOWN_USER_SALT,
+            PASSWORD_MEM_KIB,
+            PASSWORD_ITERATIONS,
+            PASSWORD_PARALLELISM,
+            PASSWORD_TAG_BYTES,
+        )?
+    } catch {
+        CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc
+            | CryptoError.UnsupportedPhc | CryptoError.InputTooLong | CryptoError.InvalidBase64
+            | CryptoError.RandomFailed | CryptoError.Busy => return false,
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut computed)
+    false
+}
+
+priv fn validate_argon2_inputs(
+    password: [u8],
+    salt: [u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out_len: u64,
+) fails { CryptoError } {
+    if mem_kib == 0u32 || mem_kib > ARGON2_MAX_MEM_KIB { fail CryptoError.Argon2Parameters }
+    if iterations == 0u32 || iterations > ARGON2_MAX_ITERATIONS { fail CryptoError.Argon2Parameters }
+    if parallelism == 0u32 || parallelism > ARGON2_MAX_PARALLELISM { fail CryptoError.Argon2Parameters }
+    if mem_kib.to_u64() < parallelism.to_u64() * 8u64 { fail CryptoError.Argon2Parameters }
+    if out_len < 4u64 || out_len > ARGON2_MAX_OUT_LEN { fail CryptoError.Argon2Parameters }
+    if salt.len < 8u64 || salt.len > ARGON2_MAX_SALT_LEN { fail CryptoError.Argon2Parameters }
+    if password.len > INPUT_MAX_BYTES { fail CryptoError.InputTooLong }
+}
+
+priv fn argon2_core(
+    password: [u8],
+    salt: [u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    out_len: u64,
+) -> Vec<u8> fails { CryptoError } {
+    validate_argon2_inputs(password, salt, mem_kib, iterations, parallelism, out_len)?
+    let params = std.crypto.Argon2Params {
+        mem_kib,
+        iterations,
+        parallelism,
+        variant: std.crypto.Argon2Variant.Argon2id,
+    }
+    try {
+        std.crypto.argon2(password, salt, b"", b"", params, out_len)?
+    } catch {
+        std.crypto.Argon2Error.InvalidParallelism
+            | std.crypto.Argon2Error.InvalidIterations
+            | std.crypto.Argon2Error.MemoryTooSmall
+            | std.crypto.Argon2Error.SaltTooShort
+            | std.crypto.Argon2Error.TagTooShort
+            | std.crypto.Argon2Error.TagTooLong => fail CryptoError.Argon2Parameters,
+        _ => fail CryptoError.Argon2Failed,
+    }
+}

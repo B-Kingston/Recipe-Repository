@@ -1,0 +1,262 @@
+namespace secure
+
+test "password PHC round trip rejects wrong and malformed" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let phc: str = Crypto.hash_password("correct horse battery staple")?
+        assert phc.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert Crypto.verify_password_checked("correct horse battery staple", phc)?
+        assert !Crypto.verify_password_checked("wrong", phc)?
+        assert !Crypto.verify_password_checked("correct horse battery staple", "not a phc string")?
+        assert !Crypto.verify_password_checked("x", "$$argon2id$$v=19$$m=0,t=2,p=1$$c2FsdHNhbHRzYWx0c2FsdA$$c2FsdA")?
+    }
+}
+
+test "out-of-cap and malformed PHC strings are refused without a trap" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        for bad in [
+            "$$argon2id$$v=19$$m=262145,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=17,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=4294967295,t=4294967295,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=256,t=1,p=17$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=4294967295,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=4294967295$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=7,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$c2hvcnQ$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIz",
+            "", "plain", "$$argon2id$$v=19$$m=19456,t=2,p=1$$c2FsdA", "$$argon2i$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=18$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1,q=2$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=0,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=4294967295,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$!!!$$MTIzNDU2Nzg",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$!!!",
+            "$$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg$$extra",
+            "$$argon2id$$v=19$$m=999999999999999999999,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+            " $$argon2id$$v=19$$m=32,t=1,p=1$$MTIzNDU2Nzg$$MTIzNDU2Nzg",
+        ] {
+            assert !Crypto.verify_password_checked("password", bad)?
+        }
+        let phc: str = Crypto.hash_password("")?
+        assert phc.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert Crypto.verify_password_checked("", phc)?
+        assert !Crypto.verify_password_checked("x", phc)?
+    }
+}
+
+test "live hashes use fresh random salts" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, Crypto.Live } {
+        let h1: str = Crypto.hash_password("same password")?
+        let h2: str = Crypto.hash_password("same password")?
+        assert h1 != h2
+        assert Crypto.verify_password_checked("same password", h1)?
+        assert Crypto.verify_password_checked("same password", h2)?
+    }
+}
+
+test "verify_or_dummy checks known accounts and charges unknown accounts" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Live, Crypto.Live } {
+        let phc: str = Crypto.hash_password("right")?
+        assert Crypto.verify_or_dummy(Option.Some(phc.clone()), "right")?
+        let t_wrong: u64 = std.sys.Clock.now()
+        assert !Crypto.verify_or_dummy(Option.Some(phc.clone()), "wrong")?
+        let wrong_ns: u64 = std.sys.Clock.now() - t_wrong
+        let t_dummy: u64 = std.sys.Clock.now()
+        let unknown: bool = Crypto.verify_or_dummy(Option.None, "right")?
+        let dummy_ns: u64 = std.sys.Clock.now() - t_dummy
+        assert !unknown
+        assert wrong_ns > 0u64
+        assert dummy_ns > 0u64
+        assert dummy_ns >= wrong_ns / 3u64
+        assert dummy_ns <= std.u64.saturating_mul(wrong_ns, 3u64)
+    }
+}
+
+priv fn hash_one(i: u64) -> bool needs { Crypto } {
+    try {
+        let phc: str = Crypto.hash_password("batch-$i")?
+        Crypto.verify_password_checked("batch-$i", phc)?
+    } catch { CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.RandomFailed | CryptoError.Busy => false }
+}
+
+test "default sign-in Argon2 concurrency limit is two" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Crypto.Live } {
+        let results: Vec<bool> = scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for i in 0..8u64 {
+                let t: std.tasks.Task<bool, std.tasks.NoError> = fork { hash_one(i) }
+                tasks.push_linear(move t)
+            }
+            let out: Vec<bool> = []
+            for t in move tasks {
+                out.push(std.tasks.Task.join<bool, std.tasks.NoError>(move t).ok() ?? false)
+            }
+            out
+        }
+        for ok in results { assert ok }
+        assert CryptoStats.max_in_flight() <= ARGON2_DEFAULT_MAX_CONCURRENT
+        assert CryptoStats.max_in_flight() <= 2u64
+        assert CryptoStats.in_flight() == 0u64
+    }
+}
+
+priv fn busy_probe(i: u64) -> str needs { Crypto } {
+    try {
+        let _ = Crypto.hash_password("wait-$i")?;
+        "ok"
+    } catch {
+        CryptoError.Busy => "busy",
+        CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.RandomFailed => "other",
+    }
+}
+
+test "sign-in waiting queue over 16 returns Busy without trapping" {
+    provide { std.sys.Random.Fixed, std.tasks.PoolTasks, Crypto.Live } {
+        let results: Vec<str> = scope {
+            let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in 0..32u64 {
+                let t: std.tasks.Task<str, std.tasks.NoError> = fork { busy_probe(i) }
+                tasks.push_linear(move t)
+            }
+            let out: Vec<str> = []
+            for t in move tasks {
+                out.push(std.tasks.Task.join<str, std.tasks.NoError>(move t).ok() ?? "other")
+            }
+            out
+        }
+        let busy: u64 = 0u64
+        let ok: u64 = 0u64
+        let other: u64 = 0u64
+        for r in results {
+            if r == "busy" { busy += 1u64 }
+            else if r == "ok" { ok += 1u64 }
+            else { other += 1u64 }
+        }
+        assert other == 0u64
+        assert busy > 0u64
+        assert ok > 0u64
+        assert CryptoStats.in_flight() == 0u64
+        assert CryptoStats.waiting() == 0u64
+    }
+}
+
+test "PHC version is enforced with an otherwise valid tag" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let v19: str = Crypto.hash_password("password")?
+        assert Crypto.verify_password_checked("password", v19)?
+        assert !Crypto.verify_password_checked("password", v19.replace("v=19", "v=18"))?
+    }
+}
+
+test "password verification releases its permit" {
+    provide { std.sys.Random.Fixed, Crypto.Live } {
+        let phc: str = Crypto.hash_password("release")?
+        assert CryptoStats.in_flight() == 0u64
+        assert Crypto.verify_password_checked("release", phc)?
+        assert CryptoStats.in_flight() == 0u64
+        assert Crypto.verify_or_dummy(Option.Some(phc.clone()), "release")?
+        assert CryptoStats.in_flight() == 0u64
+        assert !Crypto.verify_or_dummy(Option.None, "release")?
+        assert CryptoStats.in_flight() == 0u64
+        assert CryptoStats.waiting() == 0u64
+    }
+}
+
+priv fn test_hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10u64 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10u64 }
+    0u64
+}
+
+priv fn test_parse_hex(text: str) -> u64 {
+    let v: u64 = 0u64
+    for i in 0..text.len {
+        let d: u64 = test_hex_nibble(text.byte(i))
+        v = v.wrapping_mul(16u64).wrapping_add(d)
+    }
+    v
+}
+
+priv fn test_readable_regions() -> Vec<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(u64, u64)> = []
+    let maps: str = std.sys.Fs.read_text("/proc/self/maps")?
+    for line in maps.lines() {
+        let fields: Vec<str> = std.text.split_whitespace(line)
+        if fields.len() < 2u64 { continue }
+        if fields[1u64].len == 0u64 || fields[1u64].byte(0u64) != 'r' { continue }
+        if line.contains("[stack") || line.contains("[vdso") || line.contains("[vvar")
+            || line.contains("[vsyscall") { continue }
+        if fields.len() >= 6u64 && !fields[5u64].starts_with("[heap") { continue }
+        let range: Vec<str> = fields[0u64].split("-")
+        if range.len() != 2u64 { continue }
+        let lo: u64 = test_parse_hex(range[0u64])
+        let hi: u64 = test_parse_hex(range[1u64])
+        if hi > lo { out.push((lo, hi - lo)) }
+    }
+    out
+}
+
+priv fn test_chunk_has_tag(data: [u8], pat: [u8; 16]) -> bool {
+    if data.len < 16u64 { return false }
+    let limit: u64 = data.len - 15u64
+    for i in 0..limit {
+        if (data[i] ^ 0xA5u8) == pat[0u64] {
+            let ok: bool = true
+            let k: u64 = 1u64
+            while k < 16u64 && ok {
+                if (data[i + k] ^ 0xA5u8) != pat[k] { ok = false } else { k += 1u64 }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn test_memory_has_tag(fd: std.os.Fd, regions: Vec<(u64, u64)>, pat: [u8; 16]) -> bool needs { std.sys.Fs } {
+    for r in regions {
+        let (start, total) = r
+        let off: u64 = 0u64
+        let stop: bool = false
+        while off < total && !stop {
+            let rem: u64 = total - off
+            let want: u64 = if rem > 262_144u64 { 262_144u64 } else { rem }
+            let chunk: Option<Vec<u8>> = try {
+                Option.Some(std.sys.Fs.read_exact_at(fd, start + off, want)?)
+            } catch { std.sys.IoError { .. } => Option.None }
+            if chunk is .Some(data0) {
+                let hit: bool = test_chunk_has_tag(data0.view_of(), pat)
+                std.crypto.Wipe.wipe_in_place(mut data0)
+                if hit { return true }
+                if want <= 16u64 { off = total } else { off += want - 15u64 }
+            } else {
+                off = total
+            }
+        }
+    }
+    false
+}
+
+test "password verification wipes the computed tag from memory" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, Crypto.Live } {
+        let phc: str = Crypto.hash_password("my-password-123456")?
+        let parts: Vec<str> = phc.split("$")
+        let last: str = parts[parts.len() - 1u64]
+        let raw: Vec<u8> = std.enc.base64_decode_vec(last, std.enc.Base64.StandardNoPad)?
+        assert raw.len() == 32u64
+        let pat: [u8; 16] = [0u8; 16]
+        for k in 0..16u64 { pat[k] = raw[k + 16u64] ^ 0xA5u8 }
+        let regions: Vec<(u64, u64)> = test_readable_regions()?
+        let fd: std.os.Fd = std.sys.Fs.open("/proc/self/mem", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Positive control: an allocated copy of the raw tag is found.
+        let needle: Vec<u8> = raw.clone()
+        assert needle.len() == 32u64
+        assert test_memory_has_tag(fd, regions, pat)
+        std.crypto.Wipe.wipe_in_place(mut needle)
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        assert Crypto.verify_password_checked("my-password-123456", phc)?
+        assert !test_memory_has_tag(fd, regions, pat)
+    }
+}

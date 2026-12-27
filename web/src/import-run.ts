@@ -1,7 +1,7 @@
 /* From Video import: replay the bounded run feed, then poll for new events.
  * The background job survives navigation and each raw channel is replaced
  * atomically when its backend stage reports, avoiding partial or unsafe HTML.
- * The plain summary words each source like `import_sources` in ai.rs. The
+ * The plain summary words each source like pkg/mediapages does. The
  * technical details remember whether they were left open, and while they
  * are closed a finished import opens its draft by itself. Polling stops once
  * the page has been swapped away. */

@@ -1,0 +1,79 @@
+{{template "base" .}}{{define "title"}}Importing video · Recipe Repository{{end}}{{define "content"}}
+<div class="media-import-progress" data-import-root data-import-finished="{{if $.finished}}1{{else}}0{{end}}" data-import-progress-state="{{$.evidence.status}}" data-import-progress-complete="{{if (ne $.draft_url nil)}}1{{else}}0{{end}}" data-events-url="/ai/import/{{$.run_id}}/events" data-frames-base="/ai/import/{{$.run_id}}/frames">
+  <div class="form-intro">
+    <p class="eyebrow">Cookbook / Video import</p>
+    <h1 data-import-heading>{{if (ne $.draft_url nil)}}Your recipe is ready{{else}}{{if (or (eq $.evidence.status "failed") $.finished)}}Import stopped{{else}}Importing the recipe{{end}}{{end}}</h1>
+    <p class="deck import-source-url"><a href="{{$.evidence.source_url_href}}" target="_blank" rel="noopener noreferrer">{{$.evidence.source_url}}</a></p>
+  </div>
+
+  <section class="panel import-progress" aria-labelledby="import-progress-heading">
+    <div class="import-progress-heading">
+      <strong id="import-progress-heading">Progress</strong>
+      <span class="muted" data-import-progress-copy aria-live="polite">Starting…</span>
+    </div>
+    <div class="import-progress-track" data-import-progressbar role="progressbar" aria-label="Video recipe import" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Starting">
+      <div class="import-progress-segment" data-progress-segment="extract"><span class="import-progress-fill" data-progress-fill="extract"></span></div>
+      <div class="import-progress-segment" data-progress-segment="clean"><span class="import-progress-fill" data-progress-fill="clean"></span></div>
+      <div class="import-progress-segment" data-progress-segment="generate"><span class="import-progress-fill" data-progress-fill="generate"></span></div>
+    </div>
+    <div class="import-progress-labels" aria-hidden="true">
+      <div class="import-progress-label"><span>1</span><strong>Watch the video</strong><em data-progress-status="extract">waiting</em></div>
+      <div class="import-progress-label"><span>2</span><strong>Pick out the recipe</strong><em data-progress-status="clean">waiting</em></div>
+      <div class="import-progress-label"><span>3</span><strong>Write the draft</strong><em data-progress-status="generate">waiting</em></div>
+    </div>
+    <ul class="import-found" aria-label="What the video gave">
+      {{range $.sources}}<li class="is-{{.state}}" data-found="{{.key}}"><strong>{{.label}}</strong><span data-found-detail>{{.detail}}</span></li>{{end}}
+    </ul>
+    <p class="error" role="alert" data-import-error{{if (eq $.evidence.error_message "")}} hidden{{end}}>{{$.evidence.error_message}}</p>
+    <p class="actions import-retry" data-import-retry{{if (ne $.evidence.status "failed")}} hidden{{end}}><a class="button primary" href="{{$.retry_url}}">Try again</a><a class="button" href="/settings" data-import-settings{{if (not $.evidence.error_settings)}} hidden{{end}}>Open Settings</a><a class="button" href="/recipes/new">Import another video</a></p>
+    <p class="actions import-ready" data-import-ready{{if (ne $.draft_url nil)}}{{else}} hidden{{end}}>
+      {{if (ne $.draft_url nil)}}<a class="button primary" data-import-draft href="{{$.draft_url}}">Review recipe</a>{{else}}<a class="button primary" data-import-draft href="#">Review recipe</a>{{end}}
+      <span class="muted" data-import-ready-copy></span>
+    </p>
+  </section>
+
+  <details class="import-details" data-import-details>
+    <summary>Technical details <span class="muted" data-import-notes-count>{{if (gt (len $.evidence.warnings) 0)}}· {{(len $.evidence.warnings)}} note{{if (ne (len $.evidence.warnings) 1)}}s{{end}}{{end}}</span></summary>
+    <p class="muted">Raw evidence from each stage, as the recipe cleaner and the draft model saw it. Stays here until the run expires.</p>
+    <p><strong>Status:</strong> <span class="codex-status import-overall-status" data-import-status>{{$.evidence.status}}</span></p>
+    <ul class="debug-warnings" data-import-warnings>{{range $.evidence.warnings}}<li>{{.}}</li>{{end}}</ul>
+    <div class="import-stage-grid">
+      <details class="panel import-stage" data-import-stage="description" data-stage-enabled="{{if $.use_description}}1{{else}}0{{end}}">
+        <summary><span>1</span> Caption / description <em data-stage-status>{{if $.use_description}}{{if (or (ne $.evidence.title "") (ne $.evidence.description ""))}}done{{else}}waiting{{end}}{{else}}skipped{{end}}</em></summary>
+        <div data-import-description>
+          {{if (ne $.evidence.duration_seconds nil)}}<p class="muted">Duration: {{$.evidence.duration_seconds}}s</p>{{else}}{{end}}
+          {{if (ne $.evidence.title "")}}<p><strong>{{$.evidence.title}}</strong></p>{{end}}
+          {{if (ne $.evidence.description "")}}<div class="debug-mono">{{$.evidence.description}}</div>{{else}}<p class="muted">{{if $.use_description}}Waiting for the post metadata…{{else}}This source was not selected.{{end}}</p>{{end}}
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="audio" data-stage-enabled="{{if $.use_audio}}1{{else}}0{{end}}">
+        <summary><span>2</span> Spoken audio <em data-stage-status>{{if $.use_audio}}{{if (ne $.evidence.transcript "")}}done{{else}}waiting{{end}}{{else}}skipped{{end}}</em></summary>
+        <div data-import-audio>{{if (ne $.evidence.transcript "")}}<div class="debug-mono">{{$.evidence.transcript}}</div>{{else}}<p class="muted">{{if $.use_audio}}Waiting for the audio transcript…{{else}}This source was not selected.{{end}}</p>{{end}}</div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="ocr" data-stage-enabled="{{if $.use_ocr}}1{{else}}0{{end}}">
+        <summary><span>3</span> On-screen text <em data-stage-status>{{if $.use_ocr}}{{if (gt (len $.evidence.captures) 0)}}done{{else}}waiting{{end}}{{else}}skipped{{end}}</em></summary>
+        <div data-import-ocr>
+          {{if (gt (len $.evidence.captures) 0)}}
+          <div class="table-scroll"><table class="debug-captures"><thead><tr><th>Frame</th><th>t</th><th>Recognised text</th><th>Raw engine reading</th></tr></thead><tbody>
+            {{range $.evidence.captures}}<tr><td class="debug-thumb">{{if (ne .image_url nil)}}<a href="{{.image_url}}" target="_blank"><img src="{{.image_url}}" alt="frame at {{.seconds}}s" loading="lazy"></a>{{else}}&mdash;{{end}}</td><td>{{.seconds}}s</td><td>{{if (ne .cleaned nil)}}{{.cleaned}}{{else}}<span class="debug-dropped">not kept</span>{{end}}</td><td class="debug-mono debug-raw">{{.raw}}</td></tr>{{end}}
+          </tbody></table></div>
+          {{else}}<p class="muted">{{if $.use_ocr}}Waiting for sampled frames and their on-screen text…{{else}}This source was not selected.{{end}}</p>{{end}}
+        </div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="cleaner">
+        <summary><span>4</span> Video cleaner <em data-stage-status>{{if (ne $.evidence.cleaned_recipe_text "")}}done{{else}}waiting{{end}}</em></summary>
+        <div data-import-cleaner>{{if (ne $.evidence.cleaned_recipe_text "")}}<div class="debug-mono">{{$.evidence.cleaned_recipe_text}}</div>{{else}}<p class="muted">Starts after the selected raw sources finish.</p>{{end}}</div>
+      </details>
+
+      <details class="panel import-stage" data-import-stage="draft">
+        <summary><span>5</span> Recipe draft <em data-stage-status>{{if (ne $.draft_url nil)}}done{{else}}waiting{{end}}</em></summary>
+        <p class="muted" data-import-draft-copy>{{if (ne $.draft_url nil)}}Ready for your review.{{else}}Starts after the cleaner has reduced the raw evidence to recipe facts.{{end}}</p>
+      </details>
+    </div>
+  </details>
+  <p class="muted import-leave">{{if (not $.finished)}}<noscript><a href="{{link "/ai/import/" $.run_id}}">Refresh</a> · </noscript>{{end}}<a href="/recipes/new">Import another video</a></p>
+</div>
+{{end}}

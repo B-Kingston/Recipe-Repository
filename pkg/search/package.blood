@@ -1,0 +1,24 @@
+/// `search`: library search by embedding similarity with a BM25 word fallback, the index
+/// refresh jobs and the live `home.Search` / `home.Sorter` layers (database accessors are
+/// `pkg/library`'s; video step moments and dish-thumbnail ranking are `pkg/media`'s).
+Package {
+    name: "search"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "embed", source: .Path { path: "../embed" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "home", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "library", source: .Path { path: "../library" }, caps: [.Clock, .Random] }
+        Dep { name: "recipe", caps: [] }
+        Dep { name: "scale", source: .Path { path: "../scale" }, caps: [] }
+        Dep { name: "settings", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sqlite", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "search", include: ["pkg/search/*.blood"], exclude: ["pkg/search/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/search/*_tests.blood"] }
+    ]
+}

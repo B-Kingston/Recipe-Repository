@@ -158,7 +158,6 @@ namespace Recipes {
   // htmx has collected the form's parameters by the time beforeRequest fires,
   // so clearing and disabling the box now cannot lose the question.
   document.addEventListener("htmx:beforeRequest", ((event: HtmxEvent) => {
-    if (typeof htmx === "undefined") return;
     const form = closest(event.detail.elt, "form.chat-ask");
     if (!form) return;
     const field = questionField(closest(form, ".recipe-chat"));

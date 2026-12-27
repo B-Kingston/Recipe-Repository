@@ -1,0 +1,42 @@
+/// The production `Library` layer: the sync writes of the `library` package.
+namespace syncstore
+
+priv fn applied(outcome: library.SyncApplyOutcome) fails { web.Error } {
+    if outcome is .Invalid(message) { fail web.Error.SyncInvalidRequest(message.clone()) }
+}
+
+pub layer Library.Real: Library needs { sqlite.Db, std.sys.Clock, std.sys.Random } {
+    fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: library.SyncedRecipe) fails { web.Error } {
+        provide { sqlite.SqlDb } { applied(db(try { library.apply_synced_recipe(tx, user_id, synced)? })?)? }
+    }
+
+    fn delete_synced_recipe(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } { db(try { library.delete_synced_recipe(tx, user_id, id)? })? }
+    }
+
+    fn apply_synced_version(tx: sql.Tx, user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) fails { web.Error } {
+        provide { sqlite.SqlDb } {
+            applied(db(try { library.apply_synced_version(tx, user_id, id, recipe_id, number, label, snapshot_json, created_at)? })?)?
+        }
+    }
+
+    fn delete_synced_version(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } { db(try { library.delete_synced_version(tx, user_id, id)? })? }
+    }
+
+    fn apply_synced_note(tx: sql.Tx, user_id: str, synced: library.SyncedNote) fails { web.Error } {
+        provide { sqlite.SqlDb } { applied(db(try { library.apply_synced_note(tx, user_id, synced)? })?)? }
+    }
+
+    fn delete_synced_note(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } { db(try { library.delete_synced_note(tx, user_id, id)? })? }
+    }
+
+    fn apply_synced_chat(tx: sql.Tx, user_id: str, synced: library.SyncedChat) fails { web.Error } {
+        provide { sqlite.SqlDb } { applied(db(try { library.apply_synced_chat(tx, user_id, synced)? })?)? }
+    }
+
+    fn delete_synced_chat(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error } {
+        provide { sqlite.SqlDb } { db(try { library.delete_synced_chat(tx, user_id, id)? })? }
+    }
+}

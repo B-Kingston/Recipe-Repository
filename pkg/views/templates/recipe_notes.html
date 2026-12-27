@@ -1,0 +1,40 @@
+
+<section class="recipe-notes" id="notes" aria-labelledby="notes-title">
+  <h2 class="section-label" id="notes-title">{{if (ne $.fixed_version nil)}}Notes about this version{{else}}Notes{{end}}</h2>
+  <p class="muted block-note">{{if (ne $.fixed_version nil)}}What you noted when you made this version. Notes about the whole recipe are on the recipe card.{{else}}How it went, what to change next time, a photo of the result. A note is about the whole recipe, or about the version you cooked. The recipe chat can read your notes.{{end}}</p>
+  {{if (ne $.notice "")}}<p class="notice" role="status">{{$.notice}}</p>{{end}}
+  {{if (not (not $.notes))}}
+  <ul class="note-list">
+    {{range $.notes}}
+    <li class="note" id="note-{{.id}}">
+      <p class="note-meta">{{.time}} · {{if (ne .version_link nil)}}<a href="{{link "/recipes/" $.recipe_id "/versions/" .version_link}}">{{.about}}</a>{{else}}{{.about}}{{end}}{{if .from_chat}} · From the chat{{end}}</p>
+      {{if (ne .body "")}}<p class="note-body">{{.body}}</p>{{end}}
+      {{if .has_photo}}<a class="note-photo" href="{{link "/recipes/" $.recipe_id "/notes/" .id "/photo"}}" data-still-viewer hx-boost="false"><img src="{{link "/recipes/" $.recipe_id "/notes/" .id "/photo"}}" alt="Photo kept with this note, {{.time}}" loading="lazy"></a>{{end}}
+      <details class="note-edit">
+        <summary>Edit</summary>
+        <form method="post" action="{{link "/recipes/" $.recipe_id "/notes/" .id}}" hx-swap="innerHTML show:none">
+          <input type="hidden" name="back" value="{{$.back}}">
+          <label>Note<textarea class="compact-textarea" name="body" maxlength="4000">{{.body}}</textarea></label>
+          <label>About<select name="about">{{range .choices}}<option value="{{.value}}"{{if .selected}} selected{{end}}>{{.label}}</option>{{end}}</select></label>
+          <p class="actions"><button class="primary">Save note</button><button class="danger" formaction="{{link "/recipes/" $.recipe_id "/notes/" .id "/delete"}}" data-confirm="Delete this note{{if .has_photo}} and its photo{{end}}? This cannot be undone.">Delete note</button></p>
+        </form>
+      </details>
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  <details class="add-block"{{if (not $.notes)}} open{{end}}>
+    <summary>Add note</summary>
+    <form class="add-form" method="post" action="{{link "/recipes/" $.recipe_id "/notes"}}" enctype="multipart/form-data" hx-boost="false" data-busy-label="Saving…">
+      <input type="hidden" name="back" value="{{$.back}}">
+      <label>Note<textarea class="compact-textarea" name="body" maxlength="4000" placeholder="e.g. Too salty with a whole stock cube. Use half next time."></textarea></label>
+      <div class="field-pair">
+        <label>Photo <span class="field-help">(optional)</span><input type="file" name="photo" accept="image/*"></label>
+        {{if (ne $.fixed_version nil)}}<input type="hidden" name="about" value="{{$.fixed_version}}">
+        {{else}}<label>About<select name="about">{{range $.choices}}<option value="{{.value}}"{{if .selected}} selected{{end}}>{{.label}}</option>{{end}}</select></label>
+        {{end}}
+      </div>
+      <p class="actions"><button class="primary">Add note</button></p>
+    </form>
+  </details>
+</section>

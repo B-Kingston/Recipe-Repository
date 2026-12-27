@@ -1,0 +1,12 @@
+/// `scale`: servings scaling for recipe amounts, pure Blood with no capabilities.
+/// `scale_tests` holds the ported Rust tests.
+Package {
+    name: "scale"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    batches: [
+        Batch { name: "scale", include: ["pkg/scale/*.blood"], exclude: ["pkg/scale/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/scale/*_tests.blood"] }
+    ]
+}

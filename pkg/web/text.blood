@@ -1,0 +1,29 @@
+/// Small text helpers the request handlers share.
+namespace web
+
+/// A form or path number: an optional leading `+`, then digits, in u64 range.
+pub fn parse_usize(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Percent-encodes a path for a query value: unreserved and `/` stay, every other byte %XX.
+pub fn encode_query_value(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len)
+    for byte in std.bytes.of_str(value) {
+        let plain: bool = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_'
+            || byte == '~' || byte == '/'
+        if plain {
+            out.push_byte(byte & 127u8)
+        } else {
+            out.push("%")
+            out.push_byte(hex_upper(byte >> 4u8) & 127u8)
+            out.push_byte(hex_upper(byte & 15u8) & 127u8)
+        }
+    }
+    out
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}

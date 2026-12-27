@@ -1,0 +1,34 @@
+namespace scale;
+
+// Every code point, against checksums taken from the full Unicode 16.0 tables generated
+// from Rust 1.88. The tables now lean on `std.text`, so a failure after a toolchain
+// upgrade means std's Unicode version moved and the exclusion lists need the new ranges.
+
+priv fn mix(hash: u64, value: u32) -> u64 {
+    (hash ^ value.to_u64()).wrapping_mul(1099511628211u64)
+}
+
+priv fn bit(flag: bool, at: u32) -> u32 { if flag { 1u32 << at } else { 0u32 } }
+
+test "every code point classifies as Rust 1.88 did" {
+    let hash: u64 = 14695981039346656037u64
+    // Past the last scalar too: a u32 that is no code point is in no class.
+    for cp in 0u32..1114200u32 {
+        let flags: u32 = bit(char_is_alphabetic(cp), 0u32) | bit(char_is_numeric(cp), 1u32)
+            | bit(char_is_whitespace(cp), 2u32) | bit(char_is_cased(cp), 3u32)
+            | bit(char_is_case_ignorable(cp), 4u32)
+        hash = mix(hash, flags)
+    }
+    assert hash == 17055148179842926244u64
+}
+
+test "every scalar maps to lower and upper case as Rust 1.88 did" {
+    let hash: u64 = 14695981039346656037u64
+    for cp in 0u32..1114112u32 {
+        if cp >= 55296u32 && cp <= 57343u32 { continue }
+        let lower: (u32, u32, u8) = lower_unicode_cp(cp)
+        hash = mix(mix(mix(hash, lower.0), lower.1), lower.2.to_u32())
+        for c: u32 in upper_unicode_char(cp).chars() { hash = mix(hash, c) }
+    }
+    assert hash == 5176079052500102268u64
+}

@@ -1,35 +1,9 @@
-# Node is pinned to a patch release: 22.23.4 is the first 22.x with the
-# bundled Brotli decoder fixed (CVE-2026-111497), and a floating tag could
-# build from an older cached image. Raise it, never lower it.
-FROM node:22.23.4-bookworm-slim AS pi-deps
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN --mount=type=cache,id=kindle-recipes-npm,target=/root/.npm,sharing=locked \
-    npm ci --prefer-offline --cache=/root/.npm
-COPY pi ./pi
-# Every build moves Pi to its newest release, so new models show up without a
-# commit. BuildKit fetches this URL each time and reruns what follows only when
-# it changes. A release that fails the worker's type check or tests is dropped
-# for the versions in package-lock.json.
-ADD https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest /tmp/pi-latest.json
-RUN --mount=type=cache,id=kindle-recipes-npm,target=/root/.npm,sharing=locked \
-    version="$(node -p 'require("/tmp/pi-latest.json").version')" && \
-    cp package.json package-lock.json /tmp/ && \
-    if npm install --save-exact --cache=/root/.npm \
-            "@earendil-works/pi-ai@$version" "@earendil-works/pi-coding-agent@$version" \
-        && npx tsc -p pi && npm test; then \
-        echo "Using Pi $version"; \
-    else \
-        echo "WARNING: Pi $version failed its checks; using the locked version." >&2; \
-        cp /tmp/package.json /tmp/package-lock.json . && \
-        npm ci --prefer-offline --cache=/root/.npm; \
-    fi && \
-    npm prune --omit=dev --cache=/root/.npm && \
-    rm pi/*.test.ts
+# syntax=docker/dockerfile:1
+# Final production image for the Blood Recipe Repository server.
+# The browser assets are still built in a Node stage; the runtime has no Node,
+# npm packages or pi/*.ts. Python stays for local media, check-db and backups.
 
-# The browser scripts: web/*.ts compiled to one ES5 static/app.js, and htmx
-# lowered to ES5 as static/htmx.js (older Kindle browsers parse nothing newer).
-FROM node:22.23.4-bookworm-slim AS web
+FROM node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS web
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=kindle-recipes-npm,target=/root/.npm,sharing=locked \
@@ -37,30 +11,32 @@ RUN --mount=type=cache,id=kindle-recipes-npm,target=/root/.npm,sharing=locked \
 COPY web ./web
 RUN npm run build:web
 
-FROM rust:1.88-slim AS builder
-WORKDIR /app
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS blood-builder
+ARG TARGETARCH
 RUN --mount=type=cache,id=kindle-recipes-builder-apt-archives,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=kindle-recipes-builder-apt-lists,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends ffmpeg
-COPY Cargo.toml Cargo.lock ./
-RUN --mount=type=cache,id=kindle-recipes-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=kindle-recipes-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=kindle-recipes-cargo-target,target=/app/target,sharing=locked \
-    mkdir src && printf 'fn main() {}' > src/main.rs && \
-    cargo build --release --locked && rm -rf src
-COPY src ./src
-COPY templates ./templates
-COPY migrations ./migrations
-RUN --mount=type=cache,id=kindle-recipes-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=kindle-recipes-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=kindle-recipes-cargo-target,target=/app/target,sharing=locked \
-    touch src/main.rs && cargo build --release --locked && \
-    cp target/release/kindle-recipes /app/kindle-recipes
+    apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git clang-16 lld-16 make binutils
+RUN set -eu; case "${TARGETARCH:-amd64}" in \
+      amd64) name=blood-0.0.22-linux-x86_64.tar.gz; sha=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b ;; \
+      arm64) name=blood-0.0.22-linux-arm64.tar.gz; sha=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /opt/blood; \
+    curl -fsSL -o "/tmp/$name" "https://github.com/anomalyco/blood/releases/download/v0.0.22/$name"; \
+    echo "$sha  /tmp/$name" | sha256sum -c -; \
+    tar -xzf "/tmp/$name" -C /opt/blood; \
+    rm -f "/tmp/$name"
+ENV PATH=/opt/blood:$PATH \
+    BLOOD_CC=clang-16
+WORKDIR /src
+COPY workspace.blood package.lock blood-lint.json ./
+COPY pkg ./pkg
+RUN blood pkg fetch && blood build app.main -o /src/kindle-recipes
 
-FROM node:22.23.4-bookworm-slim
-# The bundled small/cls OCR models (31 MB) are unused by the tiny pair, and
-# pip/setuptools are build-only; remove them in the install layer so the image
-# does not carry them. The warmup step below bakes only the tiny ONNX pair.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+# The bundled small/cls OCR models are unused by the tiny pair, and pip/setuptools
+# are build-only; remove them in the install layer so the image does not carry them.
 RUN --mount=type=cache,id=kindle-recipes-apt-archives,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=kindle-recipes-apt-lists,target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,id=kindle-recipes-pip,target=/root/.cache/pip,sharing=locked \
@@ -88,25 +64,20 @@ RUN --mount=type=cache,id=kindle-recipes-apt-archives,target=/var/cache/apt,shar
     && mkdir -p /data/media-models \
     && chown -R app:app /data /opt/media-venv
 WORKDIR /app
-COPY --from=builder /app/kindle-recipes /usr/local/bin/kindle-recipes
+COPY --from=blood-builder /src/kindle-recipes /usr/local/bin/kindle-recipes
 COPY static /app/static
 COPY --from=web /app/static/app.js /app/static/htmx.js /app/static/
-COPY --from=pi-deps /app/pi /app/pi
+COPY pi/local-media.py pi/check-db.py pi/backup-db.py /app/pi/
+COPY THIRD_PARTY_NOTICES /app/THIRD_PARTY_NOTICES
 # Bake RapidOCR's tiny ONNX detector and recognizer into the image by running
-# the exact production OCR entrypoint on a text frame during the build; the
-# recognizer is loaded lazily, so the frame must contain readable text.
-# Runtime then needs no model download and pays only model loading on a cold
-# worker.
+# the exact production OCR entrypoint on a text frame during the build.
 RUN /opt/media-venv/bin/python -c 'from PIL import Image, ImageDraw; img = Image.new("RGB", (360, 120), "white"); ImageDraw.Draw(img).text((12, 24), "RECIPE 123", fill="black", font_size=48); img.save("/tmp/ocr-warmup.jpg", quality=95)' \
     && /opt/media-venv/bin/python /app/pi/local-media.py ocr --lang en /tmp/ocr-warmup.jpg > /dev/null \
     && rm /tmp/ocr-warmup.jpg
-COPY --from=pi-deps /app/package.json /app/package.json
-COPY --from=pi-deps /app/node_modules /app/node_modules
 USER app
 ENV PATH=/opt/media-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     DATABASE_URL=sqlite:/data/recipes.sqlite3 \
     APP_BIND=0.0.0.0:3000 \
-    PI_CODING_AGENT_DIR=/data/pi-agent \
     MEDIA_MODEL_CACHE=/data/media-models \
     HF_HOME=/data/media-models \
     XDG_CACHE_HOME=/data/media-models

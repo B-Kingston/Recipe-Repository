@@ -1,0 +1,12 @@
+
+<li class="chat-diff-item is-{{$.kind}}">
+  <span class="chat-diff-mark" aria-hidden="true">{{if (eq $.kind "added")}}+{{else if (eq $.kind "removed")}}−{{else if (eq $.kind "moved")}}↕{{else}}~{{end}}</span>
+  <span class="visually-hidden">{{if (eq $.kind "added")}}Added{{else if (eq $.kind "removed")}}Removed{{else if (eq $.kind "moved")}}Moved{{else}}Changed{{end}}: </span>
+  <span class="chat-diff-body">
+    {{if (or (ne $.place "") (ne $.moved_from ""))}}<span class="chat-diff-place">{{$.place}}{{if (ne $.moved_from "")}} <span class="muted">({{$.moved_from}})</span>{{end}}</span>{{end}}
+    <span class="chat-diff-text">{{range $i, $run := $.words}}{{if (eq .kind "ins")}}<ins>{{.text}}</ins>{{else if (eq .kind "del")}}<del>{{.text}}</del>{{else}}{{.text}}{{end}}{{if (not (eq (add $i 1) (len $.words)))}} {{end}}{{end}}</span>
+    {{if (not (not $.uses))}}
+    <span class="chat-diff-uses"><span class="muted">Uses:</span> {{range $i, $line := $.uses}}{{if (eq .kind "ins")}}<ins>{{.text}}</ins>{{else if (eq .kind "del")}}<del>{{.text}}</del>{{else}}{{.text}}{{end}}{{if (not (eq (add $i 1) (len $.uses)))}}; {{end}}{{end}}</span>
+    {{end}}
+  </span>
+</li>

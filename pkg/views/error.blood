@@ -1,0 +1,19 @@
+/// Error page (templates/error.html).
+namespace views
+
+@derive(std.Json)
+pub struct ErrorView {
+    pub account_menu: Option<AccountMenu>
+    pub heading: str
+    pub message: str
+    pub settings_link: bool
+}
+
+pub fn ErrorView.to_value(move view: ErrorView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("heading", v_str(view.heading)),
+        ("message", v_str(view.message)),
+        ("settings_link", v_bool(view.settings_link)),
+    ])
+}

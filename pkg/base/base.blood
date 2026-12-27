@@ -1,0 +1,104 @@
+/// Small shared pieces every feature needs.
+namespace base
+
+/// The time now, for example `2026-12-24T09:41:07.123456789+00:00`.
+/// Every stored timestamp has this form, and they are compared as text.
+pub fn stamp() -> str needs { std.sys.Clock } { stamp_of(std.sys.Clock.wall()) }
+
+/// `t` in the form of [[stamp]].
+pub fn stamp_of(t: std.time.Timestamp) -> str { scale.stamp_of(t) }
+
+/// A new random (version 4) UUID as text.
+pub fn new_id() -> str needs { std.sys.Random } fails { web.Error } {
+    match (try { std.Uuid.v4()? }) {
+        .Ok(id) => id.text(),
+        .Err(e) => fail web.Error.Internal("no randomness for an id: $e"),
+    }
+}
+
+/// A database failure as a page error: the reader sees the
+/// generic text, the log sees `what`.
+pub fn db_error(what: str, e: sql.Error) -> web.Error { .Internal("$what: $e") }
+
+/// The value of a store call, or its failure as [[db_error]].
+pub fn db_ok<T: ?Discard>(what: str, move result: Result<T, sql.Error>) -> T fails { web.Error } {
+    match move result {
+        .Ok(v) => v,
+        .Err(e) => fail db_error(what, e),
+    }
+}
+
+/// A failed lookup as a page error: a missing row is "not found", anything else internal.
+pub fn sql_failure(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        _ => web.Error.Internal("database: $e"),
+    }
+}
+
+/// The trimmed text, refused when empty.
+pub fn required(text: str, name: str) -> str fails { web.Error } {
+    let v: str = scale.trim_unicode(text)
+    if v == "" { fail web.Error.BadRequest("$name is required.") }
+    v
+}
+
+/// An optional whole number from a form field.
+pub fn number(text: str) -> Option<i64> fails { web.Error } {
+    let v: str = scale.trim_unicode(text)
+    if v == "" { return .None }
+    let .Some(n) = parse_i64(v) else { fail web.Error.BadRequest("Times and servings must be whole numbers.") }
+    if n < 0 { fail web.Error.BadRequest("Times and servings cannot be negative.") }
+    .Some(n)
+}
+
+/// An optional `+` or `-`, then digits only, in range.
+pub fn parse_i64(text: str) -> Option<i64> {
+    let digits: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if text.len() == digits { return .None }
+    let negative: bool = text.starts_with("-")
+    let n: i64 = 0
+    for i in digits..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return .None }
+        let d: i64 = (c - 48).to_i64()
+        let next = try { let tens = n.checked_mul(10)?; if negative { tens.checked_sub(d)? } else { tens.checked_add(d)? } }
+        let .Ok(value) = next else { return .None }
+        n = value
+    }
+    .Some(n)
+}
+
+/// An on/off variable: anything but a known word keeps the default.
+pub fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var(name) ?? ""
+    match std.text.ascii_lower_str(scale.trim_unicode(raw)) {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+/// What the environment sets, read once at start.
+@derive(std.Eq)
+pub struct Config {
+    pub database_url: str = "sqlite:recipes.sqlite3",
+    pub bind: str = "0.0.0.0:3000",
+    pub model: str = "",
+    pub search_grounding: bool = true,
+    pub trust_proxy: bool = false,
+    pub thumbnails: bool = true,
+    pub embedding_url: Option<str> = .None,
+    pub resend_api_key: Option<str> = .None,
+    pub public_base_url: Option<str> = .None,
+    pub temp_dir: str = "/tmp",
+}
+
+/// The app's settings, for features. Tests provide `Fixed`.
+pub shareable service Settings {
+    fn config() -> Config
+}
+
+pub layer Settings.Fixed(config: Config): Settings {
+    fn config() -> Config { config.clone() }
+}

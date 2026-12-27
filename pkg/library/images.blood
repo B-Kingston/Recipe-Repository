@@ -1,0 +1,47 @@
+/// Accepted still-image formats by their leading magic bytes, and the ffmpeg
+/// demuxer that must be forced for each so a playlist can never be autodetected.
+namespace library
+
+priv fn tag_at(bytes: [u8], at: u64, tag: str) -> bool {
+    if bytes.len() < at + tag.len { return false }
+    let i: u64 = 0u64
+    while i < tag.len {
+        if bytes[at + i] != tag.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_heif_brand(bytes: [u8]) -> bool {
+    if !tag_at(bytes, 4u64, "ftyp") { return false }
+    let brands: [str; 12] = ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1", "avif", "avis"]
+    for brand in brands {
+        if tag_at(bytes, 8u64, brand) { return true }
+    }
+    false
+}
+
+/// The ffmpeg input demuxer for a supported image, or `None` for anything else.
+pub fn image_demuxer(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8 {
+        return Option.Some { value: "jpeg_pipe" }
+    }
+    if bytes.len() >= 8u64 && bytes[0u64] == 0x89u8 && tag_at(bytes, 1u64, "PNG\r\n\x1a\n") {
+        return Option.Some { value: "png_pipe" }
+    }
+    if bytes.len() >= 6u64 && (tag_at(bytes, 0u64, "GIF87a") || tag_at(bytes, 0u64, "GIF89a")) {
+        return Option.Some { value: "gif_pipe" }
+    }
+    if bytes.len() >= 12u64 && tag_at(bytes, 0u64, "RIFF") && tag_at(bytes, 8u64, "WEBP") {
+        return Option.Some { value: "webp_pipe" }
+    }
+    if bytes.len() >= 12u64 && is_heif_brand(bytes) {
+        return Option.Some { value: "mov" }
+    }
+    Option.None
+}
+
+/// Whether the bytes start as one of the accepted still-image formats.
+pub fn is_supported_image(bytes: [u8]) -> bool {
+    image_demuxer(bytes) is Option.Some { .. }
+}

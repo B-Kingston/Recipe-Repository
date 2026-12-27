@@ -1,0 +1,74 @@
+/// Shared constants, result types and the library-write service of the sync hub.
+namespace syncstore
+
+pub const PAIR_MINUTES: i64 = 10i64
+pub const PAIR_WRONG_ADDRESS_MESSAGE: str = "Too many wrong pairing codes."
+pub const PAIR_INVALIDATED_MESSAGE: str = "Too many wrong codes were tried. Make a new one."
+pub const INVALID_PAIR_CODE_MESSAGE: str = "That pairing code is invalid or has expired."
+pub const MAX_DEVICE_NAME_CHARS: u64 = 80u64
+pub const MAX_BLOB_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+pub const PUSH_DOC_LIMIT: u64 = 100u64
+pub const TOMBSTONE_DAYS: i64 = 180i64
+
+/// The recipe-table writes used when applying a push. `Library.Real` runs them in `library`.
+pub shareable service Library {
+    fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: library.SyncedRecipe) fails { web.Error };
+    fn delete_synced_recipe(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+    fn apply_synced_version(tx: sql.Tx, user_id: str, id: str, recipe_id: str, number: i64, label: str, snapshot_json: str, created_at: str) fails { web.Error };
+    fn delete_synced_version(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+    fn apply_synced_note(tx: sql.Tx, user_id: str, synced: library.SyncedNote) fails { web.Error };
+    fn delete_synced_note(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+    fn apply_synced_chat(tx: sql.Tx, user_id: str, synced: library.SyncedChat) fails { web.Error };
+    fn delete_synced_chat(tx: sql.Tx, user_id: str, id: str) -> bool fails { web.Error };
+}
+
+/// One authenticated device.
+@derive(Eq, sql.Row)
+pub struct SyncDevice {
+    pub id: str
+    pub user_id: str
+}
+
+/// A device row and its plaintext token (only the token hash is stored).
+pub struct DeviceToken {
+    pub id: str
+    pub token: str
+}
+
+/// One row of `sync_devices` as Settings and `/v1/devices` show it.
+@derive(Eq, sql.Row)
+pub struct DeviceRow {
+    pub id: str
+    pub name: str
+    pub created_at: str
+    pub last_seen_at: str
+    /// Highest number of foreign live recipes ignored by this device since linking.
+    pub ignored_recipes: i64 = 0i64
+}
+
+/// `/v1/changes` response fields.
+pub struct ChangesPage {
+    pub docs: Vec<syncmerge.Envelope>
+    pub next: i64
+    pub more: bool
+    pub reset: bool
+}
+
+/// Result of a push: applied revs, next sequence and recipes to refresh.
+pub struct PushOutcome {
+    pub revs: Map<str, i64>
+    pub next: i64
+    /// Recipes whose step moments should be refreshed after commit.
+    pub refresh_recipes: Vec<str>
+    /// Cross-account ids skipped in this batch (revs[id] = 0).
+    pub ignored: Vec<str>
+    /// Distinct foreign live recipes among the ignored documents.
+    pub ignored_recipe_count: u64 = 0u64
+}
+
+/// A freshly stored pairing code, and whether no live code existed before it
+/// (so the caller can clear the server-wide pairing limiter).
+pub struct CreatedPairCode {
+    pub code: str
+    pub taken_empty: bool
+}

@@ -1,0 +1,21 @@
+namespace mediatext;
+
+test "accepts the supported social url shapes" {
+    assert canonical_social_url("https://www.facebook.com/reel/123")? == "https://www.facebook.com/reel/123"
+    assert canonical_social_url("https://www.instagram.com/p/ABC/")? == "https://www.instagram.com/p/ABC/"
+    assert canonical_social_url("https://www.instagram.com/reel/ABC/")? == "https://www.instagram.com/reel/ABC/"
+    assert (try canonical_social_url("https://example.com/reel/123")) is .Err(.Unsupported)
+    assert (try canonical_social_url("http://www.instagram.com/p/ABC/")) is .Err(.NotHttps)
+    let long: str = "https://www.instagram.com/p/"; long.push("a".repeat(2000))
+    assert (try canonical_social_url(long)) is .Err(.TooLong)
+}
+
+test "removes fragments and query tokens" {
+    assert canonical_social_url("https://www.instagram.com/p/ABC/?img_index=1#comments")? == "https://www.instagram.com/p/ABC/"
+    assert canonical_social_url("https://www.facebook.com/watch/?v=12345&tracking=secret")? == "https://www.facebook.com/watch/?v=12345"
+}
+
+test "rejects url credentials and custom ports" {
+    assert (try canonical_social_url("https://user:pass@www.instagram.com/p/ABC/")) is .Err(.Credentials)
+    assert (try canonical_social_url("https://www.instagram.com:8443/p/ABC/")) is .Err(.Credentials)
+}

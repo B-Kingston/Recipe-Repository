@@ -1,0 +1,72 @@
+namespace library
+
+test "recipe export captures content versions chat notes and photo" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Alpha")?
+        seed_recipe("s", "u1", "Zed")?
+        let _ = sql.exec("UPDATE recipes SET description='desc',servings=4,serving_choices_json='[2,4,6]',prep_minutes=5,cook_minutes=10,plate_name='Roti',folder='breakfast',cuisine='french',thumbnail_jpeg=X'FFD8FF41' WHERE id='r'", [])?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i1','r','ingredient',0,'flour','1','cup',0),('s1','r','step',0,'mix','','',0)", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'1 cup flour')", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://example.com/reel')", [])?
+        let v1 = current_version("u1", "r")?
+        let answer: str = match start_chat_turn("u1", "r", "Why?")? { .Some(v) => v, .None => { assert false; "" } }
+        finish_chat_answer("u1", "r", answer, "Because.", "", AnswerProposal.NoChange)?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET sources_json='[{\"title\":\"T\",\"url\":\"https://x.test\"}]' WHERE id=?", [sql.text(answer)])?
+        insert_note("u1", "r", .Some(v1), "Kept", .Some([0xFFu8, 0xD8u8, 9u8]), .Some(answer.clone()))?
+        // A pending answer is skipped by export_chat.
+        let _ = start_chat_turn("u1", "r", "Pending?")?
+        let data = recipe_data("u1", "r")?
+        assert data.title == "Alpha" && data.plate_name == "Roti" && data.description == "desc"
+        assert data.servings == .Some(4i64) && data.serving_choices == [2i64, 4i64, 6i64]
+        assert data.folder == "breakfast" && data.cuisine == "french"
+        assert data.photo == .Some([0xFFu8, 0xD8u8, 0xFFu8, 0x41u8])
+        assert data.ingredients.len() == 1u64 && data.steps[0u64].ingredients == ["1 cup flour"]
+        assert data.sources.len() == 1u64
+        assert data.versions.len() == 1u64 && data.versions[0u64].label == "Original recipe"
+        assert data.chat.len() == 3u64
+        assert data.chat[1u64].content == "Because."
+        assert data.chat[1u64].sources.len() == 1u64
+        assert data.chat[2u64].content == "Pending?"
+        assert data.notes.len() == 1u64 && data.notes[0u64].chat_message == .Some(1u64)
+        assert data.notes[0u64].photo == .Some([0xFFu8, 0xD8u8, 9u8])
+        assert library_ids("u1")? == ["r", "s"]
+        assert (try { recipe_data("u2", "r")?; false } catch { sql.Error.NotFound => true, e => fail e })
+    }
+}
+
+test "import_recipe writes recipe versions chat notes and sources" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Alpha")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i1','r','ingredient',0,'flour','1','cup',0),('s1','r','step',0,'mix','','',0)", [])?
+        let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'1 cup flour')", [])?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://example.com/reel')", [])?
+        let _ = current_version("u1", "r")?
+        let answer: str = match start_chat_turn("u1", "r", "Why?")? { .Some(v) => v, .None => { assert false; "" } }
+        finish_chat_answer("u1", "r", answer, "Because.", "", AnswerProposal.NoChange)?
+        insert_note("u1", "r", .None, "Kept", .None, .Some(answer))?
+        let data = recipe_data("u1", "r")?
+        import_recipes("u2", [data])?
+        let new_id: str = library_ids("u2")?[0u64].clone()
+        let rec = find_recipe("u2", new_id)?
+        assert rec.title == "Alpha"
+        assert blocks(new_id)?.len() == 2u64
+        assert sources("u2", new_id)?.len() == 1u64
+        let versions = recipe_versions("u2", new_id)?
+        assert versions.len() == 2u64
+        assert versions[0u64].label == "Imported from JSON"
+        assert versions[1u64].label == "Original recipe"
+        let thread = chat_thread("u2", new_id)?
+        assert thread.len() == 2u64
+        let notes = recipe_notes("u2", new_id)?
+        assert notes.len() == 1u64
+        // Note chat link remapped to the new chat row.
+        let linked = notes[0u64].chat_message_id.clone()
+        assert linked == .Some(thread[1u64].id.clone())
+    }
+}

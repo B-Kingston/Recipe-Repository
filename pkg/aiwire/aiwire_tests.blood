@@ -1,0 +1,139 @@
+namespace aiwire;
+
+priv const SAMPLE_RECIPE: str = "{\"title\":\"Toast\",\"plateName\":\"Toast\",\"description\":\"\",\"prepMinutes\":1,\"cookMinutes\":3,\"servings\":1,\"servingChoices\":[1,2,4],\"ingredients\":[{\"name\":\"bread\",\"quantity\":\"1\",\"unit\":\"slice\",\"optional\":false}],\"steps\":[{\"text\":\"Heat pan.\",\"chartLabel\":\"heat pan\",\"timerSeconds\":0,\"ingredientUses\":[],\"inputSteps\":[],\"ingredients\":[]},{\"text\":\"Toast until golden.\",\"chartLabel\":\"toast bread\",\"timerSeconds\":180,\"ingredientUses\":[{\"ingredient\":0,\"amount\":\"1 slice\"}],\"inputSteps\":[0],\"ingredients\":[\"1 slice bread\"]}]}";
+
+priv fn j(text: str) -> std.json.Value {
+    parse_json(text) ?? .Null
+}
+
+// src/tests/settings.rs: only_the_native_apis_keep_grounded_search
+test "only_the_native_apis_keep_grounded_search" {
+    let openai: str = "https://api.openai.com/v1"
+    let anthropic: str = "https://api.anthropic.com"
+    assert endpoint_search_mode("openai", openai, prompts.SearchMode.Grounded) is .Grounded
+    assert endpoint_search_mode("anthropic", anthropic, prompts.SearchMode.Grounded) is .Grounded
+    assert endpoint_search_mode("anthropic", "https://api.anthropic.com/", prompts.SearchMode.Grounded) is .Grounded
+    assert endpoint_search_mode("google", "", prompts.SearchMode.Grounded) is .Off
+    assert endpoint_search_mode("openai-compatible", "http://ollama:11434/v1", prompts.SearchMode.GapFill) is .Off
+    assert endpoint_search_mode("openai", openai, prompts.SearchMode.GapFill) is .GapFill
+    assert endpoint_search_mode("anthropic", "https://api.example.com/anthropic", prompts.SearchMode.Grounded) is .Off
+    assert endpoint_search_mode("openai", "https://proxy.example.com/v1", prompts.SearchMode.Grounded) is .Off
+    assert !has_native_web_search("groq", "")
+}
+
+// src/tests/ai.rs: generation_schema_requires_block_shape
+test "generation_schema_requires_block_shape" {
+    let schema: std.json.Value = j(RECIPE_SCHEMA)
+    let required: Vec<str> = []
+    match json_field(schema, "required") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { required.push(json_string(items.get(i).clone()) ?? "") }
+        }
+        _ => assert false,
+    }
+    assert required.contains("ingredients")
+    assert required.contains("steps")
+    assert required.contains("servingChoices")
+    let serving: std.json.Value = json_field(schema, "properties") ?? .Null
+    let sc: std.json.Value = json_field(serving, "servingChoices") ?? .Null
+    let items: std.json.Value = json_field(sc, "items") ?? .Null
+    assert canonical_json(json_field(items, "minimum") ?? .Null) == "1"
+    let ing: std.json.Value = json_field(serving, "ingredients") ?? .Null
+    let ing_items: std.json.Value = json_field(ing, "items") ?? .Null
+    let props: std.json.Value = json_field(ing_items, "properties") ?? .Null
+    let optional: std.json.Value = json_field(props, "optional") ?? .Null
+    assert json_string(json_field(optional, "type") ?? .Null) == .Some("boolean")
+    // The serialized schema is the canonical sorted-key JSON.
+    assert RECIPE_SCHEMA.len() == 1295u64
+    assert canonical_json(schema) == RECIPE_SCHEMA
+}
+
+/// parse_pi_response_detailed over a reply object, as generate calls it.
+priv fn parse(value: std.json.Value, require_grounding: bool) -> Result<GeneratedReply, ParseFailure> {
+    let sources: Vec<recipe.Source> = []
+    if json_field_or_null(value, "sources") is .List { items } {
+        for i in 0..items.len() {
+            let raw: std.json.Value = items.get(i).clone()
+            sources.push(recipe.Source {
+                title: json_string(json_field_or_null(raw, "title")) ?? "",
+                url: json_string(json_field_or_null(raw, "url")) ?? "",
+            })
+        }
+    }
+    parse_pi_response_detailed(json_field_or_null(value, "recipe"), sources, require_grounding)
+}
+// src/tests/ai.rs: pi_response_extracts_recipe_and_search_sources
+test "pi_response_extracts_recipe_and_search_sources" {
+    let response: std.json.Value = j("{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"Toast\",\"url\":\"https://example.com/toast\"}]}")
+    let parsed: GeneratedReply = match parse(response, true) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert parsed.recipe.title == "Toast"
+    assert parsed.sources.len() == 1u64
+}
+
+// src/tests/ai.rs: grounding_decides_whether_empty_sources_are_accepted
+test "grounding_decides_whether_empty_sources_are_accepted" {
+    let empty: str = "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[]}"
+    let r: Result<GeneratedReply, ParseFailure> = parse(j(empty), true)
+    assert r is .Err(_)
+    let ok: Result<GeneratedReply, ParseFailure> = parse(j(empty), false)
+    match ok {
+        .Ok(parsed) => assert parsed.sources.is_empty(),
+        .Err(_) => assert false,
+    }
+}
+
+// src/tests/ai.rs: duplicate_citation_urls_are_removed
+test "duplicate_citation_urls_are_removed" {
+    let deduped: Vec<recipe.Source> = dedupe_sources([
+        recipe.Source { title: "A", url: "https://example.com" },
+        recipe.Source { title: "A", url: "https://example.com" },
+        recipe.Source { title: "A", url: "javascript:alert(1)" },
+        recipe.Source { title: "A", url: "http://example.org" },
+        recipe.Source { title: "A", url: "https://example.com/2" },
+    ])
+    assert deduped.len() == 3u64
+    assert deduped[0].url == "https://example.com"
+    assert deduped[1].url == "http://example.org"
+    assert deduped[2].url == "https://example.com/2"
+}
+
+// src/tests/ai.rs: output_without_chart_labels_is_refused_so_the_retry_runs
+test "output_without_chart_labels_is_refused_so_the_retry_runs" {
+    let text: str = SAMPLE_RECIPE.replace("\"chartLabel\":\"heat pan\"", "\"chartLabel\":\"\"")
+    let response: std.json.Value = j("{\"recipe\":$text,\"sources\":[]}")
+    let r: Result<GeneratedReply, ParseFailure> = parse(response, false)
+    assert r is .Err(_)
+}
+
+// src/tests/ai.rs: chart_flow_accepts_branch_and_merge_and_rejects_bad_references
+test "chart_flow_accepts_branch_and_merge_and_rejects_bad_references" {
+    let good: str = SAMPLE_RECIPE.replace("{\"ingredient\":0,\"amount\":\"1 slice\"}]", "{\"ingredient\":0,\"amount\":\"1 slice\"},{\"ingredient\":0,\"amount\":\"half\"}]")
+    // Duplicate ingredient use in one step is refused.
+    let dup: std.json.Value = j("{\"recipe\":$good,\"sources\":[]}")
+    assert (parse(dup, false)) is .Err(_)
+}
+
+test "parse_pi_response hostile replies fail safely" {
+    let bads: Vec<str> = [
+        "null", "[]", "\"x\"", "{}", "{\"recipe\":null,\"sources\":[]}",
+        "{\"recipe\":{},\"sources\":[]}",
+        "{\"recipe\":{bad},\"sources\":[]}",
+        "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"a\",\"url\":\"ftp://x\"}]}",
+    ]
+    for bad in bads {
+        let result: Result<GeneratedReply, ParseFailure> = parse(j(bad), false)
+        // Non-http sources are dropped; the rest fail parse_pi_response.
+        if bad.contains("ftp://x") {
+            match result {
+                .Ok(r) => assert r.sources.is_empty(),
+                .Err(_) => assert false,
+            }
+        } else {
+            assert result is .Err(_)
+        }
+    }
+    // A reply whose recipe is valid but has duplicate keys last-wins like serde_json Value.
+    let duplicate: str = "{\"recipe\":{\"title\":\"First\",\"title\":\"Toast\"},\"sources\":[]}"
+    // missing fields still fail after duplicate collapse.
+    assert (parse(j(duplicate), false)) is .Err(_)
+}

@@ -1,0 +1,39 @@
+namespace library
+
+test "recipe moment pools steps stills and readable scope" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_user("u3")?
+        seed_group("g1", ["u1", "u2"])?
+        seed_recipe("r", "u1", "Recipe")?
+        let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('s1','r','step',0,'One'),('s2','r','step',1,'Two')", [])?
+        assert !recipe_has_moment_pool("r")?
+        let pool = MomentPool {
+            vectors: [MomentVector { kind: .Frame, seconds: 4.0f64, vector: vector_blob(0.3f32) }],
+            stills: [MomentStill { seconds: 2u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }, MomentStill { seconds: 6u64, jpeg: [0xFFu8, 0xD8u8, 2u8] }],
+        }
+        store_recipe_moment_pool("r", pool)?
+        assert recipe_has_moment_pool("r")?
+        assert recipe_moment_vectors("r")?.len() == 1u64
+        assert recipe_moment_vectors("r")?[0u64].kind is MomentKind.Frame
+        assert recipe_still_seconds("r")? == [2u64, 6u64]
+        assert find_recipe_still("u1", "r", 2i64)? == .Some([0xFFu8, 0xD8u8, 1u8])
+        assert find_recipe_still("u2", "r", 2i64)? is .None
+        let _ = sql.exec("UPDATE recipes SET shared=1 WHERE id='r'", [])?
+        assert find_recipe_still("u2", "r", 6i64)? == .Some([0xFFu8, 0xD8u8, 2u8])
+        assert find_recipe_still("u3", "r", 6i64)? is .None
+        let texts = recipe_step_texts("r")?
+        assert texts.len() == 2u64 && texts[0u64].id == "s1" && texts[1u64].text == "Two"
+        replace_recipe_step_moments("r", [StepMomentEntry { step_id: "s2", moment: StepMoment { step_index: 1u64, seconds: 9u64, source: MomentKind.Audio } }])?
+        let moments = recipe_step_moments("r")?
+        assert moments.get("s2")? == StepMoment { step_index: 1u64, seconds: 9u64, source: MomentKind.Audio }
+        assert !moments.contains("s1")
+        // Replacing the pool clears old stills.
+        let pool2 = MomentPool { vectors: [MomentVector { kind: .Audio, seconds: 1.0f64, vector: vector_blob(0.1f32) }], stills: [] }
+        store_recipe_moment_pool("r", pool2)?
+        assert recipe_still_seconds("r")?.is_empty()
+        assert recipe_moment_vectors("r")?.len() == 1u64
+    }
+}

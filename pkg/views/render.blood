@@ -1,0 +1,150 @@
+/// Rendering API: typed view in, bytes appended to a caller-owned reusable
+/// `Bytes` buffer; one failure type; templates sealed once when a `Renderer`
+/// is created at startup.
+namespace views
+
+pub const MAX_OUTPUT_BYTES: u64 = 67_108_864u64
+pub const MAX_LOOP_ITERATIONS: u64 = 10_000_000u64
+pub const MAX_CALL_DEPTH: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Seal
+    Render
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub template: str
+    pub line: u32
+    pub col: u32
+    pub message: str
+}
+
+priv fn wrap(kind: ErrorKind, e: html_template.Error) -> Error {
+    Error {
+        kind,
+        template: e.template.clone(),
+        line: e.line,
+        col: e.col,
+        message: e.message.clone(),
+    }
+}
+
+/// Seals one page: the shared partials it includes, then the page itself as "main".
+priv fn seal(partials: [(str, str)], main: str) -> html_template.Sealed fails { html_template.Error } {
+    let t = html_template.Templates.new()
+    add_funcs(mut t)
+    for (name, src) in partials { t.add(name, src)? }
+    t.add("main", main)?
+    t.seal()?
+}
+
+/// A page that extends the base document.
+priv fn seal_base(main: str) -> html_template.Sealed fails { html_template.Error } {
+    seal([("base", BASE_HTML), ("brand_mark", BRAND_MARK_HTML)], main)?
+}
+
+priv const KINDS: [str; 22] = [
+    "recipe", "recipe_chat_fragment", "home", "draft", "version", "media_debug", "media_debug_run",
+    "media_import_run", "account_delete", "account_new", "add_recipe", "delete_page", "display",
+    "draft_expired", "error", "invite", "library_data", "login", "onboarding", "password_reset",
+    "settings", "setup",
+]
+
+priv fn compile_page(kind: str) -> html_template.Sealed fails { html_template.Error } {
+    match kind {
+        "recipe" => seal([
+            ("base", BASE_HTML), ("brand_mark", BRAND_MARK_HTML), ("version_tabs", VERSION_TABS_HTML),
+            ("recipe_sources", RECIPE_SOURCES_HTML), ("recipe_chat", RECIPE_CHAT_HTML),
+            ("recipe_chat_change", RECIPE_CHAT_CHANGE_HTML), ("step_ingredients", STEP_INGREDIENTS_HTML),
+            ("step_moment", STEP_MOMENT_HTML), ("recipe_notes", RECIPE_NOTES_HTML),
+        ], RECIPE_HTML)?,
+        "recipe_chat_fragment" => seal([
+            ("recipe_chat", RECIPE_CHAT_HTML), ("recipe_chat_change", RECIPE_CHAT_CHANGE_HTML),
+        ], RECIPE_CHAT_FRAGMENT_HTML)?,
+        "draft" => seal([
+            ("base", BASE_HTML), ("brand_mark", BRAND_MARK_HTML), ("recipe_sources", RECIPE_SOURCES_HTML),
+            ("ingredient_row", INGREDIENT_ROW_HTML), ("step_ingredients", STEP_INGREDIENTS_HTML),
+            ("step_moment", STEP_MOMENT_HTML),
+        ], DRAFT_HTML)?,
+        "version" => seal([
+            ("base", BASE_HTML), ("brand_mark", BRAND_MARK_HTML), ("version_tabs", VERSION_TABS_HTML),
+            ("ingredient_row", INGREDIENT_ROW_HTML), ("step_ingredients", STEP_INGREDIENTS_HTML),
+            ("recipe_notes", RECIPE_NOTES_HTML),
+        ], VERSION_HTML)?,
+        "home" => seal_base(HOME_HTML)?,
+        "media_debug" => seal_base(MEDIA_DEBUG_HTML)?,
+        "media_debug_run" => seal_base(MEDIA_DEBUG_RUN_HTML)?,
+        "media_import_run" => seal_base(MEDIA_IMPORT_RUN_HTML)?,
+        "account_delete" => seal_base(ACCOUNT_DELETE_HTML)?,
+        "account_new" => seal_base(ACCOUNT_NEW_HTML)?,
+        "add_recipe" => seal_base(ADD_RECIPE_HTML)?,
+        "delete_page" => seal_base(DELETE_HTML)?,
+        "display" => seal_base(DISPLAY_HTML)?,
+        "draft_expired" => seal_base(DRAFT_EXPIRED_HTML)?,
+        "error" => seal_base(ERROR_HTML)?,
+        "library_data" => seal_base(LIBRARY_DATA_HTML)?,
+        "onboarding" => seal_base(ONBOARDING_HTML)?,
+        "settings" => seal_base(SETTINGS_HTML)?,
+        "password_reset" => seal_base(PASSWORD_RESET_HTML)?,
+        "invite" => seal([], INVITE_HTML)?,
+        "login" => seal([], LOGIN_HTML)?,
+        "setup" => seal([], SETUP_HTML)?,
+        _ => fail html_template.Error { kind: .Runtime, template: "", line: 0u32, col: 0u32, message: "unknown page template $(kind)" },
+    }
+}
+
+pub fn options() -> html_template.RenderOptions {
+    html_template.RenderOptions {
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        max_loop_iterations: MAX_LOOP_ITERATIONS,
+        max_call_depth: MAX_CALL_DEPTH,
+        strict_vars: true,
+    }
+}
+
+/// Every page sealed once, plus one reusable scratch buffer. Create one per worker at
+/// startup, then render many views into a reusable `Bytes` output buffer. A `Sealed`
+/// holds function pointers, so a set cannot be shared between workers.
+pub struct Renderer {
+    priv pages: Vec<html_template.Sealed>
+    priv scratch: html_template.RenderScratch
+}
+
+pub fn Renderer.new() -> Renderer fails { Error } {
+    let pages: Vec<html_template.Sealed> = Vec.with_capacity(KINDS.len())
+    for kind in KINDS {
+        let page: html_template.Sealed = compile_page(kind) catch {
+            e => fail wrap(.Seal, e),
+        }
+        pages.push(page)
+    }
+    Renderer { pages, scratch: html_template.RenderScratch.new() }
+}
+
+/// Render the already-converted data for page `kind`, appending to `out`. On failure
+/// `out` is rolled back to its previous length by the engine.
+pub fn Renderer.render_value(mut r: Renderer, kind: str, data: html_template.Value, mut out: std.bytes.Bytes) fails { Error } {
+    for i in 0u64..KINDS.len() {
+        if KINDS[i] == kind {
+            r.pages[i].render_into_with("main", data, options(), mut r.scratch, mut out) catch {
+                e => fail wrap(.Render, e),
+            }
+            return
+        }
+    }
+    fail Error { kind: .Seal, template: "", line: 0u32, col: 0u32, message: "unknown page template $kind" }
+}
+
+/// Seals only the template it needs, for the requests served before the workers start.
+pub fn render_value_page(kind: str, data: html_template.Value, mut out: std.bytes.Bytes) fails { Error } {
+    let page: html_template.Sealed = compile_page(kind) catch {
+        e => fail wrap(.Seal, e),
+    }
+    let scratch = html_template.RenderScratch.new()
+    page.render_into_with("main", data, options(), mut scratch, mut out) catch {
+        e => fail wrap(.Render, e),
+    }
+}

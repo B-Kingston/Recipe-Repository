@@ -1,6 +1,8 @@
 # Library sync: plan
 
-Status: proposal. Nothing here is built yet.
+Status: the server's self-hosted hub (`pkg/syncapi`) is built; the server does
+not sync to a cloud hub. What follows is the original plan, written against the
+earlier Rust (Axum) server, so its file names and "Rust" details are historical.
 
 ## Goal
 
@@ -191,10 +193,10 @@ keeps the two hubs the same.
   on a second device is refused by the existing stale check because
   `updated_at` now agrees.
 
-The merge rules live in Kotlin (`domain/sync/Merge.kt`) and Rust
-(`src/sync/merge.rs`). Both test suites run the same **fixtures** in
-`sync/fixtures/*.json`: base, local, remote, expected. They're pure functions with
-no I/O.
+The merge rules live in Kotlin (`domain/sync/Merge.kt`), because only replicas
+merge; the hub stores what they push. Its tests run the **fixtures** in
+`sync/fixtures/merge/*.json`: base, local, remote, expected. They're pure functions
+with no I/O.
 
 ### Bridging
 
@@ -246,15 +248,12 @@ someone cuts off a lost phone.
 
 ### Code layout
 
-- `src/sync.rs`: `/v1` routes, the bearer middleware, building documents from
-  tables and applying them, pairing, the devices section of Settings. Its queries
-  live here because it owns `sync_*`. Recipe-table writes go through accessors in
-  `recipes.rs`.
-- `src/sync/merge.rs`: pure merge functions, used only by the cloud client.
-- `AppError` gains `SyncConflict(Vec<…>)` (409 JSON), `SyncUnauthorized` (401),
-  `SyncReset`. There is still one enum and one `IntoResponse`. `/v1` errors are
-  JSON, not the HTML error page.
-- Templates: one Settings block, `#devices`, flashes via `flash_redirect`.
+- `pkg/syncapi`: `/v1` routes with bearer device tokens, pairing, and the
+  devices section of Settings.
+- `pkg/syncstore`: the queries on `sync_*`, building documents from tables
+  and applying them.
+- `pkg/syncmerge`: the wire documents, parsed and written as JSON.
+- `/v1` errors are JSON, not the HTML error page.
 
 ### Reaching it away from home
 

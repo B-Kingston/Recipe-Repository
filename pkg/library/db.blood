@@ -1,0 +1,12 @@
+namespace library
+
+/// The current time as Rust's `stamp()` writes it (`to_rfc3339`, UTC).
+pub fn stamp_now() -> str needs { std.sys.Clock } { scale.stamp_of(std.sys.Clock.wall()) }
+
+/// A fresh random id as Rust's `Uuid::new_v4().to_string()`.
+pub fn fresh_id() -> str needs { std.sys.Random } fails { sql.Error } {
+    match (try { std.Uuid.v4()? }) {
+        .Ok(id) => id.text(),
+        .Err(_) => fail sql.Error.Internal,
+    }
+}

@@ -1,0 +1,19 @@
+/// Display mode page (templates/display.html).
+namespace views
+
+@derive(std.Json)
+pub struct DisplayView {
+    pub account_menu: Option<AccountMenu>
+    pub mode: str
+    pub kindle: bool
+    pub saved: bool
+}
+
+pub fn DisplayView.to_value(move view: DisplayView) -> html_template.Value {
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("mode", v_str(view.mode)),
+        ("kindle", v_bool(view.kindle)),
+        ("saved", v_bool(view.saved)),
+    ])
+}

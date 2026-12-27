@@ -1,0 +1,79 @@
+/// How a step's matched video moment is shown: its label, its stills and the source post.
+namespace library
+
+/// First source URL that is a supported social-video post.
+pub fn social_source_url(sources: [recipe.Source]) -> Option<str> {
+    for source in sources {
+        let found: Result<str, mediatext.UrlError> = try { .Ok(mediatext.canonical_social_url(source.url)?) } catch { e => .Err(e) }
+        if found is .Ok(url) { return .Some(url) }
+    }
+    .None
+}
+
+/// Reinterpret the low 64 bits as signed.
+priv fn u64_as_i64(v: u64) -> i64 {
+    if v <= 9223372036854775807u64 {
+        v.to_i64()
+    } else {
+        let low: u64 = v - 9223372036854775808u64
+        low.to_i64().wrapping_add(std.i64.MIN)
+    }
+}
+
+/// `(a - b).abs()` with wrapping subtraction and negation, so the minimum i64 stays
+/// negative and still wins as the smallest distance.
+priv fn abs_distance(a: i64, b: i64) -> i64 {
+    let d: i64 = a.wrapping_sub(b)
+    if d < 0 { d.wrapping_neg() } else { d }
+}
+
+/// Seconds of stored stills to show beside a moment: nearest still to each offset, no repeats.
+pub fn stills_around(available: [u64], moment: StepMoment) -> Vec<u64> {
+    let offsets: [i64; 3] = if moment.source is MomentKind.Audio {
+        [2i64, 6i64, 10i64]
+    } else {
+        [-2i64, 0i64, 2i64]
+    }
+    let picked: Vec<u64> = []
+    let base: i64 = u64_as_i64(moment.seconds)
+    for offset in offsets {
+        let target: i64 = base.wrapping_add(offset)
+        let best: bool = false
+        let chosen: u64 = 0u64
+        let best_dist: i64 = 0i64
+        for seconds in available {
+            let dist: i64 = abs_distance(u64_as_i64(seconds), target)
+            if !best || dist < best_dist {
+                best = true
+                chosen = seconds
+                best_dist = dist
+            }
+        }
+        if best && !picked.contains(chosen) {
+            picked.push(chosen)
+        }
+    }
+    picked
+}
+
+/// "m:ss" for a moment label.
+pub fn moment_clock(seconds: u64) -> str {
+    let minutes: u64 = seconds / 60u64
+    let rem: u64 = seconds % 60u64
+    if rem < 10u64 { "$minutes:0$rem" } else { "$minutes:$rem" }
+}
+
+/// The page view of one matched moment.
+pub fn moment_view(moment: StepMoment, still_seconds: [u64], still_base: str) -> recipe.MomentView {
+    let label: str = moment_clock(moment.seconds)
+    let source: str = if moment.source is MomentKind.Audio {
+        "Matched to the narration"
+    } else {
+        "Matched to the video frames"
+    }
+    let stills: Vec<str> = []
+    for seconds in stills_around(still_seconds, moment) {
+        stills.push("$still_base/$seconds")
+    }
+    recipe.MomentView { label, source, stills }
+}

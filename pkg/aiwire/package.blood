@@ -1,0 +1,15 @@
+/// `aiwire`: the shared shapes of AI work: endpoints and search support, decoding a generated
+/// recipe, the chat library and the recipe schema, with canonical JSON. No capabilities, no I/O.
+Package {
+    name: "aiwire"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "prompts", source: .Path { path: "../prompts" }, caps: [] }
+        Dep { name: "recipe", source: .Path { path: "../recipe" }, caps: [] }
+    ]
+    batches: [
+        Batch { name: "aiwire", include: ["pkg/aiwire/*.blood"], exclude: ["pkg/aiwire/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/aiwire/*_tests.blood"] }
+    ]
+}

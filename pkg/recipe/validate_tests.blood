@@ -1,0 +1,365 @@
+namespace recipe;
+
+priv fn validate_test_recipe() -> GeneratedRecipe {
+    GeneratedRecipe {
+        title: "Toast",
+        plate_name: "Toast",
+        description: "",
+        prep_minutes: 1i64,
+        cook_minutes: 3i64,
+        servings: 1i64,
+        serving_choices: [1i64, 2i64, 4i64],
+        ingredients: [Ingredient { name: "bread", quantity: "1", unit: "slice", optional: false }],
+        steps: [
+            GeneratedStep {
+                text: "Heat pan.",
+                chart_label: "heat pan",
+                timer_seconds: 0i64,
+                ingredient_uses: [],
+                input_steps: [],
+                ingredients: [],
+            },
+            GeneratedStep {
+                text: "Toast until golden.",
+                chart_label: "toast bread",
+                timer_seconds: 180i64,
+                ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1 slice" }],
+                input_steps: [0u64],
+                ingredients: ["1 slice bread"],
+            },
+        ],
+    }
+}
+
+// src/tests/ai.rs: generated_recipe_needs_real_content
+test "src/tests/ai.rs generated_recipe_needs_real_content" {
+    let invalid = validate_test_recipe()
+    invalid.title = " "
+    assert validate_generated(invalid).is_err()
+    assert validate_generated(validate_test_recipe()).is_ok()
+}
+
+// src/tests/ai.rs: generated_recipes_need_named_ingredients_and_sane_sizes
+test "src/tests/ai.rs generated_recipes_need_named_ingredients_and_sane_sizes" {
+    let unnamed = validate_test_recipe()
+    unnamed.ingredients[0].name = "  "
+    assert validate_generated(unnamed).is_err()
+
+    let endless_timer = validate_test_recipe()
+    endless_timer.steps[1].timer_seconds = 8i64 * 24i64 * 60i64 * 60i64
+    assert validate_generated(endless_timer).is_err()
+
+    let runaway = validate_test_recipe()
+    let extra = runaway.steps[0].clone()
+    let i: u64 = 0u64
+    while i < 100u64 {
+        runaway.steps.push(extra.clone())
+        i += 1u64
+    }
+    assert validate_generated(runaway).is_err()
+}
+
+// src/tests/ai.rs: generated_serving_choices_are_centered_on_the_default
+test "src/tests/ai.rs generated_serving_choices_are_centered_on_the_default" {
+    let centered = validate_test_recipe()
+    centered.servings = 16i64
+    centered.serving_choices = [4i64, 8i64, 16i64, 24i64, 32i64]
+    normalize_generated(mut centered)?
+    assert centered.serving_choices == [4i64, 8i64, 16i64, 24i64, 32i64]
+
+    let missing = validate_test_recipe()
+    missing.servings = 16i64
+    missing.serving_choices = []
+    normalize_generated(mut missing)?
+    assert missing.serving_choices == [4i64, 8i64, 16i64, 24i64, 32i64]
+
+    let unbalanced = validate_test_recipe()
+    unbalanced.servings = 16i64
+    unbalanced.serving_choices = [1i64, 4i64, 8i64, 16i64, 20i64, 24i64, 32i64, 48i64]
+    normalize_generated(mut unbalanced)?
+    assert unbalanced.serving_choices == [4i64, 8i64, 16i64, 20i64, 24i64]
+}
+
+// src/tests/ai.rs: output_without_chart_labels_is_refused_so_the_retry_runs
+test "src/tests/ai.rs output_without_chart_labels_is_refused_so_the_retry_runs" {
+    let unlabelled = validate_test_recipe()
+    for step in mut unlabelled.steps { step.chart_label = "" }
+    assert normalize_generated(mut unlabelled).is_err()
+}
+
+// src/tests/ai.rs: chart_flow_accepts_branch_and_merge_and_rejects_bad_references
+test "src/tests/ai.rs chart_flow_accepts_branch_and_merge_and_rejects_bad_references" {
+    let branched = validate_test_recipe()
+    branched.ingredients.push(Ingredient { name: "butter", quantity: "1", unit: "tbsp", optional: false })
+    branched.steps[0].ingredient_uses.push(IngredientUse { ingredient: 1u64, amount: "1 tbsp" })
+    assert validate_generated(branched).is_ok()
+    branched.steps[1].input_steps = [1u64]
+    assert validate_generated(branched).is_err()
+
+    let dangling = validate_test_recipe()
+    dangling.steps[1].input_steps = []
+    assert validate_generated(dangling).is_err()
+}
+
+// src/tests/ai.rs: generated_text_drops_markdown_citations_and_keeps_link_labels
+test "src/tests/ai.rs generated_text_drops_markdown_citations_and_keeps_link_labels" {
+    assert strip_markdown_links(
+        "Garlic prep is inferred. ([pbs.org](https://www.pbs.org/food/rice?utm_source=openai))",
+    ) == "Garlic prep is inferred."
+    assert strip_markdown_links("See [this guide](https://example.com) (2 min) [a] b") == "See this guide (2 min) [a] b"
+    assert strip_markdown_links("Unclosed [x](http") == "Unclosed [x](http"
+}
+
+test "validation messages match the Rust warn text" {
+    let title_bad = validate_test_recipe()
+    title_bad.title = " "
+    match validate_generated(title_bad) {
+        .Err(e) => assert e.message() == "AI recipe failed basic content checks",
+        .Ok(_) => assert false,
+    }
+    let step_bad = validate_test_recipe()
+    step_bad.steps[0].text = " "
+    match validate_generated(step_bad) {
+        .Err(e) => assert e.message() == "AI recipe step failed content checks",
+        .Ok(_) => assert false,
+    }
+    let use_bad = validate_test_recipe()
+    use_bad.steps[1].ingredient_uses[0].amount = " "
+    match validate_generated(use_bad) {
+        .Err(e) => assert e.message() == "AI recipe step ingredient use is invalid",
+        .Ok(_) => assert false,
+    }
+    let input_bad = validate_test_recipe()
+    input_bad.steps[1].input_steps = [1u64]
+    match validate_generated(input_bad) {
+        .Err(e) => assert e.message() == "AI recipe step input reference is invalid",
+        .Ok(_) => assert false,
+    }
+    let unalloc = validate_test_recipe()
+    unalloc.ingredients.push(Ingredient { name: "salt", quantity: "", unit: "", optional: false })
+    match validate_generated(unalloc) {
+        .Err(e) => assert e.message() == "AI recipe did not allocate every ingredient",
+        .Ok(_) => assert false,
+    }
+    let consumers = validate_test_recipe()
+    consumers.steps[1].input_steps = []
+    match validate_generated(consumers) {
+        .Err(e) => assert e.message() == "AI recipe step graph has invalid consumers",
+        .Ok(_) => assert false,
+    }
+}
+
+test "normalize cleans description, steps, plate and ingredient lines" {
+    let r = validate_test_recipe()
+    r.plate_name = "  Pad   thai "
+    r.description = "Drops [link](https://x) here"
+    r.steps[0].text = " See [guide](https://x) "
+    r.steps[1].ingredient_uses[0].amount = " 1 slice "
+    normalize_generated(mut r)?
+    assert r.plate_name == "Pad thai"
+    assert r.description == "Drops link here"
+    assert r.steps[0].text == "See guide"
+    assert r.steps[1].ingredients == ["1 slice bread"]
+}
+
+test "i64 extremes in generated recipes do not trap" {
+    let max_prep = validate_test_recipe()
+    max_prep.prep_minutes = std.i64.MAX
+    max_prep.cook_minutes = std.i64.MAX
+    max_prep.servings = std.i64.MAX
+    max_prep.serving_choices = [1i64, 2i64, 4i64, std.i64.MAX]
+    normalize_generated(mut max_prep)?
+    assert max_prep.serving_choices == [std.i64.MAX]
+
+    let min_prep = validate_test_recipe()
+    min_prep.prep_minutes = std.i64.MIN
+    assert validate_generated(min_prep).is_err()
+
+    let min_servings = validate_test_recipe()
+    min_servings.servings = std.i64.MIN
+    match normalize_generated(mut min_servings) {
+        .Err(e) => assert e.message() == "AI recipe failed basic content checks",
+        .Ok(_) => assert false,
+    }
+
+    let min_timer = validate_test_recipe()
+    min_timer.steps[1].timer_seconds = std.i64.MIN
+    assert validate_generated(min_timer).is_err()
+
+    let max_timer = validate_test_recipe()
+    max_timer.steps[1].timer_seconds = std.i64.MAX
+    assert validate_generated(max_timer).is_err()
+
+    let huge_use = validate_test_recipe()
+    huge_use.steps[1].ingredient_uses[0].ingredient = std.u64.MAX
+    assert validate_generated(huge_use).is_err()
+
+    let huge_input = validate_test_recipe()
+    huge_input.steps[1].input_steps = [std.u64.MAX]
+    assert validate_generated(huge_input).is_err()
+}
+
+test "validation limits, timers and graph errors are exact" {
+    // V1: 100 items allowed, 101 refused with the basic-content message.
+    let one_hundred_steps = validate_test_recipe()
+    one_hundred_steps.ingredients = [Ingredient { name: "x", quantity: "1", unit: "g", optional: false }]
+    one_hundred_steps.steps = []
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let uses: Vec<IngredientUse> = if i == 0u64 { [IngredientUse { ingredient: 0u64, amount: "1 g" }] } else { [] }
+        let inputs: Vec<u64> = if i == 0u64 { [] } else { [i - 1u64] }
+        one_hundred_steps.steps.push(GeneratedStep {
+            text: "s${i}", chart_label: "c${i}", timer_seconds: 0i64,
+            ingredient_uses: uses, input_steps: inputs, ingredients: [],
+        })
+        i += 1u64
+    }
+    assert validate_generated(one_hundred_steps).is_ok()
+
+    let too_many_steps = validate_test_recipe()
+    let extra = too_many_steps.steps[0].clone()
+    let j: u64 = 0u64
+    while j < 99u64 {
+        too_many_steps.steps.push(extra.clone())
+        j += 1u64
+    }
+    match validate_generated(too_many_steps) {
+        .Err(e) => {
+            assert e.message() == "AI recipe failed basic content checks"
+            match e {
+                .BasicContent { step_count, .. } => assert step_count == 101u64,
+                _ => assert false,
+            }
+        }
+        .Ok(_) => assert false,
+    }
+
+    let many_ingredients = validate_test_recipe()
+    let k: u64 = 0u64
+    while k < 100u64 {
+        many_ingredients.ingredients.push(Ingredient { name: "x${k}", quantity: "", unit: "", optional: false })
+        k += 1u64
+    }
+    match validate_generated(many_ingredients) {
+        .Err(e) => {
+            assert e.message() == "AI recipe failed basic content checks"
+            match e {
+                .BasicContent { ingredient_count, .. } => assert ingredient_count == 101u64,
+                _ => assert false,
+            }
+        }
+        .Ok(_) => assert false,
+    }
+
+    // V2: timerSeconds 604800 is accepted; 604801 and -1 are not.
+    let at_limit = validate_test_recipe()
+    at_limit.steps[1].timer_seconds = 604800i64
+    assert validate_generated(at_limit).is_ok()
+    let over_limit = validate_test_recipe()
+    over_limit.steps[1].timer_seconds = 604801i64
+    match validate_generated(over_limit) {
+        .Err(e) => {
+            assert e.message() == "AI recipe step failed content checks"
+            match e { .StepContent { step } => assert step == 1u64, _ => assert false }
+        }
+        .Ok(_) => assert false,
+    }
+    let negative_timer = validate_test_recipe()
+    negative_timer.steps[0].timer_seconds = -1i64
+    assert validate_generated(negative_timer).is_err()
+
+    // V3: ingredient index equal to len is out of range.
+    let at_len = validate_test_recipe()
+    at_len.steps[1].ingredient_uses[0].ingredient = 1u64
+    match validate_generated(at_len) {
+        .Err(e) => {
+            assert e.message() == "AI recipe step ingredient use is invalid"
+            match e {
+                .StepIngredientUse { step, ingredient } => assert step == 1u64 && ingredient == 1u64,
+                _ => assert false,
+            }
+        }
+        .Ok(_) => assert false,
+    }
+
+    // V4: one step consumed twice is invalid.
+    let two_consumers = validate_test_recipe()
+    two_consumers.steps = [
+        GeneratedStep { text: "a", chart_label: "a", timer_seconds: 0i64, ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1" }], input_steps: [], ingredients: [] },
+        GeneratedStep { text: "b", chart_label: "b", timer_seconds: 0i64, ingredient_uses: [], input_steps: [0u64], ingredients: [] },
+        GeneratedStep { text: "c", chart_label: "c", timer_seconds: 0i64, ingredient_uses: [], input_steps: [0u64], ingredients: [] },
+    ]
+    match validate_generated(two_consumers) {
+        .Err(e) => {
+            assert e.message() == "AI recipe step graph has invalid consumers"
+            assert e.warn_text() == "AI recipe step graph has invalid consumers|[2, 0, 0]"
+        }
+        .Ok(_) => assert false,
+    }
+    let missing_consumer = validate_test_recipe()
+    missing_consumer.steps[1].input_steps = []
+    match validate_generated(missing_consumer) {
+        .Err(e) => assert e.warn_text() == "AI recipe step graph has invalid consumers|[0, 0]",
+        .Ok(_) => assert false,
+    }
+    // A graph where every non-last step has at least one consumer, but one
+    // step has two, still fails.
+    let split_consumer = validate_test_recipe()
+    split_consumer.steps = [
+        GeneratedStep { text: "a", chart_label: "a", timer_seconds: 0i64, ingredient_uses: [IngredientUse { ingredient: 0u64, amount: "1" }], input_steps: [], ingredients: [] },
+        GeneratedStep { text: "b", chart_label: "b", timer_seconds: 0i64, ingredient_uses: [], input_steps: [0u64], ingredients: [] },
+        GeneratedStep { text: "c", chart_label: "c", timer_seconds: 0i64, ingredient_uses: [], input_steps: [0u64], ingredients: [] },
+        GeneratedStep { text: "d", chart_label: "d", timer_seconds: 0i64, ingredient_uses: [], input_steps: [1u64, 2u64], ingredients: [] },
+    ]
+    match validate_generated(split_consumer) {
+        .Err(e) => assert e.warn_text() == "AI recipe step graph has invalid consumers|[2, 1, 1, 0]",
+        .Ok(_) => assert false,
+    }
+    // warn_text covers every variant's fields in Rust's warn! order.
+    let basic_bad = validate_test_recipe()
+    basic_bad.title = " "
+    match validate_generated(basic_bad) {
+        .Err(e) => assert e.warn_text() == "AI recipe failed basic content checks|true|1|2|1|3|1",
+        .Ok(_) => assert false,
+    }
+    let use_bad = validate_test_recipe()
+    use_bad.steps[1].ingredient_uses[0].amount = " "
+    match validate_generated(use_bad) {
+        .Err(e) => assert e.warn_text() == "AI recipe step ingredient use is invalid|1|0",
+        .Ok(_) => assert false,
+    }
+    let input_bad = validate_test_recipe()
+    input_bad.steps[1].input_steps = [1u64]
+    match validate_generated(input_bad) {
+        .Err(e) => assert e.warn_text() == "AI recipe step input reference is invalid|1|1",
+        .Ok(_) => assert false,
+    }
+    let unallocated = validate_test_recipe()
+    unallocated.ingredients.push(Ingredient { name: "salt", quantity: "", unit: "", optional: false })
+    match validate_generated(unallocated) {
+        .Err(e) => assert e.warn_text() == "AI recipe did not allocate every ingredient|1|2",
+        .Ok(_) => assert false,
+    }
+}
+
+test "markdown links stay exact and linear" {
+    let cases = [
+        ("([a](b)", "(a"),
+        ("([a](b) x", "(a x"),
+        ("[a[b](c)", "[ab"),
+        ("[[a](b)](c)", "[a](c)"),
+        ("([a](b))", ""),
+        ("( [a](b) )", "( a )"),
+        ("[a](b)(c)", "a(c)"),
+        ("a[b](c)d[e](f)g", "abdeg"),
+        ("[]()", ""),
+        (" [a](b) ", "a"),
+        ("[a](b) [c](d)", "a c"),
+        ("[[[a]]]", "[[[a]]]"),
+    ]
+    for (input, want) in cases {
+        assert strip_markdown_links(input) == want
+    }
+    let brackets: str = std.text.repeat("[", 200000u64)
+    assert strip_markdown_links(brackets) == brackets
+}

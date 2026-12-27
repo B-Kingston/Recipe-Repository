@@ -1,0 +1,21 @@
+/// Shared small helpers for the accounts handlers.
+namespace accounts
+
+/// `text` without surrounding Unicode whitespace.
+pub fn trim(text: str) -> str { scale.trim_unicode(text).clone() }
+
+/// Unicode general category Cc: U+0000..=U+001F and U+007F..=U+009F.
+pub fn is_control(cp: u32) -> bool { (cp <= 0x1Fu32) || (cp >= 0x7Fu32 && cp <= 0x9Fu32) }
+
+/// The number of Unicode scalar values.
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in text.chars() { n += 1u64 }
+    n
+}
+
+/// The upper-cased first character of `username` (full Unicode mapping), for the account menu.
+pub fn initial(username: str) -> str {
+    for cp in username.chars() { return scale.upper_unicode_char(cp) }
+    ""
+}

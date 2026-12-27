@@ -1,0 +1,137 @@
+namespace prompts;
+
+priv fn evidence(segments: Vec<mediatext.TranscriptSegment>) -> mediatext.MediaEvidence {
+    mediatext.MediaEvidence {
+        source_url: "https://www.instagram.com/p/ABC/",
+        title: "Pasta",
+        description: "Caption",
+        duration_seconds: Option.Some(42),
+        audio_transcript: "Spoken ingredients",
+        audio_segments: segments.clone(),
+        ocr: [mediatext.OcrSnippet { timestamp_seconds: 4, text: "2 tbsp oil" }],
+        warnings: [],
+        cleaned_recipe_text: "",
+    }
+}
+
+priv fn segment(start: f64, text: str) -> mediatext.TranscriptSegment {
+    mediatext.TranscriptSegment { start_seconds: start, end_seconds: start + 3.0, text: text.clone() }
+}
+
+test "gap fill mode researches without requiring sources" {
+    assert system_recipe_prompt(true, SearchMode.GapFill) == EVIDENCE_RECIPE_PROMPT
+    assert system_recipe_prompt(false, SearchMode.Grounded) == GROUNDED_RECIPE_PROMPT
+    assert system_recipe_prompt(false, SearchMode.Off) == RECIPE_PROMPT
+    assert !SearchMode.GapFill.requires_sources()
+    assert SearchMode.Grounded.requires_sources()
+    assert SearchMode.GapFill.as_str() == "gapfill"
+    assert SearchMode.Off.as_str() == "off"
+    let guidance = retry_guidance(true, SearchMode.GapFill)
+    assert guidance.contains("web_search")
+    assert guidance.contains("gap the video evidence leaves open")
+}
+
+test "video evidence without search keeps its prompt but drops the tool" {
+    assert generation_search_mode(false, true) == SearchMode.Off
+    assert generation_search_mode(false, false) == SearchMode.Off
+    assert generation_search_mode(true, true) == SearchMode.GapFill
+    assert generation_search_mode(true, false) == SearchMode.Grounded
+    let offline = system_recipe_prompt(true, SearchMode.Off)
+    assert offline == EVIDENCE_OFFLINE_RECIPE_PROMPT
+    assert offline.contains("imported social-video evidence")
+    assert !offline.contains("web_search")
+    assert !retry_guidance(true, SearchMode.Off).contains("web_search")
+}
+
+test "every recipe prompt carries the shared rules" {
+    let prompts = [RECIPE_PROMPT, GROUNDED_RECIPE_PROMPT, EVIDENCE_RECIPE_PROMPT, EVIDENCE_OFFLINE_RECIPE_PROMPT]
+    assert prompts.len == 4
+    let i: u64 = 0
+    while i < prompts.len {
+        let p: str = prompts[i].clone()
+        assert p.contains("Return one complete recipe, not a patch.")
+        assert p.contains("Set servingChoices")
+        assert p.contains("Keep total timings consistent.")
+        assert p.contains("\"egg free\"")
+        i += 1
+    }
+}
+
+test "cleaner prompt combines all raw evidence channels" {
+    let e = evidence([])
+    let prompt = cleaner_prompt(e)
+    assert prompt.contains("POST DESCRIPTION")
+    assert prompt.contains("Caption")
+    assert prompt.contains("SPOKEN AUDIO TRANSCRIPT")
+    assert prompt.contains("Spoken ingredients")
+    assert prompt.contains("ON-SCREEN OCR")
+    assert prompt.contains("2 tbsp oil")
+    assert prompt.contains("Do not invent missing facts. Treat claims from audio and OCR as uncertain unless the caption supports them or they repeat.")
+}
+
+test "final recipe prompt sends cleaned text but not raw channels" {
+    let e = mediatext.MediaEvidence {
+        source_url: "https://www.instagram.com/p/ABC/",
+        title: "Pasta",
+        description: "Rambling caption that must not reach the recipe model",
+        duration_seconds: Option.Some(42),
+        audio_transcript: "Rambling transcript that must not reach the recipe model",
+        audio_segments: [],
+        ocr: [mediatext.OcrSnippet { timestamp_seconds: 4, text: "Rambling OCR" }],
+        warnings: [],
+        cleaned_recipe_text: "Ingredients:\n- 2 tbsp oil\nMethod:\n- Fry the aromatics",
+    }
+    let prompt = recipe_prompt(e, "Use metric measurements")
+    assert prompt.contains("CLEANED RECIPE-ONLY VIDEO EVIDENCE")
+    assert prompt.contains("2 tbsp oil")
+    assert !prompt.contains("Rambling caption")
+    assert !prompt.contains("Rambling transcript")
+    assert !prompt.contains("Rambling OCR")
+    assert prompt.contains("Use metric measurements")
+    assert prompt.contains("can be incomplete")
+    assert prompt.contains("cooking knowledge")
+    assert prompt.contains("if you have a web search tool")
+    assert !prompt.contains("web_search")
+    assert !prompt.contains("recipe description")
+}
+
+test "cleaner prompt lists spoken segments with their start second" {
+    let prompt = cleaner_prompt(evidence([segment(0.4, "chop the onions"), segment(5.9, "  "), segment(6.2, "then add two tablespoons of oil")]))
+    assert prompt.contains("[0s] chop the onions\n[6s] then add two tablespoons of oil")
+    assert prompt.contains("each [Ns] line starts N seconds into the video")
+    assert !prompt.contains("chop the onions then add")
+}
+
+test "cleaner prompt explains the row separator of on screen cards" {
+    let prompt = cleaner_prompt(evidence([]))
+    assert prompt.contains("separates the lines of one card")
+    assert prompt.contains("[4s] 2 tbsp oil")
+}
+
+test "cleaner prompt falls back to the flat transcript without segments" {
+    let prompt = cleaner_prompt(evidence([]))
+    assert prompt.contains("Spoken ingredients")
+    assert !prompt.contains("each [Ns] line starts")
+    let blank = cleaner_prompt(evidence([segment(1.0, " ")]))
+    assert blank.contains("Spoken ingredients")
+    let silent_e = mediatext.MediaEvidence {
+        source_url: "https://www.instagram.com/p/ABC/",
+        title: "Pasta",
+        description: "Caption",
+        duration_seconds: Option.Some(42),
+        audio_transcript: "",
+        audio_segments: [],
+        ocr: [mediatext.OcrSnippet { timestamp_seconds: 4, text: "2 tbsp oil" }],
+        warnings: [],
+        cleaned_recipe_text: "",
+    }
+    assert cleaner_prompt(silent_e).contains("(untrusted Whisper output):\n[none]")
+}
+
+test "alteration prompt and full system prompt assemble exactly" {
+    assert alteration_prompt("less salt", "{}") == "User requested changes:\nless salt\n\nCurrent recipe JSON:\n{}"
+    let full = generation_system_prompt(true, SearchMode.Off, Option.Some("Use grams."), "{}")
+    assert full == "${system_recipe_prompt(true, SearchMode.Off)}\n\n${RECIPE_FIELD_RULES}\n- Use grams.\n\nRecipe JSON schema:\n{}"
+    let full2 = generation_system_prompt(false, SearchMode.Grounded, Option.None, "{\"a\":1}")
+    assert full2 == "${GROUNDED_RECIPE_PROMPT}\n\n${RECIPE_FIELD_RULES}\n\nRecipe JSON schema:\n{\"a\":1}"
+}

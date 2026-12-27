@@ -1,0 +1,68 @@
+/// View building for the recipe page, version page and delete page.
+namespace recipes
+
+/// SQL failures the recipe handlers can raise: missing rows are 404, everything else is internal.
+pub fn db_error(e: sql.Error) -> web.Error {
+    match e {
+        sql.Error.NotFound => web.Error.NotFound,
+        other => web.Error.Internal("database error: $other"),
+    }
+}
+
+/// A stored version failure: SQL failures keep their database
+/// mapping, while unreadable snapshots and unknown schemas say so in the log detail.
+pub fn version_error(e: library.VersionError) -> web.Error {
+    match e {
+        .Db(inner) => db_error(inner),
+        .InvalidJson(detail) => web.Error.Internal("Stored recipe version is invalid: $detail"),
+        .UnsupportedSchema(version) => web.Error.Internal("Stored recipe version uses unsupported schema $version."),
+    }
+}
+
+pub fn to_view_version_row(move r: library.VersionListRow) -> views.VersionListRow {
+    views.VersionListRow {
+        version: r.version,
+        label: r.label,
+        created_at: r.created_at,
+        created_display: r.created_display,
+    }
+}
+
+
+pub fn to_view_scale(sc: scale.Scale, options: [i64]) -> views.Scale {
+    let opts: Vec<i64> = []
+    for v in options { opts.push(v) }
+    views.Scale {
+        original: sc.original,
+        serves: sc.serves,
+        query: sc.query.clone(),
+        options: opts,
+    }
+}
+
+pub fn option_number(n: Option<i64>) -> str {
+    match n {
+        .Some(x) => "$x",
+        .None => "",
+    }
+}
+
+/// The first supported social-video link, as the recipe stores it.
+pub fn stored_social_url(sources: [recipe.Source]) -> Option<str> {
+    for source in sources {
+        let found: Result<str, mediatext.UrlError> = try { .Ok(mediatext.canonical_social_url(source.url)?) } catch { e => .Err(e) }
+        if found is .Ok(_) { return .Some(source.url.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Route helpers
+
+pub fn redirect_recipe(id: str) -> server.Reply {
+    server.Reply.redirect("/recipes/$id")
+}
+
+pub fn step_moments_enabled(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
+    try { settings.step_moments_enabled(user_id)? } catch { e => fail web.Error.Internal("database error: $e") }
+}

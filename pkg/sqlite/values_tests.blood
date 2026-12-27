@@ -1,0 +1,280 @@
+/// Value binding, error taxonomy, savepoints and 8 MB blob tests.
+namespace sqlite
+
+@derive(sql.Row, Eq)
+priv struct BlobRow {
+    priv data: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct FourCols {
+    priv a: str,
+    priv b: i64,
+    priv c: str,
+    priv d: str,
+}
+
+@derive(sql.Row, Copy)
+priv struct IdRow {
+    priv id: i64,
+}
+
+priv fn err_of<T>(r: Result<T, sql.Error>) -> Option<sql.Error> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "numbered and plain parameters decode correctly" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let row = sql.query_one<FourCols>(
+            "SELECT ?1 AS a, ?2 AS b, ?1 AS c, ? AS d",
+            [sql.text("same"), sql.int(7i64), sql.text("plain")],
+        )?
+        assert row.a == "same" && row.c == "same" && row.b == 7i64 && row.d == "plain"
+        assert sql.scalar<i64>("SELECT ?1 + ?2", [sql.int(20i64), sql.int(22i64)])? == 42i64
+        assert sql.scalar<str>("SELECT ?", [sql.text("")])? == ""
+        assert sql.scalar<i64>("SELECT ? IS NULL", [sql.text("")])? == 0i64
+        assert sql.scalar<i64>("SELECT length(?)", [sql.text("")])? == 0i64
+        assert sql.scalar<i64>("SELECT ? IS NULL", [sql.bytes(Vec.new<u8>().view_of())])? == 0i64
+        assert sql.scalar<str>("SELECT typeof(?)", [sql.bytes(Vec.new<u8>().view_of())])? == "blob"
+        assert sql.scalar<i64>("SELECT length(?)", [sql.bytes(Vec.new<u8>().view_of())])? == 0i64
+        assert sql.scalar<str>("SELECT typeof(?)", [sql.text("")])? == "text"
+        assert sql.scalar<i64>("SELECT ? IS NULL", [sql.null()])? == 1i64
+        assert sql.scalar<str>("SELECT typeof(?)", [sql.null()])? == "null"
+        assert sql.scalar<i64>("SELECT ?", [sql.int(std.i64.MIN)])? == std.i64.MIN
+        assert sql.scalar<i64>("SELECT ?", [sql.int(std.i64.MAX)])? == std.i64.MAX
+        assert sql.scalar<f64>("SELECT ?", [sql.real(1.5)])? == 1.5f64
+        assert sql.scalar<f64>("SELECT ?", [sql.real(-0.25)])? == -0.25f64
+        // Embedded NUL in text survives explicit-length binding.
+        let nul_text: str = "a\0b"
+        assert sql.scalar<i64>("SELECT length(CAST(? AS BLOB))", [sql.text(nul_text)])? == 3i64
+        let got = sql.scalar<str>("SELECT ?", [sql.text(nul_text)])?
+        assert got == nul_text
+        // Invalid UTF-8 in a TEXT result maps to Decode, not a trap or lossy string.
+        assert err_of(try sql.scalar<str>("SELECT CAST(x'ff' AS TEXT)", [])) == .Some(sql.Error.Decode)
+        let _ = sql.exec_script("CREATE TABLE v(id INTEGER PRIMARY KEY, t TEXT, b BLOB, n INTEGER, r REAL, f INTEGER)")?
+        let _ = sql.exec("INSERT INTO v(n, f, t, b, r) VALUES(?, ?, ?, ?, ?)", [
+            sql.int(1i64), sql.bool(true), sql.text(""), sql.bytes(Vec.new<u8>().view_of()), sql.real(1.25),
+        ])?
+        assert sql.scalar<i64>("SELECT f FROM v WHERE n = 1", [])? == 1i64
+        assert sql.scalar<str>("SELECT typeof(t) FROM v WHERE n = 1", [])? == "text"
+        assert sql.scalar<str>("SELECT typeof(b) FROM v WHERE n = 1", [])? == "blob"
+        assert sql.scalar<i64>("SELECT b IS NULL FROM v WHERE n = 1", [])? == 0i64
+        assert sql.scalar<i64>("SELECT t IS NULL FROM v WHERE n = 1", [])? == 0i64
+        assert sql.scalar<f64>("SELECT r FROM v WHERE n = 1", [])? == 1.25f64
+    }
+}
+
+test "8 MB blob round trips byte-exact" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let _ = sql.exec_script("CREATE TABLE blobs(id INTEGER PRIMARY KEY, data BLOB NOT NULL)")?
+        let size: u64 = 8u64 * 1024u64 * 1024u64
+        let data: Vec<u8> = Vec.with_capacity<u8>(size)
+        for i in 0u64..size {
+            data.push(((i * 131u64 + 17u64) % 251u64).to_u8())
+        }
+        let _ = sql.exec("INSERT INTO blobs(id, data) VALUES(1, ?)", [sql.bytes(data.view_of())])?
+        let got: BlobRow = sql.query_one<BlobRow>("SELECT data FROM blobs WHERE id = 1", [])?
+        assert got.data.len() == size
+        assert got.data.get(0u64)? == data.get(0u64)?
+        assert got.data.get(size - 1u64)? == data.get(size - 1u64)?
+        assert got.data.get(size / 2u64)? == data.get(size / 2u64)?
+        assert got.data == data
+        let _ = sql.exec("DELETE FROM blobs WHERE id = 1", [])?
+        assert sql.scalar<i64>("SELECT count(*) FROM blobs", [])? == 0i64
+    }
+}
+
+test "SQLite errors map to distinct sql.Error variants" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let _ = sql.exec_script("CREATE TABLE p(id INTEGER PRIMARY KEY, k TEXT UNIQUE NOT NULL, n INTEGER CHECK(n >= 0)); CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER NOT NULL REFERENCES p(id)); INSERT INTO p(id,k,n) VALUES(1,'a',0);")?
+        let _ = sql.exec("INSERT INTO c(id,pid) VALUES(1,1)", [])?
+        assert err_of(try sql.exec("INSERT INTO p(id,k,n) VALUES(2,'a',0)", [])) == .Some(sql.Error.UniqueViolation)
+        assert err_of(try sql.exec("INSERT INTO p(id,k,n) VALUES(1,'b',0)", [])) == .Some(sql.Error.UniqueViolation)
+        assert err_of(try sql.exec("INSERT INTO c(id,pid) VALUES(2,99)", [])) == .Some(sql.Error.ForeignKeyViolation)
+        assert err_of(try sql.exec("INSERT INTO p(id,k,n) VALUES(3,'c',-1)", [])) == .Some(sql.Error.Constraint)
+        assert err_of(try sql.exec("INSERT INTO p(id,k,n) VALUES(4,NULL,0)", [])) == .Some(sql.Error.Constraint)
+        assert err_of(try sql.exec("SELECT (", [])) is .Some(sql.Error.Syntax { at: _ })
+        let _ = sql.exec("INSERT INTO p(id,k,n) VALUES(5,'e',0)", [])?
+        assert sql.scalar<i64>("SELECT count(*) FROM p", [])? == 2i64
+    }
+}
+
+test "transactions roll back on failure, BEGIN IMMEDIATE, and savepoints work" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let _ = sql.exec_script("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?
+        let r: Result<(), sql.Error> = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql.frag("INSERT INTO t(id,v) VALUES(1,'a')"))?
+            let _ = tx.exec(sql.frag("INSERT INTO t(id,v) VALUES(2,'b')"))?
+            ()
+            })?
+        }
+        assert r is .Ok(())
+        assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2i64
+        let r2: Result<(), sql.Error> = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql.frag("INSERT INTO t(id,v) VALUES(3,'c')"))?
+            let _ = tx.exec(sql.frag("INSERT INTO t VALUES("))?
+            ()
+            })?
+        }
+        assert r2 is .Err(.Syntax { at: _ })
+        assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2i64
+        let tid = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(tid), .Exec, "INSERT INTO t(id,v) VALUES(4,'d')", [], 0u64)?
+        sql.Db.rollback(tid)?
+        assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2i64
+        let r3: Result<(), sql.Error> = try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql.frag("INSERT INTO t(id,v) VALUES(5,'e')"))?
+            let _ = sql.Db.run(.In(tx.id()), .Exec, "SAVEPOINT sp1", [], 0u64)?
+            let _ = tx.exec(sql.frag("INSERT INTO t(id,v) VALUES(6,'f')"))?
+            let _ = sql.Db.run(.In(tx.id()), .Exec, "ROLLBACK TO sp1", [], 0u64)?
+            let _ = sql.Db.run(.In(tx.id()), .Exec, "RELEASE sp1", [], 0u64)?
+            let _ = tx.exec(sql.frag("INSERT INTO t(id,v) VALUES(7,'g')"))?
+            ()
+            })?
+        }
+        assert r3 is .Ok(())
+        let rows = sql.query_as<IdRow>("SELECT id FROM t ORDER BY id", [])?
+        assert rows.len() == 4u64
+        assert rows[0u64].id == 1i64 && rows[1u64].id == 2i64 && rows[2u64].id == 5i64 && rows[3u64].id == 7i64
+    }
+}
+
+test "LIMIT and OFFSET bind i64 extremes like SQLite" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let _ = sql.exec_script("CREATE TABLE lim(x INTEGER); INSERT INTO lim VALUES(1),(2),(3);")?
+        let q = "SELECT x AS id FROM lim ORDER BY x LIMIT ?1"
+        assert sql.query_as<IdRow>(q, [sql.int(2i64)])?.len() == 2u64
+        assert sql.query_as<IdRow>(q, [sql.int(0i64)])?.len() == 0u64
+        assert sql.query_as<IdRow>(q, [sql.int(-1i64)])?.len() == 3u64
+        assert sql.query_as<IdRow>(q, [sql.int(std.i64.MIN)])?.len() == 3u64
+        assert sql.query_as<IdRow>(q, [sql.int(std.i64.MAX)])?.len() == 3u64
+        let off = "SELECT x AS id FROM lim ORDER BY x LIMIT ?1 OFFSET ?2"
+        let a = sql.query_as<IdRow>(off, [sql.int(2i64), sql.int(-1i64)])?
+        assert a.len() == 2u64 && a[0u64].id == 1i64 && a[1u64].id == 2i64
+        let b = sql.query_as<IdRow>(off, [sql.int(2i64), sql.int(std.i64.MIN)])?
+        assert b.len() == 2u64 && b[0u64].id == 1i64 && b[1u64].id == 2i64
+        assert sql.query_as<IdRow>(off, [sql.int(2i64), sql.int(std.i64.MAX)])?.len() == 0u64
+        // SQLite overflows integer arithmetic to REAL; the driver preserves the result.
+        assert sql.scalar<f64>("SELECT ? + 1", [sql.int(std.i64.MAX)])? == 9223372036854775808.0f64
+        assert sql.scalar<f64>("SELECT ? - 1", [sql.int(std.i64.MIN)])? == -9223372036854775808.0f64
+    }
+}
+
+test "timeout and transaction-id arithmetic saturates at integer extremes" {
+    assert ms_to_ns_sat(0u64) == 0u64
+    let limit = std.u64.MAX / 1_000_000u64
+    assert ms_to_ns_sat(limit) == limit * 1_000_000u64
+    assert ms_to_ns_sat(limit + 1u64) == std.u64.MAX
+    assert ms_to_ns_sat(std.u64.MAX) == std.u64.MAX
+    assert clamp_busy_i64(0u64) == 0i64
+    assert clamp_busy_i64(BUSY_TIMEOUT_I64_MAX) == BUSY_TIMEOUT_I64_MAX.to_i64()
+    assert clamp_busy_i64(BUSY_TIMEOUT_I64_MAX + 1u64) == BUSY_TIMEOUT_I64_MAX.to_i64()
+    assert clamp_busy_i64(std.u64.MAX) == BUSY_TIMEOUT_I64_MAX.to_i64()
+    assert open_deadline_from(0u64, 0u64) == 0u64
+    assert open_deadline_from(0u64, 5_000u64) == 5_000_000_000u64
+    assert open_deadline_from(0u64, std.i64.MAX.to_u64()) == 2_147_483_647_000_000u64
+    assert open_deadline_from(std.u64.MAX, 5_000u64) == std.u64.MAX
+    assert open_deadline_from(std.u64.MAX - 4_999_999_999u64, 5_000u64) == std.u64.MAX
+    assert open_deadline_from(std.u64.MAX - 5_000_000_000u64, 5_000u64) == std.u64.MAX
+    assert open_remaining_ms_from(0u64, 0u64) == 0i64
+    assert open_remaining_ms_from(10u64, 10u64) == 0i64
+    assert open_remaining_ms_from(10u64, 20u64) == 0i64
+    assert open_remaining_ms_from(5_000_000_000u64, 0u64) == 5_000i64
+    assert open_remaining_ms_from(5_000_000_001u64, 0u64) == 5_001i64
+    assert open_remaining_ms_from(std.u64.MAX, 0u64) == BUSY_TIMEOUT_I64_MAX.to_i64()
+    let w = std.u64.MAX
+    assert open_backoff_step(std.u64.MAX, 0u64, mut w) == OPEN_WAIT_MAX_NS
+    assert w == OPEN_WAIT_MAX_NS
+    w = OPEN_WAIT_MIN_NS
+    assert open_backoff_step(1_000_000_000u64, 0u64, mut w) == OPEN_WAIT_MIN_NS
+    assert w == OPEN_WAIT_MIN_NS * 2u64
+    let counter = std.sync.Atomic.new<u64>(std.u64.MAX - 1u64)
+    assert alloc_tx_id(counter)? == std.u64.MAX - 1u64
+    assert alloc_tx_id(counter)? == std.u64.MAX
+    assert err_of(try alloc_tx_id(counter)) == .Some(sql.Error.Transaction)
+    assert err_of(try alloc_tx_id(counter)) == .Some(sql.Error.Transaction)
+}
+
+test "writer settings, parameter arity, change counts and full-disk mapping are exact" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let (sync_mode, fk_on) = sql.tx_write(|mut tx: sql.Tx| -> (i64, i64) {
+            let s = tx.scalar<i64>(sql.frag("PRAGMA synchronous"))?
+            let f = tx.scalar<i64>(sql.frag("PRAGMA foreign_keys"))?
+            (s, f)
+        })?
+        assert sync_mode == 2i64 && fk_on == 1i64
+        assert err_of(try sql.scalar<i64>("SELECT ?1 + ?2", [sql.int(1i64)])) == .Some(sql.Error.Usage)
+        assert err_of(try sql.scalar<i64>("SELECT ?1", [sql.int(1i64), sql.int(2i64)])) == .Some(sql.Error.Usage)
+        let _ = sql.exec_script("CREATE TABLE chg(id INTEGER PRIMARY KEY)")?
+        let _ = sql.exec_script("INSERT INTO chg VALUES(1),(2),(3),(4),(5)")?
+        assert sql.exec("UPDATE chg SET id = id + 10", [])? == 5i64
+        assert sql.exec("DELETE FROM chg WHERE id IN (11, 12, 13)", [])? == 3i64
+        assert sql.scalar<i64>("SELECT count(*) FROM chg", [])? == 2i64
+        assert map_bs_error(bsqlite.Error.Full) == sql.Error.Connection
+        assert map_bs_error(bsqlite.Error.Full) != sql.Error.Busy
+        assert map_bs_error(bsqlite.Error.Full) != sql.Error.Internal
+        assert map_bs_error(bsqlite.Error.ResourceLimit) == sql.Error.Usage
+    }
+}
+
+test "prepared cache distinguishes exact SQL and parameters; dangling transactions fail" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let _ = sql.exec_script("CREATE TABLE t(v INTEGER NOT NULL)")?
+        assert err_of(try {
+            let _ = sql.exec("BEGIN", [])?
+            ()
+        }) == .Some(sql.Error.Transaction)
+        let _ = sql.exec("INSERT INTO t(v) VALUES(1)", [])?
+        let id1 = sql.Db.begin(.Immediate)?
+        assert err_of(try {
+            sql.Db.commit(id1 + 1u64)?
+            ()
+        }) == .Some(sql.Error.Transaction)
+        let _ = sql.Db.run(.In(id1), .Exec, "UPDATE t SET v = 2", [], 0u64)?
+        sql.Db.commit(id1)?
+        assert err_of(try {
+            sql.Db.commit(id1)?
+            ()
+        }) == .Some(sql.Error.Transaction)
+        assert sql.scalar<i64>("SELECT v FROM t", [])? == 2i64
+        let _ = sql.exec_script("CREATE TABLE dg(v INTEGER NOT NULL);")?
+        let dangling: Result<(), sql.Error> = try {
+            sql.exec_script("BEGIN; INSERT INTO dg VALUES(1);")?
+        }
+        assert dangling is .Err(.Transaction)
+        let _ = sql.exec_script("INSERT INTO dg VALUES(2);")?
+        assert sql.scalar<i64>("SELECT count(*) FROM dg", [])? == 1i64
+        assert sql.scalar<i64>("SELECT v FROM dg", [])? == 2i64
+    }
+}
+
+test "statement cache matches exact SQL and rebinds parameters" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        let first = sql.Db.run(.Auto, .Query, "SELECT 1 AS a", [], 9u64)?
+        let second = sql.Db.run(.Auto, .Query, "SELECT 2 AS a", [], 9u64)?
+        match first {
+            sql.BatchOut.Rows { rows } => assert rows.items.len() == 1u64 && rows.items[0u64].vals[0u64] == sql.Val.Int(1i64),
+            sql.BatchOut.Exec { .. } => assert false,
+        }
+        match second {
+            sql.BatchOut.Rows { rows } => assert rows.items.len() == 1u64 && rows.items[0u64].vals[0u64] == sql.Val.Int(2i64),
+            sql.BatchOut.Exec { .. } => assert false,
+        }
+        let p1 = sql.Db.run(.Auto, .Query, "SELECT ?1 AS a", [sql.int(5i64)], 10u64)?
+        let p2 = sql.Db.run(.Auto, .Query, "SELECT ?1 AS a", [sql.int(6i64)], 10u64)?
+        match p1 {
+            sql.BatchOut.Rows { rows } => assert rows.items[0u64].vals[0u64] == sql.Val.Int(5i64),
+            sql.BatchOut.Exec { .. } => assert false,
+        }
+        match p2 {
+            sql.BatchOut.Rows { rows } => assert rows.items[0u64].vals[0u64] == sql.Val.Int(6i64),
+            sql.BatchOut.Exec { .. } => assert false,
+        }
+    }
+}

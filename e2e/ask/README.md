@@ -42,7 +42,7 @@ Type check: `docker run --rm -v "$PWD":/app -v recipe-node-modules:/app/node_mod
 | `E2E_USERNAME_2`, `E2E_PASSWORD_2` | | A second account, for `privacy`; skipped without. |
 | `E2E_CREDENTIALS_FILE` | | A file of `KEY=VALUE` lines with the names above, or JSON `{username, password, username2, password2}`. The environment wins. |
 | `E2E_CASES` / `E2E_SKIP` | all / none | Comma lists of case names. Opt-in cases run only when named. |
-| `E2E_EXPECT_SEARCH` | `1` | `web-search` requires a source URL. Set `0` on a deployment with no web search for its model (a pi-ai endpoint with no search key, or `PI_SEARCH_ENABLED=false`). |
+| `E2E_EXPECT_SEARCH` | `1` | `web-search` requires a source URL. Set `0` on a deployment with no web search for its model (a model without built-in search and no search key, or `PI_SEARCH_ENABLED=false`). |
 | `E2E_ANSWER_TIMEOUT_MS` | `240000` | How long one answer may take. |
 | `E2E_GENERATE_TIMEOUT_MS` | `360000` | How long making the test recipe may take. |
 | `E2E_KEEP` | `0` | Keep the test recipe. |
@@ -72,14 +72,14 @@ The chat's tool calls do not show over HTTP. To see which tools ran, read the ap
 | `keep-as-note` | no | Keep as note makes one whole-recipe note marked From the chat. The answer shows Kept in notes. Keeping it twice adds nothing. |
 | `notes-and-photo` | yes | `recipe_notes` is read (the answer names the note's made-up word). `note_photo` is soft-checked (red), since it needs a vision model. |
 | `version-lookup` | yes | `recipe_version` is read: after a hand edit, the answer names the spice the previous version used. |
-| `web-search` | yes | The model searches and ends with a source URL (hosted search, or the search-key tool on pi-ai models). |
+| `web-search` | yes | The model searches and ends with a source URL (hosted search, or the search-key tool on models without it). |
 | `edit-scale` | yes | The proposal changes servings and amounts. A second question meanwhile gets `chat_busy`. Accept saves servings 6, keeps the ingredient rows, and adds one divider and one `Chat:` version. A second Accept is a no-op. |
 | `edit-vegan` | yes | The proposal and Accept leave no unqualified animal products. Untouched rows are kept. |
 | `edit-remove-step` | yes | One fewer step, step 2's row is gone, and the others keep their rows. |
 | `edit-add-step-end` | yes | One more step, at the end. |
 | `edit-add-step-start` | yes | A step added before the others saves, and the others move down. **Fails today**: Accept answers 500 (UNIQUE `recipe_blocks(recipe_id, section, position)`). |
 | `edit-reorder` | yes | A pure move saves the new order on the same rows. **Fails today**, same cause. |
-| `search-then-edit` | yes | A turn that searches and then edits completes, so the provider accepts the follow-up request after a hosted-search round. pi-ai drops `web_search_call` and `server_tool_use` items from that request, and this case is the live check of whether Codex or Anthropic reject it. |
+| `search-then-edit` | yes | A turn that searches and then edits completes, so the provider accepts the follow-up request after a hosted-search round. |
 | `deny` | yes | Deny shows the notice and marks the proposal denied. The recipe, versions, and dividers are untouched, and a later Accept does nothing. |
 | `stale` | yes | After a hand edit, Accept is hidden and Dismiss offered. A forced Accept gets `change_stale`. The hand edit stands. |
 | `privacy` | yes | A second account gets 404 for the page and for asking, accept, deny, keep, clear, and the drawer, and does not see the recipe in its library. The owner's proposal stays ready. |
@@ -87,4 +87,4 @@ The chat's tool calls do not show over HTTP. To see which tools ran, read the ap
 
 ## Cost
 
-One recipe generation plus about 16 chat turns. A turn can take several model rounds (lookups, edits, up to 8) and a few searches, so a full run is roughly 20 to 60 provider requests and 10 to 25 minutes. Codex or Claude subscriptions count against their usage windows. API keys are billed per token, and the search key per query (`web-search`, `search-then-edit`, and any search the model chooses). Run single cases with `E2E_CASES` while iterating.
+One recipe generation plus about 16 chat turns. A turn can take several model rounds (lookups, edits, up to 8) and a few searches, so a full run is roughly 20 to 60 provider requests and 10 to 25 minutes. API keys are billed per token, and the search key per query (`web-search`, `search-then-edit`, and any search the model chooses). Run single cases with `E2E_CASES` while iterating.

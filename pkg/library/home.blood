@@ -1,0 +1,7 @@
+namespace library
+
+/// Whether the account belongs to a group.
+pub fn in_group(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql"SELECT COUNT(*) FROM group_members WHERE user_id=$user_id".scalar<i64>()?
+    n > 0i64
+}

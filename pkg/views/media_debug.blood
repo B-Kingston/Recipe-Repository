@@ -1,0 +1,39 @@
+/// Media debugger launcher page (templates/media_debug.html).
+namespace views
+
+@derive(std.Json)
+pub struct MediaDebugRunRow {
+    pub id: str
+    pub url_count: u64
+    pub finished: bool
+    pub age_minutes: i64
+}
+
+@derive(std.Json)
+pub struct MediaDebugView {
+    pub account_menu: Option<AccountMenu>
+    pub error: str
+    pub urls_value: str
+    pub runs: Vec<MediaDebugRunRow>
+}
+
+pub fn MediaDebugRunRow.to_value(move r: MediaDebugRunRow) -> html_template.Value {
+    let short_id: str = first_dash_part(r.id)
+    html_template.Value.map([
+        ("id", v_url_trusted(r.id)),
+        ("short_id", v_str(short_id)),
+        ("url_count", v_uint(r.url_count)),
+        ("finished", v_bool(r.finished)),
+        ("age_minutes", v_int(r.age_minutes)),
+    ])
+}
+pub fn MediaDebugView.to_value(move view: MediaDebugView) -> html_template.Value {
+    let runs: Vec<html_template.Value> = Vec.with_capacity(view.runs.len())
+    for r in move view.runs { runs.push(r.to_value()) }
+    html_template.Value.map([
+        ("account_menu", opt_account_menu(view.account_menu)),
+        ("error", v_str(view.error)),
+        ("urls_value", v_str(view.urls_value)),
+        ("runs", v_list(move runs)),
+    ])
+}

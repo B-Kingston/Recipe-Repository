@@ -1,0 +1,79 @@
+{{template "base" .}}{{define "title"}}AI Draft · Recipe Repository{{end}}{{define "content"}}
+{{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
+<article class="recipe-sheet">
+<header class="page-header">
+  <div class="page-header-copy">
+    <p class="eyebrow">Draft for review · not saved yet</p>
+    <h1>{{$.recipe.title}}</h1>
+    <p class="deck">{{$.recipe.description}}</p>
+  </div>
+</header>
+<div class="card-rule" aria-hidden="true"></div>
+<div class="recipe-facts">
+  <dl class="fact-list">
+    <div><dt>Serves</dt><dd>{{$.recipe.servings}}</dd></div>
+    <div><dt>Prep</dt><dd>{{$.recipe.prep_minutes}} min</dd></div>
+    <div><dt>Cook</dt><dd>{{$.recipe.cook_minutes}} min</dd></div>
+  </dl>
+  {{template "recipe_sources" .}}
+</div>
+<div class="card-actions">
+  <div class="actions page-actions">
+    {{if (not $.thumbs)}}<form class="inline" method="post" action="{{link "/ai/drafts/" $.id "/apply"}}" data-busy-label="Saving…"><button class="primary">Save recipe</button></form>{{end}}
+    <form class="inline" method="post" action="{{link "/ai/drafts/" $.id "/cancel"}}" data-confirm="Discard this draft? You will need to research it again to get it back." data-busy-label="Discarding…"><button class="quiet danger">Discard</button></form>
+  </div>
+</div>
+{{if (not (not $.thumbs))}}
+<form class="panel thumb-picker" method="post" action="{{link "/ai/drafts/" $.id "/apply"}}" data-busy-label="Saving…">
+  <h2 class="section-label">Dish photo</h2>
+  <p class="muted">Choose the photo for this recipe's card, then save.</p>
+  <div class="thumb-options">
+    {{range $i, $thumb := $.thumbs}}
+    <label class="thumb-option">
+      <input type="radio" name="thumbnail" value="{{.index}}"{{if (eq $i 0)}} checked{{end}}>
+      <img src="{{link "/ai/drafts/" $.id "/thumb/" .index}}" alt="Dish photo candidate {{(add $i 1)}}, about {{.seconds}} seconds into the video">
+      <span>~{{.seconds}}s</span>
+    </label>
+    {{end}}
+  </div>
+  <p class="actions form-actions"><button class="primary">Save recipe</button></p>
+</form>
+{{end}}
+<div class="card-body draft-panel">
+  <section class="recipe-section ingredients-section">
+    <h2 class="section-label">Ingredients</h2>
+    <ul class="ingredient-list">{{range $.recipe.ingredients}}{{template "ingredient_row" .}}{{end}}</ul>
+  </section>
+  <section class="recipe-section method-section">
+    <h2 class="section-label">Method</h2>
+    <ol class="step-list">
+    {{range $i, $step := $.recipe.steps}}
+    <li class="step-group">
+      <div class="block step-block"><span class="block-index">{{(add $i 1)}}</span><span class="block-text">{{.text}}</span></div>
+      {{template "step_ingredients" .}}
+      {{if (ne (index $.step_moments $i) nil)}}{{template "step_moment" (index $.step_moments $i)}}{{else}}{{end}}
+    </li>
+    {{end}}
+    </ol>
+  </section>
+</div>
+</article>
+{{if (ne $.evidence nil)}}
+<details class="panel evidence-panel">
+  <summary>From the video{{if (gt (len $.evidence.warnings) 0)}} <span class="muted">· {{(len $.evidence.warnings)}} note{{if (ne (len $.evidence.warnings) 1)}}s{{end}}</span>{{end}}</summary>
+  <p class="muted">The caption, speech, and on-screen text{{if (ne $.evidence.duration_seconds nil)}} from the first {{$.evidence.duration_seconds}} seconds{{end}} were reduced to recipe-only facts before this draft was written. <a href="{{$.evidence.source_url_href}}" target="_blank" rel="noopener noreferrer">Open the original post</a></p>
+  {{if (ne $.evidence.cleaned_recipe_text "")}}<details class="cleaned-evidence"><summary>Recipe-only evidence sent to the final model</summary><p class="evidence-text">{{$.evidence.cleaned_recipe_text}}</p></details>{{end}}
+  {{if (ne $.evidence.description "")}}<details><summary>Raw post description (cleaner input only)</summary><p class="evidence-text">{{$.evidence.description}}</p></details>{{end}}
+  {{if (ne $.evidence.audio_transcript "")}}<details><summary>Raw audio transcript (cleaner input only)</summary><p class="evidence-text">{{$.evidence.audio_transcript}}</p></details>{{end}}
+  {{if (gt (len $.evidence.ocr) 0)}}<details><summary>{{(len $.evidence.ocr)}} on-screen text capture{{if (ne (len $.evidence.ocr) 1)}}s{{end}} (cleaner input only)</summary><ul class="evidence-ocr">{{range $.evidence.ocr}}<li><span class="muted">~{{.timestamp_seconds}}s</span> {{.text}}</li>{{end}}</ul></details>{{end}}
+  {{if (gt (len $.evidence.warnings) 0)}}<p class="evidence-warning"><strong>Extraction notes:</strong> {{range $i, $warning := $.evidence.warnings}}{{.}}{{if (not (eq (add $i 1) (len $.evidence.warnings)))}} {{end}}{{end}}</p>{{end}}
+</details>
+{{else}}
+{{end}}
+<form class="panel form-panel top-spacer" method="post" action="{{link "/ai/drafts/" $.id "/alter"}}" data-busy-label="Generating">
+  <h2>Alter this draft</h2>
+  <label>What should change?<textarea name="prompt" required maxlength="4000" placeholder="e.g. make it vegetarian, swap the chicken for tofu, cut the servings in half…">{{$.prompt}}</textarea></label>
+  <p class="muted">The assistant returns a complete replacement draft for review. This draft stays untouched until you save one.</p>
+  <p class="actions form-actions"><button class="primary">Create altered draft</button></p>
+</form>
+{{end}}

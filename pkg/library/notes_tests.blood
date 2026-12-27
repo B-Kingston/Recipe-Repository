@@ -1,0 +1,127 @@
+namespace library
+
+// src/tests/notes.rs: a_note_goes_to_the_whole_recipe_by_default
+test "src/tests/notes.rs a_note_goes_to_the_whole_recipe_by_default" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        insert_note("u1", "r", .None, "Too salty with a whole stock cube.", .None, .None)?
+        let notes = recipe_notes("u1", "r")?
+        assert notes.len() == 1u64
+        assert notes[0u64].version is .None
+        assert notes[0u64].body == "Too salty with a whole stock cube."
+        assert !notes[0u64].has_photo
+    }
+}
+
+// src/tests/notes.rs: pointing_at_this_version_starts_the_history_and_shows_on_the_version_page
+test "src/tests/notes.rs pointing_at_this_version_starts_the_history" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let v = current_version("u1", "r")?
+        assert v == 1i64
+        let versions = recipe_versions("u1", "r")?
+        assert versions.len() == 1u64 && versions[0u64].label == "Original recipe"
+        insert_note("u1", "r", .Some(v), "Crust soggy at 200C", .None, .None)?
+        assert recipe_notes("u1", "r")?[0u64].version == .Some(1i64)
+        assert current_version("u1", "r")? == 1i64
+    }
+}
+
+// src/tests/notes.rs: notes_and_their_photos_are_private_to_the_account
+test "src/tests/notes.rs notes_and_their_photos_are_private_to_the_account" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        seed_recipe("r2", "u2", "Dal")?
+        insert_note("u1", "r", .None, "Family loved it", .Some([0xFFu8, 0xD8u8, 1u8]), .None)?
+        let id = recipe_notes("u1", "r")?[0u64].id.clone()
+        assert note_photo_jpeg("u1", "r", id)? == .Some([0xFFu8, 0xD8u8, 1u8])
+        assert note_photo_jpeg("u2", "r", id)? is .None
+        assert (try { find_note("u2", "r", id)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { delete_note("u2", "r", id)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { find_note("u2", "r2", id)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert recipe_notes("u2", "r2")?.is_empty()
+        assert recipe_notes("u1", "r")?.len() == 1u64
+    }
+}
+
+// src/tests/notes.rs: editing_a_note_repoints_it_and_keeps_a_deleted_version
+test "src/tests/notes.rs editing_a_note_repoints_and_keeps_a_deleted_version" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let v = current_version("u1", "r")?
+        insert_note("u1", "r", .Some(v), "First go", .None, .None)?
+        let id = recipe_notes("u1", "r")?[0u64].id.clone()
+        let _ = sql.exec("DELETE FROM recipe_versions WHERE recipe_id='r' AND version=1", [])?
+        update_note("u1", "r", id, "First go, edited", .Some(1i64))?
+        assert recipe_notes("u1", "r")?[0u64].version == .Some(1i64)
+        assert recipe_notes("u1", "r")?[0u64].body == "First go, edited"
+        update_note("u1", "r", id, "Whole thing", .None)?
+        assert recipe_notes("u1", "r")?[0u64].version is .None
+        delete_note("u1", "r", id)?
+        assert recipe_notes("u1", "r")?.is_empty()
+    }
+}
+
+// src/tests/notes.rs: a_chat_answer_can_be_kept_as_a_note_once
+test "src/tests/notes.rs a_chat_answer_can_be_kept_as_a_note_once" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let answer = start_chat_turn("u1", "r", "It came out too salty")?
+        let aid: str = match answer { .Some(v) => v, .None => { assert false; "" } }
+        insert_note("u1", "r", .None, "Next time: halve the stock cube.", .None, .Some(aid.clone()))?
+        insert_note("u1", "r", .None, "Next time: halve the stock cube.", .None, .Some(aid.clone()))?
+        insert_note("u1", "r", .None, "Next time: halve the stock cube.", .None, .Some(aid.clone()))?
+        let notes = recipe_notes("u1", "r")?
+        assert notes.len() == 1u64
+        assert notes[0u64].chat_message_id == .Some(aid.clone())
+        let kept = kept_chat_answers("u1", "r")?
+        assert kept.contains(aid)
+        assert !kept_chat_answers("u2", "r")?.contains(aid)
+        // Notes without a chat link can repeat.
+        insert_note("u1", "r", .None, "plain", .None, .None)?
+        insert_note("u1", "r", .None, "plain", .None, .None)?
+        assert recipe_notes("u1", "r")?.len() == 3u64
+    }
+}
+
+// src/tests/notes.rs: the_chat_library_carries_notes_photos_and_versions_but_logs_no_photos (SQL part)
+test "src/tests/notes.rs chat notes newest first and photo bytes" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_recipe("r", "u1", "Shakshuka")?
+        let v = current_version("u1", "r")?
+        insert_note("u1", "r", .Some(v), "Original was bland", .Some([0xFFu8, 0xD8u8, 7u8]), .None)?
+        insert_note("u1", "r", .None, "Try more cumin", .None, .None)?
+        let notes = chat_notes("u1", "r", 40i64)?
+        assert notes.len() == 2u64
+        assert notes[0u64].body == "Try more cumin" && notes[0u64].version is .None
+        assert notes[1u64].version == .Some(1i64) && notes[1u64].photo_jpeg == .Some([0xFFu8, 0xD8u8, 7u8])
+        assert chat_notes("u1", "r", 1i64)?.len() == 1u64
+        assert recipe_versions("u1", "r")?[0u64].label == "Original recipe"
+    }
+}
+
+test "insert_note checks the recipe belongs to the user" {
+    provide { SeqClock, SeqRandom, sqlite.Memory } {
+        let _ = sqlite.migrate_embedded()?
+        seed_user("u1")?
+        seed_user("u2")?
+        seed_recipe("r", "u1", "R")?
+        assert (try { insert_note("u2", "r", .None, "cross", .None, .None)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { insert_note("u1", "missing", .None, "cross", .None, .None)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert recipe_notes("u1", "r")?.is_empty()
+    }
+}

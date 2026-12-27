@@ -1,0 +1,355 @@
+/// In-memory run records for the import/debugger pages and the aiworker draft service seam.
+/// Each run keeps its event history and per-URL review state.
+namespace mediapages;
+
+pub const DEBUG_RUN_LIMIT: u64 = 4u64;
+pub const DEBUG_RUN_TTL_NS: u64 = 7_200_000_000_000u64;
+pub const DEBUG_HISTORY_CAP: u64 = 4_000u64;
+
+pub struct RunMeta {
+    pub id: str
+    pub owner: str
+    pub purpose: str
+    pub urls: Vec<str>
+    pub dir: str
+    pub channels: mediatext.MediaChannels
+    pub notes: str
+    pub created_ns: u64
+}
+
+pub fn RunMeta.frames_dir(m: RunMeta, url_index: u64) -> str {
+    let p: str = std.path.join(m.dir, "frames")
+    let idx: str = "$url_index"
+    std.path.join(p, idx)
+}
+
+/// A run as read for one page poll or feed request.
+pub struct RunSnapshot {
+    pub meta: RunMeta
+    pub states: Vec<DebugUrlState>
+    pub history: Vec<str>
+    pub pending: u64
+    pub draft_id: Option<str>
+}
+
+/// One row of the debugger launcher's recent-runs list.
+pub struct RunSummary {
+    pub id: str
+    pub url_count: u64
+    pub finished: bool
+    pub created_ns: u64,
+}
+
+pub enum AddOutcome {
+    Added { evicted: Vec<RunMeta> }
+    Full { evicted: Vec<RunMeta> }
+    Exists,
+}
+
+struct RunRecord {
+    meta: RunMeta,
+    states: Vec<DebugUrlState>,
+    history: Vec<str>,
+    pending: u64,
+    draft_id: Option<str>,
+}
+
+priv fn record_snapshot(r: RunRecord) -> RunSnapshot {
+    RunSnapshot {
+        meta: r.meta.clone(), states: r.states.clone(), history: r.history.clone(),
+        pending: r.pending, draft_id: r.draft_id.clone(),
+    }
+}
+
+priv fn summary_of(r: RunRecord) -> RunSummary {
+    RunSummary { id: r.meta.id.clone(), url_count: r.meta.urls.len(), finished: r.pending == 0u64, created_ns: r.meta.created_ns }
+}
+
+priv fn find_record(list: Vec<RunRecord>, id: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].meta.id == id { return Option.Some { value: i } }
+    }
+    Option.None
+}
+
+priv fn prune_list(mut list: Vec<RunRecord>, now_ns: u64) -> Vec<RunMeta> {
+    let gone: Vec<RunMeta> = Vec.new()
+    let i: u64 = 0u64
+    while i < list.len() {
+        let age: u64 = if now_ns >= list[i].meta.created_ns { now_ns - list[i].meta.created_ns } else { 0u64 }
+        if age > DEBUG_RUN_TTL_NS {
+            let rec: RunRecord = match std.Vec.try_remove(mut list, i) { Option.Some { value: v } => v, Option.None => continue }
+            gone.push(rec.meta)
+        } else { i += 1u64 }
+    }
+    while list.len() >= DEBUG_RUN_LIMIT {
+        let oldest: Option<u64> = Option.None
+        let oldest_ns: u64 = std.u64.MAX
+        for j in 0..list.len() {
+            if list[j].pending == 0u64 && (oldest is Option.None || list[j].meta.created_ns < oldest_ns) {
+                oldest = Option.Some { value: j }
+                oldest_ns = list[j].meta.created_ns
+            }
+        }
+        match oldest {
+            Option.Some { value: at } => {
+                let rec: RunRecord = match std.Vec.try_remove(mut list, at) { Option.Some { value: v } => v, Option.None => break }
+                gone.push(rec.meta)
+            },
+            Option.None => break,
+        }
+    }
+    gone
+}
+
+/// One process's run table. Runs are ephemeral memory; frames live in the run's temp
+/// directory and are removed when the run is dropped.
+pub shareable service RunStore default RunStore.Memory {
+    fn add(id: str, meta: RunMeta, now_ns: u64) -> AddOutcome;
+    fn get(id: str) -> Option<RunSnapshot>;
+    fn get_owned(owner: str, purpose: str, id: str) -> Option<RunSnapshot>;
+    fn list_owner(owner: str, purpose: str) -> Vec<RunSummary>;
+    fn record_event(id: str, event: std.json.Value) -> bool;
+    fn set_status(id: str, index: u64, status: str);
+    fn set_url_evidence(
+        id: str,
+        index: u64,
+        title: str,
+        description: str,
+        duration_seconds: Option<u64>,
+        transcript: str,
+        warnings: Vec<str>,
+        status: str,
+    );
+    fn append_url_warning(id: str, index: u64, message: str);
+    fn set_draft(id: str, draft_id: str);
+    fn set_pending(id: str, pending: u64);
+    fn prune(now_ns: u64) -> Vec<RunMeta>;
+    fn remove(id: str) -> Option<RunMeta>;
+    fn remove_owner(owner: str) -> Vec<RunMeta>;
+    fn count() -> u64;
+    /// One step-moment refresh of a recipe at a time.
+    fn moment_acquire(recipe_id: str);
+    fn moment_release(recipe_id: str);
+}
+
+pub layer RunStore.Memory: RunStore {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<RunRecord>>> =
+        std.sync.Shared.new_mutex<Vec<RunRecord>>(Vec.new<RunRecord>())
+    let moment_locks: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
+        std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    let moment_bell: web.Bell = web.Bell.new()
+    defer web.Bell.end(move moment_bell)
+
+    fn add(id: str, meta: RunMeta, now_ns: u64) -> AddOutcome {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, AddOutcome>(entries, |mut list: Vec<RunRecord>| -> AddOutcome {
+            if find_record(list, id.clone()) is Option.Some { return AddOutcome.Exists }
+            let evicted: Vec<RunMeta> = prune_list(mut list, now_ns)
+            if list.len() >= DEBUG_RUN_LIMIT {
+                return AddOutcome.Full { evicted }
+            }
+            let states: Vec<DebugUrlState> = Vec.with_capacity(meta.urls.len())
+            for i in 0..meta.urls.len() {
+                states.push(debug_url_state_empty(meta.urls[i].clone()))
+            }
+            let pending: u64 = meta.urls.len()
+            list.push(RunRecord { meta: meta.clone(), states, history: Vec.new(), pending, draft_id: Option.None })
+            AddOutcome.Added { evicted }
+        })
+    }
+
+    fn get(id: str) -> Option<RunSnapshot> {
+        if !active_run_id_ok(id) { return Option.None }
+        std.sync.Shared.with_mutex<Vec<RunRecord>, Option<RunSnapshot>>(entries, |mut list: Vec<RunRecord>| -> Option<RunSnapshot> {
+            match find_record(list, id) {
+                Option.Some { value: i } => Option.Some { value: record_snapshot(list[i].clone()) },
+                Option.None => Option.None,
+            }
+        })
+    }
+
+    fn get_owned(owner: str, purpose: str, id: str) -> Option<RunSnapshot> {
+        if !active_run_id_ok(id) { return Option.None }
+        std.sync.Shared.with_mutex<Vec<RunRecord>, Option<RunSnapshot>>(entries, |mut list: Vec<RunRecord>| -> Option<RunSnapshot> {
+            match find_record(list, id) {
+                Option.Some { value: i } => {
+                    if list[i].meta.owner == owner && list[i].meta.purpose == purpose {
+                        Option.Some { value: record_snapshot(list[i].clone()) }
+                    } else { Option.None }
+                },
+                Option.None => Option.None,
+            }
+        })
+    }
+
+    fn list_owner(owner: str, purpose: str) -> Vec<RunSummary> {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, Vec<RunSummary>>(entries, |mut list: Vec<RunRecord>| -> Vec<RunSummary> {
+            let out: Vec<RunSummary> = Vec.new()
+            for i in 0..list.len() {
+                if list[i].meta.owner == owner && list[i].meta.purpose == purpose {
+                    out.push(summary_of(list[i].clone()))
+                }
+            }
+            out
+        })
+    }
+
+    fn record_event(id: str, event: std.json.Value) -> bool {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, bool>(entries, |mut list: Vec<RunRecord>| -> bool {
+            let .Some(idx) = find_record(list, id) else { return false }
+            absorb_event(mut list[idx].states, event.clone())
+            list[idx].history.push(media.canonical_json(event))
+            while list[idx].history.len() > DEBUG_HISTORY_CAP {
+                let _ = std.Vec.try_remove(mut list[idx].history, 0u64)
+            }
+            true
+        })
+    }
+
+    fn set_status(id: str, index: u64, status: str) {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
+            let .Some(idx) = find_record(list, id) else { return }
+            if index < list[idx].states.len() { list[idx].states[index].status = status.clone() }
+        })
+    }
+
+    fn set_url_evidence(
+        id: str,
+        index: u64,
+        title: str,
+        description: str,
+        duration_seconds: Option<u64>,
+        transcript: str,
+        warnings: Vec<str>,
+        status: str,
+    ) {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
+            let .Some(idx) = find_record(list, id) else { return }
+            if index >= list[idx].states.len() { return }
+            list[idx].states[index].status = status.clone()
+            list[idx].states[index].title = title.clone()
+            list[idx].states[index].description = description.clone()
+            list[idx].states[index].duration_seconds = duration_seconds
+            list[idx].states[index].transcript = transcript.clone()
+            for i in 0..warnings.len() { append_warning_state(mut list[idx].states[index], warnings[i].clone()) }
+        })
+    }
+
+    fn append_url_warning(id: str, index: u64, message: str) {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
+            let .Some(idx) = find_record(list, id) else { return }
+            if index < list[idx].states.len() { append_warning_state(mut list[idx].states[index], message.clone()) }
+        })
+    }
+
+    fn set_draft(id: str, draft_id: str) {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
+            let .Some(idx) = find_record(list, id) else { return }
+            list[idx].draft_id = Option.Some { value: draft_id.clone() }
+        })
+    }
+
+    fn set_pending(id: str, pending: u64) {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
+            let .Some(idx) = find_record(list, id) else { return }
+            list[idx].pending = pending
+        })
+    }
+
+    fn prune(now_ns: u64) -> Vec<RunMeta> {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, Vec<RunMeta>>(entries, |mut list: Vec<RunRecord>| -> Vec<RunMeta> {
+            prune_list(mut list, now_ns)
+        })
+    }
+
+    fn remove(id: str) -> Option<RunMeta> {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, Option<RunMeta>>(entries, |mut list: Vec<RunRecord>| -> Option<RunMeta> {
+            match find_record(list, id) {
+                Option.Some { value: i } => match std.Vec.try_remove(mut list, i) {
+                    Option.Some { value: rec } => Option.Some { value: rec.meta },
+                    Option.None => Option.None,
+                },
+                Option.None => Option.None,
+            }
+        })
+    }
+
+    fn remove_owner(owner: str) -> Vec<RunMeta> {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, Vec<RunMeta>>(entries, |mut list: Vec<RunRecord>| -> Vec<RunMeta> {
+            let removed: Vec<RunMeta> = Vec.new()
+            let i: u64 = list.len()
+            while i > 0u64 {
+                i -= 1u64
+                if list[i].meta.owner == owner {
+                    match std.Vec.try_remove(mut list, i) {
+                        Option.Some { value: rec } => removed.push(rec.meta),
+                        Option.None => (),
+                    }
+                }
+            }
+            removed
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<Vec<RunRecord>, u64>(entries, |mut list: Vec<RunRecord>| -> u64 { list.len() })
+    }
+
+    fn moment_acquire(recipe_id: str) {
+        loop {
+            let flag: std.sync.Shared<std.sync.WaitFlag> = web.Bell.listen(moment_bell)
+            let got: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(moment_locks, |mut held: Vec<str>| -> bool {
+                for i in 0..held.len() {
+                    if held[i] == recipe_id { return false }
+                }
+                held.push(recipe_id.clone())
+                true
+            })
+            if got {
+                flag.release()
+                break
+            }
+            let _ = flag.with(|w: std.sync.WaitFlag| -> bool { w.wait_timeout(60_000_000_000u64) })
+            flag.release()
+        }
+    }
+
+    fn moment_release(recipe_id: str) {
+        std.sync.Shared.with_mutex<Vec<str>, ()>(moment_locks, |mut held: Vec<str>| {
+            let i: u64 = 0u64
+            while i < held.len() {
+                if held[i] == recipe_id {
+                    let _ = std.Vec.try_remove(mut held, i)
+                    break
+                }
+                i += 1u64
+            }
+        })
+        web.Bell.ring(moment_bell)
+    }
+}
+
+fn append_warning_state(mut state: DebugUrlState, message: str) {
+    if message.len() == 0u64 { return }
+    if state.warnings.len() == 0u64 || state.warnings[state.warnings.len() - 1u64] != message {
+        state.warnings.push(message.clone())
+    }
+}
+
+/// The AI generation seam the aiworker package provides: generate one recipe from `prompt`
+/// with optional video evidence, dedupe and attribute its sources, and store an expiring draft
+/// for `user_id`. Returns the new draft id.
+pub shareable service DraftCreator default DraftCreator.None {
+    fn create_draft(
+        user_id: str,
+        prompt: str,
+        evidence_json: Option<str>,
+        source: Option<recipe.Source>,
+    ) -> str fails { web.Error };
+}
+
+pub layer DraftCreator.None: DraftCreator {
+    fn create_draft(_user_id: str, _prompt: str, _evidence_json: Option<str>, _source: Option<recipe.Source>) -> str fails { web.Error } {
+        fail web.Error.Ai
+    }
+}
