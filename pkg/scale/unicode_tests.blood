@@ -40,8 +40,8 @@ test "case-ignorable ascii punctuation keeps final sigma" {
     assert lower_unicode("A^ΣA") == "a^σa"
     assert lower_unicode_cp(0x03a3u32) == (0x03c3u32, 0u32, 1u8)
     assert lower_unicode_cp(0x0130u32) == (0x0069u32, 0x0307u32, 2u8)
-    assert lower_unicode_char(0x0130u32) == "i\u{307}"
-    assert lower_unicode_char(0x03a3u32) == "σ"
+    assert lower_unicode("\u{130}") == "i\u{307}"
+    assert lower_unicode_cp(0x0041u32) == (0x0061u32, 0u32, 1u8)
 }
 
 test "unicode whitespace table includes next line and other non-ascii spaces" {
