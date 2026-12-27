@@ -1,6 +1,5 @@
 /// Feature routes: video import progress (40) and the media extraction debugger (41), plus the
-/// recipe dish-photo re-pick and step-moment capture actions. Mirrors `src/ai.rs` handlers and
-/// `src/recipes.rs`'s `start_thumbnail_recompute` / `start_moment_capture`.
+/// recipe dish-photo re-pick and step-moment capture actions.
 namespace mediapages;
 
 pub const FEATURE_IMPORT: u32 = 40u32;
@@ -57,9 +56,9 @@ pub fn import_run_page(call: web.Call) -> server.Reply needs { RunStore, pages.P
     }
     if snap.states.is_empty() { fail web.Error.NotFound }
     let frames_base: str = "/ai/import/${run_id}/frames"
-    let first: DebugUrlState = duplicate_state(snap.states[0].clone())
+    let first: DebugUrlState = snap.states[0].clone()
     let retry: str = retry_url(first.source_url)
-    let evidence: views.DebugUrlView = debug_url_view(duplicate_state(first), frames_base, 0u64)
+    let evidence: views.DebugUrlView = debug_url_view(first.clone(), frames_base, 0u64)
     let finished: bool = snap.pending == 0u64
     let sources: Vec<views.ImportSourceView> = import_sources(first, snap.meta.channels, finished)
     let draft_url: Option<str> = match snap.draft_id {
@@ -81,7 +80,7 @@ pub fn import_run_page(call: web.Call) -> server.Reply needs { RunStore, pages.P
     pages.Pages.media_import_run(call, view, 200u16)?
 }
 
-/// Rust `usize::from_str` failure detail (serde's query extractor wording).
+/// An unsigned decimal for a query or path field, with the wording the refusal shows.
 priv fn parse_since_number(text: str) -> std.Result<u64, str> {
     if text.len() == 0u64 { return std.Result.Err { error: "cannot parse integer from empty string" } }
     let start: u64 = if text.byte(0u64) == '+' { 1u64 } else { 0u64 }
@@ -189,28 +188,14 @@ fn debug_page_response(
     let now: u64 = std.sys.Clock.now()
     let raw: Vec<RunSummary> = RunStore.list_owner(call.session.user_id, "debug")
     // Newest first, stable on equal instants.
-    let order: Vec<u64> = Vec.with_capacity(raw.len())
-    for i in 0..raw.len() { order.push(i) }
-    for i in 1u64..order.len() {
-        let cur: u64 = order[i]
-        let j: u64 = i
-        while j > 0u64 {
-            let prev: u64 = order[j - 1u64]
-            if raw[prev].created_ns < raw[cur].created_ns {
-                order[j] = prev
-                j -= 1u64
-            } else { break }
-        }
-        order[j] = cur
-    }
+    raw.sort_by { a, b => std.Ord.cmp(b.created_ns, a.created_ns) }
     let runs: Vec<views.MediaDebugRunRow> = Vec.with_capacity(raw.len())
-    for i in 0..order.len() {
-        let r: RunSummary = raw[order[i]]
+    for r in raw {
         let age_minutes: i64 = if now >= r.created_ns {
             ((now - r.created_ns) / 60_000_000_000u64).to_i64()
         } else { 0i64 }
         runs.push(views.MediaDebugRunRow {
-            id: r.id,
+            id: r.id.clone(),
             url_count: r.url_count,
             finished: r.finished,
             age_minutes,
@@ -230,6 +215,26 @@ pub fn media_debug_page(call: web.Call) -> server.Reply needs {
 } fails { web.Error } {
     prune_runs()
     debug_page_response(call, "", "")?
+}
+
+/// Records a new run and starts its job. A refusal leaves neither a record nor a directory.
+priv fn launch_run(meta: RunMeta, kind: str) -> bool needs {
+    web.Jobs, RunStore, std.sys.Clock, std.sys.Fs,
+} {
+    let added: bool = match RunStore.add(meta.id, meta, std.sys.Clock.now()) {
+        AddOutcome.Added { evicted } => { cleanup_run_dirs(evicted); true },
+        AddOutcome.Full { evicted } => { cleanup_run_dirs(evicted); false },
+        AddOutcome.Exists => false,
+    }
+    if added {
+        if web.Jobs.start(web.NewJob {
+            id: meta.id.clone(), owner: meta.owner.clone(), kind: kind.clone(),
+            lane: web.Lane.Imports, payload: "", key: "",
+        }) is .Started { return true }
+        if RunStore.remove(meta.id) is .Some(m) { cleanup_run_dirs([m]) }
+    }
+    try { std.sys.Fs.remove_tree(meta.dir)? } catch { std.sys.IoError { .. } => () }
+    false
 }
 
 pub fn media_debug_start(call: web.Call) -> server.Reply needs {
@@ -274,32 +279,8 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
         notes: "",
         created_ns: now,
     }
-    match insert_run(run_id, meta) {
-        AddOutcome.Added { evicted } => cleanup_run_dirs(evicted),
-        AddOutcome.Full { evicted } => {
-            cleanup_run_dirs(evicted)
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
-        },
-        AddOutcome.Exists => {
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
-        },
-    }
-    match web.Jobs.start(web.NewJob {
-        id: run_id.clone(),
-        owner: call.session.user_id.clone(),
-        kind: "debug",
-        lane: web.Lane.Imports,
-        payload: "",
-        key: "",
-    }) {
-        .Started => (),
-        _ => {
-            match RunStore.remove(run_id) { Option.Some { value: m } => cleanup_run_dirs([m]), Option.None => () }
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
-        },
+    if !launch_run(meta, "debug") {
+        return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
     }
     server.Reply.redirect("/settings/media-debug/${run_id}")
 }
@@ -314,7 +295,7 @@ pub fn media_debug_run_page(call: web.Call) -> server.Reply needs { RunStore, pa
     let finished: bool = snap.pending == 0u64
     let urls: Vec<views.DebugUrlView> = Vec.with_capacity(snap.states.len())
     for i in 0..snap.states.len() {
-        urls.push(debug_url_view(duplicate_state(snap.states[i].clone()), frames_base, i))
+        urls.push(debug_url_view(snap.states[i].clone(), frames_base, i))
     }
     let view: views.MediaDebugRunView = views.MediaDebugRunView {
         account_menu: Option.None,
@@ -326,7 +307,7 @@ pub fn media_debug_run_page(call: web.Call) -> server.Reply needs { RunStore, pa
 }
 
 /// Starts a video import for one validated social URL. The caller (Add recipe) has already
-/// routed the prompt and checked channels; all refusals match `start_import` in `src/ai.rs`.
+/// routed the prompt and checked channels.
 pub fn start_import(
     owner: str,
     raw_url: str,
@@ -335,7 +316,7 @@ pub fn start_import(
 ) -> str needs {
     web.Jobs, RunStore, media.Cleaner, std.sys.Clock, std.sys.Fs, std.sys.Random, media.MediaEnv,
 } fails { web.Error } {
-    if char_count(notes) > media.MAX_IMPORT_NOTES_CHARS {
+    if std.text.char_count(notes) > media.MAX_IMPORT_NOTES_CHARS {
         fail web.Error.BadRequest("Keep the text around the video link under 4000 characters.")
     }
     if !channels.any() {
@@ -367,43 +348,16 @@ pub fn start_import(
         notes: notes.clone(),
         created_ns: now,
     }
-    match insert_run(run_id, meta) {
-        AddOutcome.Added { evicted } => cleanup_run_dirs(evicted),
-        AddOutcome.Full { evicted } => {
-            cleanup_run_dirs(evicted)
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
-        },
-        AddOutcome.Exists => {
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
-        },
+    if !launch_run(meta, "import") {
+        fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
     }
-    match web.Jobs.start(web.NewJob {
-        id: run_id.clone(),
-        owner: owner.clone(),
-        kind: "import",
-        lane: web.Lane.Imports,
-        payload: "",
-        key: "",
-    }) {
-        .Started => run_id,
-        _ => {
-            match RunStore.remove(run_id) { Option.Some { value: m } => cleanup_run_dirs([m]), Option.None => () }
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
-            fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
-        },
-    }
+    run_id
 }
 
 pub fn social_source_url(sources: Vec<recipe.Source>) -> Option<str> {
     for i in 0..sources.len() {
         let raw: str = sources[i].url.clone()
-        let res: std.Result<str, web.Error> = try {
-            std.Result.Ok(media.canonical_social_url(raw)?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let res: std.Result<str, web.Error> = try media.canonical_social_url(raw)
         match res {
             std.Result.Ok { value: u } => return Option.Some { value: u },
             std.Result.Err { error: _ } => (),
@@ -459,15 +413,9 @@ pub fn photo_embedder_available() -> bool needs { media.Ranker } {
     media.Ranker.configured()
 }
 
-/// A deleted account's runs disappear with their retained frames (Rust `forget_media_runs`).
+/// A deleted account's jobs, runs and retained frames are removed.
 pub fn forget_owner(owner: str) needs { RunStore, web.Jobs, std.sys.Fs } {
     web.Jobs.forget_owner(owner)
     let gone: Vec<RunMeta> = RunStore.remove_owner(owner)
     cleanup_run_dirs(gone)
-}
-
-/// `accounts.AccountCleanup` implementation for media runs: a deleted account's runs and
-/// retained frames are removed; the other cleanup hooks belong to other packages.
-pub fn forget_account_runs(owner: str) needs { RunStore, web.Jobs, std.sys.Fs } {
-    forget_owner(owner)
 }

@@ -185,11 +185,7 @@ priv fn start_worker(spec: WorkerSpec) -> std.Result<LiveWorker, str> needs {
     }
     let cmd: std.sys.Command = make_worker_cmd(spec)
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
-    let spawn_res: std.Result<std.sys.IoChild, std.sys.IoError> = try {
-        std.Result.Ok(std.sys.spawn_io(cmd, opts)?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let spawn_res: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
     match spawn_res {
         std.Result.Ok { value: child } => {
             let pid: i32 = std.sys.IoChild.pid(child).to_i32()
@@ -248,11 +244,7 @@ priv fn flush_stderr_line(mut sink: StderrSink) needs { proc.Observer } {
 priv fn pump_stderr(mut w: LiveWorker) needs { proc.Observer } {
     if !w.err.open { return }
     let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
-    let r: std.Result<u64, std.sys.IoError> = try {
-        std.Result.Ok(std.sys.IoChild.read_stderr_within(mut w.child, mut chunk, 0u64)?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut w.child, mut chunk, 0u64)
     match r {
         std.Result.Ok { value } => {
             if value == 0u64 {
@@ -391,11 +383,7 @@ priv fn encode_request(request: std.json.Value, id: u64) -> Vec<u8> {
 /// Strict parse of one worker response line: rejects lone surrogates and nesting past 128
 /// levels.
 priv fn parse_strict_json(line: [u8]) -> std.Result<std.json.Value, std.json.Bad> {
-    let parsed: std.Result<std.json.Doc, std.json.Bad> = try {
-        std.Result.Ok(std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject })?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let parsed: std.Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: 128u64, surrogates: .Reject })
     match parsed {
         std.Result.Ok { value: doc } => {
             let root: std.json.DocNode = doc.root()
@@ -518,11 +506,7 @@ priv fn exchange(
     let at: u64 = 0u64
     while at < line.len {
         if halted(deadline_ns, label) is Option.Some { value: stop } { return stop }
-        let r: std.Result<u64, std.sys.IoError> = try {
-            std.Result.Ok(std.sys.IoChild.write_some(mut w.child, line[at..line.len])?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.write_some(mut w.child, line[at..line.len])
         match r {
             std.Result.Ok { value } => {
                 if value == 0u64 { sleep_ns(WAIT_SLICE_NS) } else { at = std.u64.saturating_add(at, value) }
@@ -542,11 +526,7 @@ priv fn exchange(
         pump_stderr(mut w)
         // Read stdout bytes for this slice (2 ms keeps stderr pumping responsive).
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
-        let r: std.Result<u64, std.sys.IoError> = try {
-            std.Result.Ok(std.sys.IoChild.read_stdout_within(mut w.child, mut chunk, WAIT_SLICE_NS)?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut w.child, mut chunk, WAIT_SLICE_NS)
         match r {
             std.Result.Ok { value } => {
                 if value == 0u64 { w.out_open = false } else { w.out_raw.push_bytes(chunk.view_of()) }

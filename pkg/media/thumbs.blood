@@ -1,5 +1,5 @@
 /// Dish-photo candidates: one tiny RGB scan pass, pixel statistics, diversity picking,
-/// square saliency crops and optional embedding-margin ranking. Mirrors `src/thumbs.rs`.
+/// square saliency crops and optional embedding-margin ranking.
 namespace media;
 
 pub const MAX_THUMBNAILS: u64 = 4u64;
@@ -366,7 +366,7 @@ pub fn saliency_centroid(rgb: Vec<u8>, width: u64, height: u64) -> (f32, f32) {
 }
 
 /// Extracts up to four dish-photo candidates, best first. Never fails; warnings carry
-/// the exact Rust note when a step gives up.
+/// the note recorded when a step gives up.
 pub fn extract_thumbnails_impl(
     video_path: str,
     probe: mediatext.VideoProbe,
@@ -548,10 +548,7 @@ fn rank_by_dish_margin(candidates: Vec<library.ThumbCandidate>, dish_hint: str, 
     }
     let other_end: u64 = inputs.len()
     for i in 0..candidates.len() { inputs.push(EmbedInput.Image(candidates[i].jpeg.clone())) }
-    let vectors: Vec<Vec<f32>> = match embed_cancellable(move inputs, deadline_ns) {
-        std.Result.Ok { value: v } => v,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let vectors: Vec<Vec<f32>> = embed_cancellable(move inputs, deadline_ns)?
     let dish: Vec<Vec<f32>> = Vec.new()
     let other: Vec<Vec<f32>> = Vec.new()
     let images: Vec<Vec<f32>> = Vec.new()

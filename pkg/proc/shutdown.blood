@@ -132,11 +132,7 @@ priv fn shutdown_and_capture(
         }
         let moved: bool = false
         if out_open {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut out, slice)?)
-            } catch {
-                e => std.Result.Err { error: e },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut out, slice)
             match classify_stream_read(r, std.tasks.scope_cancelled()) {
                 StreamStep.Eof => out_open = false,
                 StreamStep.Data => moved = true,
@@ -160,11 +156,7 @@ priv fn shutdown_and_capture(
                 let now2: u64 = std.sys.Clock.now()
                 drain_slice(abs_end, now2, last_progress)
             }
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut err, err_slice)?)
-            } catch {
-                e => std.Result.Err { error: e },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut err, err_slice)
             match classify_stream_read(r, std.tasks.scope_cancelled()) {
                 StreamStep.Eof => err_open = false,
                 StreamStep.Data => moved = true,

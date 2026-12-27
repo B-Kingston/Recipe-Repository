@@ -58,11 +58,7 @@ pub fn job_cancelled(job: str) -> bool needs { proc.Observer } {
 }
 
 pub fn canonical_social_url(raw: str) -> str fails { web.Error } {
-    let res: std.Result<str, mediatext.UrlError> = try {
-        std.Result.Ok(mediatext.canonical_social_url(raw)?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let res: std.Result<str, mediatext.UrlError> = try mediatext.canonical_social_url(raw)
     match res {
         std.Result.Ok { value: v } => v,
         std.Result.Err { error: e } => fail web.Error.BadRequest(mediatext.UrlError.message(e)),
@@ -98,10 +94,7 @@ pub fn create_private_dir(path: str) -> std.Result<(), std.sys.IoError> needs { 
     }
     let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
     if parent.len() > 0u64 && parent != path {
-        match create_private_dir(parent) {
-            std.Result.Ok { value: _ } => (),
-            std.Result.Err { error } => return std.Result.Err { error },
-        }
+        create_private_dir(parent)?
     }
     let made: std.Result<(), std.sys.IoError> = try {
         std.sys.Fs.create_dir_mode(path, 0o700u32)?
@@ -120,11 +113,7 @@ pub fn create_media_workdir() -> std.Result<proc.TempDir, web.Error> needs {
     std.sys.Fs, std.sys.Random, std.sys.Clock, proc.Observer, MediaEnv,
 } {
     let tmp: str = MediaEnv.values().temp_dir
-    let made: std.Result<proc.TempDir, std.sys.IoError> = try {
-        std.Result.Ok(proc.TempDir.create_media_in(tmp)?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let made: std.Result<proc.TempDir, std.sys.IoError> = try proc.TempDir.create_media_in(tmp)
     match made {
         std.Result.Ok { value: d } => std.Result.Ok { value: d },
         std.Result.Err { error: e } => std.Result.Err { error: web.Error.Internal("Could not create the media work directory: ${io_error_text(e.kind)}") },
@@ -157,7 +146,7 @@ pub fn flush_new_warnings(warnings: Vec<str>, mut seen: u64, d: MediaDebug) need
     seen = n
 }
 
-/// Reads MEDIA_COOKIES_FILE and appends `--cookies <path>` (or a warning) as Rust does.
+/// Reads MEDIA_COOKIES_FILE and appends `--cookies <path>` (or a warning).
 pub fn append_cookie_args(mut args: Vec<str>, mut warnings: Vec<str>) needs { std.sys.Fs, MediaEnv } {
     let configured: Option<str> = MediaEnv.values().cookies_file
     let path: str = match configured {
@@ -192,24 +181,13 @@ pub fn probe_video(path: str) -> std.Result<mediatext.VideoProbe, str> needs {
     let full: Vec<str> = Vec.with_capacity(10u64)
     for a in args { full.push(a.clone()) }
     full.push(path.clone())
-    let output: CommandOutput = match run_tool("ffprobe", full.view_of(), 20_000_000_000u64, 64u64 * 1024u64) {
-        std.Result.Ok { value: o } => o,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
-    let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try {
-        std.Result.Ok(mediatext.parse_json_output(output.stdout.view_of())?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let output: CommandOutput = run_tool("ffprobe", full.view_of(), 20_000_000_000u64, 64u64 * 1024u64)?
+    let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try mediatext.parse_json_output(output.stdout.view_of())
     let value: std.json.Value = match parsed {
         std.Result.Ok { value: v } => v,
         std.Result.Err { error: e } => return std.Result.Err { error: mediatext.JsonOutputError.message(e) },
     }
-    let probe_res: std.Result<mediatext.VideoProbe, mediatext.ProbeError> = try {
-        std.Result.Ok(mediatext.parse_probe_json(value)?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let probe_res: std.Result<mediatext.VideoProbe, mediatext.ProbeError> = try mediatext.parse_probe_json(value)
     match probe_res {
         std.Result.Ok { value: p } => std.Result.Ok { value: p },
         std.Result.Err { error: e } => std.Result.Err { error: mediatext.ProbeError.message(e) },
@@ -246,11 +224,7 @@ pub fn fetch_metadata(
     args.push(source_url.clone())
     match run_tool(ytdlp, args.view_of(), timeout, COMMAND_OUTPUT_MAX_BYTES) {
         std.Result.Ok { value: output } => {
-            let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try {
-                std.Result.Ok(mediatext.parse_json_output(output.stdout.view_of())?)
-            } catch {
-                e => std.Result.Err { error: e },
-            }
+            let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try mediatext.parse_json_output(output.stdout.view_of())
             match parsed {
                 std.Result.Ok { value: metadata } => Option.Some { value: metadata },
                 std.Result.Err { error: e } => {
@@ -390,11 +364,7 @@ pub fn fetch_video_and_metadata(
     let metadata: Option<std.json.Value> = Option.None
     let video: Option<str> = Option.None
     if run_download_tool(ytdlp, source_url, workdir, cookies, true, mut warnings, deadline_ns) is Option.Some { value: output } {
-        let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try {
-            std.Result.Ok(mediatext.parse_json_output(output.stdout.view_of())?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let parsed: std.Result<std.json.Value, mediatext.JsonOutputError> = try mediatext.parse_json_output(output.stdout.view_of())
         match parsed {
             std.Result.Ok { value: v } => if v is std.json.Value.Object { .. } { metadata = Option.Some { value: v } },
             std.Result.Err { error: _ } => (),
@@ -1113,17 +1083,11 @@ pub fn extract_social_evidence_debug(
     } else {
         PageMetadata {}
     }
-    let wd: proc.TempDir = match create_media_workdir() {
-        std.Result.Ok { value: d } => d,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let wd: proc.TempDir = create_media_workdir()?
     defer close_workdir(move wd)
     let path: str = proc.TempDir.path(wd)
     let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), MAX_MEDIA_JOB_NS)
-    let extracted: ExtractedWork = match extract_in_workdir(job, source_url, page, channels, path, debug.duplicate(), extras, deadline_ns) {
-        std.Result.Ok { value: v } => v,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let extracted: ExtractedWork = extract_in_workdir(job, source_url, page, channels, path, debug.duplicate(), extras, deadline_ns)?
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
@@ -1196,10 +1160,7 @@ pub fn extract_fresh_thumbnail_candidates(
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
-    let wd: proc.TempDir = match create_media_workdir() {
-        std.Result.Ok { value: d } => d,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let wd: proc.TempDir = create_media_workdir()?
     defer close_workdir(move wd)
     let workdir: str = proc.TempDir.path(wd)
     let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), MAX_MEDIA_JOB_NS)
@@ -1207,10 +1168,7 @@ pub fn extract_fresh_thumbnail_candidates(
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
-    let video_path: str = match redownload_video(job, source_url, workdir, mut warnings, deadline, "frame picking") {
-        std.Result.Ok { value: v } => v,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let video_path: str = redownload_video(job, source_url, workdir, mut warnings, deadline, "frame picking")?
     let probe: mediatext.VideoProbe = match probe_video(video_path) {
         std.Result.Ok { value: p } => p,
         std.Result.Err { error } => return std.Result.Err { error: web.Error.BadRequest("Video dimensions could not be probed: $error") },
@@ -1242,10 +1200,7 @@ pub fn extract_fresh_moment_pool(
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
-    let wd: proc.TempDir = match create_media_workdir() {
-        std.Result.Ok { value: d } => d,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let wd: proc.TempDir = create_media_workdir()?
     defer close_workdir(move wd)
     let workdir: str = proc.TempDir.path(wd)
     let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), MAX_MEDIA_JOB_NS)
@@ -1253,10 +1208,7 @@ pub fn extract_fresh_moment_pool(
     if job_cancelled(job) {
         return std.Result.Err { error: web.Error.Internal("The media extraction was cancelled.") }
     }
-    let video_path: str = match redownload_video(job, source_url, workdir, mut warnings, deadline, "step moments") {
-        std.Result.Ok { value: v } => v,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let video_path: str = redownload_video(job, source_url, workdir, mut warnings, deadline, "step moments")?
     let audio_path: Option<str> = extract_audio(video_path, workdir, mut warnings, deadline)
     let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let pool: library.MomentPool = capture_moments_impl(

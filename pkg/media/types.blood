@@ -131,7 +131,7 @@ pub fn MediaDebug.duplicate(d: MediaDebug) -> MediaDebug {
     MediaDebug { topic: d.topic.clone(), url_index: d.url_index, frames_dir: d.frames_dir.clone(), started_ns: d.started_ns }
 }
 
-/// The Rust `MediaDebug::event` envelope (`url`, `elapsedMs`, `kind`, payload fields).
+/// The debug event envelope (`url`, `elapsedMs`, `kind`, payload fields).
 pub fn MediaDebug.event(d: MediaDebug, kind: str, payload: std.json.Value) needs { std.sys.Clock, DebugEvents } {
     let now: u64 = std.sys.Clock.now()
     let elapsed_ms: u64 = if now >= d.started_ns { (now - d.started_ns) / 1_000_000u64 } else { 0u64 }
@@ -150,7 +150,7 @@ pub fn MediaDebug.event(d: MediaDebug, kind: str, payload: std.json.Value) needs
     DebugEvents.emit(d.topic, obj.finish())
 }
 
-/// Canonical compact JSON text for one value (serde_json sorted object keys).
+/// Canonical compact JSON text for one value (sorted object keys).
 pub fn canonical_json(value: std.json.Value) -> str {
     std.json.encode(canonical_value(value.clone()))
 }

@@ -103,11 +103,7 @@ priv fn run_inner(req: RunRequest) -> RunOutcome needs { std.sys.Process, std.sy
         if std.tasks.scope_cancelled() { break End.Cancelled }
         let now: u64 = std.sys.Clock.now()
         if deadline > 0u64 && now >= deadline { break End.TimedOut }
-        let peek: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
-            std.Result.Ok(std.sys.peek_child_exit(pid)?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let peek: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.peek_child_exit(pid)
         match peek {
             std.Result.Ok { value: Option.Some { value: exit } } => break End.Exited { exit },
             std.Result.Ok { value: Option.None } => (),
@@ -116,11 +112,7 @@ priv fn run_inner(req: RunRequest) -> RunOutcome needs { std.sys.Process, std.sy
         let moved: bool = false
         let interrupted: bool = false
         if out_open {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut out, 0u64)?)
-            } catch {
-                e => std.Result.Err { error: e },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut out, 0u64)
             match classify_stream_read(r, std.tasks.scope_cancelled()) {
                 StreamStep.Eof => out_open = false,
                 StreamStep.Data => moved = true,
@@ -133,11 +125,7 @@ priv fn run_inner(req: RunRequest) -> RunOutcome needs { std.sys.Process, std.sy
             }
         }
         if err_open {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut err, 0u64)?)
-            } catch {
-                e => std.Result.Err { error: e },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut err, 0u64)
             match classify_stream_read(r, std.tasks.scope_cancelled()) {
                 StreamStep.Eof => err_open = false,
                 StreamStep.Data => moved = true,

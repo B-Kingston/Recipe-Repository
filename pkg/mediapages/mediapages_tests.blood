@@ -166,7 +166,7 @@ test "frames are served only from the retained directory" {
             Option.Some { value: s } => s,
             Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } },
         }
-        let reply = run_frame(snap.duplicate(), 0u64, "f0001.jpg")?
+        let reply = run_frame(snap.clone(), 0u64, "f0001.jpg")?
         match reply {
             server.Reply.Response(res) => {
                 assert res.status == 200u16
@@ -176,7 +176,7 @@ test "frames are served only from the retained directory" {
         }
         for evil in ["../../boot", "f0001.jpg%00", "sub/f0001.jpg"] {
             let outcome: std.Result<server.Reply, web.Error> = try {
-                std.Result.Ok(run_frame(snap.duplicate(), 0u64, evil)?)
+                std.Result.Ok(run_frame(snap.clone(), 0u64, evil)?)
             } catch {
                 e => std.Result.Err { error: e },
             }
@@ -611,7 +611,7 @@ test "media debug start validates urls starts a job and routes its pages" {
         let run_id: str = loc["/settings/media-debug/".len()..].clone()
         let snap: RunSnapshot = match RunStore.get(run_id) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
         assert snap.meta.urls.len() == 2u64 && snap.pending == 2u64
-        defer cleanup_run_dirs([RunMeta.duplicate(snap.meta)])
+        defer cleanup_run_dirs([snap.meta.clone()])
         let page: http.TestRes = http.call_exchange(http.TestReq.get(loc)
             .header("Cookie", "recipe_session=u1"))
         assert page.status == 200u16

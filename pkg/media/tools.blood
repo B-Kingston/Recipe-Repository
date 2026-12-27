@@ -1,5 +1,5 @@
 /// Tool processes: yt-dlp, ffprobe and ffmpeg calls with exact arguments, output caps,
-/// deadlines, process-group cleanup and Rust's error wording. Also disk-budget checks.
+/// deadlines, process-group cleanup and error wording. Also disk-budget checks.
 namespace media;
 
 /// A finished tool run (status is the wait status even when timed out; callers check flag).
@@ -109,11 +109,7 @@ pub fn run_process_raw(
         let moved: bool = false
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
         if out_open {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0u64)?)
-            } catch {
-                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0u64)
             match r {
                 std.Result.Ok { value } => if value == 0u64 {
                     out_open = false
@@ -128,11 +124,7 @@ pub fn run_process_raw(
             }
         }
         if err_open {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0u64)?)
-            } catch {
-                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0u64)
             match r {
                 std.Result.Ok { value } => if value == 0u64 {
                     err_open = false
@@ -147,11 +139,7 @@ pub fn run_process_raw(
             }
         }
         let exited: bool = false
-        let peek: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
-            std.Result.Ok(std.sys.peek_child_exit(pid)?)
-        } catch {
-            e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
-        }
+        let peek: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.peek_child_exit(pid)
         match peek {
             std.Result.Ok { value: Option.Some { value: _ } } => exited = true,
             std.Result.Ok { value: Option.None } => (),
@@ -178,11 +166,7 @@ pub fn run_process_raw(
         let moved: bool = false
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
         if !out_eof {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut chunk, 1_000_000u64)?)
-            } catch {
-                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(mut child, mut chunk, 1_000_000u64)
             match r {
                 std.Result.Ok { value } => if value == 0u64 {
                     out_eof = true
@@ -195,11 +179,7 @@ pub fn run_process_raw(
             }
         }
         if !err_eof {
-            let r: std.Result<u64, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut chunk, 1_000_000u64)?)
-            } catch {
-                e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
-            }
+            let r: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stderr_within(mut child, mut chunk, 1_000_000u64)
             match r {
                 std.Result.Ok { value } => if value == 0u64 {
                     err_eof = true
@@ -215,19 +195,12 @@ pub fn run_process_raw(
         if std.sys.Clock.now() >= drain_end { break }
         if !moved { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 }) }
     }
-    let waited: std.Result<std.sys.Exit, std.sys.IoError> = try {
-        std.Result.Ok(std.sys.IoChild.wait(move child)?)
-    } catch {
-        e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
-    }
+    let waited: std.Result<std.sys.Exit, std.sys.IoError> = try std.sys.IoChild.wait(move child)
     match fatal {
         Option.Some { value: kind } => return std.Result.Err { error: std.sys.io(kind, program) },
         Option.None => (),
     }
-    let status: std.sys.Exit = match waited {
-        std.Result.Ok { value: st } => st,
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    let status: std.sys.Exit = waited?
     std.Result.Ok { value: ToolRun {
         status,
         stdout: std.bytes.Bytes.into_vec(move out),
@@ -244,7 +217,7 @@ priv fn append_capped(mut out: std.bytes.Bytes, bytes: [u8], cap: u64) {
     if n > 0u64 { out.push_bytes(bytes[0..n]) }
 }
 
-/// Runs a tool and returns its stdout, or Rust's exact failure text (`could not run`,
+/// Runs a tool and returns its stdout, or the failure text shown to users (`could not run`,
 /// `timed out after N seconds`, or `exited with status: ...`).
 pub fn run_tool(
     program: str,
@@ -303,11 +276,7 @@ pub fn run_ffmpeg(
 
 /// Recursively sums regular files under `path` (ignoring symlinks and other types).
 pub fn directory_size(path: str) -> std.Result<u64, str> needs { std.sys.Fs } {
-    let entries: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
-        std.Result.Ok(std.sys.Fs.list(path)?)
-    } catch {
-        e => std.Result.Err { error: e },
-    }
+    let entries: std.Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
     let list: Vec<std.sys.DirEntry> = match entries {
         std.Result.Ok { value: v } => v,
         std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind) },
@@ -322,11 +291,7 @@ pub fn directory_size(path: str) -> std.Result<u64, str> needs { std.sys.Fs } {
                 std.Result.Err { error } => return std.Result.Err { error },
             }
         } else if entry.kind is std.sys.FileKind.File {
-            let st: std.Result<std.sys.Stat, std.sys.IoError> = try {
-                std.Result.Ok(std.sys.Fs.stat(child)?)
-            } catch {
-                e => std.Result.Err { error: e },
-            }
+            let st: std.Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(child)
             match st {
                 std.Result.Ok { value: info } => total = std.u64.saturating_add(total, info.len),
                 std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind) },
@@ -336,7 +301,7 @@ pub fn directory_size(path: str) -> std.Result<u64, str> needs { std.sys.Fs } {
     std.Result.Ok { value: total }
 }
 
-/// Checks an output directory's byte budget, appending Rust's warning when over/unreadable.
+/// Checks an output directory's byte budget, appending a warning when over/unreadable.
 pub fn within_budget(dir: str, limit: u64, what: str, mut warnings: Vec<str>) -> bool needs { std.sys.Fs } {
     match directory_size(dir) {
         std.Result.Ok { value: bytes } => {

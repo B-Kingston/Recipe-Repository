@@ -1,6 +1,6 @@
 /// Video step moments: WAV windows, matching steps monotonically to vector pools, step
-/// stills and capture through ffmpeg and the embedding/ranking service. Mirrors
-/// `src/moments.rs` (the pure and ffmpeg parts; DB matching lives with the library/app).
+/// stills and capture through ffmpeg and the embedding/ranking service. Database matching
+/// lives with the callers.
 namespace media;
 
 pub const AUDIO_WINDOW_SECONDS: f64 = 12.0f64;
@@ -342,16 +342,13 @@ fn extract_stills(video: str, workdir: str, deadline_ns: u64) -> std.Result<Vec<
     args.push("-q:v")
     args.push("5")
     args.push(std.path.join(dir, "still-%04d.jpg"))
-    match run_ffmpeg(args.view_of(), timeout, 1_048_576u64) {
-        std.Result.Ok { value: _ } => (),
-        std.Result.Err { error } => return std.Result.Err { error },
-    }
+    run_ffmpeg(args.view_of(), timeout, 1_048_576u64)?
     let entries_res: std.Result<Vec<std.sys.DirEntry>, str> = try {
         std.Result.Ok(std.sys.Fs.list(dir)?)
     } catch {
         e => std.Result.Err { error: io_error_text(e.kind) },
     }
-    let entries: Vec<std.sys.DirEntry> = match entries_res { std.Result.Ok { value: e } => e, std.Result.Err { error } => return std.Result.Err { error } }
+    let entries: Vec<std.sys.DirEntry> = entries_res?
     let names: Vec<str> = Vec.new()
     for i in 0..entries.len() {
         let name: str = entries[i].name.clone()
@@ -362,11 +359,7 @@ fn extract_stills(video: str, workdir: str, deadline_ns: u64) -> std.Result<Vec<
     let total: u64 = 0u64
     for index in 0..names.len() {
         let path: str = std.path.join(dir, names[index].clone())
-        let jpeg_res: std.Result<Vec<u8>, std.sys.IoError> = try {
-            std.Result.Ok(std.sys.Fs.read(path)?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let jpeg_res: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
         let jpeg: Vec<u8> = match jpeg_res {
             std.Result.Ok { value: b } => b,
             std.Result.Err { error: e } => return std.Result.Err { error: io_error_text(e.kind) },
@@ -445,11 +438,7 @@ pub fn capture_moments_impl(
     }
     let apath: str = audio ?? ""
     if apath.len() > 0u64 && !capture_stopped(cancel, deadline_ns) {
-        let bytes_res: std.Result<Vec<u8>, std.sys.IoError> = try {
-            std.Result.Ok(std.sys.Fs.read(apath)?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let bytes_res: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(apath)
         match bytes_res {
             std.Result.Ok { value: bytes } => match audio_windows(bytes) {
                 std.Result.Ok { value: windows } => {

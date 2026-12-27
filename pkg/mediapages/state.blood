@@ -1,5 +1,5 @@
 /// In-memory run records for the import/debugger pages and the aiworker draft service seam.
-/// Mirrors the Rust `media_debug_runs` map, its event history and per-URL review state.
+/// Each run keeps its event history and per-URL review state.
 namespace mediapages;
 
 pub const DEBUG_RUN_LIMIT: u64 = 4u64;
@@ -17,25 +17,6 @@ pub struct RunMeta {
     pub created_ns: u64
 }
 
-pub fn RunMeta.duplicate(m: RunMeta) -> RunMeta {
-    let urls: Vec<str> = Vec.with_capacity(m.urls.len())
-    for i in 0..m.urls.len() { urls.push(m.urls[i].clone()) }
-    RunMeta {
-        id: m.id.clone(),
-        owner: m.owner.clone(),
-        purpose: m.purpose.clone(),
-        urls,
-        dir: m.dir.clone(),
-        channels: m.channels,
-        notes: m.notes.clone(),
-        created_ns: m.created_ns,
-    }
-}
-
-pub fn RunMeta.kind(m: RunMeta) -> str {
-    if m.purpose == "import" { "import" } else { "debug" }
-}
-
 pub fn RunMeta.frames_dir(m: RunMeta, url_index: u64) -> str {
     let p: str = std.path.join(m.dir, "frames")
     let idx: str = "$url_index"
@@ -49,20 +30,6 @@ pub struct RunSnapshot {
     pub history: Vec<str>
     pub pending: u64
     pub draft_id: Option<str>
-}
-
-pub fn RunSnapshot.finished(s: RunSnapshot) -> bool { s.pending == 0u64 }
-
-pub fn RunSnapshot.duplicate(s: RunSnapshot) -> RunSnapshot {
-    let states: Vec<DebugUrlState> = Vec.with_capacity(s.states.len())
-    for i in 0..s.states.len() { states.push(duplicate_state(s.states[i].clone())) }
-    let history: Vec<str> = Vec.with_capacity(s.history.len())
-    for i in 0..s.history.len() { history.push(s.history[i].clone()) }
-    let draft: Option<str> = match s.draft_id {
-        Option.Some { value: d } => Option.Some { value: d.clone() },
-        Option.None => Option.None,
-    }
-    RunSnapshot { meta: s.meta.duplicate(), states, history, pending: s.pending, draft_id: draft }
 }
 
 /// One row of the debugger launcher's recent-runs list.
@@ -87,49 +54,12 @@ struct RunRecord {
     draft_id: Option<str>,
 }
 
-pub fn duplicate_state(st: DebugUrlState) -> DebugUrlState {
-    let warnings: Vec<str> = Vec.with_capacity(st.warnings.len())
-    for i in 0..st.warnings.len() { warnings.push(st.warnings[i].clone()) }
-    let captures: Vec<DebugCaptureRow> = Vec.with_capacity(st.captures.len())
-    for i in 0..st.captures.len() {
-        let c: DebugCaptureRow = st.captures[i].clone()
-        let cleaned: Option<str> = match c.cleaned { Option.Some { value: v } => Option.Some { value: v.clone() }, Option.None => Option.None }
-        captures.push(DebugCaptureRow { seconds: c.seconds, image: c.image.clone(), raw: c.raw.clone(), cleaned, card: c.card })
-    }
-    let cards: Vec<DebugCardRow> = Vec.with_capacity(st.cards.len())
-    for i in 0..st.cards.len() {
-        let c: DebugCardRow = st.cards[i].clone()
-        cards.push(DebugCardRow { seconds: c.seconds, text: c.text.clone(), kept: c.kept })
-    }
-    DebugUrlState {
-        source_url: st.source_url.clone(),
-        status: st.status.clone(),
-        title: st.title.clone(),
-        description: st.description.clone(),
-        duration_seconds: st.duration_seconds,
-        transcript: st.transcript.clone(),
-        cleaned_recipe_text: st.cleaned_recipe_text.clone(),
-        warnings,
-        captures,
-        cards,
-        error_message: st.error_message.clone(),
-        error_settings: st.error_settings,
-        description_read: st.description_read,
-        audio_read: st.audio_read,
-        ocr_read: st.ocr_read,
-    }
-}
-
 priv fn record_snapshot(r: RunRecord) -> RunSnapshot {
-    let states: Vec<DebugUrlState> = Vec.with_capacity(r.states.len())
-    for i in 0..r.states.len() { states.push(duplicate_state(r.states[i].clone())) }
-    let history: Vec<str> = Vec.with_capacity(r.history.len())
-    for i in 0..r.history.len() { history.push(r.history[i].clone()) }
-    let draft: Option<str> = match r.draft_id { Option.Some { value: d } => Option.Some { value: d.clone() }, Option.None => Option.None }
-    RunSnapshot { meta: r.meta.duplicate(), states, history, pending: r.pending, draft_id: draft }
+    RunSnapshot {
+        meta: r.meta.clone(), states: r.states.clone(), history: r.history.clone(),
+        pending: r.pending, draft_id: r.draft_id.clone(),
+    }
 }
-
-priv fn meta_of(r: RunRecord) -> RunMeta { r.meta.duplicate() }
 
 priv fn summary_of(r: RunRecord) -> RunSummary {
     RunSummary { id: r.meta.id.clone(), url_count: r.meta.urls.len(), finished: r.pending == 0u64, created_ns: r.meta.created_ns }
@@ -172,8 +102,7 @@ priv fn prune_list(mut list: Vec<RunRecord>, now_ns: u64) -> Vec<RunMeta> {
     gone
 }
 
-/// One process's run table (Rust `AppState.media_debug_runs`). Runs are ephemeral memory;
-/// frames live in the run's temp directory and are removed when the run is dropped.
+/// Wakes waiters when a recipe's step-moment lock is released.
 priv struct MomentBell { priv flags: std.sync.Mutex<Vec<std.sync.Shared<std.sync.WaitFlag>>> }
 
 priv fn moment_bell_listen(bell: MomentBell) -> std.sync.Shared<std.sync.WaitFlag> {
@@ -204,6 +133,8 @@ priv fn moment_bell_end(move bell: MomentBell) {
     std.sync.Mutex.into_inner(move flags).drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| { f.release() })
 }
 
+/// One process's run table. Runs are ephemeral memory; frames live in the run's temp
+/// directory and are removed when the run is dropped.
 pub shareable service RunStore default RunStore.Memory {
     fn add(id: str, meta: RunMeta, now_ns: u64) -> AddOutcome;
     fn get(id: str) -> Option<RunSnapshot>;
@@ -228,7 +159,7 @@ pub shareable service RunStore default RunStore.Memory {
     fn remove(id: str) -> Option<RunMeta>;
     fn remove_owner(owner: str) -> Vec<RunMeta>;
     fn count() -> u64;
-    /// One step-moment refresh of a recipe at a time, as `moments::refresh_recipe`.
+    /// One step-moment refresh of a recipe at a time.
     fn moment_acquire(recipe_id: str);
     fn moment_release(recipe_id: str);
 }
@@ -255,8 +186,7 @@ pub layer RunStore.Memory: RunStore {
                 states.push(debug_url_state_empty(meta.urls[i].clone()))
             }
             let pending: u64 = meta.urls.len()
-            let stored: RunMeta = meta.duplicate()
-            list.push(RunRecord { meta: stored, states, history: Vec.new(), pending, draft_id: Option.None })
+            list.push(RunRecord { meta: meta.clone(), states, history: Vec.new(), pending, draft_id: Option.None })
             AddOutcome.Added { evicted }
         })
     }
@@ -303,10 +233,7 @@ pub layer RunStore.Memory: RunStore {
                 Option.Some { value: i } => i,
                 Option.None => return false,
             }
-            let states: Vec<DebugUrlState> = Vec.with_capacity(list[idx].states.len())
-            for i in 0..list[idx].states.len() { states.push(duplicate_state(list[idx].states[i].clone())) }
-            absorb_event(mut states, event.clone())
-            list[idx].states = states
+            absorb_event(mut list[idx].states, event.clone())
             list[idx].history.push(media.canonical_json(event))
             while list[idx].history.len() > DEBUG_HISTORY_CAP {
                 let _ = std.Vec.try_remove(mut list[idx].history, 0u64)
@@ -463,7 +390,7 @@ priv fn append_warning_state(mut state: DebugUrlState, message: str) {
 
 /// The AI generation seam the aiworker package provides: generate one recipe from `prompt`
 /// with optional video evidence, dedupe and attribute its sources, and store an expiring draft
-/// for `user_id` (Rust `create_draft`). Returns the new draft id.
+/// for `user_id`. Returns the new draft id.
 pub shareable service DraftCreator default DraftCreator.None {
     fn create_draft(
         user_id: str,

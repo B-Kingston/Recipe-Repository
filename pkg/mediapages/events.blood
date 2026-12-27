@@ -1,5 +1,5 @@
-/// Per-URL review state derived from the same event stream the browser receives, along with
-/// pure helpers ported from `src/ai.rs` (`parse_debug_urls`, `absorb_event`, import wording).
+/// Per-URL review state derived from the same event stream the browser receives, the debugger's
+/// URL parsing and the import page's source wording.
 namespace mediapages;
 
 pub const MAX_DEBUG_URLS: u64 = 5u64;
@@ -88,11 +88,7 @@ pub fn parse_debug_urls(raw: str) -> (Vec<str>, Vec<str>) {
             errors.push("Line ${line_number}: a run extracts at most $MAX_DEBUG_URLS URLs.")
             break
         }
-        let canon: std.Result<str, web.Error> = try {
-            std.Result.Ok(media.canonical_social_url(line)?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
+        let canon: std.Result<str, web.Error> = try media.canonical_social_url(line)
         match canon {
             std.Result.Ok { value: u } => urls.push(u),
             std.Result.Err { error } => {
@@ -177,43 +173,6 @@ pub fn absorb_event(mut states: Vec<DebugUrlState>, event: std.json.Value) {
         },
         _ => (),
     }
-}
-
-/// Replays a run's event history into the per-URL review state and the import draft link.
-pub fn states_from_events(urls: Vec<str>, events: Vec<str>, purpose: str) -> (Vec<DebugUrlState>, Option<str>) {
-    let states: Vec<DebugUrlState> = Vec.with_capacity(urls.len())
-    for i in 0..urls.len() {
-        states.push(debug_url_state_empty(urls[i].clone()))
-    }
-    let draft: Option<str> = Option.None
-    for i in 0..events.len() {
-        let parsed: std.Result<std.json.Value, std.json.Bad> = try {
-            std.Result.Ok(std.json.Value.parse(events[i].clone())?)
-        } catch {
-            e => std.Result.Err { error: e },
-        }
-        match parsed {
-            std.Result.Ok { value: ev } => {
-                absorb_event(mut states, ev.clone())
-                let is_result: bool = match media.jstr(ev.clone(), "kind") { Option.Some { value: k } => k == "result", Option.None => false }
-                if is_result {
-                    let ok: bool = media.jbool(ev.clone(), "ok") ?? false
-                    if ok {
-                        let idx: u64 = media.ju64(ev.clone(), "url") ?? 0u64
-                        if idx < states.len() {
-                            if purpose == "import" { states[idx].status = "ready" } else { states[idx].status = "done" }
-                        }
-                        match media.jstr(ev.clone(), "draftUrl") {
-                            Option.Some { value: u } => draft = Option.Some { value: u },
-                            Option.None => (),
-                        }
-                    }
-                }
-            },
-            std.Result.Err { error: _ } => (),
-        }
-    }
-    (states, draft)
 }
 
 pub fn debug_url_view(move state: DebugUrlState, frames_base: str, url_index: u64) -> views.DebugUrlView {

@@ -245,7 +245,7 @@ pub layer MediaAccountCleanup: accounts.AccountCleanup needs {
     accounts.AccountCleanup, mediapages.RunStore, web.Jobs, std.sys.Fs,
 } {
     fn forget_account(user_id: str) {
-        mediapages.forget_account_runs(user_id)
+        mediapages.forget_owner(user_id)
         accounts.AccountCleanup.forget_account(user_id)
     }
     ..
