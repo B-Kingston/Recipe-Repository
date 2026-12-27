@@ -18,11 +18,6 @@ pub enum Reply {
     },
 }
 
-/// Wraps a complete `http.Response`.
-pub fn Reply.of(move res: http.Response) -> Reply {
-    Reply.Response(move res)
-}
-
 /// `text/plain` response with `status` and `text`.
 pub fn Reply.text(status: u16, move text: str) -> Reply {
     Reply.Response(http.Response.text(status, move text).with_content_type("text/plain; charset=utf-8"))
@@ -31,16 +26,6 @@ pub fn Reply.text(status: u16, move text: str) -> Reply {
 /// `text/html` response with `status` and `html`.
 pub fn Reply.html(status: u16, move html: str) -> Reply {
     Reply.Response(http.Response.text(status, move html).with_content_type("text/html; charset=utf-8"))
-}
-
-/// `application/json` response with `status` and a `std.Json` value.
-pub fn Reply.json<T: std.Json>(status: u16, value: T) -> Reply {
-    Reply.Response(http.Response.json<T>(status, value))
-}
-
-/// `application/octet-stream` response with `status` and owned `bytes`.
-pub fn Reply.bytes(status: u16, move bytes: Vec<u8>) -> Reply {
-    Reply.Response(http.Response.bytes(status, move bytes))
 }
 
 /// Empty response with `status` (for example `204` or `304`).
@@ -52,11 +37,6 @@ pub fn Reply.empty(status: u16) -> Reply {
 /// a line break, say) leaves no `Location`, which `web.answer` turns into a logged error page.
 pub fn Reply.redirect(move location: str) -> Reply {
     Reply.Response(http.Response.empty(303u16).with_header("Location", location))
-}
-
-/// `307 Temporary Redirect` preserving method and body; `308` for permanent.
-pub fn Reply.redirect_status(status: u16, move location: str) -> Reply {
-    Reply.Response(http.Response.empty(status).with_header("Location", location))
 }
 
 /// A live event stream on `topic` (`text/event-stream`, `Cache-Control: no-cache`), beginning with
@@ -132,14 +112,6 @@ pub fn full_page_flash_redirect(ctx: Ctx, to: str, key: str) -> Reply {
     let res: http.Response = http.Response.empty(200u16).with_header("hx-redirect", to)
     if valid_flash_key(key) { res = res.with_added_header("Set-Cookie", flash_cookie(key)) }
     Reply.Response(move res)
-}
-
-/// Ends a step that may run inside the Settings sign-in popup, matching `htmx::finish_popup`.
-pub fn finish_popup(ctx: Ctx, to: str, key: str) -> Reply {
-    if !ctx.is_htmx() { return flash_redirect(to, key) }
-    let res: http.Response = http.Response.empty(204u16)
-    if valid_flash_key(key) { res = res.with_added_header("Set-Cookie", flash_cookie(key)) }
-    Reply.Response(res.with_header("hx-trigger", "popup-finished"))
 }
 
 /// Every value of response header `name` in wire order, including repeated lines such as

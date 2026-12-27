@@ -151,11 +151,6 @@ pub fn request_header_all(req: http.Request, name: str) -> Vec<str> {
     out
 }
 
-/// Every ASCII value of request header `name`, in wire order.
-pub fn Ctx.header_all(ctx: Ctx, name: str) -> Vec<str> {
-    request_header_all(ctx.req, name)
-}
-
 priv fn trim_ows(rx: [u8], from: u64, to: u64, mut v0: u64, mut v1: u64) {
     let lo: u64 = from
     let hi: u64 = to
@@ -220,15 +215,6 @@ pub fn Ctx.body_text(ctx: Ctx) -> Option<str> {
     }
 }
 
-/// Decodes the complete request body as JSON `T` (strict RFC 8259), failing on invalid UTF-8 or
-/// invalid JSON. Matches the `422` decode path of `http.route`, but the handler chooses the
-/// response status itself.
-pub fn Ctx.json<T: std.Json>(ctx: Ctx) -> T fails { std.Malformed, std.json.Bad } {
-    let bytes: [u8] = ctx.req.body_bytes()
-    let text: str = std.bytes.to_str(bytes)?
-    std.json.decode<T>(text)?
-}
-
 /// The `404` (or `405` with `Allow`) response for an unmatched request, or `None` when the
 /// router matched a route. Call before dispatching to [[Backend.handle]] so unmatched requests
 /// never reach the application handler with `route_id == http.NO_ROUTE`.
@@ -258,12 +244,6 @@ priv fn compact_allow(allow: str) -> str {
         }
     }
     out
-}
-
-/// The TCP peer address recorded for this connection, or `None` when no socket peer is available
-/// (in-memory tests, `Peers.None`, IPv6, or an unknown connection slot).
-pub fn Ctx.peer(ctx: Ctx) -> Option<Peer> {
-    ctx.peer
 }
 
 /// The key per-address rate limits count under: an IPv4 address, or an IPv6 address's /64. With

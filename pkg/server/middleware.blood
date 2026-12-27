@@ -18,11 +18,6 @@ pub fn htmx_capture(req: http.Request) -> HtmxState {
     HtmxState { htmx, had_flash, get }
 }
 
-/// The state used when the htmx layer is disabled.
-pub fn HtmxState.off() -> HtmxState {
-    HtmxState { htmx: false, had_flash: false, get: false }
-}
-
 /// Applies the Rust `htmx_layer` response rules to `r`:
 ///
 /// - the first successful HTML response after a flash clears the flash cookie (unless it sets a
