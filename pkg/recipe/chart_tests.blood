@@ -13,6 +13,37 @@ priv fn chart_test_ingredient(text: str, quantity: str, unit: str) -> Block {
 }
 
 // src/tests/chart.rs: old_steps_infer_explicitly_measured_ingredients
+priv fn infer_step_ingredients(step: str, ingredients: [Block]) -> Vec<str> {
+    infer_step_ingredients_prepared(step, prepare_ingredients(ingredients))
+}
+
+priv fn Recipe.empty() -> Recipe {
+    Recipe {
+        id: "", title: "", description: "", servings: .None, serving_choices_json: "",
+        prep_minutes: .None, cook_minutes: .None, chart_json: "", updated_at: "",
+        plate_name: "", has_photo: false, shared: false,
+    }
+}
+
+priv fn ViewStep.empty() -> ViewStep {
+    ViewStep {
+        block: ViewBlock {
+            id: "", position: 0i64, text: "", quantity: "", unit: "",
+            optional: false, editing: false, shown_quantity: "",
+        },
+        ingredients: [],
+        ingredients_text: "",
+        moment: .None,
+    }
+}
+
+priv fn GeneratedRecipe.empty() -> GeneratedRecipe {
+    GeneratedRecipe {
+        title: "", plate_name: "", description: "", prep_minutes: 0i64, cook_minutes: 0i64,
+        servings: 0i64, serving_choices: [], ingredients: [], steps: [],
+    }
+}
+
 test "src/tests/chart.rs old_steps_infer_explicitly_measured_ingredients" {
     assert infer_step_ingredients(
         "Heat 2 tbsp olive oil until shimmering.",
@@ -135,7 +166,7 @@ priv fn chart_rich_view_steps() -> Vec<ViewStep> {
 test "rich chart layout, spans, hrefs, detail, active and dimmed match Rust" {
     let bread = chart_test_ingredient("bread", "1", "slice")
     let butter = chart_test_ingredient("butter", "2", "tbsp")
-    let sc = scale.Scale.for_recipe(.Some(2i64), .Some(4i64), [])
+    let sc = scale.Scale.for_recipe(.Some(2i64), .Some(4i64))
     let view = build_chart(chart_rich_recipe(1u8), [bread.clone(), butter.clone()], chart_rich_view_steps(), .Some(3u64), sc)
     assert view.step_count == 3u64
     assert view.cells.len() == 3u64
@@ -182,7 +213,7 @@ test "rich chart layout, spans, hrefs, detail, active and dimmed match Rust" {
 test "chart version other than 1 falls back and empty units are not inferred" {
     let bread = chart_test_ingredient("bread", "1", "slice")
     let butter = chart_test_ingredient("butter", "2", "tbsp")
-    let sc = scale.Scale.for_recipe(.Some(2i64), .Some(4i64), [])
+    let sc = scale.Scale.for_recipe(.Some(2i64), .Some(4i64))
     let view = build_chart(chart_rich_recipe(2u8), [bread, butter], chart_rich_view_steps(), .Some(1u64), sc)
     assert view.step_count == 3u64
     assert view.cells[0].label == "Fallback first step words here"

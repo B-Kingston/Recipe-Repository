@@ -378,11 +378,11 @@ test "i64 extremes in positions, servings and minutes never trap" {
         let _ = sql.exec("UPDATE recipes SET servings=?,prep_minutes=?,cook_minutes=? WHERE id='r'", [sql.int(std.i64.MAX), sql.int(std.i64.MAX), sql.int(std.i64.MAX)])?
         let rec = find_recipe("u1", "r")?
         assert rec.servings == .Some(std.i64.MAX)
-        assert recipe.total_time(rec.prep_minutes, rec.cook_minutes) == "-2 min"
+        assert rec.prep_minutes == .Some(std.i64.MAX) && rec.cook_minutes == .Some(std.i64.MAX)
         let _ = update_recipe("u1", "r", RecipeDetails { title: "Extremes", plate_name: "", description: "", servings: .Some(std.i64.MIN), prep_minutes: .Some(std.i64.MIN), cook_minutes: .Some(std.i64.MAX) })?
         let rec2 = find_recipe("u1", "r")?
         assert rec2.servings == .Some(std.i64.MIN)
-        assert recipe.total_time(rec2.prep_minutes, rec2.cook_minutes) == "153722867280912930 h 7 min"
+        assert rec2.prep_minutes == .Some(std.i64.MIN) && rec2.cook_minutes == .Some(std.i64.MAX)
         // A block at i64.MAX moved down wraps to i64.MIN and finds no neighbour.
         let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('max','r','step',?,'Max')", [sql.int(std.i64.MAX)])?
         let moved = move_block("u1", "r", "max", "down", .None)?

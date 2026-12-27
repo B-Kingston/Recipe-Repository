@@ -30,29 +30,16 @@ test "scale_text covers boundaries and tricky branches" {
     assert scale_text("1g/1g/1g", "", 2.0) == "2g/2g/2g"
 }
 
-test "scale choices and links cover bounds and fallbacks" {
+test "scale choices cover bounds and fallbacks" {
     // S10: requested 48 is accepted.
-    let at_max = Scale.for_recipe(.Some(4i64), .Some(48i64), [])
+    let at_max = Scale.for_recipe(.Some(4i64), .Some(48i64))
     assert at_max.serves == .Some(48i64) && at_max.query == "&serves=48"
     // S11: original 2 balances a one-sided proposal with fallbacks.
     assert serving_choices(.Some(2i64), [4i64]) == [1i64, 2i64, 3i64]
     // S12: nearest_below accepts 48.
     assert nearest_below([48i64], 49i64) == [48i64]
     assert nearest_below([48i64, 49i64], 100i64) == [48i64]
-    // S13: links mark active and as-written entries.
-    let sc = Scale.for_recipe(.Some(4i64), .None, [2i64, 3i64, 6i64, 8i64])
-    let ls = sc.links()
-    assert ls.len() == 5u64
-    for link in ls {
-        assert link.active == (link.serves == 4i64)
-        assert link.as_written == (link.serves == 4i64)
-    }
-    let scaled = Scale.for_recipe(.Some(4i64), .Some(2i64), [])
-    let links2 = scaled.links()
-    for link in links2 {
-        assert link.active == (link.serves == 2i64)
-        assert link.as_written == (link.serves == 4i64)
-    }
+    let scaled = Scale.for_recipe(.Some(4i64), .Some(2i64))
     assert scaled.page_query() == "?serves=2"
     assert scale.parse_choices(scale.encode_choices([std.i64.MIN, 0i64, std.i64.MAX])) == [std.i64.MIN, 0i64, std.i64.MAX]
     assert scale.parse_choices("[1]x").is_empty()

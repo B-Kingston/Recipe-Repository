@@ -56,7 +56,7 @@ pub fn build_recipe_page(
     }
     let edit: Option<str> = query.edit
     let proposed_choices: Vec<i64> = scale.parse_choices(rec.serving_choices_json)
-    let sc: scale.Scale = scale.Scale.for_recipe(rec.servings, query.serves, proposed_choices.clone())
+    let sc: scale.Scale = scale.Scale.for_recipe(rec.servings, query.serves)
     let view_scale: views.Scale = to_view_scale(sc, scale.serving_choices(sc.original, proposed_choices))
     let ingredients: Vec<recipe.ViewBlock> = []
     for block in ingredient_blocks {

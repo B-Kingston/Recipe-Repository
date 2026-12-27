@@ -24,29 +24,12 @@ test "src/tests/recipes.rs ticket_stamp_adds_the_time_only_when_dates_clash" {
 // src/tests/recipes.rs: library_is_filed_a_to_z
 test "src/tests/recipes.rs library_is_filed_a_to_z" {
     let cards: Vec<LibraryCard> = [card("chicken adobo"), card("Banana bread"), card("10-minute soup"), card("Charred corn"), card("Éclairs")]
-    file_a_to_z(mut cards)
+    cards.sort_by_key(|c: LibraryCard| -> str { a_to_z_sort_key(c.title) })
     assert cards[0u64].title == "10-minute soup"
     assert cards[1u64].title == "Éclairs"
     assert cards[2u64].title == "Banana bread"
     assert cards[3u64].title == "Charred corn"
     assert cards[4u64].title == "chicken adobo"
-}
-
-// src/tests/recipes.rs: library_card_shows_servings_and_total_time
-test "src/tests/recipes.rs library_card_shows_servings_and_total_time" {
-    let dal = card("Dal")
-    assert dal.serves() == ""
-    assert dal.total_time() == ""
-    dal.servings = .Some(4i64)
-    dal.prep_minutes = .Some(15i64)
-    dal.cook_minutes = .Some(20i64)
-    assert dal.serves() == "Serves 4"
-    assert dal.total_time() == "35 min"
-    dal.cook_minutes = .Some(55i64)
-    assert dal.total_time() == "1 h 10 min"
-    dal.prep_minutes = .None
-    dal.cook_minutes = .Some(120i64)
-    assert dal.total_time() == "2 h"
 }
 
 // src/tests/recipes.rs: library_tickets_are_pinned_print_ingredients_and_pack_long_lists
@@ -58,7 +41,7 @@ test "src/tests/recipes.rs library_tickets_are_pinned_print_ingredients_and_pack
         seed_recipe("big", "u1", "Big stew")?
         let _ = sql.exec("UPDATE recipes SET servings=6,prep_minutes=40,thumbnail_jpeg=X'FFD8FFD9' WHERE id='big'", [])?
         let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES('i0','r','ingredient',0,'Silken tofu','300','g',0),('i1','r','ingredient',1,'Chilli flakes','1/2','tsp',1),('s0','r','step',0,'Blend everything','','',0)", [])?
-        for position in 0u64..=TICKET_COLUMNS_AFTER {
+        for position in 0u64..9u64 {
             let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES(?,'big','ingredient',?,?)", [sql.text("b$position"), sql.int(position.to_i64()), sql.text("Item $position")])?
         }
         let cards = library_cards("u1")?
@@ -70,15 +53,11 @@ test "src/tests/recipes.rs library_tickets_are_pinned_print_ingredients_and_pack
             if c.id == "big" {
                 found_big = true
                 assert c.has_thumbnail
-                assert c.serves() == "Serves 6"
-                assert c.total_time() == "40 min"
-                assert c.packed()
+                assert c.servings == .Some(6i64) && c.prep_minutes == .Some(40i64) && c.cook_minutes == .None
                 assert c.ingredients.len() == 9u64
-                assert c.phone_hidden() == 3u64
             } else if c.id == "r" {
                 found_r = true
                 assert !c.has_thumbnail
-                assert !c.packed()
                 assert c.ingredients.len() == 2u64
                 assert c.ingredients[0u64].text == "Silken tofu"
                 assert c.ingredients[1u64].optional() == true

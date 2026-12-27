@@ -8,9 +8,8 @@ test "unicode lower and upper follow Rust 1.88" {
     assert lower_unicode("ΑΣ\u{0301}Α") == "ασ\u{0301}α"
     assert lower_unicode("İ") == "i\u{0307}"
     assert lower_unicode("ABC") == "abc"
-    assert upper_unicode("ß") == "SS"
-    assert upper_unicode("ﬃ") == "FFI"
-    assert upper_unicode("İ") == "İ"
+    assert upper_unicode_char(0xFB03u32) == "FFI"
+    assert upper_unicode_char(0x0130u32) == "İ"
     assert upper_unicode_char(0x00dfu32) == "SS"
 }
 

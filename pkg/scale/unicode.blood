@@ -65,8 +65,9 @@ pub fn lower_unicode_cp(cp: u32) -> (u32, u32, u8) {
     (to, 0u32, 1u8)
 }
 
-/// Appends the `char::to_uppercase` expansion of `cp` (1 to 3 scalars).
-priv fn emit_upper(mut out: str, cp: u32) {
+/// The Rust `char::to_uppercase` expansion of one scalar as a string (1 to 3 scalars).
+pub fn upper_unicode_char(cp: u32) -> str {
+    let out: str = ""
     let lo: u64 = 0
     let hi: u64 = UPPER_MULTI.len() / 4
     while lo < hi {
@@ -79,7 +80,7 @@ priv fn emit_upper(mut out: str, cp: u32) {
             std.text.push_scalar(mut out, UPPER_MULTI[mid * 4 + 1])
             std.text.push_scalar(mut out, UPPER_MULTI[mid * 4 + 2])
             if UPPER_MULTI[mid * 4 + 3] != 0u32 { std.text.push_scalar(mut out, UPPER_MULTI[mid * 4 + 3]) }
-            return
+            return out
         }
     }
     if !is_scalar(cp) || range_contains(UPPERCASE_SINCE_16, cp) {
@@ -87,6 +88,7 @@ priv fn emit_upper(mut out: str, cp: u32) {
     } else {
         std.text.push_scalar(mut out, std.text.upper_char(std.text.Char(cp)))
     }
+    out
 }
 
 priv fn has_cased_before_at(s: str, at: u64) -> bool {
@@ -125,23 +127,6 @@ pub fn lower_unicode(s: str) -> str {
             std.text.push_scalar(mut out, lower.0)
             if lower.2 == 2u8 { std.text.push_scalar(mut out, lower.1) }
         }
-    }
-    out
-}
-
-/// The Rust `char::to_uppercase` expansion of one scalar as a string (1 to 3 scalars).
-pub fn upper_unicode_char(cp: u32) -> str {
-    let out: str = ""
-    emit_upper(mut out, cp)
-    out
-}
-
-/// Rust `str::to_uppercase` (full Unicode 16.0 mappings).
-pub fn upper_unicode(s: str) -> str {
-    if s.is_ascii() { return std.text.ascii_upper_str(s) }
-    let out: str = ""
-    for c: u32 in s.chars() {
-        emit_upper(mut out, c)
     }
     out
 }

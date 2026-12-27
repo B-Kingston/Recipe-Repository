@@ -371,3 +371,34 @@ test "funcs: extreme arithmetic wraps like Rust release and never traps" {
     let is_null: bool = match bad { .Null => true, _ => false }
     assert is_null
 }
+
+test "computed: plate initials and the servings links" {
+    provide { std.sys.SystemFs } {
+        let json: str = read_test("pkg/views/testdata/recipe_0000.json")?
+        let view: RecipeView = std.json.decode<RecipeView>(json)?
+        view.recipe.plate_name = ""
+        for (title, initial) in [("chicken adobo", "C"), ("  \u{201c}éclairs\u{201d}", "É"), ("10-minute soup", "1"), ("--", "")] {
+            view.recipe.title = title.clone()
+            let v: html_template.Value = view.clone().to_value()
+            assert as_str(field(v, "plate_text")) == initial
+        }
+        view.recipe.title = "S"
+        assert as_str(field(view.clone().to_value(), "plate_text_scale")) == "1.00"
+        view.recipe.title = "abcdefghijklmnopqrstuvwxyz"
+        assert as_str(field(view.clone().to_value(), "rim_title")) == "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        view.scale.serves = .None
+        view.recipe.prep_minutes = .None
+        view.recipe.cook_minutes = .None
+        assert as_str(field(view.to_value(), "rim_facts")) == ""
+    }
+    // The count shown joins the choices even when the picker did not offer it.
+    let asked = Scale { original: .Some(16), serves: .Some(7), factor: 0.4375, query: "&serves=7", options: [4, 8, 16, 24, 32] }
+    let links = field(asked.to_value(), "links")
+    let shown: [i64; 6] = [4, 7, 8, 16, 24, 32]
+    for i in 0u64..6u64 {
+        let link = item(links, i)
+        assert as_i64(field(link, "serves")) == shown[i]
+        assert as_bool(field(link, "active")) == (shown[i] == 7)
+        assert as_bool(field(link, "as_written")) == (shown[i] == 16)
+    }
+}

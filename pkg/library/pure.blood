@@ -36,11 +36,6 @@ pub fn a_to_z_sort_key(title: str) -> str {
     "$letter$lower"
 }
 
-/// Files cards A to Z by the same key as Rust's `file_a_to_z`.
-pub fn file_a_to_z(mut cards: Vec<LibraryCard>) {
-    cards.sort_by_key(|card: LibraryCard| -> str { a_to_z_sort_key(card.title) })
-}
-
 /// Stamps each card with its creation date as printed on a ticket.
 pub fn stamp_added(mut cards: Vec<LibraryCard>) {
     let parsed: Vec<Option<scale.UtcTime>> = []

@@ -21,29 +21,17 @@ pub struct Scale {
     pub factor: f64
     /// `&serves=N` when scaled, else empty.
     pub query: str
-    /// The centered serving choices for the picker.
-    priv options: Vec<i64>
-}
-
-/// One servings link: its count, whether it is the one shown, and whether
-/// it is the recipe as written.
-@derive(Copy, Eq, Show)
-pub struct ServesLink {
-    pub serves: i64
-    pub active: bool
-    pub as_written: bool
 }
 
 /// Unscaled, for pages without a servings choice.
 pub fn Scale.none() -> Scale {
-    Scale { original: .None, serves: .None, factor: 1.0, query: "", options: [] }
+    Scale { original: .None, serves: .None, factor: 1.0, query: "" }
 }
 
 /// The scale for a recipe written for `original` servings when the page
-/// asks for `requested`, with the recipe's stored serving choices (or the
-/// centered fallback when it has none). A recipe without servings never
-/// scales; an out-of-range request shows the recipe as written.
-pub fn Scale.for_recipe(original: Option<i64>, requested: Option<i64>, proposed: [i64]) -> Scale {
+/// asks for `requested`. A recipe without servings never scales; an
+/// out-of-range request shows the recipe as written.
+pub fn Scale.for_recipe(original: Option<i64>, requested: Option<i64>) -> Scale {
     let orig: i64 = match original {
         .Some(servings) if servings > 0 => servings,
         _ => return Scale.none(),
@@ -57,12 +45,7 @@ pub fn Scale.for_recipe(original: Option<i64>, requested: Option<i64>, proposed:
         serves: .Some(serves),
         factor: serves.to_f64() / orig.to_f64(),
         query: if serves == orig { "" } else { "&serves=$serves" },
-        options: serving_choices(.Some(orig), proposed),
     }
-}
-
-pub fn Scale.is_scaled(s: Scale) -> bool {
-    s.original != s.serves
 }
 
 /// `?serves=N` when scaled, else empty: the query of the card view.
@@ -72,34 +55,6 @@ pub fn Scale.page_query(s: Scale) -> str {
     } else {
         ""
     }
-}
-
-/// The servings links: the recipe's centered choices, plus the recipe's
-/// own count or the requested count when a hand-edited URL named another.
-pub fn Scale.choices(s: Scale) -> Vec<i64> {
-    let choices: Vec<i64> = s.options.clone()
-    if s.original is .Some(extra) && !choices.contains(extra) {
-        choices.push(extra)
-    }
-    if s.serves is .Some(extra) && !choices.contains(extra) {
-        choices.push(extra)
-    }
-    choices.sort_unstable()
-    choices
-}
-
-/// The servings links as the page draws them.
-pub fn Scale.links(s: Scale) -> Vec<ServesLink> {
-    let choices = s.choices()
-    let out: Vec<ServesLink> = []
-    for serves in choices {
-        out.push(ServesLink {
-            serves,
-            active: s.serves == .Some(serves),
-            as_written: s.original == .Some(serves),
-        })
-    }
-    out
 }
 
 /// An ingredient quantity, scaled. `unit` is the ingredient's own unit
@@ -114,10 +69,9 @@ pub fn Scale.line(s: Scale, line: str) -> str {
 }
 /// The serving choices stored on a recipe, from its JSON column.
 pub fn parse_choices(json: str) -> Vec<i64> {
-    if trim_unicode(json).is_empty() {
-        return []
-    }
-    parse_json_i64_array(json)
+    // `-0` is not an i64 to serde_json, though std reads it as 0.
+    if json.contains("-0") { return [] }
+    try { std.json.decode<Vec<i64>>(json)? } catch { std.json.Bad { .. } => [] }
 }
 
 /// A recipe's serving choices as the JSON column stores them.
@@ -275,14 +229,9 @@ pub fn scale_text(text: str, unit: str, factor: f64) -> str {
         let leading: u64 = leading_whitespace_len(current)
         let body_start: u64 = cur + leading
         let body: view str = text[body_start..n]
-        let amount_opt: Option<Amount> = parse_amount(body)
-        if amount_opt is .None {
+        let .Some(amount) = parse_amount(body) else {
             out.push(current)
             break
-        }
-        let amount: Amount = match amount_opt {
-            .Some(value) => value,
-            .None => { out.push(current); break }
         }
         let rest_start: u64 = body_start + amount.end
         let rest: view str = text[rest_start..n]
@@ -309,9 +258,6 @@ pub fn scale_text(text: str, unit: str, factor: f64) -> str {
         if amount.second is .Some(second) {
             out.push(amount.separator)
             out.push(format_amount(second * factor, metric))
-        } else {
-            // A parsed amount has one or two ends; keep the separator only for
-            // a range. The unreachable empty path never traps.
         }
         // A second measure after a slash ("400g/14oz") is the same amount in
         // other units, so it scales too. Continue on the suffix after the
@@ -367,12 +313,7 @@ priv fn continues_number(rest: str) -> bool {
         let da: std.text.Decoded = std.text.decode_char(after, 0)
         if is_fraction_glyph(da.c) { return true }
         // `integer(after)` then a slash right after its digits.
-        let int = parse_u32_prefix(after)
-        if int is .None { return false }
-        let (_, used) = match int {
-            .Some(pair) => pair,
-            .None => return false,
-        }
+        let .Some((_, used)) = parse_u32_prefix(after) else { return false }
         if used >= after.len { return false }
         let ds: std.text.Decoded = std.text.decode_char(after, used)
         return is_slash(ds.c)
@@ -392,12 +333,7 @@ priv struct Amount {
 /// A leading number, fraction, mixed number, or range of two of those. A
 /// dash or "to" before a smaller number ("3-2") reads as no amount at all.
 priv fn parse_amount(text: str) -> Option<Amount> {
-    let first_pair = parse_number(text)
-    if first_pair is .None { return .None }
-    let (first, first_end) = match first_pair {
-        .Some(value) => value,
-        .None => return .None,
-    }
+    let .Some((first, first_end)) = parse_number(text) else { return .None }
     let second: Option<f64> = .None
     let separator: str = ""
     let end: u64 = first_end
@@ -413,12 +349,7 @@ priv fn parse_amount(text: str) -> Option<Amount> {
             let tail: view str = trimmed[dash.len..trimmed.len]
             let tail_ws: u64 = leading_whitespace_len(tail)
             let tail_trimmed: view str = tail[tail_ws..tail.len]
-            let second_pair = parse_number(tail_trimmed)
-            if second_pair is .Some(pair) {
-                let (second_value, used) = match second_pair {
-                    .Some(value) => value,
-                    .None => return .None,
-                }
+            if parse_number(tail_trimmed) is .Some((second_value, used)) {
                 if second_value < first {
                     return .None
                 }
@@ -436,10 +367,7 @@ priv fn parse_amount(text: str) -> Option<Amount> {
 /// One number at the start of `text`: "2", "1.5", "1/2", "1 1/2", "1-1/2",
 /// "½", "1½", "1 ½". Returns the value and the bytes it took.
 priv fn parse_number(text: str) -> Option<(f64, u64)> {
-    let g = glyph(text)
-    if g is .Some(pair) {
-        return .Some(pair)
-    }
+    if glyph(text) is .Some(pair) { return .Some(pair) }
     let digits: u64 = ascii_digits_dots_end(text)
     if digits == 0 {
         return .None
@@ -454,30 +382,15 @@ priv fn parse_number(text: str) -> Option<(f64, u64)> {
     }
     let end: u64 = whole_len
     let rest: view str = text[end..text.len]
-    let slashed = strip_slash(rest)
-    if slashed is .Some(denominator) {
-        let den: view str = match slashed {
-            .Some(value) => value,
-            .None => return .None,
-        }
-        let int = parse_u32_prefix(den)
-        if int is .None { return .None }
-        let (bottom, used) = match int {
-            .Some(value) => value,
-            .None => return .None,
-        }
-        if bottom == 0 || contains_byte(whole_text, '.') {
+    if strip_slash(rest) is .Some(den) {
+        let .Some((bottom, used)) = parse_u32_prefix(den) else { return .None }
+        if bottom == 0 || whole_text.contains(".") {
             return .None
         }
         return .Some((whole / bottom.to_f64(), text.len - den.len + used))
     }
-    if !contains_byte(whole_text, '.') {
-        let frac = fraction_part(rest)
-        if frac is .Some(pair) {
-            let (part, used) = match frac {
-                .Some(value) => value,
-                .None => return .None,
-            }
+    if !whole_text.contains(".") {
+        if fraction_part(rest) is .Some((part, used)) {
             return .Some((whole + part, end + used))
         }
     }
@@ -496,37 +409,15 @@ priv fn fraction_part(rest: str) -> Option<(f64, u64)> {
         rest[ws..rest.len]
     }
     let gap: u64 = rest.len - after.len
-    let g = glyph(after)
-    if g is .Some(pair) {
-        let (part, used) = match g {
-            .Some(value) => value,
-            .None => return .None,
-        }
-        return .Some((part, gap + used))
-    }
+    if glyph(after) is .Some((part, used)) { return .Some((part, gap + used)) }
     if gap == 0 {
         return .None
     }
-    let top_pair = parse_u32_prefix(after)
-    if top_pair is .None { return .None }
-    let (top, top_used) = match top_pair {
-        .Some(value) => value,
-        .None => return .None,
-    }
+    let .Some((top, top_used)) = parse_u32_prefix(after) else { return .None }
     if top_used >= after.len { return .None }
     let after_top: view str = after[top_used..after.len]
-    let bottom_slash = strip_slash(after_top)
-    if bottom_slash is .None { return .None }
-    let bottom_text: view str = match bottom_slash {
-        .Some(value) => value,
-        .None => return .None,
-    }
-    let bottom_pair = parse_u32_prefix(bottom_text)
-    if bottom_pair is .None { return .None }
-    let (bottom, bottom_used) = match bottom_pair {
-        .Some(value) => value,
-        .None => return .None,
-    }
+    let .Some(bottom_text) = strip_slash(after_top) else { return .None }
+    let .Some((bottom, bottom_used)) = parse_u32_prefix(bottom_text) else { return .None }
     if bottom != 0 && top < bottom {
         .Some((top.to_f64() / bottom.to_f64(), rest.len - bottom_text.len + bottom_used))
     } else {
@@ -560,15 +451,12 @@ priv fn is_fraction_glyph(c: std.text.Char) -> bool {
 
 priv fn parse_u32_prefix(text: str) -> Option<(u32, u64)> {
     let used: u64 = ascii_digits_end(text)
-    if used == 0 {
-        return .None
+    if used == 0 { return .None }
+    let value: u64 = try { std.num.parse_u64(text[0..used])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
     }
-    let value = parse_rust_u32(text[0..used])
-    if value is .Some(n) {
-        .Some((n, used))
-    } else {
-        .None
-    }
+    if value > std.u32.MAX.to_u64() { .None } else { .Some((value.to_u32(), used)) }
 }
 
 priv const GLYPHS: [(u32, f64); 18] = [
@@ -708,7 +596,7 @@ priv fn format_fraction(value: f64) -> str {
     "${whole_int}${glyph}"
 }
 
-// ── Rust-compatible Unicode text, number and JSON helpers ──────────────────
+// ── Scanning helpers ───────────────────────────────────────────────────────
 
 /// Bytes of the leading ASCII digits or periods, like Rust's `char_indices`
 /// scan for `!(c.is_ascii_digit() || c == '.')`.
@@ -748,27 +636,6 @@ priv fn trim_end_dots_len(s: str) -> u64 {
     end
 }
 
-/// Whether byte `c` occurs in ASCII/UTF-8 text `s`.
-priv fn contains_byte(s: str, c: u8) -> bool {
-    for i in 0..s.len {
-        if s.byte(i) == c { return true }
-    }
-    false
-}
-
-priv fn parse_rust_u32(s: str) -> Option<u32> {
-    if s.is_empty() { return .None }
-    let value: u64 = try { std.num.parse_u64(s)? } catch {
-        std.Malformed { .. } => return .None
-        std.Overflow { .. } => return .None
-    }
-    if value > std.u32.MAX.to_u64() {
-        .None
-    } else {
-        .Some(value.to_u32())
-    }
-}
-
 /// First char that is not a unit break, matching `rest.find(|c| !unit_break(c))`.
 priv fn first_non_break(rest: str) -> u64 {
     for (i, c) in rest.char_indices() {
@@ -797,126 +664,4 @@ priv fn trim_end_zero_dot_len(s: str) -> u64 {
         end -= 1
     }
     end
-}
-
-// ── JSON array of i64, matching serde_json::from_str::<Vec<i64>> ──────────
-
-priv fn parse_json_i64_array(text: str) -> Vec<i64> {
-    let pos: u64 = 0
-    let out: Vec<i64> = []
-    // Surrounding JSON whitespace only.
-    pos = skip_json_ws(text, pos)
-    if pos >= text.len || text.byte(pos) != '[' {
-        return out
-    }
-    pos = skip_json_ws(text, pos + 1)
-    if pos < text.len && text.byte(pos) == ']' {
-        pos = skip_json_ws(text, pos + 1)
-        if pos != text.len { return [] }
-        return out
-    }
-    if pos >= text.len { return [] }
-    let done: bool = false
-    while !done {
-        let parsed = parse_json_i64_at(text, pos)
-        if parsed is .None { return [] }
-        let (value, next) = match parsed {
-            .Some(pair) => pair,
-            .None => return [],
-        }
-        out.push(value)
-        pos = skip_json_ws(text, next)
-        if pos >= text.len { return [] }
-        let b: u8 = text.byte(pos)
-        if b == ',' {
-            pos = skip_json_ws(text, pos + 1)
-            // Trailing comma is invalid: a closing bracket here goes around.
-            if pos >= text.len || text.byte(pos) == ']' { return [] }
-        } else if b == ']' {
-            pos = skip_json_ws(text, pos + 1)
-            if pos != text.len { return [] }
-            done = true
-        } else {
-            return []
-        }
-    }
-    out
-}
-
-priv fn skip_json_ws(text: str, from: u64) -> u64 {
-    let pos = from
-    while pos < text.len {
-        let b: u8 = text.byte(pos)
-        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
-            pos += 1
-        } else {
-            break
-        }
-    }
-    pos
-}
-
-/// Parses one JSON integer at `pos`; returns its value and the next offset.
-priv fn parse_json_i64_at(text: str, pos: u64) -> Option<(i64, u64)> {
-    if pos >= text.len { return .None }
-    let start = pos
-    let p: u64 = pos
-    let neg = text.byte(p) == '-'
-    if neg { p += 1 }
-    if p >= text.len { return .None }
-    let b0: u8 = text.byte(p)
-    if b0 < '0' || b0 > '9' { return .None }
-    if b0 == '0' {
-        // serde_json reads `-0` as negative zero, which is not an i64.
-        if neg { return .None }
-        p += 1
-        if p < text.len {
-            let bn: u8 = text.byte(p)
-            if bn >= '0' && bn <= '9' { return .None }
-        }
-    } else {
-        while p < text.len {
-            let b: u8 = text.byte(p)
-            if b >= '0' && b <= '9' { p += 1 } else { break }
-        }
-    }
-    // No fraction or exponent can deserialize to i64 in serde_json.
-    let digits: view str = text[if neg { start + 1 } else { start }..p]
-    if digits.len > 19 {
-        // 19 digits may still fit unsigned 2^64-ish for negative? i64 max
-        // has 19 digits; let the checked parse below decide, but reject long
-        // strings early to avoid u64 overflow.
-        return .None
-    }
-    let magnitude = parse_rust_u64_checked_small(digits)
-    if magnitude is .None { return .None }
-    let mag: u64 = match magnitude {
-        .Some(value) => value,
-        .None => return .None,
-    }
-    if neg {
-        if mag == 9223372036854775808u64 {
-            .Some((std.i64.MIN, p))
-        } else if mag <= 9223372036854775807u64 {
-            .Some((-mag.to_i64(), p))
-        } else {
-            .None
-        }
-    } else if mag <= 9223372036854775807u64 {
-        .Some((mag.to_i64(), p))
-    } else {
-        .None
-    }
-}
-
-/// Parses up to 19 ASCII digits into a u64, failing on overflow.
-priv fn parse_rust_u64_checked_small(digits: str) -> Option<u64> {
-    if digits.is_empty() || digits.len > 19 { return .None }
-    let value: u64 = 0
-    for i in 0..digits.len {
-        let b: u8 = digits.byte(i)
-        if b < '0' || b > '9' { return .None }
-        value = value * 10u64 + (b - '0').to_u64()
-    }
-    .Some(value)
 }

@@ -64,6 +64,8 @@ pub fn prepare_ingredients(ingredients: [Block]) -> PreparedIngredients {
     PreparedIngredients { items, by_keyword }
 }
 
+/// Ingredients a step names by explicit quantity, unit and keyword, used when
+/// a step has no saved ingredient links.
 pub fn infer_step_ingredients_prepared(step: str, prepared: PreparedIngredients) -> Vec<str> {
     let out: Vec<str> = []
     let lower: str = scale.lower_unicode(step)
@@ -93,12 +95,6 @@ pub fn infer_step_ingredients_prepared(step: str, prepared: PreparedIngredients)
         }
     }
     out
-}
-
-/// Ingredients a step names by explicit quantity, unit and keyword, used when
-/// a step has no saved ingredient links.
-pub fn infer_step_ingredients(step: str, ingredients: [Block]) -> Vec<str> {
-    infer_step_ingredients_prepared(step, prepare_ingredients(ingredients))
 }
 
 @derive(Copy)
@@ -179,8 +175,7 @@ pub fn build_chart(
         } catch {
             std.json.Bad { .. } => .None
         }
-        if parsed is .Some(chart) {
-            let c: ChartRecipe = parsed ?? ChartRecipe { version: 0u8, steps: [] }
+        if parsed is .Some(c) {
             if c.version == 1u8 && c.steps.len() == steps.len() {
                 let candidate_ingredients: Vec<Ingredient> = []
                 for block in ingredients {
@@ -224,8 +219,7 @@ pub fn build_chart(
     }
     let using_rich: bool = rich.is_some()
     let flow: Vec<FlowStep> = []
-    if using_rich {
-        let chart: ChartRecipe = rich ?? ChartRecipe { version: 0u8, steps: [] }
+    if rich is .Some(chart) {
         for step in chart.steps {
             let additions: Vec<str> = []
             for use_ in step.ingredient_uses {
@@ -284,8 +278,7 @@ pub fn build_chart(
     }
     let active_steps: Set<u64> = Set.new<u64>()
     if selected is .Some(current) {
-        let cur: u64 = selected ?? 0u64
-        add_ancestors(cur, flow.view_of(), mut active_steps)
+        add_ancestors(current, flow.view_of(), mut active_steps)
     }
     let is_selected: bool = selected.is_some()
     let leaves: Vec<ChartLeaf> = []
@@ -322,8 +315,7 @@ pub fn build_chart(
         step += 1u64
     }
     let detail: Option<ChartDetail> = .None
-    if selected is .Some(chosen) {
-        let step: u64 = selected ?? 0u64
+    if selected is .Some(step) {
         let moment: Option<MomentView> = steps[step].moment.clone()
         detail = .Some(ChartDetail {
             step: step + 1u64,
