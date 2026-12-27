@@ -341,7 +341,7 @@ priv fn json_parse_i64_value(src: [u8], at: u64, path: str) -> (i64, u64) fails 
                     fail json_data_fail(src, end, "${path}: invalid value: integer `${raw}`, expected i64")
                 }
                 if mag == 9_223_372_036_854_775_808u64 { return (-9_223_372_036_854_775_808i64, end) }
-                return ((0u64 - mag).to_i64() * -1i64, end)
+                return (0i64 - mag.to_i64(), end)
             }
             if mag > 9_223_372_036_854_775_807u64 {
                 fail json_data_fail(src, end, "${path}: invalid value: integer `${raw}`, expected i64")

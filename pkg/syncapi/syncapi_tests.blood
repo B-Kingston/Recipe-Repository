@@ -785,6 +785,9 @@ test "hostile input, foreign, stolen and revoked tokens are refused" {
         assert wrong_method.status == 405u16
         let bad_push: http.TestRes = server.call(post_json("/v1/push", .None, .Some(a.token.clone()), "{\"docs\":\"no\"}"))
         assert bad_push.status == 422u16 && text_of(bad_push) == "Failed to deserialize the JSON body into the target type: docs: invalid type: string \"no\", expected a sequence at line 1 column 12"
+        // A negative number once overflowed the parser and took the server down.
+        let negative: http.TestRes = server.call(post_json("/v1/push", .None, .Some(a.token.clone()), "{\"docs\":[{\"id\":\"neg\",\"kind\":\"note\",\"baseRev\":-1,\"deleted\":true}]}"))
+        assert negative.status == 400u16 && jv_str(json_of(negative), "message") == "Document neg: baseRev cannot be negative"
         let many: str = "{\"docs\":["
         for i in 0..101u64 {
             if i > 0u64 { many.push(",") }
