@@ -237,8 +237,36 @@ priv fn validate_node_keys(node: std.json.DocNode) fails { std.json.Bad } {
     }
 }
 
-priv fn root_from(bytes: [u8], at: u64, end: u64) -> std.json.Doc fails { std.json.Bad } {
-    std.json.Doc.parse_bytes_with(bytes[at..end], DOC_OPTIONS)?
+/// How each type here reads its parsed value.
+priv trait FromNode {
+    fn from_node(node: std.json.DocNode) -> Self fails { std.json.Bad };
+}
+
+/// The `from_json_at` of every type here: frames the value at `at`, parses it and decodes it.
+priv fn framed<T: FromNode>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    let end: u64 = scan_json_value(bytes, start)
+    if end == 0u64 { fail bad_json(start, "a JSON value") }
+    let doc: std.json.Doc = std.json.Doc.parse_bytes_with(bytes[start..end], DOC_OPTIONS)?
+    let value: T = FromNode.from_node<T>(doc.root())?
+    at = end
+    value
+}
+
+priv fn decode_vec<T: FromNode>(node: std.json.DocNode, field: str) -> Vec<T> fails { std.json.Bad } {
+    if !node.is_array() { fail bad_type(field) }
+    let out: Vec<T> = []
+    let it: std.json.DocElems = node.elems()
+    while it.next(node) is .Some(elem) {
+        out.push(FromNode.from_node<T>(elem)?)
+    }
+    out
+}
+
+/// Refuses a known key given twice.
+priv fn once(mut seen: u64, bit: u64, field: str) fails { std.json.Bad } {
+    if (seen & bit) != 0u64 { fail bad_duplicate(field) }
+    seen |= bit
 }
 
 // ---------------------------------------------------------------------------
@@ -252,27 +280,27 @@ fn encode_source(x: Source, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_source(node: std.json.DocNode) -> Source fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("source") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let title: Option<str> = .None
-    let url: Option<str> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("title") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("title") }
-            seen |= 1u64
-            title = .Some(expect_str(f.value, "title")?)
-        } else if f.key_eq("url") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("url") }
-            seen |= 2u64
-            url = .Some(expect_str(f.value, "url")?)
+impl FromNode for Source {
+    fn from_node(node: std.json.DocNode) -> Source fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("source") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let title: Option<str> = .None
+        let url: Option<str> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("title") {
+                once(mut seen, 1u64, "title")?
+                title = .Some(expect_str(f.value, "title")?)
+            } else if f.key_eq("url") {
+                once(mut seen, 2u64, "url")?
+                url = .Some(expect_str(f.value, "url")?)
+            }
         }
+        let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
+        let u: str = match url { .Some(v) => v, .None => fail bad_missing("url") }
+        Source { title: t, url: u }
     }
-    let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
-    let u: str = match url { .Some(v) => v, .None => fail bad_missing("url") }
-    Source { title: t, url: u }
 }
 
 impl std.Json for Source {
@@ -281,13 +309,7 @@ impl std.Json for Source {
         std.Json.from_json_at<Source>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Source fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: Source = decode_source(doc.root())?
-        at = end
-        v
+        framed<Source>(bytes, mut at)?
     }
     fn absent() -> Source fails { std.json.Bad } { fail bad_missing("source") }
 }
@@ -307,39 +329,37 @@ fn encode_snapshot_ingredient(x: SnapshotIngredient, mut out: [u8], mut at: u64)
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_snapshot_ingredient(node: std.json.DocNode) -> SnapshotIngredient fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("snapshot ingredient") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let name: Option<str> = .None
-    let quantity: Option<str> = .None
-    let unit: Option<str> = .None
-    let optional: Option<bool> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("name") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("name") }
-            seen |= 1u64
-            name = .Some(expect_str(f.value, "name")?)
-        } else if f.key_eq("quantity") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("quantity") }
-            seen |= 2u64
-            quantity = .Some(expect_str(f.value, "quantity")?)
-        } else if f.key_eq("unit") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("unit") }
-            seen |= 4u64
-            unit = .Some(expect_str(f.value, "unit")?)
-        } else if f.key_eq("optional") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("optional") }
-            seen |= 8u64
-            optional = .Some(expect_bool(f.value, "optional")?)
+impl FromNode for SnapshotIngredient {
+    fn from_node(node: std.json.DocNode) -> SnapshotIngredient fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("snapshot ingredient") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let name: Option<str> = .None
+        let quantity: Option<str> = .None
+        let unit: Option<str> = .None
+        let optional: Option<bool> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("name") {
+                once(mut seen, 1u64, "name")?
+                name = .Some(expect_str(f.value, "name")?)
+            } else if f.key_eq("quantity") {
+                once(mut seen, 2u64, "quantity")?
+                quantity = .Some(expect_str(f.value, "quantity")?)
+            } else if f.key_eq("unit") {
+                once(mut seen, 4u64, "unit")?
+                unit = .Some(expect_str(f.value, "unit")?)
+            } else if f.key_eq("optional") {
+                once(mut seen, 8u64, "optional")?
+                optional = .Some(expect_bool(f.value, "optional")?)
+            }
         }
+        let n: str = match name { .Some(v) => v, .None => fail bad_missing("name") }
+        let q: str = match quantity { .Some(v) => v, .None => fail bad_missing("quantity") }
+        let u: str = match unit { .Some(v) => v, .None => fail bad_missing("unit") }
+        let opt: bool = match optional { .Some(v) => v, .None => fail bad_missing("optional") }
+        SnapshotIngredient { name: n, quantity: q, unit: u, optional: opt }
     }
-    let n: str = match name { .Some(v) => v, .None => fail bad_missing("name") }
-    let q: str = match quantity { .Some(v) => v, .None => fail bad_missing("quantity") }
-    let u: str = match unit { .Some(v) => v, .None => fail bad_missing("unit") }
-    let opt: bool = match optional { .Some(v) => v, .None => fail bad_missing("optional") }
-    SnapshotIngredient { name: n, quantity: q, unit: u, optional: opt }
 }
 
 impl std.Json for SnapshotIngredient {
@@ -348,25 +368,9 @@ impl std.Json for SnapshotIngredient {
         std.Json.from_json_at<SnapshotIngredient>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SnapshotIngredient fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: SnapshotIngredient = decode_snapshot_ingredient(doc.root())?
-        at = end
-        v
+        framed<SnapshotIngredient>(bytes, mut at)?
     }
     fn absent() -> SnapshotIngredient fails { std.json.Bad } { fail bad_missing("snapshot ingredient") }
-}
-
-priv fn decode_vec_snapshot_ingredient(node: std.json.DocNode) -> Vec<SnapshotIngredient> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("ingredients") }
-    let out: Vec<SnapshotIngredient> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_snapshot_ingredient(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -380,27 +384,27 @@ fn encode_snapshot_step(x: SnapshotStep, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_snapshot_step(node: std.json.DocNode) -> SnapshotStep fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("snapshot step") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let text: Option<str> = .None
-    let ingredients: Option<Vec<str>> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("text") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("text") }
-            seen |= 1u64
-            text = .Some(expect_str(f.value, "text")?)
-        } else if f.key_eq("ingredients") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("ingredients") }
-            seen |= 2u64
-            ingredients = .Some(expect_vec_str(f.value, "ingredients")?)
+impl FromNode for SnapshotStep {
+    fn from_node(node: std.json.DocNode) -> SnapshotStep fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("snapshot step") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let text: Option<str> = .None
+        let ingredients: Option<Vec<str>> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("text") {
+                once(mut seen, 1u64, "text")?
+                text = .Some(expect_str(f.value, "text")?)
+            } else if f.key_eq("ingredients") {
+                once(mut seen, 2u64, "ingredients")?
+                ingredients = .Some(expect_vec_str(f.value, "ingredients")?)
+            }
         }
+        let t: str = match text { .Some(v) => v, .None => fail bad_missing("text") }
+        let ing: Vec<str> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
+        SnapshotStep { text: t, ingredients: ing }
     }
-    let t: str = match text { .Some(v) => v, .None => fail bad_missing("text") }
-    let ing: Vec<str> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
-    SnapshotStep { text: t, ingredients: ing }
 }
 
 impl std.Json for SnapshotStep {
@@ -409,25 +413,9 @@ impl std.Json for SnapshotStep {
         std.Json.from_json_at<SnapshotStep>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SnapshotStep fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: SnapshotStep = decode_snapshot_step(doc.root())?
-        at = end
-        v
+        framed<SnapshotStep>(bytes, mut at)?
     }
     fn absent() -> SnapshotStep fails { std.json.Bad } { fail bad_missing("snapshot step") }
-}
-
-priv fn decode_vec_snapshot_step(node: std.json.DocNode) -> Vec<SnapshotStep> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("steps") }
-    let out: Vec<SnapshotStep> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_snapshot_step(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -457,74 +445,67 @@ fn encode_recipe_snapshot(x: Snapshot, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_recipe_snapshot(node: std.json.DocNode) -> Snapshot fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("recipe snapshot") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let schema_version: Option<u8> = .None
-    let title: Option<str> = .None
-    let plate_name: Option<str> = .None
-    let description: Option<str> = .None
-    let servings: Option<i64> = .None
-    let prep_minutes: Option<i64> = .None
-    let cook_minutes: Option<i64> = .None
-    let ingredients: Option<Vec<SnapshotIngredient>> = .None
-    let steps: Option<Vec<SnapshotStep>> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("schemaVersion") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("schemaVersion") }
-            seen |= 1u64
-            schema_version = .Some(expect_u8(f.value, "schemaVersion")?)
-        } else if f.key_eq("title") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("title") }
-            seen |= 2u64
-            title = .Some(expect_str(f.value, "title")?)
-        } else if f.key_eq("plateName") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("plateName") }
-            seen |= 4u64
-            plate_name = expect_opt_str(f.value, "plateName")?
-        } else if f.key_eq("description") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("description") }
-            seen |= 8u64
-            description = .Some(expect_str(f.value, "description")?)
-        } else if f.key_eq("servings") {
-            if (seen & 16u64) != 0u64 { fail bad_duplicate("servings") }
-            seen |= 16u64
-            servings = expect_opt_i64(f.value, "servings")?
-        } else if f.key_eq("prepMinutes") {
-            if (seen & 32u64) != 0u64 { fail bad_duplicate("prepMinutes") }
-            seen |= 32u64
-            prep_minutes = expect_opt_i64(f.value, "prepMinutes")?
-        } else if f.key_eq("cookMinutes") {
-            if (seen & 64u64) != 0u64 { fail bad_duplicate("cookMinutes") }
-            seen |= 64u64
-            cook_minutes = expect_opt_i64(f.value, "cookMinutes")?
-        } else if f.key_eq("ingredients") {
-            if (seen & 128u64) != 0u64 { fail bad_duplicate("ingredients") }
-            seen |= 128u64
-            ingredients = .Some(decode_vec_snapshot_ingredient(f.value)?)
-        } else if f.key_eq("steps") {
-            if (seen & 256u64) != 0u64 { fail bad_duplicate("steps") }
-            seen |= 256u64
-            steps = .Some(decode_vec_snapshot_step(f.value)?)
+impl FromNode for Snapshot {
+    fn from_node(node: std.json.DocNode) -> Snapshot fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("recipe snapshot") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let schema_version: Option<u8> = .None
+        let title: Option<str> = .None
+        let plate_name: Option<str> = .None
+        let description: Option<str> = .None
+        let servings: Option<i64> = .None
+        let prep_minutes: Option<i64> = .None
+        let cook_minutes: Option<i64> = .None
+        let ingredients: Option<Vec<SnapshotIngredient>> = .None
+        let steps: Option<Vec<SnapshotStep>> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("schemaVersion") {
+                once(mut seen, 1u64, "schemaVersion")?
+                schema_version = .Some(expect_u8(f.value, "schemaVersion")?)
+            } else if f.key_eq("title") {
+                once(mut seen, 2u64, "title")?
+                title = .Some(expect_str(f.value, "title")?)
+            } else if f.key_eq("plateName") {
+                once(mut seen, 4u64, "plateName")?
+                plate_name = expect_opt_str(f.value, "plateName")?
+            } else if f.key_eq("description") {
+                once(mut seen, 8u64, "description")?
+                description = .Some(expect_str(f.value, "description")?)
+            } else if f.key_eq("servings") {
+                once(mut seen, 16u64, "servings")?
+                servings = expect_opt_i64(f.value, "servings")?
+            } else if f.key_eq("prepMinutes") {
+                once(mut seen, 32u64, "prepMinutes")?
+                prep_minutes = expect_opt_i64(f.value, "prepMinutes")?
+            } else if f.key_eq("cookMinutes") {
+                once(mut seen, 64u64, "cookMinutes")?
+                cook_minutes = expect_opt_i64(f.value, "cookMinutes")?
+            } else if f.key_eq("ingredients") {
+                once(mut seen, 128u64, "ingredients")?
+                ingredients = .Some(decode_vec<SnapshotIngredient>(f.value, "ingredients")?)
+            } else if f.key_eq("steps") {
+                once(mut seen, 256u64, "steps")?
+                steps = .Some(decode_vec<SnapshotStep>(f.value, "steps")?)
+            }
         }
-    }
-    let sv: u8 = match schema_version { .Some(v) => v, .None => fail bad_missing("schemaVersion") }
-    let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
-    let d: str = match description { .Some(v) => v, .None => fail bad_missing("description") }
-    let ing: Vec<SnapshotIngredient> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
-    let st: Vec<SnapshotStep> = match steps { .Some(v) => v, .None => fail bad_missing("steps") }
-    Snapshot {
-        schema_version: sv,
-        title: t,
-        plate_name,
-        description: d,
-        servings,
-        prep_minutes,
-        cook_minutes,
-        ingredients: ing,
-        steps: st,
+        let sv: u8 = match schema_version { .Some(v) => v, .None => fail bad_missing("schemaVersion") }
+        let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
+        let d: str = match description { .Some(v) => v, .None => fail bad_missing("description") }
+        let ing: Vec<SnapshotIngredient> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
+        let st: Vec<SnapshotStep> = match steps { .Some(v) => v, .None => fail bad_missing("steps") }
+        Snapshot {
+            schema_version: sv,
+            title: t,
+            plate_name,
+            description: d,
+            servings,
+            prep_minutes,
+            cook_minutes,
+            ingredients: ing,
+            steps: st,
+        }
     }
 }
 
@@ -534,13 +515,7 @@ impl std.Json for Snapshot {
         std.Json.from_json_at<Snapshot>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Snapshot fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: Snapshot = decode_recipe_snapshot(doc.root())?
-        at = end
-        v
+        framed<Snapshot>(bytes, mut at)?
     }
     fn absent() -> Snapshot fails { std.json.Bad } { fail bad_missing("recipe snapshot") }
 }
@@ -562,41 +537,38 @@ fn encode_proposed_ingredient(x: ProposedIngredient, mut out: [u8], mut at: u64)
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_proposed_ingredient(node: std.json.DocNode) -> ProposedIngredient fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("proposed ingredient") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let from: Option<u64> = .None
-    let name: Option<str> = .None
-    let quantity: str = ""
-    let unit: str = ""
-    let optional: bool = false
-    while it.next(node) is .Some(f) {
-        if f.key_eq("from") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("from") }
-            seen |= 1u64
-            from = expect_opt_u64(f.value, "from")?
-        } else if f.key_eq("name") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("name") }
-            seen |= 2u64
-            name = .Some(expect_str(f.value, "name")?)
-        } else if f.key_eq("quantity") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("quantity") }
-            seen |= 4u64
-            quantity = expect_str(f.value, "quantity")?
-        } else if f.key_eq("unit") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("unit") }
-            seen |= 8u64
-            unit = expect_str(f.value, "unit")?
-        } else if f.key_eq("optional") {
-            if (seen & 16u64) != 0u64 { fail bad_duplicate("optional") }
-            seen |= 16u64
-            optional = expect_bool(f.value, "optional")?
+impl FromNode for ProposedIngredient {
+    fn from_node(node: std.json.DocNode) -> ProposedIngredient fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("proposed ingredient") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let from: Option<u64> = .None
+        let name: Option<str> = .None
+        let quantity: str = ""
+        let unit: str = ""
+        let optional: bool = false
+        while it.next(node) is .Some(f) {
+            if f.key_eq("from") {
+                once(mut seen, 1u64, "from")?
+                from = expect_opt_u64(f.value, "from")?
+            } else if f.key_eq("name") {
+                once(mut seen, 2u64, "name")?
+                name = .Some(expect_str(f.value, "name")?)
+            } else if f.key_eq("quantity") {
+                once(mut seen, 4u64, "quantity")?
+                quantity = expect_str(f.value, "quantity")?
+            } else if f.key_eq("unit") {
+                once(mut seen, 8u64, "unit")?
+                unit = expect_str(f.value, "unit")?
+            } else if f.key_eq("optional") {
+                once(mut seen, 16u64, "optional")?
+                optional = expect_bool(f.value, "optional")?
+            }
         }
+        let n: str = match name { .Some(v) => v, .None => fail bad_missing("name") }
+        ProposedIngredient { from, name: n, quantity, unit, optional }
     }
-    let n: str = match name { .Some(v) => v, .None => fail bad_missing("name") }
-    ProposedIngredient { from, name: n, quantity, unit, optional }
 }
 
 impl std.Json for ProposedIngredient {
@@ -605,25 +577,9 @@ impl std.Json for ProposedIngredient {
         std.Json.from_json_at<ProposedIngredient>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ProposedIngredient fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: ProposedIngredient = decode_proposed_ingredient(doc.root())?
-        at = end
-        v
+        framed<ProposedIngredient>(bytes, mut at)?
     }
     fn absent() -> ProposedIngredient fails { std.json.Bad } { fail bad_missing("proposed ingredient") }
-}
-
-priv fn decode_vec_proposed_ingredient(node: std.json.DocNode) -> Vec<ProposedIngredient> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("ingredients") }
-    let out: Vec<ProposedIngredient> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_proposed_ingredient(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -639,31 +595,30 @@ fn encode_proposed_step(x: ProposedStep, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_proposed_step(node: std.json.DocNode) -> ProposedStep fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("proposed step") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let from: Option<u64> = .None
-    let text: Option<str> = .None
-    let ingredients: Vec<str> = []
-    while it.next(node) is .Some(f) {
-        if f.key_eq("from") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("from") }
-            seen |= 1u64
-            from = expect_opt_u64(f.value, "from")?
-        } else if f.key_eq("text") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("text") }
-            seen |= 2u64
-            text = .Some(expect_str(f.value, "text")?)
-        } else if f.key_eq("ingredients") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("ingredients") }
-            seen |= 4u64
-            ingredients = expect_vec_str(f.value, "ingredients")?
+impl FromNode for ProposedStep {
+    fn from_node(node: std.json.DocNode) -> ProposedStep fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("proposed step") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let from: Option<u64> = .None
+        let text: Option<str> = .None
+        let ingredients: Vec<str> = []
+        while it.next(node) is .Some(f) {
+            if f.key_eq("from") {
+                once(mut seen, 1u64, "from")?
+                from = expect_opt_u64(f.value, "from")?
+            } else if f.key_eq("text") {
+                once(mut seen, 2u64, "text")?
+                text = .Some(expect_str(f.value, "text")?)
+            } else if f.key_eq("ingredients") {
+                once(mut seen, 4u64, "ingredients")?
+                ingredients = expect_vec_str(f.value, "ingredients")?
+            }
         }
+        let t: str = match text { .Some(v) => v, .None => fail bad_missing("text") }
+        ProposedStep { from, text: t, ingredients }
     }
-    let t: str = match text { .Some(v) => v, .None => fail bad_missing("text") }
-    ProposedStep { from, text: t, ingredients }
 }
 
 impl std.Json for ProposedStep {
@@ -672,25 +627,9 @@ impl std.Json for ProposedStep {
         std.Json.from_json_at<ProposedStep>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ProposedStep fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: ProposedStep = decode_proposed_step(doc.root())?
-        at = end
-        v
+        framed<ProposedStep>(bytes, mut at)?
     }
     fn absent() -> ProposedStep fails { std.json.Bad } { fail bad_missing("proposed step") }
-}
-
-priv fn decode_vec_proposed_step(node: std.json.DocNode) -> Vec<ProposedStep> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("steps") }
-    let out: Vec<ProposedStep> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_proposed_step(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -714,60 +653,55 @@ fn encode_recipe_proposal(x: Proposal, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_recipe_proposal(node: std.json.DocNode) -> Proposal fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("recipe proposal") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let title: Option<str> = .None
-    let description: str = ""
-    let servings: Option<i64> = .None
-    let prep_minutes: Option<i64> = .None
-    let cook_minutes: Option<i64> = .None
-    let ingredients: Option<Vec<ProposedIngredient>> = .None
-    let steps: Option<Vec<ProposedStep>> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("title") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("title") }
-            seen |= 1u64
-            title = .Some(expect_str(f.value, "title")?)
-        } else if f.key_eq("description") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("description") }
-            seen |= 2u64
-            description = expect_str(f.value, "description")?
-        } else if f.key_eq("servings") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("servings") }
-            seen |= 4u64
-            servings = expect_opt_i64(f.value, "servings")?
-        } else if f.key_eq("prepMinutes") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("prepMinutes") }
-            seen |= 8u64
-            prep_minutes = expect_opt_i64(f.value, "prepMinutes")?
-        } else if f.key_eq("cookMinutes") {
-            if (seen & 16u64) != 0u64 { fail bad_duplicate("cookMinutes") }
-            seen |= 16u64
-            cook_minutes = expect_opt_i64(f.value, "cookMinutes")?
-        } else if f.key_eq("ingredients") {
-            if (seen & 32u64) != 0u64 { fail bad_duplicate("ingredients") }
-            seen |= 32u64
-            ingredients = .Some(decode_vec_proposed_ingredient(f.value)?)
-        } else if f.key_eq("steps") {
-            if (seen & 64u64) != 0u64 { fail bad_duplicate("steps") }
-            seen |= 64u64
-            steps = .Some(decode_vec_proposed_step(f.value)?)
+impl FromNode for Proposal {
+    fn from_node(node: std.json.DocNode) -> Proposal fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("recipe proposal") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let title: Option<str> = .None
+        let description: str = ""
+        let servings: Option<i64> = .None
+        let prep_minutes: Option<i64> = .None
+        let cook_minutes: Option<i64> = .None
+        let ingredients: Option<Vec<ProposedIngredient>> = .None
+        let steps: Option<Vec<ProposedStep>> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("title") {
+                once(mut seen, 1u64, "title")?
+                title = .Some(expect_str(f.value, "title")?)
+            } else if f.key_eq("description") {
+                once(mut seen, 2u64, "description")?
+                description = expect_str(f.value, "description")?
+            } else if f.key_eq("servings") {
+                once(mut seen, 4u64, "servings")?
+                servings = expect_opt_i64(f.value, "servings")?
+            } else if f.key_eq("prepMinutes") {
+                once(mut seen, 8u64, "prepMinutes")?
+                prep_minutes = expect_opt_i64(f.value, "prepMinutes")?
+            } else if f.key_eq("cookMinutes") {
+                once(mut seen, 16u64, "cookMinutes")?
+                cook_minutes = expect_opt_i64(f.value, "cookMinutes")?
+            } else if f.key_eq("ingredients") {
+                once(mut seen, 32u64, "ingredients")?
+                ingredients = .Some(decode_vec<ProposedIngredient>(f.value, "ingredients")?)
+            } else if f.key_eq("steps") {
+                once(mut seen, 64u64, "steps")?
+                steps = .Some(decode_vec<ProposedStep>(f.value, "steps")?)
+            }
         }
-    }
-    let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
-    let ing: Vec<ProposedIngredient> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
-    let st: Vec<ProposedStep> = match steps { .Some(v) => v, .None => fail bad_missing("steps") }
-    Proposal {
-        title: t,
-        description,
-        servings,
-        prep_minutes,
-        cook_minutes,
-        ingredients: ing,
-        steps: st,
+        let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
+        let ing: Vec<ProposedIngredient> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
+        let st: Vec<ProposedStep> = match steps { .Some(v) => v, .None => fail bad_missing("steps") }
+        Proposal {
+            title: t,
+            description,
+            servings,
+            prep_minutes,
+            cook_minutes,
+            ingredients: ing,
+            steps: st,
+        }
     }
 }
 
@@ -777,13 +711,7 @@ impl std.Json for Proposal {
         std.Json.from_json_at<Proposal>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Proposal fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: Proposal = decode_recipe_proposal(doc.root())?
-        at = end
-        v
+        framed<Proposal>(bytes, mut at)?
     }
     fn absent() -> Proposal fails { std.json.Bad } { fail bad_missing("recipe proposal") }
 }
@@ -799,27 +727,27 @@ fn encode_chat_proposal(x: ChatProposal, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_chat_proposal(node: std.json.DocNode) -> ChatProposal fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("chat proposal") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let before: Option<Snapshot> = .None
-    let after: Option<Proposal> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("before") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("before") }
-            seen |= 1u64
-            before = .Some(decode_recipe_snapshot(f.value)?)
-        } else if f.key_eq("after") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("after") }
-            seen |= 2u64
-            after = .Some(decode_recipe_proposal(f.value)?)
+impl FromNode for ChatProposal {
+    fn from_node(node: std.json.DocNode) -> ChatProposal fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("chat proposal") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let before: Option<Snapshot> = .None
+        let after: Option<Proposal> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("before") {
+                once(mut seen, 1u64, "before")?
+                before = .Some(FromNode.from_node<Snapshot>(f.value)?)
+            } else if f.key_eq("after") {
+                once(mut seen, 2u64, "after")?
+                after = .Some(FromNode.from_node<Proposal>(f.value)?)
+            }
         }
+        let b: Snapshot = match before { .Some(v) => v, .None => fail bad_missing("before") }
+        let a: Proposal = match after { .Some(v) => v, .None => fail bad_missing("after") }
+        ChatProposal { before: b, after: a }
     }
-    let b: Snapshot = match before { .Some(v) => v, .None => fail bad_missing("before") }
-    let a: Proposal = match after { .Some(v) => v, .None => fail bad_missing("after") }
-    ChatProposal { before: b, after: a }
 }
 
 impl std.Json for ChatProposal {
@@ -828,13 +756,7 @@ impl std.Json for ChatProposal {
         std.Json.from_json_at<ChatProposal>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ChatProposal fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: ChatProposal = decode_chat_proposal(doc.root())?
-        at = end
-        v
+        framed<ChatProposal>(bytes, mut at)?
     }
     fn absent() -> ChatProposal fails { std.json.Bad } { fail bad_missing("chat proposal") }
 }
@@ -854,38 +776,36 @@ fn encode_ingredient(x: Ingredient, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_ingredient(node: std.json.DocNode) -> Ingredient fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("ingredient") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let name: Option<str> = .None
-    let quantity: Option<str> = .None
-    let unit: Option<str> = .None
-    let optional: bool = false
-    while it.next(node) is .Some(f) {
-        if f.key_eq("name") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("name") }
-            seen |= 1u64
-            name = .Some(expect_str(f.value, "name")?)
-        } else if f.key_eq("quantity") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("quantity") }
-            seen |= 2u64
-            quantity = .Some(expect_str(f.value, "quantity")?)
-        } else if f.key_eq("unit") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("unit") }
-            seen |= 4u64
-            unit = .Some(expect_str(f.value, "unit")?)
-        } else if f.key_eq("optional") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("optional") }
-            seen |= 8u64
-            optional = expect_bool(f.value, "optional")?
+impl FromNode for Ingredient {
+    fn from_node(node: std.json.DocNode) -> Ingredient fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("ingredient") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let name: Option<str> = .None
+        let quantity: Option<str> = .None
+        let unit: Option<str> = .None
+        let optional: bool = false
+        while it.next(node) is .Some(f) {
+            if f.key_eq("name") {
+                once(mut seen, 1u64, "name")?
+                name = .Some(expect_str(f.value, "name")?)
+            } else if f.key_eq("quantity") {
+                once(mut seen, 2u64, "quantity")?
+                quantity = .Some(expect_str(f.value, "quantity")?)
+            } else if f.key_eq("unit") {
+                once(mut seen, 4u64, "unit")?
+                unit = .Some(expect_str(f.value, "unit")?)
+            } else if f.key_eq("optional") {
+                once(mut seen, 8u64, "optional")?
+                optional = expect_bool(f.value, "optional")?
+            }
         }
+        let n: str = match name { .Some(v) => v, .None => fail bad_missing("name") }
+        let q: str = match quantity { .Some(v) => v, .None => fail bad_missing("quantity") }
+        let u: str = match unit { .Some(v) => v, .None => fail bad_missing("unit") }
+        Ingredient { name: n, quantity: q, unit: u, optional }
     }
-    let n: str = match name { .Some(v) => v, .None => fail bad_missing("name") }
-    let q: str = match quantity { .Some(v) => v, .None => fail bad_missing("quantity") }
-    let u: str = match unit { .Some(v) => v, .None => fail bad_missing("unit") }
-    Ingredient { name: n, quantity: q, unit: u, optional }
 }
 
 impl std.Json for Ingredient {
@@ -894,25 +814,9 @@ impl std.Json for Ingredient {
         std.Json.from_json_at<Ingredient>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Ingredient fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: Ingredient = decode_ingredient(doc.root())?
-        at = end
-        v
+        framed<Ingredient>(bytes, mut at)?
     }
     fn absent() -> Ingredient fails { std.json.Bad } { fail bad_missing("ingredient") }
-}
-
-priv fn decode_vec_ingredient(node: std.json.DocNode) -> Vec<Ingredient> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("ingredients") }
-    let out: Vec<Ingredient> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_ingredient(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -926,27 +830,27 @@ fn encode_ingredient_use(x: IngredientUse, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_ingredient_use(node: std.json.DocNode) -> IngredientUse fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("ingredient use") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let ingredient: Option<u64> = .None
-    let amount: Option<str> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("ingredient") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("ingredient") }
-            seen |= 1u64
-            ingredient = .Some(expect_u64(f.value, std.u64.MAX, "ingredient")?)
-        } else if f.key_eq("amount") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("amount") }
-            seen |= 2u64
-            amount = .Some(expect_str(f.value, "amount")?)
+impl FromNode for IngredientUse {
+    fn from_node(node: std.json.DocNode) -> IngredientUse fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("ingredient use") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let ingredient: Option<u64> = .None
+        let amount: Option<str> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("ingredient") {
+                once(mut seen, 1u64, "ingredient")?
+                ingredient = .Some(expect_u64(f.value, std.u64.MAX, "ingredient")?)
+            } else if f.key_eq("amount") {
+                once(mut seen, 2u64, "amount")?
+                amount = .Some(expect_str(f.value, "amount")?)
+            }
         }
+        let i: u64 = match ingredient { .Some(v) => v, .None => fail bad_missing("ingredient") }
+        let a: str = match amount { .Some(v) => v, .None => fail bad_missing("amount") }
+        IngredientUse { ingredient: i, amount: a }
     }
-    let i: u64 = match ingredient { .Some(v) => v, .None => fail bad_missing("ingredient") }
-    let a: str = match amount { .Some(v) => v, .None => fail bad_missing("amount") }
-    IngredientUse { ingredient: i, amount: a }
 }
 
 impl std.Json for IngredientUse {
@@ -955,25 +859,9 @@ impl std.Json for IngredientUse {
         std.Json.from_json_at<IngredientUse>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> IngredientUse fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: IngredientUse = decode_ingredient_use(doc.root())?
-        at = end
-        v
+        framed<IngredientUse>(bytes, mut at)?
     }
     fn absent() -> IngredientUse fails { std.json.Bad } { fail bad_missing("ingredient use") }
-}
-
-priv fn decode_vec_ingredient_use(node: std.json.DocNode) -> Vec<IngredientUse> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("ingredient uses") }
-    let out: Vec<IngredientUse> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_ingredient_use(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -995,52 +883,48 @@ fn encode_generated_step(x: GeneratedStep, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_generated_step(node: std.json.DocNode) -> GeneratedStep fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("generated step") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let text: Option<str> = .None
-    let chart_label: str = ""
-    let timer_seconds: i64 = 0i64
-    let ingredient_uses: Vec<IngredientUse> = []
-    let input_steps: Vec<u64> = []
-    let ingredients: Vec<str> = []
-    while it.next(node) is .Some(f) {
-        if f.key_eq("text") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("text") }
-            seen |= 1u64
-            text = .Some(expect_str(f.value, "text")?)
-        } else if f.key_eq("chartLabel") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("chartLabel") }
-            seen |= 2u64
-            chart_label = expect_str(f.value, "chartLabel")?
-        } else if f.key_eq("timerSeconds") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("timerSeconds") }
-            seen |= 4u64
-            timer_seconds = expect_i64(f.value, "timerSeconds")?
-        } else if f.key_eq("ingredientUses") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("ingredientUses") }
-            seen |= 8u64
-            ingredient_uses = decode_vec_ingredient_use(f.value)?
-        } else if f.key_eq("inputSteps") {
-            if (seen & 16u64) != 0u64 { fail bad_duplicate("inputSteps") }
-            seen |= 16u64
-            input_steps = expect_vec_u64(f.value, "inputSteps")?
-        } else if f.key_eq("ingredients") {
-            if (seen & 32u64) != 0u64 { fail bad_duplicate("ingredients") }
-            seen |= 32u64
-            ingredients = expect_vec_str(f.value, "ingredients")?
+impl FromNode for GeneratedStep {
+    fn from_node(node: std.json.DocNode) -> GeneratedStep fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("generated step") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let text: Option<str> = .None
+        let chart_label: str = ""
+        let timer_seconds: i64 = 0i64
+        let ingredient_uses: Vec<IngredientUse> = []
+        let input_steps: Vec<u64> = []
+        let ingredients: Vec<str> = []
+        while it.next(node) is .Some(f) {
+            if f.key_eq("text") {
+                once(mut seen, 1u64, "text")?
+                text = .Some(expect_str(f.value, "text")?)
+            } else if f.key_eq("chartLabel") {
+                once(mut seen, 2u64, "chartLabel")?
+                chart_label = expect_str(f.value, "chartLabel")?
+            } else if f.key_eq("timerSeconds") {
+                once(mut seen, 4u64, "timerSeconds")?
+                timer_seconds = expect_i64(f.value, "timerSeconds")?
+            } else if f.key_eq("ingredientUses") {
+                once(mut seen, 8u64, "ingredientUses")?
+                ingredient_uses = decode_vec<IngredientUse>(f.value, "ingredient uses")?
+            } else if f.key_eq("inputSteps") {
+                once(mut seen, 16u64, "inputSteps")?
+                input_steps = expect_vec_u64(f.value, "inputSteps")?
+            } else if f.key_eq("ingredients") {
+                once(mut seen, 32u64, "ingredients")?
+                ingredients = expect_vec_str(f.value, "ingredients")?
+            }
         }
-    }
-    let t: str = match text { .Some(v) => v, .None => fail bad_missing("text") }
-    GeneratedStep {
-        text: t,
-        chart_label,
-        timer_seconds,
-        ingredient_uses,
-        input_steps,
-        ingredients,
+        let t: str = match text { .Some(v) => v, .None => fail bad_missing("text") }
+        GeneratedStep {
+            text: t,
+            chart_label,
+            timer_seconds,
+            ingredient_uses,
+            input_steps,
+            ingredients,
+        }
     }
 }
 
@@ -1050,25 +934,9 @@ impl std.Json for GeneratedStep {
         std.Json.from_json_at<GeneratedStep>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> GeneratedStep fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: GeneratedStep = decode_generated_step(doc.root())?
-        at = end
-        v
+        framed<GeneratedStep>(bytes, mut at)?
     }
     fn absent() -> GeneratedStep fails { std.json.Bad } { fail bad_missing("generated step") }
-}
-
-priv fn decode_vec_generated_step(node: std.json.DocNode) -> Vec<GeneratedStep> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("steps") }
-    let out: Vec<GeneratedStep> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_generated_step(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,76 +964,69 @@ fn encode_generated_recipe(x: GeneratedRecipe, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_generated_recipe(node: std.json.DocNode) -> GeneratedRecipe fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("generated recipe") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let title: Option<str> = .None
-    let plate_name: str = ""
-    let description: Option<str> = .None
-    let prep_minutes: Option<i64> = .None
-    let cook_minutes: Option<i64> = .None
-    let servings: Option<i64> = .None
-    let serving_choices: Vec<i64> = []
-    let ingredients: Option<Vec<Ingredient>> = .None
-    let steps: Option<Vec<GeneratedStep>> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("title") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("title") }
-            seen |= 1u64
-            title = .Some(expect_str(f.value, "title")?)
-        } else if f.key_eq("plateName") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("plateName") }
-            seen |= 2u64
-            plate_name = expect_str(f.value, "plateName")?
-        } else if f.key_eq("description") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("description") }
-            seen |= 4u64
-            description = .Some(expect_str(f.value, "description")?)
-        } else if f.key_eq("prepMinutes") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("prepMinutes") }
-            seen |= 8u64
-            prep_minutes = .Some(expect_i64(f.value, "prepMinutes")?)
-        } else if f.key_eq("cookMinutes") {
-            if (seen & 16u64) != 0u64 { fail bad_duplicate("cookMinutes") }
-            seen |= 16u64
-            cook_minutes = .Some(expect_i64(f.value, "cookMinutes")?)
-        } else if f.key_eq("servings") {
-            if (seen & 32u64) != 0u64 { fail bad_duplicate("servings") }
-            seen |= 32u64
-            servings = .Some(expect_i64(f.value, "servings")?)
-        } else if f.key_eq("servingChoices") {
-            if (seen & 64u64) != 0u64 { fail bad_duplicate("servingChoices") }
-            seen |= 64u64
-            serving_choices = expect_vec_i64(f.value, "servingChoices")?
-        } else if f.key_eq("ingredients") {
-            if (seen & 128u64) != 0u64 { fail bad_duplicate("ingredients") }
-            seen |= 128u64
-            ingredients = .Some(decode_vec_ingredient(f.value)?)
-        } else if f.key_eq("steps") {
-            if (seen & 256u64) != 0u64 { fail bad_duplicate("steps") }
-            seen |= 256u64
-            steps = .Some(decode_vec_generated_step(f.value)?)
+impl FromNode for GeneratedRecipe {
+    fn from_node(node: std.json.DocNode) -> GeneratedRecipe fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("generated recipe") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let title: Option<str> = .None
+        let plate_name: str = ""
+        let description: Option<str> = .None
+        let prep_minutes: Option<i64> = .None
+        let cook_minutes: Option<i64> = .None
+        let servings: Option<i64> = .None
+        let serving_choices: Vec<i64> = []
+        let ingredients: Option<Vec<Ingredient>> = .None
+        let steps: Option<Vec<GeneratedStep>> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("title") {
+                once(mut seen, 1u64, "title")?
+                title = .Some(expect_str(f.value, "title")?)
+            } else if f.key_eq("plateName") {
+                once(mut seen, 2u64, "plateName")?
+                plate_name = expect_str(f.value, "plateName")?
+            } else if f.key_eq("description") {
+                once(mut seen, 4u64, "description")?
+                description = .Some(expect_str(f.value, "description")?)
+            } else if f.key_eq("prepMinutes") {
+                once(mut seen, 8u64, "prepMinutes")?
+                prep_minutes = .Some(expect_i64(f.value, "prepMinutes")?)
+            } else if f.key_eq("cookMinutes") {
+                once(mut seen, 16u64, "cookMinutes")?
+                cook_minutes = .Some(expect_i64(f.value, "cookMinutes")?)
+            } else if f.key_eq("servings") {
+                once(mut seen, 32u64, "servings")?
+                servings = .Some(expect_i64(f.value, "servings")?)
+            } else if f.key_eq("servingChoices") {
+                once(mut seen, 64u64, "servingChoices")?
+                serving_choices = expect_vec_i64(f.value, "servingChoices")?
+            } else if f.key_eq("ingredients") {
+                once(mut seen, 128u64, "ingredients")?
+                ingredients = .Some(decode_vec<Ingredient>(f.value, "ingredients")?)
+            } else if f.key_eq("steps") {
+                once(mut seen, 256u64, "steps")?
+                steps = .Some(decode_vec<GeneratedStep>(f.value, "steps")?)
+            }
         }
-    }
-    let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
-    let d: str = match description { .Some(v) => v, .None => fail bad_missing("description") }
-    let pm: i64 = match prep_minutes { .Some(v) => v, .None => fail bad_missing("prepMinutes") }
-    let cm: i64 = match cook_minutes { .Some(v) => v, .None => fail bad_missing("cookMinutes") }
-    let s: i64 = match servings { .Some(v) => v, .None => fail bad_missing("servings") }
-    let ing: Vec<Ingredient> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
-    let st: Vec<GeneratedStep> = match steps { .Some(v) => v, .None => fail bad_missing("steps") }
-    GeneratedRecipe {
-        title: t,
-        plate_name,
-        description: d,
-        prep_minutes: pm,
-        cook_minutes: cm,
-        servings: s,
-        serving_choices,
-        ingredients: ing,
-        steps: st,
+        let t: str = match title { .Some(v) => v, .None => fail bad_missing("title") }
+        let d: str = match description { .Some(v) => v, .None => fail bad_missing("description") }
+        let pm: i64 = match prep_minutes { .Some(v) => v, .None => fail bad_missing("prepMinutes") }
+        let cm: i64 = match cook_minutes { .Some(v) => v, .None => fail bad_missing("cookMinutes") }
+        let s: i64 = match servings { .Some(v) => v, .None => fail bad_missing("servings") }
+        let ing: Vec<Ingredient> = match ingredients { .Some(v) => v, .None => fail bad_missing("ingredients") }
+        let st: Vec<GeneratedStep> = match steps { .Some(v) => v, .None => fail bad_missing("steps") }
+        GeneratedRecipe {
+            title: t,
+            plate_name,
+            description: d,
+            prep_minutes: pm,
+            cook_minutes: cm,
+            servings: s,
+            serving_choices,
+            ingredients: ing,
+            steps: st,
+        }
     }
 }
 
@@ -1175,13 +1036,7 @@ impl std.Json for GeneratedRecipe {
         std.Json.from_json_at<GeneratedRecipe>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> GeneratedRecipe fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: GeneratedRecipe = decode_generated_recipe(doc.root())?
-        at = end
-        v
+        framed<GeneratedRecipe>(bytes, mut at)?
     }
     fn absent() -> GeneratedRecipe fails { std.json.Bad } { fail bad_missing("generated recipe") }
 }
@@ -1201,39 +1056,37 @@ fn encode_chart_step(x: ChartStep, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_chart_step(node: std.json.DocNode) -> ChartStep fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("chart step") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let chart_label: Option<str> = .None
-    let timer_seconds: Option<i64> = .None
-    let ingredient_uses: Option<Vec<IngredientUse>> = .None
-    let input_steps: Option<Vec<u64>> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("chart_label") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("chart_label") }
-            seen |= 1u64
-            chart_label = .Some(expect_str(f.value, "chart_label")?)
-        } else if f.key_eq("timer_seconds") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("timer_seconds") }
-            seen |= 2u64
-            timer_seconds = .Some(expect_i64(f.value, "timer_seconds")?)
-        } else if f.key_eq("ingredient_uses") {
-            if (seen & 4u64) != 0u64 { fail bad_duplicate("ingredient_uses") }
-            seen |= 4u64
-            ingredient_uses = .Some(decode_vec_ingredient_use(f.value)?)
-        } else if f.key_eq("input_steps") {
-            if (seen & 8u64) != 0u64 { fail bad_duplicate("input_steps") }
-            seen |= 8u64
-            input_steps = .Some(expect_vec_u64(f.value, "input_steps")?)
+impl FromNode for ChartStep {
+    fn from_node(node: std.json.DocNode) -> ChartStep fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("chart step") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let chart_label: Option<str> = .None
+        let timer_seconds: Option<i64> = .None
+        let ingredient_uses: Option<Vec<IngredientUse>> = .None
+        let input_steps: Option<Vec<u64>> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("chart_label") {
+                once(mut seen, 1u64, "chart_label")?
+                chart_label = .Some(expect_str(f.value, "chart_label")?)
+            } else if f.key_eq("timer_seconds") {
+                once(mut seen, 2u64, "timer_seconds")?
+                timer_seconds = .Some(expect_i64(f.value, "timer_seconds")?)
+            } else if f.key_eq("ingredient_uses") {
+                once(mut seen, 4u64, "ingredient_uses")?
+                ingredient_uses = .Some(decode_vec<IngredientUse>(f.value, "ingredient uses")?)
+            } else if f.key_eq("input_steps") {
+                once(mut seen, 8u64, "input_steps")?
+                input_steps = .Some(expect_vec_u64(f.value, "input_steps")?)
+            }
         }
+        let cl: str = match chart_label { .Some(v) => v, .None => fail bad_missing("chart_label") }
+        let ts: i64 = match timer_seconds { .Some(v) => v, .None => fail bad_missing("timer_seconds") }
+        let iu: Vec<IngredientUse> = match ingredient_uses { .Some(v) => v, .None => fail bad_missing("ingredient_uses") }
+        let ins: Vec<u64> = match input_steps { .Some(v) => v, .None => fail bad_missing("input_steps") }
+        ChartStep { chart_label: cl, timer_seconds: ts, ingredient_uses: iu, input_steps: ins }
     }
-    let cl: str = match chart_label { .Some(v) => v, .None => fail bad_missing("chart_label") }
-    let ts: i64 = match timer_seconds { .Some(v) => v, .None => fail bad_missing("timer_seconds") }
-    let iu: Vec<IngredientUse> = match ingredient_uses { .Some(v) => v, .None => fail bad_missing("ingredient_uses") }
-    let ins: Vec<u64> = match input_steps { .Some(v) => v, .None => fail bad_missing("input_steps") }
-    ChartStep { chart_label: cl, timer_seconds: ts, ingredient_uses: iu, input_steps: ins }
 }
 
 impl std.Json for ChartStep {
@@ -1242,25 +1095,9 @@ impl std.Json for ChartStep {
         std.Json.from_json_at<ChartStep>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ChartStep fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: ChartStep = decode_chart_step(doc.root())?
-        at = end
-        v
+        framed<ChartStep>(bytes, mut at)?
     }
     fn absent() -> ChartStep fails { std.json.Bad } { fail bad_missing("chart step") }
-}
-
-priv fn decode_vec_chart_step(node: std.json.DocNode) -> Vec<ChartStep> fails { std.json.Bad } {
-    if !node.is_array() { fail bad_type("steps") }
-    let out: Vec<ChartStep> = []
-    let it: std.json.DocElems = node.elems()
-    while it.next(node) is .Some(elem) {
-        out.push(decode_chart_step(elem)?)
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,27 +1111,27 @@ fn encode_chart_recipe(x: ChartRecipe, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "}")
 }
 
-priv fn decode_chart_recipe(node: std.json.DocNode) -> ChartRecipe fails { std.json.Bad } {
-    if !node.is_object() { fail bad_type("chart recipe") }
-    validate_node_keys(node)?
-    let it: std.json.DocFields = node.fields()
-    let seen: u64 = 0u64
-    let version: Option<u8> = .None
-    let steps: Option<Vec<ChartStep>> = .None
-    while it.next(node) is .Some(f) {
-        if f.key_eq("version") {
-            if (seen & 1u64) != 0u64 { fail bad_duplicate("version") }
-            seen |= 1u64
-            version = .Some(expect_u8(f.value, "version")?)
-        } else if f.key_eq("steps") {
-            if (seen & 2u64) != 0u64 { fail bad_duplicate("steps") }
-            seen |= 2u64
-            steps = .Some(decode_vec_chart_step(f.value)?)
+impl FromNode for ChartRecipe {
+    fn from_node(node: std.json.DocNode) -> ChartRecipe fails { std.json.Bad } {
+        if !node.is_object() { fail bad_type("chart recipe") }
+        validate_node_keys(node)?
+        let it: std.json.DocFields = node.fields()
+        let seen: u64 = 0u64
+        let version: Option<u8> = .None
+        let steps: Option<Vec<ChartStep>> = .None
+        while it.next(node) is .Some(f) {
+            if f.key_eq("version") {
+                once(mut seen, 1u64, "version")?
+                version = .Some(expect_u8(f.value, "version")?)
+            } else if f.key_eq("steps") {
+                once(mut seen, 2u64, "steps")?
+                steps = .Some(decode_vec<ChartStep>(f.value, "steps")?)
+            }
         }
+        let v: u8 = match version { .Some(x) => x, .None => fail bad_missing("version") }
+        let st: Vec<ChartStep> = match steps { .Some(x) => x, .None => fail bad_missing("steps") }
+        ChartRecipe { version: v, steps: st }
     }
-    let v: u8 = match version { .Some(x) => x, .None => fail bad_missing("version") }
-    let st: Vec<ChartStep> = match steps { .Some(x) => x, .None => fail bad_missing("steps") }
-    ChartRecipe { version: v, steps: st }
 }
 
 impl std.Json for ChartRecipe {
@@ -1303,24 +1140,7 @@ impl std.Json for ChartRecipe {
         std.Json.from_json_at<ChartRecipe>(bytes, mut at, 0u64)?
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ChartRecipe fails { std.json.Bad } {
-        let start: u64 = std.json.skip_ws(bytes, at)
-        let end: u64 = scan_json_value(bytes, start)
-        if end == 0u64 { fail bad_json(start, "a JSON value") }
-        let doc: std.json.Doc = root_from(bytes, start, end)?
-        let v: ChartRecipe = decode_chart_recipe(doc.root())?
-        at = end
-        v
+        framed<ChartRecipe>(bytes, mut at)?
     }
     fn absent() -> ChartRecipe fails { std.json.Bad } { fail bad_missing("chart recipe") }
-}
-
-/// Parse one strict JSON array of i64 (serde_json rules, no trailing non-whitespace).
-priv fn decode_i64_array_strict(text: str) -> Vec<i64> fails { std.json.Bad } {
-    let bytes: [u8] = text
-    let start: u64 = std.json.skip_ws(bytes, 0u64)
-    let end: u64 = scan_json_value(bytes, start)
-    if end == 0u64 { fail bad_json(start, "a JSON value") }
-    if std.json.skip_ws(bytes, end) != bytes.len() { fail bad_json(end, "the end of the value") }
-    let doc: std.json.Doc = root_from(bytes, start, end)?
-    expect_vec_i64(doc.root(), "array")?
 }

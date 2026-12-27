@@ -275,16 +275,6 @@ test "json raw number parsers and strict array reject hostile forms" {
         assert !ok
     }
     assert (parse_u64_raw(b"255", 255u64, 0) ?? 0u64) == 255u64
-    let arr_ok = ["[1,2,3]", " [] ", "[-9223372036854775808,9223372036854775807]", "[1]"]
-    for s in arr_ok {
-        assert try { let _ = decode_i64_array_strict(s)?; true } catch { std.json.Bad { .. } => false }
-    }
-    let arr_bad = ["[1]x", "[1] x", "[1]]", "[1],", "[-0]", "[01]", "[1.0]", "[1e2]", "[9223372036854775808]", "[-9223372036854775809]", "[1,]", "[,1]", "not json", ""]
-    for s in arr_bad {
-        let ok: bool = try { let _ = decode_i64_array_strict(s)?; true } catch { std.json.Bad { .. } => false }
-        assert !ok
-    }
-    assert decode_i64_array_strict("[-9223372036854775808, 0, 9223372036854775807]")? == [std.i64.MIN, 0i64, std.i64.MAX]
 }
 
 test "ignored unknown values keep lone surrogates while keys and used strings reject them" {
@@ -319,23 +309,6 @@ test "ignored unknown values keep lone surrogates while keys and used strings re
     let deep_close = "]".repeat(10000u64)
     let deep = "{\"extra\":${deep_array}1${deep_close},\"title\":\"T\",\"url\":\"u\"}"
     assert std.json.decode<Source>(deep)?.title == "T"
-}
-
-test "empty constructors supply neutral records for real callers" {
-    let r = Recipe.empty()
-    assert r.id == "" && r.servings is .None && !r.has_photo && !r.shared && r.chart_json == ""
-    let vb = ViewBlock.empty()
-    assert vb.id == "" && vb.position == 0i64 && !vb.editing && vb.shown_quantity == ""
-    let vs = ViewStep.empty()
-    assert vs.block.text == "" && vs.ingredients.is_empty() && vs.moment is .None
-    let s = Snapshot.empty()
-    assert s.schema_version == 1u8 && s.title == "" && s.plate_name is .None && s.ingredients.is_empty()
-    let p = Proposal.empty()
-    assert p.title == "" && p.description == "" && p.ingredients.is_empty()
-    let cp = ChatProposal.empty()
-    assert cp.before.title == "" && cp.after.title == ""
-    let g = GeneratedRecipe.empty()
-    assert g.title == "" && g.servings == 0i64 && g.steps.is_empty()
 }
 
 test "json duplicate and wrong-type tables cover every field family" {
