@@ -57,13 +57,6 @@ priv layer FakeAi: aiworker.Worker needs { FakeAiMode } {
     }
     fn chat(_input: aiworker.ChatInput) -> aiwire.ChatReply fails { web.Error } { fail web.Error.AiNotConfigured }
     fn clean(_input: aiworker.CleanInput) -> str fails { web.Error } { fail web.Error.MediaCleanerNotConfigured }
-    fn list_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> fails { web.Error } { [] }
-    fn check_subscription(_user_id: str, _pi_provider: str, _job: str) -> aiwire.LoginCheck fails { web.Error } { .Failed { code: "worker", message: "" } }
-    fn check_endpoint(_endpoint: settings.Endpoint, _job: str) -> aiwire.LoginCheck fails { web.Error } { .Failed { code: "worker", message: "" } }
-    fn cached_models(_key: str) -> Vec<str> { [] }
-    fn discover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
-    fn rediscover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
-    fn forget_models(_key: str) {}
 }
 
 priv shareable service MatchCounter { fn bump(); fn count() -> u64; }

@@ -610,37 +610,11 @@ test "MediaVideoImport starts a media import run" {
     }
 }
 
-priv shareable service ForgotKeys {
-    fn record(key: str);
-    fn keys() -> Vec<str>;
-}
-priv layer ForgotKeys.Memory: ForgotKeys {
-    let saved: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
-    fn record(key: str) {
-        std.sync.Shared.with_mutex<Vec<str>, ()>(saved, |mut v: Vec<str>| { v.push(key.clone()) })
-    }
-    fn keys() -> Vec<str> {
-        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(saved, |mut v: Vec<str>| -> Vec<str> { v.clone() })
-    }
-}
-priv layer ForgettingWorker: aiworker.Worker needs { ForgotKeys } {
-    fn generate(_input: aiworker.GenerateInput) -> aiworker.GenerateReply fails { web.Error } { fail web.Error.Ai }
-    fn chat(_input: aiworker.ChatInput) -> aiwire.ChatReply fails { web.Error } { fail web.Error.Ai }
-    fn clean(_input: aiworker.CleanInput) -> str fails { web.Error } { fail web.Error.Ai }
-    fn list_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> fails { web.Error } { fail web.Error.Ai }
-    fn check_subscription(_user_id: str, _pi_provider: str, _job: str) -> aiwire.LoginCheck fails { web.Error } { fail web.Error.Ai }
-    fn check_endpoint(_endpoint: settings.Endpoint, _job: str) -> aiwire.LoginCheck fails { web.Error } { fail web.Error.Ai }
-    fn cached_models(_key: str) -> Vec<str> { [] }
-    fn discover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
-    fn rediscover_models(_source: aiworker.ModelSource, _job: str) -> Vec<str> { [] }
-    fn forget_models(key: str) { ForgotKeys.record(key) }
-}
-
 test "account cleanup chains media runs and AI model catalogues" {
     provide {
         std.sys.Host, web.Jobs.Memory, web.JobHooks.None,
         mediapages.RunStore.Memory, AccountCleanup.Live, MediaAccountCleanup,
-        setup.ModelStore.Memory, ForgotKeys.Memory, ForgettingWorker, AiAccountCleanup,
+        setup.ModelStore.Memory, AiAccountCleanup,
     } {
         let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
         let meta: mediapages.RunMeta = mediapages.RunMeta {
@@ -658,8 +632,6 @@ test "account cleanup chains media runs and AI model catalogues" {
         setup.ModelStore.store_at("endpoint-1", ["cached-model"], 1u64)
         assert setup.ModelStore.cached("endpoint-1") == ["cached-model"]
         accounts.AccountCleanup.forget_recipes(["endpoint-1"], ["recipe-1"])
-        let keys: Vec<str> = ForgotKeys.keys()
-        assert keys.len() == 1u64 && keys[0] == "endpoint-1"
         assert setup.ModelStore.cached("endpoint-1").len() == 0u64
     }
 }

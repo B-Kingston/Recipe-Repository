@@ -1,9 +1,7 @@
 /// The real AI worker: provider resolution from the stored endpoints, the shared
-/// `pkg/aiclient` recipe work, endpoint model discovery for `setup.EndpointModels`,
+/// `pkg/aiclient` recipe work, endpoint model probes for `setup.EndpointModels`,
 /// retries, timeouts, cancellation and login health.
 namespace aiworker;
-
-priv fn db_web(what: str, e: sql.Error) -> web.Error { base.db_error(what, e) }
 
 @derive(Copy)
 priv enum NotConfiguredKind {
@@ -62,24 +60,24 @@ priv struct CleanPrepared {
     pub label: str
 }
 
-priv fn resolve_endpoint(user_id: str) -> settings.Endpoint needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(user_id)? } catch { e => fail db_web("resolving the AI account", e) }
-    let provider: str = try { settings.ai_provider(ai_user)? } catch { e => fail db_web("reading the AI provider", e) }
+/// The account whose AI setup `user_id` uses, and its chosen endpoint.
+priv fn resolve_endpoint(user_id: str) -> (str, settings.Endpoint) needs { sql.Db } fails { web.Error } {
+    let ai_user: str = try { setup.api_account(user_id)? } catch { e => fail base.db_error("resolving the AI account", e) }
+    let provider: str = try { settings.ai_provider(ai_user)? } catch { e => fail base.db_error("reading the AI provider", e) }
     if setup.is_subscription_provider(provider) { fail web.Error.AiNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail db_web("checking the AI provider", e) }
+    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail base.db_error("checking the AI provider", e) }
     if !configured { fail web.Error.AiNotConfigured }
-    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail db_web("reading an AI endpoint", e) }
+    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail base.db_error("reading an AI endpoint", e) }
     match found {
-        .Some(ep) => ep,
+        .Some(ep) => (ai_user, ep),
         .None => fail web.Error.AiNotConfigured,
     }
 }
 
 priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePrepared needs { sql.Db, base.Settings } fails { web.Error } {
-    let ep: settings.Endpoint = resolve_endpoint(input.user_id)?
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
-    let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
-    let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail db_web("reading the measurement system", e) }
+    let (ai_user, ep): (str, settings.Endpoint) = resolve_endpoint(input.user_id)?
+    let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail base.db_error("reading the reasoning effort", e) }
+    let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail base.db_error("reading the measurement system", e) }
     let units: Option<str> = settings.measurement_rule(system)
     let requested: prompts.SearchMode = prompts.generation_search_mode(base.Settings.config().search_grounding, input.evidence)
     let search_mode: prompts.SearchMode = aiwire.endpoint_search_mode(ep.spec, ep.base_url, requested)
@@ -89,7 +87,7 @@ priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePr
         endpoint: ep.clone(),
         call: "recipe",
         not_configured: NotConfiguredKind.Ai,
-        timeouts: timeouts.clone(),
+        timeouts,
         job: input.job.clone(),
     }
     GeneratePrepared {
@@ -105,10 +103,9 @@ priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePr
 }
 
 priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs { sql.Db, base.Settings } fails { web.Error } {
-    let ep: settings.Endpoint = resolve_endpoint(input.user_id)?
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
-    let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
-    let stored_key: Option<settings.WebSearchKey> = try { settings.web_search_key(ai_user)? } catch { e => fail db_web("reading the search key", e) }
+    let (ai_user, ep): (str, settings.Endpoint) = resolve_endpoint(input.user_id)?
+    let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail base.db_error("reading the reasoning effort", e) }
+    let stored_key: Option<settings.WebSearchKey> = try { settings.web_search_key(ai_user)? } catch { e => fail base.db_error("reading the search key", e) }
     let search_key_provider: str = match stored_key.clone() {
         .Some(k) => k.provider.clone(),
         .None => "none",
@@ -121,14 +118,14 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
         },
     )
     let hosted_search: bool = aiwire.has_native_web_search(ep.spec, ep.base_url)
-    let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail db_web("reading the measurement system", e) }
+    let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail base.db_error("reading the measurement system", e) }
     let system_prompt: str = aiwire.chat_system_prompt(settings.measurement_rule(system))
     let can_see_photos: bool = ep.spec != settings.OPENAI_COMPATIBLE_SPEC
     let info: CallInfo = CallInfo {
         endpoint: ep.clone(),
         call: "chat",
         not_configured: NotConfiguredKind.Ai,
-        timeouts: timeouts.clone(),
+        timeouts,
         job: input.job.clone(),
     }
     ChatPrepared {
@@ -149,21 +146,21 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
 }
 
 priv fn prepare_clean(input: CleanInput, timeouts: Timeouts) -> CleanPrepared needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
-    let chosen: Option<str> = try { settings.media_cleaner_setting(ai_user)? } catch { e => fail db_web("reading the cleaner provider", e) }
+    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail base.db_error("resolving the AI account", e) }
+    let chosen: Option<str> = try { settings.media_cleaner_setting(ai_user)? } catch { e => fail base.db_error("reading the cleaner provider", e) }
     let provider: str = match chosen {
         .Some(p) => p,
-        .None => try { settings.ai_provider(ai_user)? } catch { e => fail db_web("reading the AI provider", e) },
+        .None => try { settings.ai_provider(ai_user)? } catch { e => fail base.db_error("reading the AI provider", e) },
     }
     if setup.is_subscription_provider(provider) { fail web.Error.MediaCleanerNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail db_web("checking the cleaner provider", e) }
+    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail base.db_error("checking the cleaner provider", e) }
     if !configured { fail web.Error.MediaCleanerNotConfigured }
-    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail db_web("reading a cleaner endpoint", e) }
+    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail base.db_error("reading a cleaner endpoint", e) }
     let ep: settings.Endpoint = match found {
         .Some(ep) => ep,
         .None => fail web.Error.MediaCleanerNotConfigured,
     }
-    let cleaner_model: Option<str> = try { settings.media_cleaner_model(ai_user)? } catch { e => fail db_web("reading the cleaner model", e) }
+    let cleaner_model: Option<str> = try { settings.media_cleaner_model(ai_user)? } catch { e => fail base.db_error("reading the cleaner model", e) }
     let model: str = match cleaner_model {
         .Some(m) => m,
         .None => settings.endpoint_model(ep),
@@ -172,7 +169,7 @@ priv fn prepare_clean(input: CleanInput, timeouts: Timeouts) -> CleanPrepared ne
         endpoint: ep.clone(),
         call: "media-cleaner",
         not_configured: NotConfiguredKind.Cleaner,
-        timeouts: timeouts.clone(),
+        timeouts,
         job: input.job.clone(),
     }
     CleanPrepared { info, evidence: input.evidence.clone(), model, label: endpoint_label(ep) }
@@ -239,13 +236,12 @@ priv fn failure_code(e: llm.Error) -> str {
 
 priv fn failure_retryable(e: llm.Error) -> bool {
     if e.kind is .Auth || e.kind is .Config || e.kind is .PrivateAddress || e.kind is .Input || e.kind is .Cancelled { return false }
-    if e.kind is .Output { return e.retryable }
     e.retryable
 }
 
 priv fn set_login_refused(info: CallInfo, refused: bool) needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let login: settings.Login = settings.Login.Endpoint { id: info.endpoint.id.clone() }
-    try { settings.mark_login_refused(login, refused)? } catch { e => fail db_web("recording login health", e) }
+    try { settings.mark_login_refused(login, refused)? } catch { e => fail base.db_error("recording login health", e) }
 }
 
 /// Maps a provider failure like the Node worker's workerFailure and decides the
@@ -587,7 +583,7 @@ priv fn claude_options(ep: settings.Endpoint) -> claude.ApiOptions {
     options
 }
 
-priv fn openai_options(ep: settings.Endpoint) -> openai.Options needs { base.Settings } {
+priv fn openai_options(ep: settings.Endpoint) -> openai.Options {
     let options: openai.Options = stored_openai_options(ep)
     options.retry = llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: options.retry.base_delay_ms, max_delay_ms: options.retry.max_delay_ms }
     options
@@ -595,7 +591,7 @@ priv fn openai_options(ep: settings.Endpoint) -> openai.Options needs { base.Set
 
 /// The direct endpoint Responses generation/cleaner call matches Rust's
 /// one-shot openaiResponse body, without chat's replay fields.
-priv fn openai_minimal_options(ep: settings.Endpoint) -> openai.Options needs { base.Settings } {
+priv fn openai_minimal_options(ep: settings.Endpoint) -> openai.Options {
     let options: openai.Options = openai_options(ep)
     options.responses_minimal = true
     options
@@ -659,7 +655,7 @@ priv fn key_refusal_error(e: llm.Error) -> bool {
         || text.contains("invalid x-api-key")
 }
 
-priv fn check_openrouter_key(endpoint: settings.Endpoint) -> setup.LoginCheck needs { base.Settings, https.Https } {
+priv fn check_openrouter_key(endpoint: settings.Endpoint) -> setup.LoginCheck needs { https.Https } {
     let key: str = mediatext.uni_trim(endpoint.api_key)
     let initial: https.Request = https.Request.get("https://openrouter.ai/api/v1/key")
         .with_timeouts(10_000u64, 20_000u64)
@@ -692,7 +688,7 @@ priv fn check_endpoint_key(endpoint: settings.Endpoint) -> setup.LoginCheck need
 }
 
 /// The Settings/onboarding endpoint model probe (`setup.EndpointModels`).
-pub layer EndpointModels.Live: setup.EndpointModels needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, Worker } {
+pub layer EndpointModels.Live: setup.EndpointModels needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
     fn ready() -> bool { true }
     fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, setup.ModelProbeError> {
         match list_endpoint_models(endpoint) {
@@ -703,5 +699,5 @@ pub layer EndpointModels.Live: setup.EndpointModels needs { base.Settings, https
     fn check_key(endpoint: settings.Endpoint) -> setup.LoginCheck {
         check_endpoint_key(endpoint)
     }
-    fn forget_models(key: str) { Worker.forget_models(key) }
+    fn forget_models(_key: str) {}
 }

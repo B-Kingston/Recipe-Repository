@@ -30,7 +30,7 @@ priv layer CaptureLog: std.Log, Captured {
 }
 
 priv fn fast_timeouts() -> Timeouts {
-    Timeouts { pi_ns: 5_000_000_000u64, model_ns: 5_000_000_000u64, cleaner_ns: 5_000_000_000u64, backoff_ns: 1_000_000u64 }
+    Timeouts { pi_ns: 5_000_000_000u64, cleaner_ns: 5_000_000_000u64, backoff_ns: 1_000_000u64 }
 }
 
 priv fn seed_user(id: str) -> () needs { sql.Db } fails { sql.Error } {
@@ -374,74 +374,6 @@ test "EndpointModels lists provider models and reports Refused and Failed" {
         let bad: settings.Endpoint = settings.Endpoint { id: "e2", name: "Bad", spec: "openai-compatible", base_url: "", api_key: "sk-key-1234", model: "m", auth_failed: false }
         let failed: Result<Vec<str>, setup.ModelProbeError> = setup.EndpointModels.list_models(bad)
         match failed { .Err(setup.ModelProbeError.Failed) => (), _ => assert false }
-    }
-}
-
-test "EndpointModels.forget_models clears the worker catalogue cache" {
-    provide {
-        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
-        base.Settings.Fixed(base.Config { search_grounding: false }),
-        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
-        Worker.Live(fast_timeouts()), EndpointModels.Live,
-    } {
-        let _ = sqlite.migrate_embedded()?
-        seed_user("u1")?
-        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
-        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
-        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
-            json_reply(200u16, "{\"data\":[{\"id\":\"m1\"}],\"has_more\":false}"))
-        let source: ModelSource = ModelSource.Endpoint(ep)
-        assert Worker.discover_models(source, "") == ["m1"]
-        assert Worker.cached_models(ep_id) == ["m1"]
-        setup.EndpointModels.forget_models(ep_id)
-        assert Worker.cached_models(ep_id).len() == 0u64
-    }
-}
-
-test "model discovery cache keeps a list, refreshes it and forgets it; check_endpoint reports results" {
-    provide {
-        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
-        base.Settings.Fixed(base.Config { search_grounding: false }),
-        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
-        Worker.Live(fast_timeouts()),
-    } {
-        let _ = sqlite.migrate_embedded()?
-        seed_user("u1")?
-        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
-        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
-        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
-            json_reply(200u16, "{\"data\":[{\"id\":\"m1\"}],\"has_more\":false}"))
-        let source: ModelSource = ModelSource.Endpoint(ep.clone())
-        let discovered: Vec<str> = Worker.discover_models(source, "")
-        assert discovered == ["m1"] && Worker.cached_models(ep_id) == ["m1"]
-        assert https.StubCtrl.count() == 1u64
-        let discovered_again: Vec<str> = Worker.discover_models(source, "")
-        assert discovered_again == ["m1"] && https.StubCtrl.count() == 1u64
-        let fresh: Vec<str> = Worker.rediscover_models(source, "")
-        assert fresh == ["m1"] && https.StubCtrl.count() == 2u64
-        Worker.forget_models(ep_id)
-        assert Worker.cached_models(ep_id).len() == 0u64
-        let check: aiwire.LoginCheck = Worker.check_endpoint(ep, "")?
-        match check { .Works => (), _ => assert false }
-        let sub: ModelSource = ModelSource.Subscription { user_id: "u1", pi_provider: "anthropic" }
-        assert Worker.list_models(sub, "")?.len() == 0u64
-    }
-    provide {
-        std.sys.Host, std.tasks.PoolTasks, std.Log.Null, web.JobHooks.None, web.Jobs.Memory,
-        base.Settings.Fixed(base.Config { search_grounding: false }),
-        sqlite.Memory, https.Https.Stub(https.StubConfig.empty()),
-        Worker.Live(fast_timeouts()),
-    } {
-        let _ = sqlite.migrate_embedded()?
-        seed_user("u1")?
-        let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
-        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
-        https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
-            json_reply(401u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}"))
-        let refused: aiwire.LoginCheck = Worker.check_endpoint(ep, "")?
-        match refused { .Refused { code, .. } => assert code == "auth", _ => assert false }
-        let stored: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
-        assert stored.auth_failed
     }
 }
 

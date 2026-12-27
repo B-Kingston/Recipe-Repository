@@ -254,12 +254,11 @@ pub layer MediaAccountCleanup: accounts.AccountCleanup needs {
 /// Account deletion drops cached AI catalogues for the deleted endpoints, then
 /// continues to the next cleanup layer.
 pub layer AiAccountCleanup: accounts.AccountCleanup needs {
-    accounts.AccountCleanup, setup.ModelStore, aiworker.Worker,
+    accounts.AccountCleanup, setup.ModelStore,
 } {
     fn forget_recipes(endpoints: Vec<str>, recipes: Vec<str>) {
         for endpoint in endpoints.clone() {
             setup.ModelStore.forget(endpoint)
-            aiworker.Worker.forget_models(endpoint)
         }
         accounts.AccountCleanup.forget_recipes(endpoints, recipes)
     }
