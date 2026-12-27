@@ -1,4 +1,4 @@
-/// The Add recipe card, draft review pages and draft routes (feature 31, from `src/ai.rs`).
+/// The Add recipe card, draft review pages and draft routes (feature 31).
 namespace drafts;
 
 priv const DRAFTS: u32 = 31
@@ -87,20 +87,6 @@ pub fn start_draft_job(
     Result.Ok { value: job_id }
 }
 
-/// Starts a draft-generation job and waits for its result, as Rust's handler awaited the
-/// generation directly; the long work runs on the job runner threads and owes `worker` the job id.
-pub fn run_draft_job_blocking(
-    user_id: str,
-    prompt: str,
-    evidence_json: str,
-    attribution: Option<recipe.Source>,
-) -> Result<str, web.Error> needs { web.Jobs, std.sys.Random } {
-    match start_draft_job(user_id, prompt, evidence_json, attribution, "") {
-        Result.Ok { value: id } => await_draft_job(id),
-        Result.Err { error } => Result.Err { error },
-    }
-}
-
 /// The Add recipe card with `error` shown (empty for none) and the form as typed.
 priv fn add_recipe_page(
     call: web.Call,
@@ -112,13 +98,12 @@ priv fn add_recipe_page(
     let view: views.AddRecipeView = views.AddRecipeView {
         account_menu: Option.None,
         error: error.clone(),
-        guidance: generate_guidance(base.Settings.config().search_grounding),
         search_grounding: base.Settings.config().search_grounding,
         prompt: prompt.clone(),
         use_description: channels.description,
         use_audio: channels.audio,
         use_ocr: channels.ocr,
-        cleaner_configured: cleaner_configured(user_id),
+        cleaner_configured: cleaner_ready(user_id),
     }
     pages.Pages.add_recipe(call, move view, 200u16)?
 }
@@ -145,15 +130,19 @@ priv fn channels_of(form: web.Form) -> mediatext.MediaChannels {
     }
 }
 
+/// Whether video imports can run their cleaning pass for this account; a failed read is logged.
+priv fn cleaner_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
+    match (try { settings.media_cleaner_ready(user_id)? }) {
+        .Ok(ready) => ready,
+        .Err(e) => {
+            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
+            false
+        },
+    }
+}
+
 priv fn ensure_media_cleaner_configured(user_id: str) -> Result<(), web.Error> needs { sql.Db } {
-    let ai_user: str = try { settings.ai_account(user_id)? } catch { e => return Result.Err { error: base.db_error("resolving the AI account", e) } }
-    let provider: str = try {
-        match settings.media_cleaner_setting(ai_user)? {
-            .Some(p) => p,
-            .None => settings.ai_provider(ai_user)?,
-        }
-    } catch { e => return Result.Err { error: base.db_error("reading the cleaner provider", e) } }
-    let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => return Result.Err { error: base.db_error("checking the cleaner provider", e) } }
+    let ok: bool = try { settings.media_cleaner_ready(user_id)? } catch { e => return Result.Err { error: base.db_error("checking the cleaner provider", e) } }
     if ok {
         Result.Ok { value: () }
     } else {
@@ -214,7 +203,7 @@ pub fn generate_page() -> server.Reply {
 
 /// `POST /ai/generate`: one prompt that may hold an idea, links and a video link.
 pub fn generate_recipe(call: web.Call) -> server.Reply needs {
-    web.Jobs, pages.Pages, VideoImport, MomentMatcher, sql.Db, std.Log, std.sys.Random, base.Settings,
+    web.Jobs, pages.Pages, VideoImport, sql.Db, std.Log, std.sys.Random, base.Settings,
 } fails { web.Error } {
     let form: web.Form = call.form()?
     let raw_prompt: str = form.need("prompt")?
@@ -275,8 +264,8 @@ pub fn draft_moment_views(
     id: str,
     sources: Vec<recipe.Source>,
     step_count: u64,
-) -> Vec<Option<views.MomentView>> needs { sql.Db, std.sys.Clock } fails { web.Error } {
-    let out: Vec<Option<views.MomentView>> = []
+) -> Vec<Option<recipe.MomentView>> needs { sql.Db } fails { web.Error } {
+    let out: Vec<Option<recipe.MomentView>> = []
     for _ in 0u64..step_count { out.push(Option.None) }
     if social_source_url(sources) is Option.None { return out }
     let enabled: bool = try { settings.step_moments_enabled(user_id)? } catch { e => fail base.db_error("reading the step-moments setting", e) }
@@ -313,8 +302,8 @@ priv fn render_draft_page(
     let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json)?
     match recipe.normalize_generated(mut generated) {
         .Ok(_) => (),
-        .Err(error) => {
-            log_refused_recipe(error)
+        .Err(refused) => {
+            log_refused_recipe(refused)
             fail web.Error.Ai
         },
     }
@@ -327,19 +316,13 @@ priv fn render_draft_page(
         thumbs.push(views.DraftThumbView { index, seconds })
     }
     let sources: Vec<recipe.Source> = decode_sources(draft.sources_json)?
-    let step_moments: Vec<Option<views.MomentView>> = draft_moment_views(user_id, id, sources, generated.steps.len())?
-    let view_sources: Vec<views.Source> = []
-    for source in sources { view_sources.push(convert_source(source)) }
-    let view_evidence: Option<views.MediaEvidence> = match evidence {
-        .Some(e) => Option.Some { value: convert_evidence(e) },
-        .None => Option.None,
-    }
+    let step_moments: Vec<Option<recipe.MomentView>> = draft_moment_views(user_id, id, sources, generated.steps.len())?
     let view: views.DraftView = views.DraftView {
         account_menu: Option.None,
         id: id.clone(),
-        recipe: convert_generated(generated),
-        sources: view_sources,
-        evidence: view_evidence,
+        recipe: generated,
+        sources,
+        evidence,
         thumbs,
         step_moments,
         error: error.clone(),
@@ -362,7 +345,7 @@ priv fn draft_page_or_expired(
     }
     match result {
         .Ok(reply) => reply,
-        .Err(error) => match error {
+        .Err(cause) => match cause {
             .NotFound => expired_response(call)?,
             other => fail other,
         },
@@ -376,12 +359,12 @@ priv fn draft_waiting_page(call: web.Call, id: str) -> server.Reply needs { page
 }
 
 /// Renders the outcome of an ended draft job: the draft, the alteration's source draft with the
-/// error, or the Add recipe card with the error as Rust's synchronous handler would.
+/// error, or the Add recipe card with the error.
 priv fn draft_job_ended(
     call: web.Call,
     user_id: str,
     job: web.Job,
-) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log, web.Jobs, base.Settings } fails { web.Error } {
+) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log, base.Settings } fails { web.Error } {
     match job.state {
         .Queued | .Running => draft_waiting_page(call, job.id),
         .Cancelled => expired_response(call)?,
@@ -436,7 +419,7 @@ pub fn draft_page(call: web.Call) -> server.Reply needs {
 
 /// `POST /ai/drafts/{id}/alter`: alters the draft and opens the result as a new draft.
 pub fn alter_draft(call: web.Call) -> server.Reply needs {
-    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs, MomentMatcher, std.Log,
+    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs, std.Log,
 } fails { web.Error } {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
@@ -551,7 +534,7 @@ pub fn draft_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
     let jpeg: Option<Vec<u8>> = try { library.find_draft_thumbnail_jpeg(user_id, id, idx.to_i64())? } catch { e => fail base.db_error("reading a draft thumbnail", e) }
     match jpeg {
         .Some(bytes) => {
-            let etag: str = etag_hex(bytes.view_of())
+            let etag: str = std.enc.hex_str(std.crypto.sha256(bytes.view_of())[0u64..16u64])
             server.Reply.Response(server.image_response(etag, move bytes))
         }
         .None => fail web.Error.NotFound,
@@ -569,7 +552,7 @@ pub fn draft_still(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     let jpeg: Option<Vec<u8>> = try { library.find_draft_still(call.session.user_id, id, seconds)? } catch { e => fail base.db_error("reading a draft still", e) }
     match jpeg {
         .Some(bytes) => {
-            let etag: str = etag_hex(bytes.view_of())
+            let etag: str = std.enc.hex_str(std.crypto.sha256(bytes.view_of())[0u64..16u64])
             server.Reply.Response(server.image_response(etag, move bytes))
         }
         .None => fail web.Error.NotFound,

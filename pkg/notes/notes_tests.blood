@@ -28,11 +28,6 @@ priv fn header_of(r: http.TestRes, name: str) -> str {
     for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return h.1.clone() } }
     ""
 }
-priv fn headers_of(r: http.TestRes, name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { out.push(h.1.clone()) } }
-    out
-}
 priv fn cookie_req(path: str, token: str) -> http.TestReq {
     http.TestReq.get(path).header("Cookie", "recipe_session=$token")
 }
@@ -69,10 +64,6 @@ priv fn add_req(token: str, recipe: str, body: str, about: str, back: str, photo
         .body_bytes(mp.view_of())
 }
 
-priv fn upload_req(token: str, recipe: str, body: str, about: str, back: str, photo: Option<Vec<u8>>) -> http.TestReq {
-    add_req(token, recipe, body, about, back, photo)
-}
-
 /// A 4×4 grey PNG, which ffmpeg converts to a JPEG.
 priv fn png_photo() -> Vec<u8> fails { std.Malformed } {
     let decoded: Vec<u8> = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mNsaGhggAEmBiSAmwMATAQBiHvQRdYAAAAASUVORK5CYII=", .Standard)?
@@ -84,8 +75,6 @@ priv fn undecodable_jpeg() -> Vec<u8> { [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 1u8, 2u
 priv fn is_jpeg(bytes: [u8]) -> bool {
     bytes.len() >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8
 }
-
-priv fn seed(db: bool) {}
 
 priv fn setup_rows() needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','u1','',?),('u2','u2','',?)", [sql.text(NOW), sql.text(NOW)])?
@@ -166,12 +155,12 @@ test "src/tests/notes.rs pointing_at_this_version_starts_the_history_and_shows_o
         assert versions[0u64].label == "Original recipe"
         let rows = note_rows("u1", "r")?
         assert rows[0u64].0 == .Some(1i64)
-        let panel_view = panel("u1", "r", versions, .None, "/recipes/r", "")?
+        let panel_view = panel("r", library.recipe_notes("u1", "r")?, versions, .None, "/recipes/r", "")
         assert panel_view.notes.len() == 1u64
         assert panel_view.notes[0u64].about == "About v1 · Original recipe"
         assert panel_view.notes[0u64].version_link == .Some(1i64)
         // The version page lists notes about that version and its new-note form targets v1.
-        let vp = panel("u1", "r", versions, .Some(1i64), "/recipes/r/versions/1", "")?
+        let vp = panel("r", library.recipe_notes("u1", "r")?, versions, .Some(1i64), "/recipes/r/versions/1", "")
         assert vp.notes.len() == 1u64
         assert vp.fixed_version == .Some(1i64)
     }
@@ -284,7 +273,7 @@ test "src/tests/notes.rs editing_a_note_repoints_it_and_keeps_a_deleted_version"
         // Version 1 goes away; the note still names it, and saving keeps it.
         let _ = sql.exec("DELETE FROM recipe_versions WHERE recipe_id='r' AND version=1", [])?
         let versions = library.recipe_versions("u1", "r")?
-        let shown = panel("u1", "r", versions, .None, "/recipes/r", "")?
+        let shown = panel("r", library.recipe_notes("u1", "r")?, versions, .None, "/recipes/r", "")
         assert shown.notes[0u64].about == "About v1 (deleted)"
         assert shown.notes[0u64].version_link is .None
         let upd: http.TestRes = http.call_exchange(post_form(TOKEN1, "/recipes/r/notes/$id", "body=First+go%2C+edited&about=1&back=%2Frecipes%2Fr%2Fversions%2F1"))
@@ -320,7 +309,7 @@ test "src/tests/notes.rs editing_a_note_about_the_newest_version_keeps_that_vers
         let _ = http.call_exchange(add_req(TOKEN1, "r", "Crust soggy", "current", "", .None))
         let id: str = library.recipe_notes("u1", "r")?[0u64].id.clone()
         let versions = library.recipe_versions("u1", "r")?
-        let shown = panel("u1", "r", versions, .None, "/recipes/r", "")?
+        let shown = panel("r", library.recipe_notes("u1", "r")?, versions, .None, "/recipes/r", "")
         let own = shown.notes[0u64].choices
         assert own[0u64].value == "" && !own[0u64].selected
         assert own[1u64].value == "1" && own[1u64].selected

@@ -9,55 +9,13 @@ pub fn db_error(e: sql.Error) -> web.Error {
     }
 }
 
-/// Turns a library `sql.Error` result into `web.Error`.
-pub fn db_val<T>(move value: Result<T, sql.Error>) -> T fails { web.Error } {
-    match move value {
-        .Ok(v) => v,
-        .Err(e) => fail db_error(e),
-    }
-}
-
-/// A stored version failure as the Rust handler maps it: SQL failures keep their database
+/// A stored version failure: SQL failures keep their database
 /// mapping, while unreadable snapshots and unknown schemas say so in the log detail.
 pub fn version_error(e: library.VersionError) -> web.Error {
     match e {
         .Db(inner) => db_error(inner),
         .InvalidJson(detail) => web.Error.Internal("Stored recipe version is invalid: $detail"),
         .UnsupportedSchema(version) => web.Error.Internal("Stored recipe version uses unsupported schema $version."),
-    }
-}
-
-pub fn to_view_block(move b: recipe.ViewBlock) -> views.ViewBlock {
-    views.ViewBlock {
-        id: b.id,
-        position: b.position,
-        text: b.text,
-        quantity: b.quantity,
-        unit: b.unit,
-        optional: b.optional,
-        editing: b.editing,
-        shown_quantity: b.shown_quantity,
-    }
-}
-
-pub fn to_view_source(move s: recipe.Source) -> views.Source {
-    views.Source { title: s.title, url: s.url }
-}
-
-pub fn to_view_recipe(move r: recipe.Recipe) -> views.Recipe {
-    views.Recipe {
-        id: r.id,
-        title: r.title,
-        description: r.description,
-        servings: r.servings,
-        serving_choices_json: r.serving_choices_json,
-        prep_minutes: r.prep_minutes,
-        cook_minutes: r.cook_minutes,
-        chart_json: r.chart_json,
-        updated_at: r.updated_at,
-        plate_name: r.plate_name,
-        has_photo: r.has_photo,
-        shared: r.shared,
     }
 }
 
@@ -70,89 +28,6 @@ pub fn to_view_version_row(move r: library.VersionListRow) -> views.VersionListR
     }
 }
 
-pub fn to_view_moment(move m: recipe.MomentView) -> views.MomentView {
-    views.MomentView { label: m.label, source: m.source, stills: m.stills }
-}
-
-fn to_view_chart_cell(move c: recipe.ChartCell) -> views.ChartCell {
-    views.ChartCell {
-        step: c.step,
-        label: c.label,
-        row: c.row,
-        span: c.span,
-        active: c.active,
-        dimmed: c.dimmed,
-        href: c.href,
-    }
-}
-
-fn to_view_chart_leaf(move l: recipe.ChartLeaf) -> views.ChartLeaf {
-    views.ChartLeaf { label: l.label, row: l.row, active: l.active, dimmed: l.dimmed }
-}
-
-fn to_view_chart_detail(move d: recipe.ChartDetail) -> views.ChartDetail {
-    let moment: Option<views.MomentView> = match move d.moment {
-        .Some(m) => .Some(to_view_moment(m)),
-        .None => .None,
-    }
-    views.ChartDetail {
-        step: d.step,
-        text: d.text,
-        additions: d.additions,
-        timer_seconds: d.timer_seconds,
-        previous_href: d.previous_href,
-        next_href: d.next_href,
-        has_previous: d.has_previous,
-        has_next: d.has_next,
-        moment,
-    }
-}
-
-pub fn to_view_chart(move c: recipe.ChartView) -> views.ChartView {
-    let cells: Vec<views.ChartCell> = []
-    for cell in move c.cells { cells.push(to_view_chart_cell(cell)) }
-    let leaves: Vec<views.ChartLeaf> = []
-    for leaf in move c.leaves { leaves.push(to_view_chart_leaf(leaf)) }
-    let detail: Option<views.ChartDetail> = match move c.detail {
-        .Some(d) => .Some(to_view_chart_detail(d)),
-        .None => .None,
-    }
-    views.ChartView {
-        cells,
-        leaves,
-        unlinked: c.unlinked,
-        detail,
-        step_count: c.step_count,
-    }
-}
-
-pub fn to_view_snapshot(move s: recipe.Snapshot) -> views.RecipeSnapshot {
-    let ingredients: Vec<views.SnapshotIngredient> = []
-    for item in move s.ingredients {
-        ingredients.push(views.SnapshotIngredient {
-            name: item.name,
-            quantity: item.quantity,
-            unit: item.unit,
-            optional: item.optional,
-        })
-    }
-    let steps: Vec<views.SnapshotStep> = []
-    for step in move s.steps {
-        steps.push(views.SnapshotStep { text: step.text, ingredients: step.ingredients })
-    }
-    views.RecipeSnapshot {
-        schema_version: s.schema_version.to_u64(),
-        title: s.title,
-        plate_name: s.plate_name,
-        description: s.description,
-        servings: s.servings,
-        prep_minutes: s.prep_minutes,
-        cook_minutes: s.cook_minutes,
-        ingredients,
-        steps,
-    }
-}
-
 
 pub fn to_view_scale(sc: scale.Scale, options: [i64]) -> views.Scale {
     let opts: Vec<i64> = []
@@ -160,7 +35,6 @@ pub fn to_view_scale(sc: scale.Scale, options: [i64]) -> views.Scale {
     views.Scale {
         original: sc.original,
         serves: sc.serves,
-        factor: sc.factor,
         query: sc.query.clone(),
         options: opts,
     }
@@ -176,7 +50,7 @@ pub fn option_number(n: Option<i64>) -> str {
 // ---------------------------------------------------------------------------
 // Video step moments
 
-/// Offsets of stills shown around one matched moment, as in `src/moments.rs`.
+/// Offsets of stills shown around one matched moment.
 fn still_offsets(source: library.MomentKind) -> [i64; 3] {
     match source {
         .Audio => [2i64, 6i64, 10i64],
@@ -217,7 +91,7 @@ pub fn moment_clock(seconds: u64) -> str {
     if secs < 10u64 { "$mins:0$secs" } else { "$mins:$secs" }
 }
 
-pub fn moment_view(moment: library.StepMoment, still_seconds: [u64], still_base: str) -> views.MomentView {
+pub fn moment_view(moment: library.StepMoment, still_seconds: [u64], still_base: str) -> recipe.MomentView {
     let source: str = match moment.source {
         .Audio => "Matched to the narration",
         .Frame => "Matched to the video frames",
@@ -226,10 +100,10 @@ pub fn moment_view(moment: library.StepMoment, still_seconds: [u64], still_base:
     for seconds in stills_around(still_seconds, moment) {
         stills.push("$still_base/$seconds")
     }
-    views.MomentView { label: moment_clock(moment.seconds), source, stills }
+    recipe.MomentView { label: moment_clock(moment.seconds), source, stills }
 }
 
-pub fn social_source_url(sources: [views.Source]) -> Option<str> {
+pub fn social_source_url(sources: [recipe.Source]) -> Option<str> {
     for source in sources {
         let ok: bool = try {
             let _ = mediatext.canonical_social_url(source.url)?
@@ -249,43 +123,8 @@ pub fn social_source_url(sources: [views.Source]) -> Option<str> {
 // ---------------------------------------------------------------------------
 // Route helpers
 
-pub const MAX_QUESTION_CHARS: u64 = 1000
-
-pub fn encode_query_value(value: str) -> str {
-    let out: str = ""
-    let bytes: [u8] = std.bytes.of_str(value)
-    for b in bytes {
-        let keep: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-            || b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
-        if keep {
-            out.push_byte(b & 127u8)
-        } else {
-            out.push("%")
-            let hi: u8 = b >> 4u8
-            let lo: u8 = b & 15u8
-            let hc: u8 = if hi < 10u8 { hi + '0' } else { hi - 10u8 + 'A' }
-            let lc: u8 = if lo < 10u8 { lo + '0' } else { lo - 10u8 + 'A' }
-            out.push_byte(hc & 127u8)
-            out.push_byte(lc & 127u8)
-        }
-    }
-    out
-}
-
 pub fn redirect_recipe(id: str) -> server.Reply {
     server.Reply.redirect("/recipes/$id")
-}
-
-// ---------------------------------------------------------------------------
-// Chat and notes panels
-
-fn notes_notice(flash: str) -> str {
-    match flash {
-        "note_added" => "Note added.",
-        "note_saved" => "Note saved.",
-        "note_deleted" => "Note deleted.",
-        _ => "",
-    }
 }
 
 // ---------------------------------------------------------------------------

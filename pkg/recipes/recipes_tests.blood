@@ -10,7 +10,7 @@ priv layer TestGate: web.Gate {
                 let query: str = ctx.raw_query()
                 let target: str = if query != "" { "${path}?${query}" } else { path }
                 let safe: bool = ctx.method() is http.Method.Get | http.Method.Head
-                let to: str = if safe && target != "/" { "/login?next=${encode_query_value(target)}" } else { "/login" }
+                let to: str = if safe && target != "/" { "/login?next=${chat.encode_query_value(target)}" } else { "/login" }
                 web.Admit.Answer(server.full_page_redirect(ctx, to))
             }
         }
@@ -1294,7 +1294,9 @@ test "table: add guidance and thumbnails setting" {
         seed_recipe("r", "u1", "Test")?
         let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://www.instagram.com/reel/AbCdEf123/')", [])?
         let add: views.AddRecipeView = build_add_recipe_page("u1", "")
-        assert add.guidance == "An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved."
+        let out = std.bytes.Bytes.with_capacity(8192u64)
+        views.render_value_page("add_recipe", add.to_value(), mut out)?
+        assert out.to_str()?.contains("<p class=\"deck\">An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved.</p>")
         let page: views.RecipeView = build_recipe_page("u1", "r", page_query(), "")?
         assert !page.can_pick_video_frames
     }
@@ -1344,7 +1346,7 @@ test "table: still offsets, moment clock and checked view query" {
         ("view=chart&step=999999999999999999999999", "?view=chart"),
         ("view=map&step=2&serves=3", "?serves=3"),
     ] {
-        assert recipes.recipe_view_query(query) == expected
+        assert web.recipe_view_query(query) == expected
     }
 }
 

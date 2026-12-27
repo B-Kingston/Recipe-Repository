@@ -479,11 +479,11 @@ test "src/tests/chat.rs switching the chat off hides it and closes its routes" {
         seed_recipes()?
         settings.set_app_setting(U1, CHAT_SETTING, "off")?
         let rec: recipe.Recipe = library.find_recipe(U1, "r")?
-        assert panel_for(U1, rec, "/recipes/r", "")? is .None
+        assert load_panel(U1, rec, "/recipes/r", "")? is .None
         assert http.call_exchange(post_form("/recipes/r/chat", U1, "question=Hi%3F")).status == 404u16
         assert thread_rows()?.is_empty()
         let rec2: recipe.Recipe = library.find_recipe(U2, "r2")?
-        assert panel_for(U2, rec2, "/recipes/r2", "")? is .Some { .. }
+        assert load_panel(U2, rec2, "/recipes/r2", "")? is .Some { .. }
     }
 }
 
@@ -995,8 +995,8 @@ test "src/tests/chat.rs return targets stay on the recipe page" {
 
 // src/tests/chat.rs: an_answer_keeps_only_web_sources_once_each
 test "src/tests/chat.rs an answer keeps only web sources once each" {
-    assert sources_json([]) == ""
-    let kept_text: str = sources_json([
+    assert library.sources_json([]) == ""
+    let kept_text: str = library.sources_json([
         recipe.Source { title: "Serious Eats", url: "https://www.seriouseats.com/shakshuka" },
         recipe.Source { title: "Again", url: "https://www.seriouseats.com/shakshuka" },
         recipe.Source { title: "Script", url: "javascript:alert(1)" },
@@ -1007,7 +1007,7 @@ test "src/tests/chat.rs an answer keeps only web sources once each" {
     assert kept.len() == 2u64
     assert kept[0].title == "Serious Eats" && kept[0].url == "https://www.seriouseats.com/shakshuka"
     assert kept[1].title == "http://example.com/a" && kept[1].url == "http://example.com/a"
-    let many: str = sources_json([
+    let many: str = library.sources_json([
         recipe.Source { title: "p", url: "https://example.com/0" },
         recipe.Source { title: "p", url: "https://example.com/1" },
         recipe.Source { title: "p", url: "https://example.com/2" },

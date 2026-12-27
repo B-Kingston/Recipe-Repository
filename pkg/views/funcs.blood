@@ -27,7 +27,7 @@ priv fn fn_div(args: [html_template.Value]) -> html_template.Value {
     let a: i64 = arg_i64(args[0u64])
     let b: i64 = arg_i64(args[1u64])
     if b == 0 { return html_template.Value.null() }
-    // Rust release wraps i64::MIN / -1; never trap on template arithmetic.
+    // i64::MIN / -1 wraps: never trap on template arithmetic.
     if a == std.i64.MIN && b == -1 { return html_template.Value.int(std.i64.MIN) }
     html_template.Value.int(a / b)
 }

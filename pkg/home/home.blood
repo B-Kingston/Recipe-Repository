@@ -80,18 +80,6 @@ pub fn update_filing(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clo
 }
 
 priv fn view_card(move card: library.LibraryCard) -> views.LibraryCard {
-    let items: Vec<views.Block> = []
-    for b in card.ingredients {
-        items.push(views.Block {
-            id: b.id.clone(),
-            section: b.section.clone(),
-            position: b.position,
-            text: b.text.clone(),
-            quantity: b.quantity.clone(),
-            unit: b.unit.clone(),
-            optional: b.optional,
-        })
-    }
     views.LibraryCard {
         id: card.id,
         title: card.title,
@@ -102,7 +90,7 @@ priv fn view_card(move card: library.LibraryCard) -> views.LibraryCard {
         has_thumbnail: card.has_thumbnail,
         created_at: card.created_at,
         owner: card.owner,
-        ingredients: items,
+        ingredients: card.ingredients,
         added: card.added,
     }
 }

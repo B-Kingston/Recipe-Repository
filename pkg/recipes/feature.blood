@@ -19,18 +19,6 @@ priv const V_VIEW: u32 = 1
 priv const V_RESTORE: u32 = 2
 priv const V_DELETE: u32 = 3
 
-/// Compatibility wrapper for the Rust `keep_recipe_view` middleware; the gate applies
-/// [[web.keep_recipe_view_response]] on every protected route.
-pub fn keep_recipe_view(call: web.Call, move reply: server.Reply) -> server.Reply {
-    match move reply {
-        .Response(res) => server.Reply.Response(web.keep_recipe_view_response(call, res)),
-        .Sse { head, config, topic, first } => server.Reply.Sse { head, config, topic, first },
-    }
-}
-
-/// The checked view parts of the page query, in Rust's fixed order.
-pub fn recipe_view_query(query: str) -> str { web.recipe_view_query(query) }
-
 // ---------------------------------------------------------------------------
 // Handlers
 
@@ -40,7 +28,7 @@ priv fn new_recipe(call: web.Call) -> server.Reply needs { pages.Pages, base.Set
     pages.Pages.add_recipe(call, move view, 200u16)?
 }
 
-priv fn recipe_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, RecipeHooks, base.Settings, std.Log } fails { web.Error } {
+priv fn recipe_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, RecipeHooks, base.Settings } fails { web.Error } {
     let id: str = call.param("id")?
     let query: RecipeQuery = parse_recipe_query(call.ctx)?
     let flash: str = call.ctx.flash()

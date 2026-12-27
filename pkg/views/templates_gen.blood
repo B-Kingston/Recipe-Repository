@@ -764,7 +764,7 @@ pub const ADD_RECIPE_HTML: str = r##"{{template "base" .}}{{define "title"}}Add 
       <span class="add-card-number" aria-hidden="true">No. ___</span>
     </div>
     <h1><label for="recipe-prompt">What are we cooking?</label></h1>
-    <p class="deck">{{$.guidance}}</p>
+    <p class="deck">{{if $.search_grounding}}An idea, a recipe to recreate, recipe links, or an Instagram or Facebook reel. Links are researched, a reel is read from the video, and you review the draft before it is saved.{{else}}An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved.{{end}}</p>
     <div class="card-rule" aria-hidden="true"></div>
     {{if (ne $.error "")}}<p class="error" role="alert">{{$.error}}</p>{{end}}
     <textarea id="recipe-prompt" class="ruled-input" name="prompt" required maxlength="4000" placeholder="A dish, a recipe name, a recipe link, or a reel…" aria-describedby="add-card-hint">{{$.prompt}}</textarea>

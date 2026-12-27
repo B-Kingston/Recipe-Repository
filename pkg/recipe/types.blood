@@ -1,7 +1,7 @@
 namespace recipe;
 
 /// A saved recipe as the handlers read it.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Recipe {
     pub id: str
     pub title: str
@@ -17,7 +17,7 @@ pub struct Recipe {
     pub shared: bool
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct Block {
     pub id: str
     pub section: str
@@ -39,7 +39,7 @@ pub struct Source {
     pub url: str
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ViewBlock {
     pub id: str
     pub position: i64
@@ -52,7 +52,7 @@ pub struct ViewBlock {
     pub shown_quantity: str
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ViewStep {
     pub block: ViewBlock
     pub ingredients: Vec<str>
@@ -61,14 +61,14 @@ pub struct ViewStep {
 }
 
 /// One step's matched moment in the source video.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct MomentView {
     pub label: str
     pub source: str
     pub stills: Vec<str>
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ChartCell {
     pub step: u64
     pub label: str
@@ -79,7 +79,7 @@ pub struct ChartCell {
     pub href: str
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ChartLeaf {
     pub label: str
     pub row: u64
@@ -87,7 +87,7 @@ pub struct ChartLeaf {
     pub dimmed: bool
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ChartDetail {
     pub step: u64
     pub text: str
@@ -100,7 +100,7 @@ pub struct ChartDetail {
     pub moment: Option<MomentView>
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct ChartView {
     pub cells: Vec<ChartCell>
     pub leaves: Vec<ChartLeaf>

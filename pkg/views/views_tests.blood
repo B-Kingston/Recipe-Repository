@@ -10,11 +10,11 @@ test "renderer reuses a cleared output buffer and produces identical bytes" {
         let view: RecipeView = std.json.decode<RecipeView>(json)?
         let r = Renderer.new()?
         let out = std.bytes.Bytes.with_capacity(4096u64)
-        r.render_recipe(view.clone(), mut out)?
+        r.render_value("recipe", view.clone().to_value(), mut out)?
         let first: str = out.to_str()?
         let cap1: u64 = out.cap()
         out.clear()
-        r.render_recipe(view.clone(), mut out)?
+        r.render_value("recipe", view.clone().to_value(), mut out)?
         let second: str = out.to_str()?
         assert first == second && first.len() > 20_000u64
         assert out.cap() <= cap1
@@ -37,7 +37,7 @@ test "oversized output fails with the single views error and rolls back the buff
         let r = Renderer.new()?
         let out = std.bytes.Bytes.with_capacity(16u64)
         out.push_str("KEEP")
-        let failed: bool = match (try r.render_recipe(view, mut out)) {
+        let failed: bool = match (try r.render_value("recipe", view.to_value(), mut out)) {
             .Err(e) => e.kind is .Render && e.message != "",
             .Ok(_) => false,
         }
@@ -164,7 +164,7 @@ test "computed: recipe plate, rim and step fields match Rust" {
 }
 
 test "computed: home card and stack counts match Rust" {
-    let empty: Vec<Block> = []
+    let empty: Vec<recipe.Block> = []
     let c = LibraryCard {
         id: "r1", title: "T", description: "", servings: .Some(4),
         prep_minutes: .Some(45), cook_minutes: .Some(30), has_thumbnail: false,
@@ -175,16 +175,16 @@ test "computed: home card and stack counts match Rust" {
     assert as_str(field(c.clone().to_value(), "serves")) == "Serves 4"
     assert as_str(field(c.clone().to_value(), "total_time")) == "1 h 15 min"
 
-    let ing: Vec<Block> = []
+    let ing: Vec<recipe.Block> = []
     for i in 0u64..8u64 {
-        ing.push(Block { id: "b", section: "ingredients", position: i.to_i64(), text: "x", quantity: "1", unit: "g", optional: 0 })
+        ing.push(recipe.Block { id: "b", section: "ingredients", position: i.to_i64(), text: "x", quantity: "1", unit: "g", optional: 0 })
     }
     c.ingredients = move ing
     assert as_bool(field(c.clone().to_value(), "packed")) == false
     assert as_u64(field(c.clone().to_value(), "phone_hidden")) == 2u64
-    let ing2: Vec<Block> = []
+    let ing2: Vec<recipe.Block> = []
     for i in 0u64..9u64 {
-        ing2.push(Block { id: "b", section: "ingredients", position: i.to_i64(), text: "x", quantity: "1", unit: "g", optional: 0 })
+        ing2.push(recipe.Block { id: "b", section: "ingredients", position: i.to_i64(), text: "x", quantity: "1", unit: "g", optional: 0 })
     }
     c.ingredients = move ing2
     assert as_bool(field(c.clone().to_value(), "packed")) == true
@@ -227,7 +227,7 @@ test "computed: sharing join, short run id, scale links and filing summary match
     assert as_str(field(r2.to_value(), "short_id")) == ""
 
     let opts: Vec<i64> = [6, 2]
-    let sc = Scale { original: .Some(4), serves: .Some(6), factor: 1.5, query: "&serves=6", options: opts.clone() }
+    let sc = Scale { original: .Some(4), serves: .Some(6), query: "&serves=6", options: opts.clone() }
     let sv = sc.clone().to_value()
     let links = field(sv, "links")
     let l0 = item(links, 0u64); let l1 = item(links, 1u64); let l2 = item(links, 2u64)
@@ -239,11 +239,11 @@ test "computed: sharing join, short run id, scale links and filing summary match
     assert as_bool(field(sv, "is_scaled")) == true
     assert as_str(field(sv, "page_query")) == "?serves=6"
 
-    let sc2 = Scale { original: .None, serves: .Some(4), factor: 1.0, query: "", options: opts.clone() }
+    let sc2 = Scale { original: .None, serves: .Some(4), query: "", options: opts.clone() }
     assert as_bool(field(sc2.to_value(), "is_scaled")) == true
-    let sc3 = Scale { original: .Some(4), serves: .None, factor: 1.0, query: "", options: opts.clone() }
+    let sc3 = Scale { original: .Some(4), serves: .None, query: "", options: opts.clone() }
     assert as_bool(field(sc3.to_value(), "is_scaled")) == true
-    let sc4 = Scale { original: .Some(4), serves: .Some(4), factor: 1.0, query: "x", options: opts }
+    let sc4 = Scale { original: .Some(4), serves: .Some(4), query: "x", options: opts }
     let sv4 = sc4.to_value()
     assert as_bool(field(sv4, "is_scaled")) == false
     assert as_str(field(sv4, "page_query")) == ""
@@ -315,8 +315,8 @@ test "computed: version newest, step numbers, group flags, urls not SafeHtml" {
         assert as_str(hash) == ""
         let safe: html_template.Value = v_url_filtered("https://example.com/a b?q=x y")
         assert as_str(safe) == "https://example.com/a b?q=x y"
-        let src = Source { title: "t", url: "javascript:alert(1)" }
-        let sv2 = src.to_value()
+        let src = recipe.Source { title: "t", url: "javascript:alert(1)" }
+        let sv2 = source_value(src)
         assert as_str(field(sv2, "url_href")) == "#ZbloodZ"
         assert as_str(field(sv2, "url")) == "javascript:alert(1)"
         let msgs0: Vec<ChatView> = []
@@ -379,7 +379,7 @@ test "pooled output buffers drop capacity after a large page" {
         view.recipe.description = std.text.repeat("x", 300_000u64)
         let r = Renderer.new()?
         let out = std.bytes.Bytes.with_capacity(65_536u64)
-        r.render_recipe(view, mut out)?
+        r.render_value("recipe", view.to_value(), mut out)?
         assert out.len() > 300_000u64
         assert out.cap() > MAX_KEPT_BUFFER_BYTES
         reset_output_buffer(mut out)

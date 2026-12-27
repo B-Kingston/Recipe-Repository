@@ -161,13 +161,12 @@ priv fn render_page(
     bell: RenderBell,
     active: std.sync.Atomic<u8>,
     next_id: std.sync.Atomic<u64>,
-    cache: views.TemplateCache,
     kind: str,
     move data: html_template.Value,
 ) -> str fails { web.Error } {
     if std.sync.Atomic.load(active, std.sync.Ordering.Acquire) == 0u8 {
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-        let bad: Option<views.Error> = try { views.render_value_page(cache, kind, data, mut out)?; .None } catch { e => .Some(e) }
+        let bad: Option<views.Error> = try { views.render_value_page(kind, data, mut out)?; .None } catch { e => .Some(e) }
         match bad { .Some(e) => fail web.Error.Internal("template error: ${e.message}"), .None => () }
         let html: str = try { out.into_str()? } catch { std.Malformed { .. } => fail web.Error.Internal("template output was not UTF-8") }
         return html
@@ -297,13 +296,11 @@ priv fn render_worker_errors(table: std.sync.Mutex<RenderTable>, bell: RenderBel
 /// before the workers start (tests and the startup probe).
 pub layer Pages.Pool(max_slots: u64): Pages {
     let _slots: u64 = max_slots
-    let cache: views.TemplateCache = views.TemplateCache.new()
     let table: std.sync.Mutex<RenderTable> = std.sync.Mutex.new<RenderTable>(RenderTable { rows: [] })
     let bell: RenderBell = RenderBell { flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()) }
     let active: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
     let stopping: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
     let next_id: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
-    defer views.TemplateCache.close(move cache)
     defer render_bell_end(move bell)
 
     fn begin_render_pool() {
@@ -327,135 +324,135 @@ pub layer Pages.Pool(max_slots: u64): Pages {
     fn recipe(call: web.Call, move view: views.RecipeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.RecipeView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "recipe", move data)?
+        let html: str = render_page(table, bell, active, next_id, "recipe", move data)?
         server.Reply.html(status, move html)
     }
 
     fn home(call: web.Call, move view: views.HomeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.HomeView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "home", move data)?
+        let html: str = render_page(table, bell, active, next_id, "home", move data)?
         server.Reply.html(status, move html)
     }
 
     fn draft(call: web.Call, move view: views.DraftView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.DraftView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "draft", move data)?
+        let html: str = render_page(table, bell, active, next_id, "draft", move data)?
         server.Reply.html(status, move html)
     }
 
     fn version(call: web.Call, move view: views.VersionView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.VersionView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "version", move data)?
+        let html: str = render_page(table, bell, active, next_id, "version", move data)?
         server.Reply.html(status, move html)
     }
 
     fn media_debug(call: web.Call, move view: views.MediaDebugView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.MediaDebugView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "media_debug", move data)?
+        let html: str = render_page(table, bell, active, next_id, "media_debug", move data)?
         server.Reply.html(status, move html)
     }
 
     fn media_debug_run(call: web.Call, move view: views.MediaDebugRunView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.MediaDebugRunView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "media_debug_run", move data)?
+        let html: str = render_page(table, bell, active, next_id, "media_debug_run", move data)?
         server.Reply.html(status, move html)
     }
 
     fn media_import_run(call: web.Call, move view: views.MediaImportRunView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.MediaImportRunView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "media_import_run", move data)?
+        let html: str = render_page(table, bell, active, next_id, "media_import_run", move data)?
         server.Reply.html(status, move html)
     }
 
     fn account_delete(call: web.Call, move view: views.AccountDeleteView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.AccountDeleteView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "account_delete", move data)?
+        let html: str = render_page(table, bell, active, next_id, "account_delete", move data)?
         server.Reply.html(status, move html)
     }
 
     fn account_new(call: web.Call, move view: views.AccountNewView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.AccountNewView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "account_new", move data)?
+        let html: str = render_page(table, bell, active, next_id, "account_new", move data)?
         server.Reply.html(status, move html)
     }
 
     fn add_recipe(call: web.Call, move view: views.AddRecipeView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.AddRecipeView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "add_recipe", move data)?
+        let html: str = render_page(table, bell, active, next_id, "add_recipe", move data)?
         server.Reply.html(status, move html)
     }
 
     fn delete_page(call: web.Call, move view: views.DeleteView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.DeleteView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "delete_page", move data)?
+        let html: str = render_page(table, bell, active, next_id, "delete_page", move data)?
         server.Reply.html(status, move html)
     }
 
     fn display(call: web.Call, move view: views.DisplayView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.DisplayView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "display", move data)?
+        let html: str = render_page(table, bell, active, next_id, "display", move data)?
         server.Reply.html(status, move html)
     }
 
     fn draft_expired(call: web.Call, move view: views.DraftExpiredView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.DraftExpiredView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "draft_expired", move data)?
+        let html: str = render_page(table, bell, active, next_id, "draft_expired", move data)?
         server.Reply.html(status, move html)
     }
 
     fn library_data(call: web.Call, move view: views.LibraryDataView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.LibraryDataView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "library_data", move data)?
+        let html: str = render_page(table, bell, active, next_id, "library_data", move data)?
         server.Reply.html(status, move html)
     }
 
     fn password_reset(call: web.Call, move view: views.PasswordResetView, status: u16) -> server.Reply fails { web.Error } {
         view.account_menu = menu_of(call.session.menu)
         let data: html_template.Value = views.PasswordResetView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "password_reset", move data)?
+        let html: str = render_page(table, bell, active, next_id, "password_reset", move data)?
         server.Reply.html(status, move html)
     }
 
     fn setup(call: web.Call, move view: views.SetupView, status: u16) -> server.Reply fails { web.Error } {
         let data: html_template.Value = views.SetupView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "setup", move data)?
+        let html: str = render_page(table, bell, active, next_id, "setup", move data)?
         server.Reply.html(status, move html)
     }
 
     fn login(call: web.Call, move view: views.LoginView, status: u16) -> server.Reply fails { web.Error } {
         let data: html_template.Value = views.LoginView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "login", move data)?
+        let html: str = render_page(table, bell, active, next_id, "login", move data)?
         server.Reply.html(status, move html)
     }
 
     fn invite(call: web.Call, move view: views.InviteView, status: u16) -> server.Reply fails { web.Error } {
         let data: html_template.Value = views.InviteView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "invite", move data)?
+        let html: str = render_page(table, bell, active, next_id, "invite", move data)?
         server.Reply.html(status, move html)
     }
 
     fn recovery(call: web.Call, move view: views.RecoveryView, status: u16) -> server.Reply fails { web.Error } {
         let data: html_template.Value = views.RecoveryView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "recovery", move data)?
+        let html: str = render_page(table, bell, active, next_id, "recovery", move data)?
         server.Reply.html(status, move html)
     }
 
     fn recipe_chat_fragment(_call: web.Call, move view: views.RecipeChatFragmentView) -> server.Reply fails { web.Error } {
         let data: html_template.Value = views.RecipeChatFragmentView.to_value(move view)
-        let html: str = render_page(table, bell, active, next_id, cache, "recipe_chat_fragment", move data)?
+        let html: str = render_page(table, bell, active, next_id, "recipe_chat_fragment", move data)?
         server.Reply.html(200u16, move html)
     }
 
@@ -469,7 +466,7 @@ pub layer Pages.Pool(max_slots: u64): Pages {
             settings_link: ev.settings_link,
         }
         let data: html_template.Value = views.ErrorView.to_value(move view)
-        let rendered: Result<str, web.Error> = try { Result.Ok { value: render_page(table, bell, active, next_id, cache, "error", move data)? } } catch { e => Result.Err { error: e } }
+        let rendered: Result<str, web.Error> = try { Result.Ok { value: render_page(table, bell, active, next_id, "error", move data)? } } catch { e => Result.Err { error: e } }
         match rendered {
             .Ok { value: text } => http.Response.text(status, move text).with_content_type("text/html; charset=utf-8"),
             .Err { error: _ } => fallback(status),

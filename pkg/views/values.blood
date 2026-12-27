@@ -1,8 +1,6 @@
 /// Shared view-model conversions and helpers. Strings are moved out of owned
 /// view structs into `html_template.Value`; page files live beside this one.
 namespace views
-
-pub fn v_null() -> html_template.Value { html_template.Value.null() }
 pub fn v_bool(b: bool) -> html_template.Value { html_template.Value.bool(b) }
 pub fn v_int(n: i64) -> html_template.Value { html_template.Value.int(n) }
 pub fn v_uint(n: u64) -> html_template.Value { html_template.Value.uint(n) }
@@ -15,8 +13,8 @@ pub fn v_url_trusted(move s: str) -> html_template.Value {
     html_template.Value.url(html_template.SafeUrl.raw_trusted(s))
 }
 
-/// Whole URL from data: block unsafe schemes (#ZbloodZ); safe URLs pass raw so
-/// browsers see the same URL as Askama. Takes ownership of the string.
+/// Whole URL from data: block unsafe schemes (#ZbloodZ); safe URLs pass raw.
+/// Takes ownership of the string.
 pub fn v_url_filtered(move s: str) -> html_template.Value {
     let extra: [str; 0] = []
     if html_template.is_safe_url(s, extra) {
@@ -68,8 +66,7 @@ pub fn opt_filtered_url(move o: Option<str>) -> html_template.Value {
     }
 }
 
-/// Rust `s.split('-').next().unwrap_or("")`: text before the first `-`, else
-/// the whole string (including empty).
+/// Text before the first `-`, else the whole string.
 pub fn first_dash_part(s: str) -> str {
     let sb: [u8] = s
     let n: u64 = sb.len()
@@ -80,8 +77,7 @@ pub fn first_dash_part(s: str) -> str {
     part.to_owned()
 }
 
-/// Rust `prep.max(0) + cook.max(0)` total-time wording used by the recipe page
-/// and library cards.
+/// Total-time wording for the recipe page and library cards; negative minutes count as zero.
 pub fn total_time(prep: Option<i64>, cook: Option<i64>) -> str {
     let p: i64 = match prep { .Some(v) => if v > 0 { v } else { 0 }, .None => 0 }
     let c: i64 = match cook { .Some(v) => if v > 0 { v } else { 0 }, .None => 0 }
@@ -94,7 +90,7 @@ pub fn total_time(prep: Option<i64>, cook: Option<i64>) -> str {
     "$hours h $rest min"
 }
 
-/// Rust full Unicode lowercase: Blood's `std.text.lower` is simple mapping;
+/// Full Unicode lowercase: Blood's `std.text.lower` is simple mapping;
 /// the only multi-scalar expansion is U+0130 -> i + combining dot above.
 pub fn lower_full(s: str) -> str {
     let out: str = ""
@@ -134,24 +130,21 @@ pub fn opt_account_menu(move o: Option<AccountMenu>) -> html_template.Value {
     }
 }
 
-pub fn Recipe.to_value(move r: Recipe) -> html_template.Value {
+pub fn recipe_value(move r: recipe.Recipe) -> html_template.Value {
     html_template.Value.map([
         ("id", v_url_trusted(r.id)),
         ("title", v_str(r.title)),
         ("description", v_str(r.description)),
         ("servings", opt_i64(r.servings)),
-        ("serving_choices_json", v_str(r.serving_choices_json)),
         ("prep_minutes", opt_i64(r.prep_minutes)),
         ("cook_minutes", opt_i64(r.cook_minutes)),
-        ("chart_json", v_str(r.chart_json)),
-        ("updated_at", v_str(r.updated_at)),
         ("plate_name", v_str(r.plate_name)),
         ("has_photo", v_bool(r.has_photo)),
         ("shared", v_bool(r.shared)),
     ])
 }
 
-pub fn Source.to_value(move s: Source) -> html_template.Value {
+pub fn source_value(move s: recipe.Source) -> html_template.Value {
     let href: html_template.Value = v_href_keep(s.url)
     html_template.Value.map([
         ("title", v_str(s.title)),
@@ -160,7 +153,7 @@ pub fn Source.to_value(move s: Source) -> html_template.Value {
     ])
 }
 
-pub fn MomentView.to_value(move m: MomentView) -> html_template.Value {
+pub fn moment_value(move m: recipe.MomentView) -> html_template.Value {
     let stills: Vec<html_template.Value> = Vec.with_capacity(m.stills.len())
     for st in move m.stills { stills.push(v_url_filtered(st)) }
     html_template.Value.map([
@@ -169,9 +162,9 @@ pub fn MomentView.to_value(move m: MomentView) -> html_template.Value {
         ("stills", v_list(move stills)),
     ])
 }
-pub fn opt_moment(move o: Option<MomentView>) -> html_template.Value {
+pub fn opt_moment(move o: Option<recipe.MomentView>) -> html_template.Value {
     match move o {
-        .Some(m) => m.to_value(),
+        .Some(m) => moment_value(m),
         .None => html_template.Value.null(),
     }
 }
@@ -246,7 +239,6 @@ pub fn Scale.to_value(move s: Scale) -> html_template.Value {
     html_template.Value.map([
         ("original", opt_i64(s.original)),
         ("serves", opt_i64(s.serves)),
-        ("factor", html_template.Value.float(s.factor)),
         ("query", v_url_trusted(s.query)),
         ("options", v_list(move opts)),
         ("links", v_list(move links)),
@@ -327,7 +319,7 @@ pub fn ProposalView.to_value(move p: ProposalView) -> html_template.Value {
 }
 pub fn ChatView.to_value(move c: ChatView) -> html_template.Value {
     let sources: Vec<html_template.Value> = Vec.with_capacity(c.sources.len())
-    for s in move c.sources { sources.push(s.to_value()) }
+    for s in move c.sources { sources.push(source_value(s)) }
     let proposal: html_template.Value = match move c.proposal {
         .Some(p) => p.to_value(),
         .None => html_template.Value.null(),
@@ -569,7 +561,6 @@ pub fn ProviderPreset.to_value(move p: ProviderPreset) -> html_template.Value {
     html_template.Value.map([
         ("key", v_str(p.key)),
         ("label", v_str(p.label)),
-        ("spec", v_str(p.spec)),
         ("base_url", v_str(p.base_url)),
         ("default_model", v_str(p.default_model)),
         ("custom", v_bool(p.custom)),

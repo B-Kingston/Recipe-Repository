@@ -4,54 +4,22 @@
 /// live layer with the real extractor, its job slots and its embedder.
 namespace photos
 
-/// A source link that is a supported Facebook/Instagram URL, as
-/// `media::canonical_social_url` accepts it. Full URL canonicalisation lives in
-/// the media package's live `PhotoJobs` layer; this default answers the common
-/// https forms. `None` reports itself not ready and `main` refuses to start with it.
-pub fn social_source_of(sources: Vec<recipe.Source>) -> Option<str> {
+/// The first source link that is a supported Facebook/Instagram video post. The default
+/// layer's answer; the media package's live layer provides its own.
+priv fn social_source_of(sources: Vec<recipe.Source>) -> Option<str> {
     for source in sources {
-        let url: str = scale.trim_unicode(source.url)
-        if is_social_url(url) { return .Some(url) }
+        let found: Option<str> = try {
+            .Some(mediatext.canonical_social_url(source.url)?)
+        } catch {
+            mediatext.UrlError.TooLong => .None,
+            mediatext.UrlError.Invalid => .None,
+            mediatext.UrlError.NotHttps => .None,
+            mediatext.UrlError.Credentials => .None,
+            mediatext.UrlError.Unsupported => .None,
+        }
+        if found is .Some(_) { return found }
     }
     .None
-}
-
-priv fn is_social_url(url: str) -> bool {
-    if !url.starts_with("https://") { return false }
-    let rest: str = url[8u64..url.len()].clone()
-    if rest.contains("@") { return false }
-    let host_end: u64 = rest.len()
-    for i in 0u64..rest.len() {
-        let b: u8 = rest.byte(i)
-        if b == '/' || b == '?' || b == '#' { host_end = i; break }
-    }
-    let raw_host: str = rest[0u64..host_end].clone()
-    let host: str = std.text.ascii_lower_str(raw_host)
-    if host.contains(":") { return false }
-    let path_end: u64 = rest.len()
-    let path_start: u64 = rest.len()
-    for i in host_end..rest.len() {
-        let b: u8 = rest.byte(i)
-        if path_start == rest.len() && b == '/' { path_start = i }
-        if b == '?' || b == '#' { path_end = i; break }
-    }
-    let path: str = if path_start < path_end {
-        let raw_path: str = rest[path_start..path_end].clone()
-        std.text.ascii_lower_str(raw_path)
-    } else {
-        ""
-    }
-    match host {
-        "facebook.com" | "www.facebook.com" | "m.facebook.com" => {
-            path.contains("/reel/") || path.contains("/reels/") || path.contains("/watch")
-                || path.contains("/videos/") || path.contains("/share/")
-        },
-        "fb.watch" | "www.fb.watch" => path.len() > 1u64,
-        "instagram.com" | "www.instagram.com" | "m.instagram.com" => {
-            path.contains("/p/") || path.contains("/reel/") || path.contains("/reels/") || path.contains("/tv/")
-        },
-        _ => false,
-    }
 }
 
 pub shareable service PhotoJobs default PhotoJobs.None {

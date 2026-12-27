@@ -1,4 +1,4 @@
-/// Pure draft helpers: prompt checks, page conversions, moment stills and job payloads.
+/// Pure draft helpers: prompt checks, moment stills and the job result envelope.
 namespace drafts;
 
 pub const MAX_PROMPT_CHARS: u64 = 4_000u64;
@@ -9,7 +9,7 @@ priv fn invalid_path_url(message: str) -> web.Error {
     web.Error.Rejected { status: 400u16, message: "Invalid URL: $message" }
 }
 
-/// Rust `usize::from_str` and axum's Path rejection text for `{idx}`.
+/// `{idx}` from the path, with the Path rejection text.
 pub fn parse_path_u64(raw: str) -> Result<u64, web.Error> {
     if raw == "" {
         return Result.Err { error: invalid_path_url("cannot parse integer from empty string") }
@@ -35,7 +35,7 @@ pub fn parse_path_u64(raw: str) -> Result<u64, web.Error> {
     Result.Ok { value }
 }
 
-/// Rust `i64::from_str` and axum's Path rejection text for `{seconds}`.
+/// `{seconds}` from the path, with the Path rejection text.
 pub fn parse_path_i64(raw: str) -> Result<i64, web.Error> {
     if raw == "" {
         return Result.Err { error: invalid_path_url("cannot parse integer from empty string") }
@@ -83,55 +83,11 @@ pub fn check_prompt_length(prompt: str) -> Result<(), web.Error> {
     }
 }
 
-/// The card's deck text, chosen by whether web search grounding is on.
-pub fn generate_guidance(search_grounding: bool) -> str {
-    if search_grounding {
-        "An idea, a recipe to recreate, recipe links, or an Instagram or Facebook reel. Links are researched, a reel is read from the video, and you review the draft before it is saved."
-    } else {
-        "An idea, a recipe to recreate, or an Instagram or Facebook reel to read from the video. You review the draft before it is saved."
-    }
-}
-
 /// Logs a failure shown on a page that renders its own notice, once, and answers the
 /// reader-facing text.
 pub fn shown_error(error: web.Error) -> str needs { std.Log } {
     std.Log.error("request failed", [std.log.Field.Str("error", web.Error.detail(error))])
     web.Error.user_message(error)
-}
-
-/// Whether video imports can run their cleaning pass for this account.
-pub fn cleaner_configured(user_id: str) -> bool needs { sql.Db, std.Log } {
-    let ai_user: str = try {
-        settings.ai_account(user_id)?
-    } catch {
-        e => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            return false
-        },
-    }
-    let provider: str = try {
-        match settings.media_cleaner_setting(ai_user)? {
-            .Some(p) => p,
-            .None => settings.ai_provider(ai_user)?,
-        }
-    } catch {
-        e => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            return false
-        },
-    }
-    let configured: Result<bool, sql.Error> = try {
-        Result.Ok { value: settings.provider_configured(ai_user, provider)? }
-    } catch {
-        e => Result.Err { error: e },
-    }
-    match configured {
-        .Ok(ok) => ok,
-        .Err(e) => {
-            std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
-            false
-        }
-    }
 }
 
 /// First source URL that is a supported social-video post.
@@ -154,7 +110,7 @@ pub fn social_source_url(sources: Vec<recipe.Source>) -> Option<str> {
     Option.None
 }
 
-/// Rust `u64 as i64`: reinterpret the low 64 bits as signed.
+/// Reinterpret the low 64 bits as signed.
 priv fn u64_as_i64(v: u64) -> i64 {
     if v <= 9223372036854775807u64 {
         v.to_i64()
@@ -164,8 +120,8 @@ priv fn u64_as_i64(v: u64) -> i64 {
     }
 }
 
-/// `(a - b).abs()` as Rust's release build computes it: wrapping subtraction and wrapping
-/// negation, so the minimum i64 stays negative and still wins `min_by_key`.
+/// `(a - b).abs()` with wrapping subtraction and negation, so the minimum i64 stays
+/// negative and still wins as the smallest distance.
 priv fn abs_distance(a: i64, b: i64) -> i64 {
     let d: i64 = a.wrapping_sub(b)
     if d < 0 { d.wrapping_neg() } else { d }
@@ -208,7 +164,7 @@ pub fn clock(seconds: u64) -> str {
 }
 
 /// The page view of one matched moment.
-pub fn moment_view(moment: library.StepMoment, still_seconds: Vec<u64>, still_base: str) -> views.MomentView {
+pub fn moment_view(moment: library.StepMoment, still_seconds: Vec<u64>, still_base: str) -> recipe.MomentView {
     let label: str = clock(moment.seconds)
     let source: str = if moment.source is library.MomentKind.Audio {
         "Matched to the narration"
@@ -219,86 +175,7 @@ pub fn moment_view(moment: library.StepMoment, still_seconds: Vec<u64>, still_ba
     for seconds in stills_around(still_seconds, moment) {
         stills.push("$still_base/$seconds")
     }
-    views.MomentView { label, source, stills }
-}
-
-pub fn convert_ingredient(i: recipe.Ingredient) -> views.Ingredient {
-    views.Ingredient { name: i.name.clone(), quantity: i.quantity.clone(), unit: i.unit.clone(), optional: i.optional }
-}
-
-pub fn convert_use(u: recipe.IngredientUse) -> views.IngredientUse {
-    views.IngredientUse { ingredient: u.ingredient, amount: u.amount.clone() }
-}
-
-pub fn convert_step(s: recipe.GeneratedStep) -> views.GeneratedStep {
-    let uses: Vec<views.IngredientUse> = []
-    for u in s.ingredient_uses.clone() { uses.push(convert_use(u)) }
-    views.GeneratedStep {
-        text: s.text.clone(),
-        chart_label: s.chart_label.clone(),
-        timer_seconds: s.timer_seconds,
-        ingredient_uses: uses,
-        input_steps: s.input_steps.clone(),
-        ingredients: s.ingredients.clone(),
-    }
-}
-
-pub fn convert_generated(g: recipe.GeneratedRecipe) -> views.GeneratedRecipe {
-    let ingredients: Vec<views.Ingredient> = []
-    for i in g.ingredients.clone() { ingredients.push(convert_ingredient(i)) }
-    let steps: Vec<views.GeneratedStep> = []
-    for s in g.steps.clone() { steps.push(convert_step(s)) }
-    views.GeneratedRecipe {
-        title: g.title.clone(),
-        plate_name: g.plate_name.clone(),
-        description: g.description.clone(),
-        prep_minutes: g.prep_minutes,
-        cook_minutes: g.cook_minutes,
-        servings: g.servings,
-        serving_choices: g.serving_choices.clone(),
-        ingredients,
-        steps,
-    }
-}
-
-pub fn convert_source(s: recipe.Source) -> views.Source {
-    views.Source { title: s.title.clone(), url: s.url.clone() }
-}
-
-pub fn convert_evidence(e: mediatext.MediaEvidence) -> views.MediaEvidence {
-    let segments: Vec<views.TranscriptSegment> = []
-    for s in e.audio_segments.clone() {
-        segments.push(views.TranscriptSegment { start_seconds: s.start_seconds, end_seconds: s.end_seconds, text: s.text.clone() })
-    }
-    let ocr: Vec<views.OcrSnippet> = []
-    for o in e.ocr.clone() {
-        ocr.push(views.OcrSnippet { timestamp_seconds: o.timestamp_seconds, text: o.text.clone() })
-    }
-    views.MediaEvidence {
-        source_url: e.source_url.clone(),
-        title: e.title.clone(),
-        description: e.description.clone(),
-        duration_seconds: e.duration_seconds,
-        audio_transcript: e.audio_transcript.clone(),
-        audio_segments: segments,
-        ocr,
-        warnings: e.warnings.clone(),
-        cleaned_recipe_text: e.cleaned_recipe_text.clone(),
-    }
-}
-
-/// First 16 SHA-256 bytes of a JPEG as lower-case hex, for [[server.image_response]].
-pub fn etag_hex(jpeg: [u8]) -> str {
-    let digest: [u8; 32] = std.crypto.sha256(jpeg)
-    let out: str = ""
-    for i in 0u64..16u64 {
-        let b: u8 = digest[i]
-        let hi: u32 = (b >> 4u8).to_u32()
-        let lo: u32 = (b & 15u8).to_u32()
-        if hi < 10u32 { out.push_scalar(48u32 + hi) } else { out.push_scalar(87u32 + hi) }
-        if lo < 10u32 { out.push_scalar(48u32 + lo) } else { out.push_scalar(87u32 + lo) }
-    }
-    out
+    recipe.MomentView { label, source, stills }
 }
 
 pub fn decode_generated(text: str) -> recipe.GeneratedRecipe fails { web.Error } {

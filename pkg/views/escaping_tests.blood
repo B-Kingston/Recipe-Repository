@@ -45,14 +45,14 @@ test "escaping: recipe page escapes text, attributes and unsafe links" {
         if view.steps.len() > 0u64 {
             view.steps[0u64].block.text = "<script>step()</script>"
         }
-        let sources: Vec<Source> = [
-            Source { title: "bad \"link\" & <b>", url: "javascript:alert(1)" },
-            Source { title: "good", url: "https://example.com/a?x=1&y=\"<>\"" },
+        let sources: Vec<recipe.Source> = [
+            recipe.Source { title: "bad \"link\" & <b>", url: "javascript:alert(1)" },
+            recipe.Source { title: "good", url: "https://example.com/a?x=1&y=\"<>\"" },
         ]
         view.sources = move sources
         let r = Renderer.new()?
         let out = std.bytes.Bytes.with_capacity(65_536u64)
-        r.render_recipe(view, mut out)?
+        r.render_value("recipe", view.to_value(), mut out)?
         let html: str = out.to_str()?
         assert !html.contains("<script>alert")
         assert !html.contains("<script>step")

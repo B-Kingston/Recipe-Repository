@@ -495,8 +495,6 @@ test "draft pure helpers: stills, clock, sources, error envelope" {
     assert aiwire.json_string(aiwire.json_field_or_null(value, "kind")) == .Some { value: "login_refused" }
     let decoded: web.Error = decode_error("login_refused", "bad")
     assert decoded is .AiLoginRefused { .. }
-    assert generate_guidance(true).contains("Links are researched")
-    assert generate_guidance(false).contains("An idea, a recipe to recreate, or an Instagram or Facebook reel")
 }
 
 // src/tests/ai.rs: required prompt, length and path-parameter failures match Rust

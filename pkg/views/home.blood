@@ -3,17 +3,6 @@
 namespace views
 
 @derive(std.Json)
-pub struct Block {
-    pub id: str
-    pub section: str
-    pub position: i64
-    pub text: str
-    pub quantity: str
-    pub unit: str
-    pub optional: i64
-}
-
-@derive(std.Json)
 pub struct LibraryCard {
     pub id: str
     pub title: str
@@ -24,7 +13,7 @@ pub struct LibraryCard {
     pub has_thumbnail: bool
     pub created_at: str
     pub owner: str
-    pub ingredients: Vec<Block>
+    pub ingredients: Vec<recipe.Block>
     pub added: str
 }
 
@@ -67,10 +56,9 @@ pub struct HomeView {
     pub update: Option<ModelUpdate>
 }
 
-pub fn Block.to_value(move b: Block) -> html_template.Value {
+fn block_value(move b: recipe.Block) -> html_template.Value {
     html_template.Value.map([
         ("id", v_str(b.id))
-        ("section", v_str(b.section))
         ("position", v_int(b.position))
         ("text", v_str(b.text))
         ("quantity", v_str(b.quantity))
@@ -95,7 +83,7 @@ pub fn LibraryCard.to_value(move card: LibraryCard) -> html_template.Value {
     let serves: str = card_serves(card.servings)
     let ready_in: str = total_time(card.prep_minutes, card.cook_minutes)
     let ingredients: Vec<html_template.Value> = Vec.with_capacity(count)
-    for item in move card.ingredients { ingredients.push(item.to_value()) }
+    for item in move card.ingredients { ingredients.push(block_value(item)) }
     html_template.Value.map([
         ("id", v_url_trusted(card.id))
         ("title", v_str(card.title))

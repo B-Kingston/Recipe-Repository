@@ -1,4 +1,4 @@
-/// Query, path and form decoding for the recipe routes, with axum's rejection statuses.
+/// Query, path and form decoding for the recipe routes, with their rejection statuses.
 namespace recipes
 
 pub struct RecipeQuery {
@@ -34,7 +34,7 @@ fn form_required(f: web.Form, name: str) -> str fails { web.Error } {
     }
 }
 
-/// Rust's `str::parse::<usize>()`: leading `+` allowed, digits only, in u64 range.
+/// Leading `+` allowed, digits only, in u64 range.
 pub fn parse_usize(text: str) -> Option<u64> {
     let n: u64 = text.len()
     if n == 0u64 { return .None }
@@ -118,7 +118,7 @@ pub fn parse_block_form(call: web.Call) -> BlockForm fails { web.Error } {
 }
 
 
-/// Lenient form decode for the move route: axum ignores a rejected form there, so a wrong
+/// Lenient form decode for the move route: a wrong
 /// content type or a repeated field reads as no edit rather than an error.
 pub fn parse_block_form_opt(call: web.Call) -> Option<BlockForm> {
     let kind: str = call.ctx.header("Content-Type") ?? ""

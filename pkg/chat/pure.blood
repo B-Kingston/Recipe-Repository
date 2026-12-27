@@ -1,4 +1,4 @@
-/// Pure chat helpers (panel data, prompt history, library JSON, conversions) and constants.
+/// Pure chat helpers (panel data, prompt history, library JSON, proposal views) and constants.
 namespace chat;
 
 pub const CHAT_SETTING: str = "recipe_chat";
@@ -22,18 +22,6 @@ pub fn chat_enabled(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
     match value {
         .Some(v) => v != "off",
         .None => true,
-    }
-}
-
-pub fn drawer_open(user_id: str) -> bool needs { sql.Db } fails { web.Error } {
-    let value: Option<str> = try {
-        settings.app_setting(user_id, DRAWER_SETTING)?
-    } catch {
-        e => fail base.db_error("reading the chat drawer setting", e),
-    }
-    match value {
-        .Some(v) => v == "on",
-        .None => false,
     }
 }
 
@@ -114,45 +102,16 @@ pub fn return_target(recipe_id: str, back: str) -> str {
             rest.starts_with("?")
         }
     }
-    let bad_control: bool = false
-    for cp in back.chars() {
-        if is_control(cp) {
-            bad_control = true
-            break
-        }
+    let bad_control: bool = for cp in back.chars() {
+        if is_control(cp) { break true }
+    } else {
+        false
     }
     if same_page && !back.contains("#") && !bad_control {
         back.clone()
     } else {
         page
     }
-}
-
-pub fn convert_recipe(r: recipe.Recipe) -> views.Recipe {
-    views.Recipe {
-        id: r.id.clone(),
-        title: r.title.clone(),
-        description: r.description.clone(),
-        servings: r.servings,
-        serving_choices_json: r.serving_choices_json.clone(),
-        prep_minutes: r.prep_minutes,
-        cook_minutes: r.cook_minutes,
-        chart_json: r.chart_json.clone(),
-        updated_at: r.updated_at.clone(),
-        plate_name: r.plate_name.clone(),
-        has_photo: r.has_photo,
-        shared: r.shared,
-    }
-}
-
-pub fn convert_source(s: recipe.Source) -> views.Source {
-    views.Source { title: s.title.clone(), url: s.url.clone() }
-}
-
-pub fn convert_sources(sources: Vec<recipe.Source>) -> Vec<views.Source> {
-    let out: Vec<views.Source> = []
-    for source in sources { out.push(convert_source(source)) }
-    out
 }
 
 priv fn convert_segment(s: textdiff.Segment) -> views.Segment {
@@ -193,15 +152,10 @@ pub fn convert_proposal_view(view: textdiff.ProposalView) -> views.ProposalView 
     }
 }
 
-/// The sources an answer stores, as JSON ("" for none).
-pub fn sources_json(sources: [recipe.Source]) -> str {
-    library.sources_json(sources)
-}
-
 /// One line telling the model what its tools can find.
 pub fn library_summary(notes: Vec<library.ChatNoteRow>, versions: Vec<library.VersionListRow>) -> str {
     let photos: u64 = 0u64
-    for note in notes.clone() {
+    for note in notes {
         if note.photo_jpeg is Option.Some { photos += 1u64 }
     }
     let count: str = if notes.len().to_i64() >= library.CHAT_NOTES {
@@ -314,7 +268,7 @@ pub fn chat_library(
 ) -> std.json.Value needs { sql.Db } fails { web.Error } {
     let photos_left: u64 = CHAT_PHOTOS
     let notes_out: Vec<aiwire.ChatNote> = []
-    for note in notes.clone() {
+    for note in notes {
         let photo: Option<str> = Option.None
         if photos_left > 0u64 {
             match note.photo_jpeg.clone() {
@@ -338,7 +292,7 @@ pub fn chat_library(
     let wanted_set: Set<i64> = Set.new<i64>()
     let take_n: u64 = if versions.len() < CHAT_VERSIONS { versions.len() } else { CHAT_VERSIONS }
     for i in 0u64..take_n { let _ = wanted_set.insert(versions[i].version) }
-    for note in notes.clone() {
+    for note in notes {
         match note.version {
             .Some(v) => {
                 let exists: bool = false

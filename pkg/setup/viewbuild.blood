@@ -66,7 +66,6 @@ pub fn settings_view(
     let cleaner_cache: Vec<str> = ModelStore.cached(cleaner_cache_key(cleaner_provider, provider))
     let cleaner_model_options: Vec<views.SelectOption> = select_options(mut cleaner_cache, cleaner_model)
     let model: str = db_ok("loading the model", try { settings.selected_model(user_id, cfg.model)? })?
-    let claude_model: str = db_ok("loading the Claude model", try { settings.selected_claude_model(user_id)? })?
     let effort_current: str = db_ok("loading reasoning effort", try {
         settings.selected_effort(user_id, settings.DEFAULT_REASONING_EFFORT.clone())?
     })?
@@ -125,12 +124,7 @@ pub fn settings_view(
         shared_ai_summary,
         ai_ready,
         model_options: model_options([], model, settings.MODEL_OPTIONS),
-        claude_model_options: model_options([], claude_model, settings.CLAUDE_MODEL_OPTIONS),
         effort_options: effort_options(effort_current),
-        codex_authorised: false,
-        codex_selected: provider == settings.PROVIDER_CODEX,
-        claude_authorised: false,
-        claude_selected: provider == settings.PROVIDER_CLAUDE,
         endpoints,
         presets,
         cleaner_configured,
@@ -158,8 +152,6 @@ pub fn settings_view(
         embeddings_configured: embeddings_configured(),
         search_choice,
         shared_search_bm25,
-        codex_refused: false,
-        claude_refused: false,
         active_login_refused: db_ok("loading login health", try { active_login_refused(ai_user)? })?,
         onboarding_skipped,
         group,
@@ -218,14 +210,8 @@ pub fn onboarding_view(
     views.OnboardingView {
         account_menu: Option.None,
         view: view.clone(),
-        success_kind: success_kind.clone(),
         active_summary,
-        active_provider: provider.clone(),
         ai_ready,
-        codex_authorised: false,
-        codex_refused: false,
-        claude_authorised: false,
-        claude_refused: false,
         api_key_active,
         endpoint_count: endpoints.len(),
         shared_ai_owner,

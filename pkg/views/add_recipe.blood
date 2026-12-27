@@ -5,7 +5,6 @@ namespace views
 pub struct AddRecipeView {
     pub account_menu: Option<AccountMenu>
     pub error: str
-    pub guidance: str
     pub search_grounding: bool
     pub prompt: str
     pub use_description: bool
@@ -19,7 +18,6 @@ pub fn AddRecipeView.to_value(move view: AddRecipeView) -> html_template.Value {
     html_template.Value.map([
         ("account_menu", opt_account_menu(view.account_menu)),
         ("error", v_str(view.error)),
-        ("guidance", v_str(view.guidance)),
         ("search_grounding", v_bool(view.search_grounding)),
         ("prompt", v_str(view.prompt)),
         ("use_description", v_bool(view.use_description)),

@@ -1,5 +1,4 @@
-/// Shared view-model types matching the Rust structs in src/main.rs and the
-/// modules they reference. Each page's root view struct lives in the file
+/// View-model types shared between pages. Each page's root view struct lives in the file
 /// named after the page (`recipe.blood`, `home.blood`, ...).
 namespace views
 
@@ -16,35 +15,6 @@ pub struct AccountMenu {
     pub initial: str
     pub others: Vec<MenuAccount>
     pub several_signed_in: bool
-}
-
-@derive(std.Json)
-pub struct Recipe {
-    pub id: str
-    pub title: str
-    pub description: str
-    pub servings: Option<i64>
-    pub serving_choices_json: str
-    pub prep_minutes: Option<i64>
-    pub cook_minutes: Option<i64>
-    pub chart_json: str
-    pub updated_at: str
-    pub plate_name: str
-    pub has_photo: bool
-    pub shared: bool
-}
-
-@derive(std.Json)
-pub struct Source {
-    pub title: str
-    pub url: str
-}
-
-@derive(std.Json)
-pub struct MomentView {
-    pub label: str
-    pub source: str
-    pub stills: Vec<str>
 }
 
 @derive(std.Json, Copy)
@@ -65,7 +35,6 @@ pub struct VersionListRow {
 pub struct Scale {
     pub original: Option<i64>
     pub serves: Option<i64>
-    pub factor: f64
     pub query: str
     pub options: Vec<i64>
 }
@@ -129,7 +98,7 @@ pub struct ChatView {
     pub change_state: str
     pub change_label: str
     pub proposal: Option<ProposalView>
-    pub sources: Vec<Source>
+    pub sources: Vec<recipe.Source>
     pub offer: str = ""
     pub offer_state: str = ""
     pub time: str
@@ -305,7 +274,6 @@ pub struct EndpointRow {
 pub struct ProviderPreset {
     pub key: str
     pub label: str
-    pub spec: str
     pub base_url: str
     pub default_model: str
     pub custom: bool

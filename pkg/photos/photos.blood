@@ -1,5 +1,5 @@
-/// Dish photos, frame candidates and step-moment stills (feature 24), from
-/// `src/recipes.rs`: image GET, upload, choose, discard, remove, recompute and
+/// Dish photos, frame candidates and step-moment stills (feature 24):
+/// image GET, upload, choose, discard, remove, recompute and
 /// moment-capture triggers, candidate GET and still GET.
 namespace photos
 
@@ -14,24 +14,18 @@ priv const R_MOMENTS: u32 = 7
 priv const R_CANDIDATE: u32 = 8
 priv const R_STILLS: u32 = 9
 
-fn sql_failure(e: sql.Error) -> web.Error {
+pub fn sql_failure(e: sql.Error) -> web.Error {
     match e {
         sql.Error.NotFound => web.Error.NotFound,
         _ => web.Error.Internal("database: $e"),
     }
 }
 
-fn copy_bytes(d: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = Vec.with_capacity<u8>(d.len)
-    for b in d { v.push(b) }
-    v
-}
-
 fn redirect_recipe(recipe_id: str) -> server.Reply {
     server.Reply.redirect("/recipes/$recipe_id")
 }
 
-priv fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
+pub fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
     let content_type: str = ctx.header("Content-Type") ?? ""
     match (try { multipart.boundary_of(content_type)? }) {
         .Ok(b) => b,
@@ -55,7 +49,7 @@ pub fn recipe_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
     image_reply(bytes)
 }
 
-pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, Images, web.Jobs } fails { web.Error } {
+pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, Images, web.Jobs } fails { web.Error } {
     let boundary: str = boundary_for(call.ctx)?
     let recipe_id: str = call.param("id")?
     find_owned_recipe(call.session.user_id, recipe_id)?
@@ -72,7 +66,7 @@ pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.
                     let data: [u8] = try { cursor.data()? } catch {
                         _ => fail web.Error.BadRequest("Images are limited to 8 MiB."),
                     }
-                    uploaded = .Some(copy_bytes(data))
+                    uploaded = .Some(data.to_vec())
                     done = true
                 }
             },
@@ -202,7 +196,7 @@ pub fn recipe_still(call: web.Call) -> server.Reply needs { sql.Db } fails { web
     image_reply(bytes)
 }
 
-/// Rust's `usize::from_str`: optional `+`, then ASCII digits, in u64 range.
+/// Optional `+`, then ASCII digits, in u64 range.
 priv fn parse_usize(text: str) -> Option<u64> {
     let digits: u64 = if text.starts_with("+") { 1u64 } else { 0u64 }
     if text.len() == digits { return .None }
@@ -221,7 +215,7 @@ pub layer Photos: web.Feature needs { web.Feature, sqlite.Db, std.sys.Clock, std
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         provide { sqlite.SqlDb } {
         web.route(mut b, .Get, "/recipes/{id}/thumbnail", web.id(FEATURE, R_THUMB))?
-        // Rust's body limit is 8 MiB; the transport cap leaves room so the handler
+        // The body limit is 8 MiB; the transport cap leaves room so the handler
         // answers an over-limit body with its readable refusal, memory bounded.
         web.route(mut b, .Post, "/recipes/{id}/thumbnail/upload", web.id(FEATURE, R_UPLOAD), .Some(multipart.PHOTO_ROUTE_LIMIT))?
         web.route(mut b, .Post, "/recipes/{id}/thumbnail/choose", web.id(FEATURE, R_CHOOSE))?
