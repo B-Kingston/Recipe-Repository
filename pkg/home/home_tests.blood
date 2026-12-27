@@ -321,6 +321,43 @@ test "normalize query trims and caps a query at 200 characters" {
     assert std.text.char_count(normalize_query(long)) == 200u64
 }
 
+test "query text is trimmed again after the cut, and counted in characters" {
+    let capped: str = ""
+    for _ in 0u64..199u64 { capped.push("a") }
+    let cut: str = capped.clone()
+    capped.push(" b")
+    assert normalize_query(capped) == cut
+    assert normalize_query("   ") == ""
+    let accented: str = ""
+    for _ in 0u64..300u64 { accented.push("é") }
+    assert std.text.char_count(normalize_query(accented)) == 200u64
+}
+
+test "search words drop every stopword and keep short endings" {
+    assert tokens("bread with butter") == ["bread", "butter"]
+    assert tokens("a an and as at by for from in into of on or the to with") == []
+    assert stem("gas") == "gas"
+    assert stem("pie") == "pie"
+    assert stem("fry") == "fry"
+    assert stem("pans") == "pan"
+    assert stem("glass") == "glass"
+    assert stem("hummus") == "hummus"
+}
+
+test "a score tie keeps the first folder and a cuisine needs the whole margin" {
+    assert best([0.5f32, 0.5f32]) == .Some((0u64, 0.5f32, 0.5f32))
+    assert best([0.2f32, 0.5f32, 0.5f32]) == .Some((1u64, 0.5f32, 0.5f32))
+    assert best([]) is .None
+    let top: f32 = 0.70f32
+    let runner: f32 = 0.68994f32
+    assert top - runner >= CUISINE_MARGIN && top - runner < 0.011f32
+    let query: Vec<f32> = [1.0f32, 0.0f32]
+    let cuisines: Vec<Vec<f32>> = [[top, 0.0f32], [runner, 0.0f32]]
+    assert cuisine_of(query.view_of(), cuisines.view_of()) == .Some(0u64)
+    let just_under: Vec<Vec<f32>> = [[top, 0.0f32], [0.691f32, 0.0f32]]
+    assert cuisine_of(query.view_of(), just_under.view_of()) is .None
+}
+
 priv fn order_ok(html: str, first: str, second: str) -> bool {
     let a: u64 = try { html.find(first)? } catch { std.NotFound { .. } => return false }
     let b: u64 = try { html.find(second)? } catch { std.NotFound { .. } => return false }

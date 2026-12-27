@@ -1,4 +1,4 @@
-/// Table-driven regressions for search/folder mutation breaks S1-S9 and F1-F8.
+/// Table-driven regressions for search mutation breaks.
 namespace search
 
 priv fn mt_repeat(text: str, count: u64) -> str {
@@ -7,13 +7,7 @@ priv fn mt_repeat(text: str, count: u64) -> str {
     out
 }
 
-test "mutation table S1-S9: query text, notes, tokens, phrases, ranking and keyword terms" {
-    // S1: trimming happens after the 200-character cut too.
-    let capped: str = mt_repeat("a", 199u64)
-    capped.push(" ")
-    capped.push("b")
-    assert normalize_query(capped) == mt_repeat("a", 199u64)
-    assert normalize_query("  soup \n") == "soup"
+test "mutation table: notes, addresses, phrases, ranking and keyword terms" {
     // S2: singular and plural notes.
     assert indexing_note(1u64) == "1 recipe is still being indexed, so results may be incomplete."
     assert indexing_note(1u64) != "1 recipes are still being indexed, so results may be incomplete."
@@ -23,32 +17,22 @@ test "mutation table S1-S9: query text, notes, tokens, phrases, ranking and keyw
     assert squash("see http://example.com/x and https://example.org/y") == "see and"
     assert squash("(http://example.com/x)") == ""
     assert squash("hello   world\nagain") == "hello world again"
-    // S4: every stopword is dropped, including "with".
-    assert tokens("bread with butter") == ["bread", "butter"]
-    assert tokens("a an and as at by for from in into of on or the to with") == []
-    // S5: words of three letters keep a final s/e/y; four letters fold.
-    assert stem("gas") == "gas"
-    assert stem("pie") == "pie"
-    assert stem("fry") == "fry"
-    assert stem("pans") == "pan"
-    assert stem("glass") == "glass"
-    assert stem("hummus") == "hummus"
     // S6: an empty phrase never matches.
     assert !has_phrase(["potato"], [])
     assert !has_phrase([], [])
     assert has_phrase(["potato", "soup"], ["potato"])
     assert !has_phrase(["potato"], ["potato", "soup"])
     // S7: equal scores sort by id ascending.
-    let a: Indexed = Indexed { id: "b", title: "Toast", vector: [1.0f32, 0.0f32] }
-    let b: Indexed = Indexed { id: "a", title: "Toast", vector: [1.0f32, 0.0f32] }
-    let entries: Vec<Indexed> = [a, b]
+    let a: library.Indexed = library.Indexed { id: "b", title: "Toast", vector: [1.0f32, 0.0f32] }
+    let b: library.Indexed = library.Indexed { id: "a", title: "Toast", vector: [1.0f32, 0.0f32] }
+    let entries: Vec<library.Indexed> = [a, b]
     let scored: Vec<Scored> = vector_scores("zzz", [1.0f32, 0.0f32], entries.view_of())
     assert scored.len() == 2u64 && scored[0u64].id == "a" && scored[1u64].id == "b"
     // S8: a score exactly best - RELATIVE_CUTOFF is still included.
     let cutoff_score: f32 = 1.0f32 - RELATIVE_CUTOFF
-    let best_entry: Indexed = Indexed { id: "best", title: "Best", vector: [1.0f32, 0.0f32] }
-    let edge_entry: Indexed = Indexed { id: "edge", title: "Edge", vector: [cutoff_score, 0.0f32] }
-    let two: Vec<Indexed> = [best_entry, edge_entry]
+    let best_entry: library.Indexed = library.Indexed { id: "best", title: "Best", vector: [1.0f32, 0.0f32] }
+    let edge_entry: library.Indexed = library.Indexed { id: "edge", title: "Edge", vector: [cutoff_score, 0.0f32] }
+    let two: Vec<library.Indexed> = [best_entry, edge_entry]
     assert rank("zzz", [1.0f32, 0.0f32], two.view_of()) == ["best", "edge"]
     // S9: title terms appear TITLE_WEIGHT (3) times.
     let blocks: Vec<recipe.Block> = []
@@ -56,42 +40,15 @@ test "mutation table S1-S9: query text, notes, tokens, phrases, ranking and keyw
     assert terms == ["chicken", "soup", "chicken", "soup", "chicken", "soup"]
 }
 
-test "mutation table F1-F8: folder prototypes, best, margins, filing, memory blocks and closest examples" {
-    // F1: cuisine prototypes are "<topic> food" queries.
-    // F2: dish prototypes are "<topic>: <example>" queries.
+test "mutation table: folder prototype texts and memory block order" {
+    // Cuisine prototypes are "<topic> food" queries, dish prototypes "<topic>: <example>".
     let texts: (Vec<str>, Vec<str>) = prototype_texts()
     assert texts.0.len() == 120u64 && texts.1.len() == 14u64
     assert texts.0[0u64] == embed.query("Breakfast and brunch: eggs benedict")
     assert texts.0[119u64] == embed.query("Sauces and condiments: spice rub")
     assert texts.1[0u64] == embed.query("Italian food")
     assert texts.1[13u64] == embed.query("British food")
-    // F3: Folder.examples lists the example dishes, not always empty.
-    assert DISH_FOLDERS[0u64].examples() == ["eggs benedict", "porridge", "granola", "scrambled eggs on toast", "waffles", "breakfast burrito", "bacon and egg muffin", "huevos rancheros"]
-    assert CUISINES[0u64].examples().len() == 0u64
-    // F4: best keeps the earliest index on a score tie.
-    assert best([0.5f32, 0.5f32]) == .Some((0u64, 0.5f32, 0.5f32))
-    assert best([0.2f32, 0.5f32, 0.5f32]) == .Some((1u64, 0.5f32, 0.5f32))
-    assert best([]) is .None
-    // F5: exactly CUISINE_MARGIN wins; just under it loses (0.010 -> 0.011 mutation caught).
-    let top: f32 = 0.70f32
-    let runner: f32 = 0.68994f32
-    let q: Vec<f32> = [1.0f32, 0.0f32]
-    let cuisines: Vec<Vec<f32>> = [[top, 0.0f32], [runner, 0.0f32]]
-    assert top - runner >= 0.010f32 && top - runner < 0.011f32
-    assert cuisine_of(q.clone(), cuisines) == .Some(0u64)
-    let just_under: Vec<Vec<f32>> = [[top, 0.0f32], [0.691f32, 0.0f32]]
-    assert cuisine_of(q, just_under) is .None
-    // F6: filing summary separator.
-    let folder_choice: FilingChoice = FilingChoice.new(.Dishes, "", .Some(DISH_FOLDERS[12u64].clone()))
-    let cuisine_choice: FilingChoice = FilingChoice.new(.Cuisines, "", .Some(CUISINES[1u64].clone()))
-    let filing: Filing = Filing { folder: folder_choice.clone(), cuisine: cuisine_choice }
-    assert Filing.summary(filing) == "Desserts & sweets · French"
-    let other_choice: FilingChoice = FilingChoice.new(.Cuisines, "", .Some(OTHER_CUISINE.clone()))
-    let only_other: Filing = Filing { folder: FilingChoice.new(.Dishes, "", .None), cuisine: other_choice }
-    assert Filing.summary(only_other) == ""
-    // F8: a dish folder averages the two closest examples.
-    assert CLOSEST_EXAMPLES == 2u64
-    // F7: memory index blocks sort by section ascending, then position.
+    // Memory index blocks sort by section ascending, then position.
     provide { IndexStore.Memory } {
         TestIndexCtrl.reset()
         TestIndexCtrl.add_recipe("r", "u1", "Toast", "", "t0")

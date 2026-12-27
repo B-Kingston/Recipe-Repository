@@ -17,8 +17,8 @@ priv fn similar(similarity: f32) -> Vec<f32> {
     [similarity, second, 0.0f32]
 }
 
-priv fn entry(id: str, title: str, similarity: f32) -> Indexed {
-    Indexed { id: id.clone(), title: title.clone(), vector: similar(similarity) }
+priv fn entry(id: str, title: str, similarity: f32) -> library.Indexed {
+    library.Indexed { id: id.clone(), title: title.clone(), vector: similar(similarity) }
 }
 
 priv fn query_vector() -> Vec<f32> {
@@ -41,7 +41,7 @@ priv fn repeat_chars(text: str, count: u64) -> str {
 priv fn ids_sorted(items: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for item in items { out.push(item.clone()) }
-    out.sort_by(|a: str, b: str| -> std.Ordering { compare_str(a, b) })
+    out.sort()
     out
 }
 
@@ -64,21 +64,21 @@ priv fn seed_search_db() needs { TestIndexCtrl } {
 
 // src/tests/search.rs: rank_keeps_only_scores_within_the_cutoff_of_the_best
 test "src/tests/search.rs rank_keeps_only_scores_within_the_cutoff_of_the_best" {
-    let entries: Vec<Indexed> = [entry("far", "Far", 0.80f32), entry("best", "Best", 0.95f32), entry("near", "Near", 0.88f32)]
+    let entries: Vec<library.Indexed> = [entry("far", "Far", 0.80f32), entry("best", "Best", 0.95f32), entry("near", "Near", 0.88f32)]
     assert rank("anything", query_vector(), entries) == ["best", "near"]
 }
 
 // src/tests/search.rs: rank_drops_everything_below_the_relevance_floor
 test "src/tests/search.rs rank_drops_everything_below_the_relevance_floor" {
-    let entries: Vec<Indexed> = [entry("steak", "Steak", 0.59f32), entry("rice", "Rice", 0.55f32)]
+    let entries: Vec<library.Indexed> = [entry("steak", "Steak", 0.59f32), entry("rice", "Rice", 0.55f32)]
     assert rank("pasta", query_vector(), entries).len() == 0u64
-    let entries2: Vec<Indexed> = [entry("rice", "Rice", 0.66f32), entry("cake", "Cake", 0.58f32)]
+    let entries2: Vec<library.Indexed> = [entry("rice", "Rice", 0.66f32), entry("cake", "Cake", 0.58f32)]
     assert rank("rice dish", query_vector(), entries2) == ["rice"]
 }
 
 // src/tests/search.rs: rank_returns_at_most_the_result_cap
 test "src/tests/search.rs rank_returns_at_most_the_result_cap" {
-    let entries: Vec<Indexed> = []
+    let entries: Vec<library.Indexed> = []
     for index in 0..MAX_RESULTS + 10u64 {
         entries.push(entry("r$index", "Same", 0.9f32))
     }
@@ -87,22 +87,15 @@ test "src/tests/search.rs rank_returns_at_most_the_result_cap" {
 
 // src/tests/search.rs: rank_of_nothing_is_empty
 test "src/tests/search.rs rank_of_nothing_is_empty" {
-    let entries: Vec<Indexed> = []
+    let entries: Vec<library.Indexed> = []
     assert rank("anything", query_vector(), entries).len() == 0u64
 }
 
 // src/tests/search.rs: a_title_match_outranks_a_closer_vector_case_insensitively
 test "src/tests/search.rs a_title_match_outranks_a_closer_vector_case_insensitively" {
-    let entries: Vec<Indexed> = [entry("plain", "Plain soup", 0.95f32), entry("lemon", "Lemon cake", 0.89f32)]
+    let entries: Vec<library.Indexed> = [entry("plain", "Plain soup", 0.95f32), entry("lemon", "Lemon cake", 0.89f32)]
     assert rank("LEMON", query_vector(), entries.clone()) == ["lemon", "plain"]
     assert rank("pasta", query_vector(), entries) == ["plain", "lemon"]
-}
-
-// src/tests/search.rs: queries_are_trimmed_and_capped_at_200_characters
-test "src/tests/search.rs queries_are_trimmed_and_capped_at_200_characters" {
-    assert normalize_query("  soup \n") == "soup"
-    assert normalize_query("   ") == ""
-    assert char_count(normalize_query(repeat_chars("é", 300u64))) == 200u64
 }
 
 // src/tests/search.rs: the_document_has_description_ingredients_and_numbered_steps_in_position_order
@@ -222,12 +215,12 @@ test "src/tests/search.rs without_an_embedding_service_search_falls_back_to_word
         seed_search_db()
         TestIndexCtrl.add_block("b1", "r", "step", 0i64, "Simmer the sauce for an hour.", "", "", 0i64)
         TestIndexCtrl.set_recipe_updated_at("r", "t1")
-        let outcome: Outcome = search(.None, "u1", normalize_query("  supper "))?
+        let outcome: home.SearchResult = keyword_search("u1", home.normalize_query("  supper "))?
         assert outcome.notice == ""
         assert outcome.ids == ["r"]
-        let outcome2: Outcome = search(.None, "u1", normalize_query("simmering sauces"))?
+        let outcome2: home.SearchResult = keyword_search("u1", home.normalize_query("simmering sauces"))?
         assert outcome2.ids == ["r"]
-        let outcome3: Outcome = search(.None, "u1", normalize_query("chocolate"))?
+        let outcome3: home.SearchResult = keyword_search("u1", home.normalize_query("chocolate"))?
         assert outcome3.ids.len() == 0u64
     }
 }
@@ -238,7 +231,7 @@ test "src/tests/search.rs choosing_word_search_searches_by_word" {
         seed_search_db()
         TestIndexCtrl.set_keyword_selected("u1", true)
         let embedder: embed.Embedder = embed.Embedder.new("http://fake")
-        let outcome: Outcome = search(.Some(embedder), "u1", "quick")?
+        let outcome: home.SearchResult = search_attempt(embedder, embedder, "u1", "quick")?
         assert outcome.notice == ""
         assert outcome.ids == ["r"]
         assert embed.TestCtrl.texts().len() == 0u64
@@ -247,7 +240,7 @@ test "src/tests/search.rs choosing_word_search_searches_by_word" {
 
 // src/tests/search.rs: tokens_lowercase_drop_stopwords_and_fold_plurals
 test "src/tests/search.rs tokens_lowercase_drop_stopwords_and_fold_plurals" {
-    assert tokens("Tomatoes, Berries and the Glass of Dishes; hummus/couscous 2 eggs")
+    assert home.tokens("Tomatoes, Berries and the Glass of Dishes; hummus/couscous 2 eggs")
         == ["tomato", "berri", "glass", "dish", "hummus", "couscous", "2", "egg"]
 }
 
@@ -262,7 +255,7 @@ test "src/tests/search.rs singular_and_plural_meet_on_one_word" {
         ("smoothie", "smoothies"), ("berry", "berries"), ("tomato", "tomatoes"),
         ("dish", "dishes"), ("glass", "glasses"), ("box", "boxes"), ("pie", "pies"),
     ]
-    for pair in pairs { assert tokens(pair.0) == tokens(pair.1) }
+    for pair in pairs { assert home.tokens(pair.0) == home.tokens(pair.1) }
     let no_blocks: Vec<recipe.Block> = []
     let docs: Vec<(str, Vec<str>)> = [
         doc_of("cookies", "Chocolate chip cookies", "", no_blocks),
@@ -274,9 +267,9 @@ test "src/tests/search.rs singular_and_plural_meet_on_one_word" {
 
 // src/tests/search.rs: the_title_bonus_needs_whole_words
 test "src/tests/search.rs the_title_bonus_needs_whole_words" {
-    let entries: Vec<Indexed> = [entry("pierogi", "Pierogi", 0.90f32), entry("pie", "Apple pie", 0.85f32)]
+    let entries: Vec<library.Indexed> = [entry("pierogi", "Pierogi", 0.90f32), entry("pie", "Apple pie", 0.85f32)]
     assert rank("pie", query_vector(), entries) == ["pie", "pierogi"]
-    let entries2: Vec<Indexed> = [entry("eggplant", "Eggplant curry", 0.90f32), entry("eggs", "Scrambled eggs", 0.85f32)]
+    let entries2: Vec<library.Indexed> = [entry("eggplant", "Eggplant curry", 0.90f32), entry("eggs", "Scrambled eggs", 0.85f32)]
     assert rank("egg", query_vector(), entries2) == ["eggs", "eggplant"]
 }
 
@@ -318,7 +311,7 @@ test "src/tests/search.rs keyword_rank_prefers_recipes_matching_more_and_rarer_w
 test "src/tests/search.rs keyword_rank_returns_at_most_the_result_cap" {
     let docs: Vec<(str, Vec<str>)> = []
     for index in 0..40u64 {
-        docs.push(("r$index".clone(), tokens("Lentil soup")))
+        docs.push(("r$index".clone(), home.tokens("Lentil soup")))
     }
     assert keyword_rank("lentils", docs).len() == MAX_RESULTS
 }
@@ -361,12 +354,13 @@ test "src/tests/search.rs a_new_embedding_model_rebuilds_every_vector" {
         seed_search_db()
         embed.TestCtrl.set_model(1u64)
         let old_model: embed.Embedder = embed.Embedder.new("http://old")
-        assert reindex(old_model)? == 2u64
-        assert reindex(old_model)? == 0u64
+        assert reindex_cancelled("", old_model)? == 2u64
+        assert reindex_cancelled("", old_model)? == 0u64
         embed.TestCtrl.set_model(2u64)
         let new_model: embed.Embedder = embed.Embedder.new("http://new")
-        assert reindex(new_model)? == 2u64
-        let stored: Vec<f32> = match IndexStore.recipe_vector("r")? { .Some(v) => v, .None => [] }
+        assert reindex_cancelled("", new_model)? == 2u64
+        let stored: Vec<f32> = []
+        for entry in IndexStore.indexed_recipes("u1")? { if entry.id == "r" { stored = entry.vector.clone() } }
         let no_blocks: Vec<recipe.Block> = []
         let document: str = recipe_document("Test", "A quick supper", no_blocks)
         let expected: Vec<f32> = embed.TestCtrl.vector_for(document)
@@ -382,7 +376,7 @@ test "src/tests/search.rs while_the_index_is_mostly_unbuilt_a_search_uses_word_m
         embed.TestCtrl.set_model(1u64)
         let embedder: embed.Embedder = embed.Embedder.new("http://fake")
         assert IndexSlots.claim("wait-user")
-        let outcome: Outcome = search(.Some(embedder), "wait-user", "stew")?
+        let outcome: home.SearchResult = search_attempt(embedder, embedder, "wait-user", "stew")?
         IndexSlots.release("wait-user")
         assert outcome.ids == ["wait-1"]
         assert outcome.notice.contains("2 recipes")

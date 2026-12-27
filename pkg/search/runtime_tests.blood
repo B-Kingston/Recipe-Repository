@@ -64,7 +64,7 @@ test "prototype warm embeds the folder texts once and caches them; a failure cac
         }
         PrototypeCache.warm(embedder)
         assert embed.TestCtrl.batch_count() == 9u64
-        let waited: Prototypes = PrototypeCache.wait(embedder)?
+        let waited: home.Prototypes = PrototypeCache.wait(embedder)?
         assert waited.dishes.len() == 15u64
         assert embed.TestCtrl.batch_count() == 9u64
     }
