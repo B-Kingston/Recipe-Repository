@@ -119,13 +119,13 @@ test "pruning keeps only the newest runs and deletes their frames" {
         let now: u64 = std.sys.Clock.now()
         for n in 0..DEBUG_RUN_LIMIT {
             let dir: str = "${base}-${n}"
-            let frames: str = std.path.join(dir.clone(), "frames")
-            match media.create_private_dir(frames.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+            let frames: str = std.path.join(dir, "frames")
+            match media.create_private_dir(frames) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
             let id: str = "00000000-0000-0000-0000-00000000000${n}"
             let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
             let meta: RunMeta = RunMeta { id: id.clone(), owner: "u1", purpose: "debug", urls,
                 dir: dir.clone(), channels: mediatext.MediaChannels.default(), notes: "", created_ns: now + n }
-            match RunStore.add(id.clone(), meta, now) {
+            match RunStore.add(id, meta, now) {
                 AddOutcome.Added { evicted: _ } => (),
                 _ => assert false,
             }
@@ -148,21 +148,21 @@ test "pruning keeps only the newest runs and deletes their frames" {
 test "frames are served only from the retained directory" {
     provide { std.sys.Host, std.sys.ProcSys, RunStore.Memory, media.MediaEnv.Default } {
         let dir: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-debug-frames-test")
-        let frames0: str = std.path.join(std.path.join(dir.clone(), "frames"), "0")
-        match media.create_private_dir(frames0.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        let frames0: str = std.path.join(std.path.join(dir, "frames"), "0")
+        match media.create_private_dir(frames0) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
         defer {
-            let _ = try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
         }
-        std.sys.Fs.write(std.path.join(frames0.clone(), "f0001.jpg"), std.bytes.of_str("jpeg-bytes"))?
+        std.sys.Fs.write(std.path.join(frames0, "f0001.jpg"), std.bytes.of_str("jpeg-bytes"))?
         let run_id: str = "550e8400-e29b-41d4-a716-446655440000"
         let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
         let meta: RunMeta = RunMeta { id: run_id.clone(), owner: "u1", purpose: "debug", urls,
             dir: dir.clone(), channels: mediatext.MediaChannels.default(), notes: "", created_ns: std.sys.Clock.now() }
-        match RunStore.add(run_id.clone(), meta, std.sys.Clock.now()) {
+        match RunStore.add(run_id, meta, std.sys.Clock.now()) {
             AddOutcome.Added { evicted: _ } => (),
             _ => assert false,
         }
-        let snap: RunSnapshot = match RunStore.get(run_id.clone()) {
+        let snap: RunSnapshot = match RunStore.get(run_id) {
             Option.Some { value: s } => s,
             Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } },
         }
@@ -176,7 +176,7 @@ test "frames are served only from the retained directory" {
         }
         for evil in ["../../boot", "f0001.jpg%00", "sub/f0001.jpg"] {
             let outcome: std.Result<server.Reply, web.Error> = try {
-                std.Result.Ok(run_frame(snap.duplicate(), 0u64, evil.clone())?)
+                std.Result.Ok(run_frame(snap.duplicate(), 0u64, evil)?)
             } catch {
                 e => std.Result.Err { error: e },
             }
@@ -285,11 +285,11 @@ test "import event feeds are scoped to the run owner" {
         let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
         let meta: RunMeta = RunMeta { id: run_id.clone(), owner: "u1", purpose: "import", urls,
             dir: "/tmp/kr-import-events-test", channels: mediatext.MediaChannels.default(), notes: "", created_ns: std.sys.Clock.now() }
-        match RunStore.add(run_id.clone(), meta, std.sys.Clock.now()) {
+        match RunStore.add(run_id, meta, std.sys.Clock.now()) {
             AddOutcome.Added { evicted: _ } => (),
             _ => assert false,
         }
-        let _ = RunStore.record_event(run_id.clone(), status_event("extracting", 0u64))
+        let _ = RunStore.record_event(run_id, status_event("extracting", 0u64))
         let req: http.TestReq = http.TestReq.get("/ai/import/${run_id}/events?since=0")
             .header("Cookie", "recipe_session=u1")
         let res: http.TestRes = http.call_exchange(req)
@@ -346,7 +346,7 @@ test "start_import refuses invalid input and limits active runs" {
         for _ in 0..4u64 {
             let id: str = start_import("u1", "https://www.instagram.com/p/X/", "", channels)?
             ids.push(id.clone())
-            match RunStore.get(id.clone()) {
+            match RunStore.get(id) {
                 Option.Some { value: s } => dirs.push(s.meta.dir),
                 Option.None => assert false,
             }
@@ -547,7 +547,7 @@ test "import progress page shows sources and owner scope" {
         let run_id: str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
         let urls: Vec<str> = ["https://www.instagram.com/reel/ABC/"]
         let now: u64 = std.sys.Clock.now()
-        match RunStore.add(run_id.clone(), RunMeta {
+        match RunStore.add(run_id, RunMeta {
             id: run_id.clone(), owner: "u1", purpose: "import", urls,
             dir: "/tmp/kr-import-page-test", channels: mediatext.MediaChannels.default(),
             notes: "", created_ns: now,
@@ -555,12 +555,12 @@ test "import progress page shows sources and owner scope" {
             AddOutcome.Added { evicted: _ } => (),
             _ => assert false,
         }
-        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"status\",\"state\":\"extracting\"}"))
-        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"description\",\"title\":\"Reel title\",\"description\":\"one two three\",\"durationSeconds\":12}"))
-        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"audio\",\"chars\":5,\"transcript\":\"hello\"}"))
-        let _ = RunStore.record_event(run_id.clone(), jv("{\"url\":0,\"kind\":\"ocr-captures\",\"captures\":[{\"slot\":0,\"seconds\":1,\"image\":\"f0000.jpg\",\"raw\":\"cup\",\"text\":\"cup\",\"card\":0}],\"cards\":[{\"seconds\":1,\"text\":\"cup\",\"kept\":true}]}"))
-        RunStore.set_draft(run_id.clone(), "draft-abc")
-        RunStore.set_pending(run_id.clone(), 0u64)
+        let _ = RunStore.record_event(run_id, jv("{\"url\":0,\"kind\":\"status\",\"state\":\"extracting\"}"))
+        let _ = RunStore.record_event(run_id, jv("{\"url\":0,\"kind\":\"description\",\"title\":\"Reel title\",\"description\":\"one two three\",\"durationSeconds\":12}"))
+        let _ = RunStore.record_event(run_id, jv("{\"url\":0,\"kind\":\"audio\",\"chars\":5,\"transcript\":\"hello\"}"))
+        let _ = RunStore.record_event(run_id, jv("{\"url\":0,\"kind\":\"ocr-captures\",\"captures\":[{\"slot\":0,\"seconds\":1,\"image\":\"f0000.jpg\",\"raw\":\"cup\",\"text\":\"cup\",\"card\":0}],\"cards\":[{\"seconds\":1,\"text\":\"cup\",\"kept\":true}]}"))
+        RunStore.set_draft(run_id, "draft-abc")
+        RunStore.set_pending(run_id, 0u64)
         let res: http.TestRes = http.call_exchange(http.TestReq.get("/ai/import/${run_id}")
             .header("Cookie", "recipe_session=u1"))
         assert res.status == 200u16
@@ -609,10 +609,10 @@ test "media debug start validates urls starts a job and routes its pages" {
         let loc: str = match location { Option.Some { value: v } => v.to_owned(), Option.None => { assert false; "".clone() } }
         assert loc.starts_with("/settings/media-debug/")
         let run_id: str = loc["/settings/media-debug/".len()..].clone()
-        let snap: RunSnapshot = match RunStore.get(run_id.clone()) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
+        let snap: RunSnapshot = match RunStore.get(run_id) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
         assert snap.meta.urls.len() == 2u64 && snap.pending == 2u64
         defer cleanup_run_dirs([RunMeta.duplicate(snap.meta)])
-        let page: http.TestRes = http.call_exchange(http.TestReq.get(loc.clone())
+        let page: http.TestRes = http.call_exchange(http.TestReq.get(loc)
             .header("Cookie", "recipe_session=u1"))
         assert page.status == 200u16
         let html: str = std.bytes.to_str(page.body) ?? ""
@@ -639,12 +639,12 @@ test "debug frame route serves only retained numbered files" {
     } {
         let run_id: str = "550e8400-e29b-41d4-a716-446655440001"
         let dir: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-debug-route-test")
-        let frames0: str = std.path.join(std.path.join(dir.clone(), "frames"), "0")
-        match media.create_private_dir(frames0.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
-        defer { let _ = try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () } }
+        let frames0: str = std.path.join(std.path.join(dir, "frames"), "0")
+        match media.create_private_dir(frames0) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
         std.sys.Fs.write(std.path.join(frames0, "f0002.jpg"), std.bytes.of_str("jpeg"))?
         let urls: Vec<str> = ["https://www.instagram.com/reel/AAA/"]
-        match RunStore.add(run_id.clone(), RunMeta {
+        match RunStore.add(run_id, RunMeta {
             id: run_id.clone(), owner: "u1", purpose: "debug", urls,
             dir: dir.clone(), channels: mediatext.MediaChannels.default(), notes: "",
             created_ns: std.sys.Clock.now(),
@@ -652,7 +652,7 @@ test "debug frame route serves only retained numbered files" {
             AddOutcome.Added { evicted: _ } => (),
             _ => assert false,
         }
-        RunStore.set_pending(run_id.clone(), 0u64)
+        RunStore.set_pending(run_id, 0u64)
         let ok: http.TestRes = http.call_exchange(http.TestReq.get("/settings/media-debug/${run_id}/frames/0/f0002.jpg")
             .header("Cookie", "recipe_session=u1"))
         assert ok.status == 200u16
@@ -691,11 +691,11 @@ test "import job cleans drafts stores state and records events" {
         DraftCreator = TestDraft, https.Https = https.Https.Stub(https.StubConfig.empty()),
         media.Workers.Live, sqlite.Memory,
     } {
-        defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
-        match media.create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
-        std.sys.Fs.write(std.path.join(root.clone(), "mode"), std.bytes.of_str("ok"))?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () } }
+        match media.create_private_dir(root) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        std.sys.Fs.write(std.path.join(root, "mode"), std.bytes.of_str("ok"))?
         let channels: mediatext.MediaChannels = mediatext.MediaChannels { description: true, audio: false, ocr: false }
-        match RunStore.add(run_id.clone(), RunMeta {
+        match RunStore.add(run_id, RunMeta {
             id: run_id.clone(), owner: "u1", purpose: "import",
             urls: ["https://www.instagram.com/p/${token}/".clone()],
             dir: "/tmp/kr-import-job-test", channels,
@@ -720,7 +720,7 @@ test "import job cleans drafts stores state and records events" {
             web.JobState.Done(id) => assert id == "11111111-2222-4333-8444-555555555555",
             _ => assert false,
         }
-        let snap: RunSnapshot = match RunStore.get(run_id.clone()) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
+        let snap: RunSnapshot = match RunStore.get(run_id) { Option.Some { value: s } => s, Option.None => { assert false; RunSnapshot { meta: RunMeta { id: "".clone(), owner: "".clone(), purpose: "".clone(), urls: Vec.new(), dir: "".clone(), channels: mediatext.MediaChannels.default(), notes: "".clone(), created_ns: 0u64 }, states: Vec.new(), history: Vec.new(), pending: 0u64, draft_id: Option.None } } }
         assert snap.pending == 0u64
         match snap.draft_id { Option.Some { value: d } => assert d == "11111111-2222-4333-8444-555555555555", Option.None => assert false }
         assert snap.states[0].status == "ready"
@@ -838,7 +838,7 @@ test "import event query and frame path refusals match axum" {
             dir: "/tmp/kr-route-errors-test", channels: mediatext.MediaChannels.default(),
             notes: "", created_ns: std.sys.Clock.now(),
         }
-        match RunStore.add(run_id.clone(), meta, std.sys.Clock.now()) {
+        match RunStore.add(run_id, meta, std.sys.Clock.now()) {
             AddOutcome.Added { evicted: _ } => (),
             _ => assert false,
         }

@@ -211,7 +211,7 @@ priv fn resolve_about(
 pub fn add_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, photos.Images, web.Jobs } fails { web.Error } {
     let boundary: str = note_boundary(call.ctx)?
     let recipe_id: str = call.param("id")?
-    let recipe = try { library.find_recipe(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
     let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.defaults())
     let body_text: str = ""
     let about_text_raw: str = ""
@@ -276,15 +276,15 @@ pub fn update_note(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     let back: str = form.get("back") ?? ""
     let recipe_id: str = call.param("id")?
     let note_id: str = call.param("note_id")?
-    let recipe = try { library.find_recipe(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
-    let note = try { library.find_note(call.session.user_id, recipe.id.clone(), note_id.clone())? } catch { e => fail sql_failure(e) }
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
+    let note = try { library.find_note(call.session.user_id, recipe.id, note_id)? } catch { e => fail sql_failure(e) }
     let body: str = note_body(body_text)?
     if body == "" && !note.has_photo {
         fail web.Error.BadRequest("A note without a photo needs some text. Delete it instead.")
     }
     let version: Option<i64> = resolve_about(call.session.user_id, recipe.id.clone(), parse_about(about_raw)?, note.version)?
     try {
-        library.update_note(call.session.user_id, recipe.id.clone(), note.id, body, version)?
+        library.update_note(call.session.user_id, recipe.id, note.id, body, version)?
     } catch { e => fail sql_failure(e) }
     let target: str = return_target(recipe.id, back)
     server.flash_redirect("$target#notes", "note_saved")
@@ -296,9 +296,9 @@ pub fn delete_note(call: web.Call) -> server.Reply needs { sql.Db } fails { web.
     let back: str = form.get("back") ?? ""
     let recipe_id: str = call.param("id")?
     let note_id: str = call.param("note_id")?
-    let recipe = try { library.find_recipe(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let recipe = try { library.find_recipe(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
     try {
-        library.delete_note(call.session.user_id, recipe.id.clone(), note_id)?
+        library.delete_note(call.session.user_id, recipe.id, note_id)?
     } catch { e => fail sql_failure(e) }
     let target: str = return_target(recipe.id, back)
     server.flash_redirect("$target#notes", "note_deleted")

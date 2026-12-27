@@ -43,7 +43,7 @@ pub layer Library.Real: Library needs { sqlite.Db, std.sys.Clock, std.sys.Random
             cuisine: synced.content.cuisine.clone(),
             ingredients: synced.content.ingredients.clone(),
             steps: synced.content.steps.clone(),
-            sources: real_sources(synced.content.sources.clone()),
+            sources: real_sources(synced.content.sources),
             photo: synced.photo.clone(),
             versions: Vec.new<library.VersionData>(),
             chat: Vec.new<library.ChatData>(),
@@ -133,7 +133,7 @@ pub layer Library.Real: Library needs { sqlite.Db, std.sys.Clock, std.sys.Random
             change_state: synced.change_state.clone(),
             proposal_json: synced.proposal_json.clone(),
             proposal_base: synced.proposal_base.clone(),
-            sources: real_sources(synced.sources.clone()),
+            sources: real_sources(synced.sources),
             created_at: synced.created_at.clone(),
         }
         let r: Result<library.SyncApplyOutcome, sql.Error> = try {

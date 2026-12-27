@@ -190,7 +190,7 @@ priv fn verified_sources(claimed: std.json.Value, citations: Vec<llm.Citation>, 
     let verified: Vec<recipe.Source> = []
     for i in 0..claims.len() {
         let c: recipe.Source = claims[i]
-        match citation_title(citations, c.url.clone()) {
+        match citation_title(citations, c.url) {
             .Some(ct) => {
                 let title: str = if !c.title.is_empty() { c.title } else if !ct.is_empty() { ct } else { c.url.clone() }
                 verified.push(recipe.Source { url: c.url, title })
@@ -219,7 +219,7 @@ priv fn citation_title(citations: Vec<llm.Citation>, url: str) -> Option<str> {
 
 /// The model's chat reply: JSON gives answer and label; prose is the answer.
 priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
-    let parsed: Option<std.json.Value> = match extract_json(text.clone()) { .Ok(v) => Option.Some(v), .Err(_) => Option.None }
+    let parsed: Option<std.json.Value> = match extract_json(text) { .Ok(v) => Option.Some(v), .Err(_) => Option.None }
     let is_obj: bool = match parsed {
         .Some(.Object { .. }) => true,
         _ => false,
@@ -232,7 +232,7 @@ priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
                 for i in 0..items.len() {
                     match items.get(i) {
                         .Str { value } => {
-                            let t: str = mediatext.uni_trim(value.clone())
+                            let t: str = mediatext.uni_trim(value)
                             if !t.is_empty() { lines.push(t) }
                         },
                         _ => (),
@@ -240,25 +240,25 @@ priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
                 }
                 std.text.join(lines, "\n")
             },
-            .Some(.Str { value }) => mediatext.uni_trim(value.clone()),
-            _ => mediatext.uni_trim(text.clone()),
+            .Some(.Str { value }) => mediatext.uni_trim(value),
+            _ => mediatext.uni_trim(text),
         }
     } else {
-        mediatext.uni_trim(text.clone())
+        mediatext.uni_trim(text)
     }
     let plain: str = without_cite_tags(reply)
     if plain.is_empty() { return .Err(llm.Error.output("The model returned an empty chat answer.")) }
     let label: str = if is_obj {
         let obj: std.json.Value = parsed ?? jobj([])
         match field(obj, "label") {
-            .Some(.Str { value }) => mediatext.uni_trim(value.clone()),
+            .Some(.Str { value }) => mediatext.uni_trim(value),
             _ => "",
         }
     } else { "" }
     let offer: str = if is_obj {
         let obj: std.json.Value = parsed ?? jobj([])
         match field(obj, "offer") {
-            .Some(.Str { value }) => mediatext.uni_trim(value.clone()),
+            .Some(.Str { value }) => mediatext.uni_trim(value),
             _ => "",
         }
     } else { "" }
@@ -314,7 +314,7 @@ priv fn joined_named_parts(item: std.json.Value) -> str {
     let vals: [Option<std.json.Value>; 3] = [amount, unit, name]
     for p in vals {
         match p {
-            .Some(.Str { value }) => if !mediatext.uni_trim(value.clone()).is_empty() { parts.push(value.clone()) },
+            .Some(.Str { value }) => if !mediatext.uni_trim(value).is_empty() { parts.push(value.clone()) },
             _ => (),
         }
     }
@@ -347,7 +347,7 @@ priv fn cleaner_list(value: std.json.Value) -> Vec<str> {
                 let direct: Option<std.json.Value> = first_nullish(item, ["text", "step", "instruction", "fact", ""], 4u64)
                 match direct {
                     .Some(d) => {
-                        if js_truthy(d.clone()) {
+                        if js_truthy(d) {
                             match d { .Str { value } => expanded.push(value.clone()), _ => expanded.push("") }
                         } else {
                             let joined: str = joined_named_parts(item)
@@ -376,8 +376,8 @@ priv fn cleaner_list(value: std.json.Value) -> Vec<str> {
 /// block. Unknown fields and prose are discarded.
 priv fn format_recipe_evidence(value: std.json.Value) -> Result<str, llm.Error> {
     let root: std.json.Value = match value {
-        .Object { .. } => match field(value.clone(), "recipeEvidence") {
-            .Some(.Object { .. }) | .Some(.List { .. }) => field_or_null(value.clone(), "recipeEvidence"),
+        .Object { .. } => match field(value, "recipeEvidence") {
+            .Some(.Object { .. }) | .Some(.List { .. }) => field_or_null(value, "recipeEvidence"),
             _ => value.clone(),
         },
         _ => value.clone(),

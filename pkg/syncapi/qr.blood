@@ -5,7 +5,7 @@ namespace syncapi
 
 pub layer Qr.Svg: syncstore.Qr {
     fn svg(text: str) -> (u64, str) fails { syncstore.QrError } {
-        let input: Vec<u8> = std.bytes.of_str(text.clone())
+        let input: Vec<u8> = std.bytes.of_str(text)
         let encoded_res: Result<bqr.QrCode, bqr.Error> = try { bqr.encode(input.view_of(), bqr.Options.default())? }
         let encoded: bqr.QrCode = match encoded_res {
             .Ok(v) => v,

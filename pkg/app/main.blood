@@ -354,7 +354,7 @@ pub fn run_wired(
             let names: str = ""
             for name in missing.clone() {
                 if names.len() > 0u64 { names.push(", ") }
-                names.push(name.clone())
+                names.push(name)
             }
             std.Log.error("required hooks are not ready", [std.log.Field.Str("hooks", names.clone())])
             http.BoundServer.close(move srv)
@@ -468,14 +468,14 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
         BackupState.configure(backup_directory())
         let _ = refresh_backup_state(backup_directory())
         let cfg: base.Config = load_config()
-        match mail_refusal(cfg.resend_api_key.clone()) {
+        match mail_refusal(cfg.resend_api_key) {
             .Some(message) => {
                 std.sys.Stdio.eprintln(message)
                 return 1u8
             },
             .None => (),
         }
-        let (host, port): (server.Ip, u16) = match parse_bind(cfg.bind.clone()) {
+        let (host, port): (server.Ip, u16) = match parse_bind(cfg.bind) {
             .Some(v) => v,
             .None => {
                 std.sys.Stdio.eprintln("APP_BIND is not a host:port address: ${cfg.bind}")
@@ -483,12 +483,12 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
             },
         }
         let level: std.log.Level = log_level_from(std.sys.Env.var("RUST_LOG") ?? "kindle_recipes=info")
-        let db_path: str = database_path(cfg.database_url.clone())
+        let db_path: str = database_path(cfg.database_url)
         // Rust does not create a missing database directory.
         let slash: u64 = db_path.len()
         for i in 0u64..db_path.len() { if db_path.byte(i) == '/' { slash = i } }
         let db_dir: str = if slash < db_path.len() { if slash == 0u64 { "/" } else { db_path[0u64..slash].clone() } } else { "." }
-        let dir_ok: bool = match (try { std.sys.Fs.exists(db_dir.clone())? }) {
+        let dir_ok: bool = match (try { std.sys.Fs.exists(db_dir)? }) {
             .Ok(v) => v,
             .Err(_) => false,
         }
@@ -530,10 +530,10 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
             }
             _ => { let _ = refresh_backup_state(backup_dir); },
         }
-        let pending: Result<bool, str> = backup_pending(db_path.clone(), migration_versions_csv())
+        let pending: Result<bool, str> = backup_pending(db_path, migration_versions_csv())
         match pending {
             .Ok(false) => (),
-            .Ok(true) => match backup_database_wait(db_path.clone(), backup_dir.clone(), 0u64, 0u64) {
+            .Ok(true) => match backup_database_wait(db_path, backup_dir, 0u64, 0u64) {
                 .Done => (),
                 .Warning(message) => std.sys.Stdio.eprintln("pre-migration backup warning: $message"),
                 .Failed(message) => {
@@ -657,7 +657,7 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
                     scope {
                         let backup_bg = fork { backup_loop(db_path.clone(), backup_dir.clone()) }
                         let outcome: WiredOutcome = run_wired(
-                            cfg.clone(), pool, srv, handle, signals, hub_key, WiredMode.Serve,
+                            cfg, pool, srv, handle, signals, hub_key, WiredMode.Serve,
                         )
                         Stop.request()
                         backup_bg.join_ok()

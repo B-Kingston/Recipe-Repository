@@ -221,7 +221,7 @@ pub fn run_process_raw(
         e => std.Result.Err { error: std.sys.io(e.kind, e.path.clone()) },
     }
     match fatal {
-        Option.Some { value: kind } => return std.Result.Err { error: std.sys.io(kind, program.clone()) },
+        Option.Some { value: kind } => return std.Result.Err { error: std.sys.io(kind, program) },
         Option.None => (),
     }
     let status: std.sys.Exit = match waited {
@@ -260,7 +260,7 @@ pub fn run_tool(
     let run: ToolRun = match run_process_raw(program, args, timeout_ns, max_output_bytes) {
         std.Result.Ok { value: r } => r,
         std.Result.Err { error: e } => {
-            let detail: str = io_error_text(e.kind, e.path.clone())
+            let detail: str = io_error_text(e.kind, e.path)
             return std.Result.Err { error: "could not run $program: $detail" }
         },
     }

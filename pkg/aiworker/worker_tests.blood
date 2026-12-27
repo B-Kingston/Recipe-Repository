@@ -43,7 +43,7 @@ priv fn seed_user(id: str) -> () needs { sql.Db } fails { sql.Error } {
 
 priv fn add_endpoint(user_id: str, spec: str, base_url: str, api_key: str, model: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let id: str = settings.insert_endpoint(user_id, "Test endpoint", spec, base_url, api_key, model)?
-    settings.set_app_setting(user_id, "ai_provider", id.clone())?
+    settings.set_app_setting(user_id, "ai_provider", id)?
     id
 }
 
@@ -135,13 +135,13 @@ test "every PROVIDER_PRESETS entry is configured and generates through a stub" {
             let form_base: str = if p.custom { custom_base.clone() } else { "" }
             let form_key: str = if p.key == "custom-openai" && i == settings.PROVIDER_PRESETS.len() { "" } else { "test-key-123456" }
             let form_model: str = if p.key == "custom-openai" { "stub-model" } else if p.key == "custom-anthropic" { settings.DEFAULT_ANTHROPIC_MODEL.clone() } else { "" }
-            let id: str = setup.create_endpoint("u1", p.key.clone(), form_base, form_key, form_model)?
+            let id: str = setup.create_endpoint("u1", p.key, form_base, form_key, form_model)?
             assert setup.api_ready("u1")
-            let stored: settings.Endpoint = settings.find_endpoint("u1", id.clone())? ?? (fail web.Error.Internal("missing endpoint"))
+            let stored: settings.Endpoint = settings.find_endpoint("u1", id)? ?? (fail web.Error.Internal("missing endpoint"))
             let base: str = if p.spec == settings.ANTHROPIC_SPEC {
-                test_anthropic_messages_url(stored.base_url.clone())
+                test_anthropic_messages_url(stored.base_url)
             } else {
-                let resolved: str = openai.resolve_base_url(p.spec.clone(), stored.base_url.clone())
+                let resolved: str = openai.resolve_base_url(p.spec, stored.base_url)
                 if aiclient.openai_uses_responses(aiwire.EndpointInfo {
                     id: stored.id.clone(), name: stored.name.clone(), spec: stored.spec.clone(),
                     base_url: stored.base_url.clone(), api_key: stored.api_key.clone(), model: stored.model.clone(),
@@ -249,7 +249,7 @@ test "config errors map to not configured for the AI and the cleaner" {
         let ep_id: str = add_endpoint("u1", "openai-compatible", "", "sk-test-key-1234", "m")?
         let ai: Result<GenerateReply, web.Error> = try { .Ok { value: Worker.generate(GenerateInput { user_id: "u1", prompt: "p", evidence: false, job: "" })? } } catch { e => .Err { error: e } }
         match ai { .Err(web.Error.AiNotConfigured) => (), _ => assert false }
-        settings.set_app_setting("u1", settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), ep_id.clone())?
+        settings.set_app_setting("u1", settings.MEDIA_CLEANER_PROVIDER_SETTING.clone(), ep_id)?
         let cleaner: Result<str, web.Error> = try { .Ok { value: Worker.clean(CleanInput { user_id: "u1", evidence: create_evidence(), job: "" })? } } catch { e => .Err { error: e } }
         match cleaner { .Err(web.Error.MediaCleanerNotConfigured) => (), _ => assert false }
     }
@@ -390,13 +390,13 @@ test "EndpointModels.forget_models clears the worker catalogue cache" {
         let _ = sqlite.migrate_embedded()?
         seed_user("u1")?
         let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
-        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id.clone())? ?? (fail web.Error.Internal("missing"))
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
         https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
             json_reply(200u16, "{\"data\":[{\"id\":\"m1\"}],\"has_more\":false}"))
         let source: ModelSource = ModelSource.Endpoint(ep)
         assert Worker.discover_models(source, "") == ["m1"]
-        assert Worker.cached_models(ep_id.clone()) == ["m1"]
-        setup.EndpointModels.forget_models(ep_id.clone())
+        assert Worker.cached_models(ep_id) == ["m1"]
+        setup.EndpointModels.forget_models(ep_id)
         assert Worker.cached_models(ep_id).len() == 0u64
     }
 }
@@ -411,20 +411,20 @@ test "model discovery cache keeps a list, refreshes it and forgets it; check_end
         let _ = sqlite.migrate_embedded()?
         seed_user("u1")?
         let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
-        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id.clone())? ?? (fail web.Error.Internal("missing"))
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
         https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
             json_reply(200u16, "{\"data\":[{\"id\":\"m1\"}],\"has_more\":false}"))
         let source: ModelSource = ModelSource.Endpoint(ep.clone())
-        let discovered: Vec<str> = Worker.discover_models(source.clone(), "")
-        assert discovered == ["m1"] && Worker.cached_models(ep_id.clone()) == ["m1"]
+        let discovered: Vec<str> = Worker.discover_models(source, "")
+        assert discovered == ["m1"] && Worker.cached_models(ep_id) == ["m1"]
         assert https.StubCtrl.count() == 1u64
-        let discovered_again: Vec<str> = Worker.discover_models(source.clone(), "")
+        let discovered_again: Vec<str> = Worker.discover_models(source, "")
         assert discovered_again == ["m1"] && https.StubCtrl.count() == 1u64
-        let fresh: Vec<str> = Worker.rediscover_models(source.clone(), "")
+        let fresh: Vec<str> = Worker.rediscover_models(source, "")
         assert fresh == ["m1"] && https.StubCtrl.count() == 2u64
-        Worker.forget_models(ep_id.clone())
-        assert Worker.cached_models(ep_id.clone()).len() == 0u64
-        let check: aiwire.LoginCheck = Worker.check_endpoint(ep.clone(), "")?
+        Worker.forget_models(ep_id)
+        assert Worker.cached_models(ep_id).len() == 0u64
+        let check: aiwire.LoginCheck = Worker.check_endpoint(ep, "")?
         match check { .Works => (), _ => assert false }
         let sub: ModelSource = ModelSource.Subscription { user_id: "u1", pi_provider: "anthropic" }
         assert Worker.list_models(sub, "")?.len() == 0u64
@@ -438,7 +438,7 @@ test "model discovery cache keeps a list, refreshes it and forgets it; check_end
         let _ = sqlite.migrate_embedded()?
         seed_user("u1")?
         let ep_id: str = add_endpoint("u1", "anthropic", "https://api.anthropic.com", "sk-ant-key-1234", "claude-sonnet-5-5")?
-        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id.clone())? ?? (fail web.Error.Internal("missing"))
+        let ep: settings.Endpoint = settings.find_endpoint("u1", ep_id)? ?? (fail web.Error.Internal("missing"))
         https.StubCtrl.on(https.Method.Get, https.StubMatch.Exact { url: "https://api.anthropic.com/v1/models?limit=1000" },
             json_reply(401u16, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}"))
         let refused: aiwire.LoginCheck = Worker.check_endpoint(ep, "")?

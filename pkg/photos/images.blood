@@ -59,7 +59,7 @@ pub layer Images.Live: Images needs { proc.Runner, proc.Observer, std.sys.Fs, st
     fn normalize(raw: [u8], filter: str, keep_raw_jpeg: bool) -> Vec<u8> fails { ImageError } {
         let format: Option<str> = library.image_demuxer(raw)
         let .Some(demuxer) = format else { fail ImageError.BadImage }
-        let normalized: Option<Vec<u8>> = convert_upload(raw, filter, demuxer.clone())?
+        let normalized: Option<Vec<u8>> = convert_upload(raw, filter, demuxer)?
         if normalized is .Some(jpeg) { return jpeg }
         if keep_raw_jpeg && demuxer == "jpeg_pipe" { return bytes_vec(raw) }
         fail ImageError.BadImage

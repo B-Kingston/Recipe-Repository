@@ -188,11 +188,11 @@ test "draft thumbnails are only stored under an existing draft" {
         let _ = sqlite.migrate_embedded()?
         seed_user("u1")?
         let did = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00")?
-        let _ = sql.exec("DELETE FROM ai_drafts WHERE id=?", [sql.text(did.clone())])?
-        store_draft_thumbnails(did.clone(), [ThumbCandidate { seconds: 3u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }])?
+        let _ = sql.exec("DELETE FROM ai_drafts WHERE id=?", [sql.text(did)])?
+        store_draft_thumbnails(did, [ThumbCandidate { seconds: 3u64, jpeg: [0xFFu8, 0xD8u8, 1u8] }])?
         assert sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails", [])? == 0i64
         let live = create_draft("u1", "{}", "[]", "", "2026-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00")?
-        store_draft_thumbnails(live.clone(), [ThumbCandidate { seconds: 5u64, jpeg: [0xFFu8, 0xD8u8, 2u8] }])?
+        store_draft_thumbnails(live, [ThumbCandidate { seconds: 5u64, jpeg: [0xFFu8, 0xD8u8, 2u8] }])?
         copy_draft_thumbnails(live, "gone")?
         assert sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id='gone'", [])? == 0i64
         assert sql.scalar<i64>("SELECT COUNT(*) FROM draft_thumbnails WHERE draft_id=?", [sql.text(live)])? == 1i64

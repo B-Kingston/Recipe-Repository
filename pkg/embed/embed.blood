@@ -404,7 +404,7 @@ pub fn parse_response(bytes: [u8], expected: u64) -> Vec<Vec<f32>> fails { Error
         .Ok(v) => v,
         .Err(_) => fail Error { message: "embedding service sent invalid JSON: invalid unicode code point" },
     }
-    match mediatext.serde_json_syntax_error(text.clone()) {
+    match mediatext.serde_json_syntax_error(text) {
         .Some(problem) => fail Error { message: "embedding service sent invalid JSON: $problem" },
         .None => (),
     }
@@ -813,7 +813,7 @@ pub layer Embeddings.Test: Embeddings, TestCtrl needs { std.sys.Clock, std.tasks
 
 priv fn rules_vector(rules: Vec<Rule>, text: str, model: u64) -> Vec<f32> {
     for rule in rules {
-        let found: bool = text.contains(rule.needle.clone())
+        let found: bool = text.contains(rule.needle)
         if found { return rule.vector.clone() }
     }
     synthetic_vector(text, model)

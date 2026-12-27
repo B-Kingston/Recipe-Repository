@@ -200,8 +200,8 @@ pub fn match_query(query: str) -> Option<(Shelf, Folder)> {
     for shelf in [Shelf.Dishes, Shelf.Cuisines] {
         for folder in shelf.folders() {
             if folder.slug == OTHER_CUISINE.slug { continue }
-            let name_phrase: str = join_str(tokens(folder.name.clone()), " ")
-            let topic_phrase: str = join_str(tokens(folder.topic.clone()), " ")
+            let name_phrase: str = join_str(tokens(folder.name), " ")
+            let topic_phrase: str = join_str(tokens(folder.topic), " ")
             let slug_phrase: str = join_str(tokens(folder.slug.replace("-", " ")), " ")
             let matched: bool = name_phrase == wanted || topic_phrase == wanted || slug_phrase == wanted
             if !matched {
@@ -399,7 +399,7 @@ pub fn Stack.layers(s: Stack) -> u64 {
 /// The non-empty folders of a shelf, in shelf order with Not sorted yet last.
 pub fn stacks(shelf: Shelf, filed: Map<str, str>, cards: Vec<library.LibraryCard>) -> Vec<Stack> {
     let sorted: Vec<library.LibraryCard> = cards.clone()
-    sorted.sort_by_key(|card: library.LibraryCard| -> str { library.a_to_z_sort_key(card.title.clone()) })
+    sorted.sort_by_key(|card: library.LibraryCard| -> str { library.a_to_z_sort_key(card.title) })
     let folders: Vec<Folder> = shelf.folders()
     folders.push(UNSORTED.clone())
     let out: Vec<Stack> = []

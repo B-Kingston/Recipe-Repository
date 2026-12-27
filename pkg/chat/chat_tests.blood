@@ -150,7 +150,7 @@ priv fn seed_recipes() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error }
     let now: str = base.stamp()
     let _ = sql.exec(
         "INSERT INTO recipes(id,title,user_id,created_at,updated_at) VALUES('r','Shakshuka','u1',?,?),('r2','Dal','u2',?,?)",
-        [sql.text(now.clone()), sql.text(now.clone()), sql.text(now.clone()), sql.text(now)],
+        [sql.text(now), sql.text(now), sql.text(now), sql.text(now)],
     )?
     ()
 }
@@ -178,7 +178,7 @@ priv fn seed_proposal(label: str, after: recipe.Proposal) -> str needs { sql.Db,
     let proposal: recipe.ChatProposal = recipe.ChatProposal { before, after: after.clone() }
     let json: str = std.json.encode(proposal)
     let row: library.ProposalRow = library.ProposalRow { label: label.clone(), json, base: base_ts }
-    try { library.finish_chat_answer(U1, "r", answer.clone(), "Swapped the eggs for tofu.", "", library.AnswerProposal.Ready(row))? } catch { e => fail base.db_error("finish", e) }
+    try { library.finish_chat_answer(U1, "r", answer, "Swapped the eggs for tofu.", "", library.AnswerProposal.Ready(row))? } catch { e => fail base.db_error("finish", e) }
     answer
 }
 
@@ -445,7 +445,7 @@ test "src/tests/chat.rs htmx clear deny and keep answer with the drawer fragment
         seed_recipes()?
         seed_blocks()?
         let kept: str = library.start_chat_turn(U1, "r", "What goes with it?")? ?? (fail web.Error.Ai)
-        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='Bread.' WHERE id=?", [sql.text(kept.clone())])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='Bread.' WHERE id=?", [sql.text(kept)])?
         let before: recipe.Snapshot = library.recipe_snapshot(U1, "r")?
         let denied: str = seed_proposal("Made vegan", vegan(before))?
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
@@ -486,7 +486,7 @@ test "src/tests/chat.rs switching the chat off hides it and closes its routes" {
         seed_recipes()?
         settings.set_app_setting(U1, CHAT_SETTING, "off")?
         let rec: recipe.Recipe = library.find_recipe(U1, "r")?
-        assert panel_for(U1, rec.clone(), "/recipes/r", "")? is .None
+        assert panel_for(U1, rec, "/recipes/r", "")? is .None
         assert http.call_exchange(post_form("/recipes/r/chat", U1, "question=Hi%3F")).status == 404u16
         assert thread_rows()?.is_empty()
         let rec2: recipe.Recipe = library.find_recipe(U2, "r2")?
@@ -530,7 +530,7 @@ test "src/tests/chat.rs accepting a proposal applies it in place and marks the t
         let rows: Vec<(str, str, str)> = thread_rows()?
         let last = rows[rows.len() - 1u64].clone()
         assert last.0 == "change" && last.1 == "done" && last.2 == "Made vegan"
-        assert change_state_of(answer.clone())? == "applied"
+        assert change_state_of(answer)? == "applied"
         let labels: Vec<str> = try {
             let vers = library.recipe_versions(U1, "r")?
             let out: Vec<str> = []
@@ -592,7 +592,7 @@ test "src/tests/chat.rs a proposal is refused once the recipe changed since" {
         let _ = sql.exec("UPDATE recipes SET title='Green shakshuka',updated_at='2099-01-01T00:00:00+00:00' WHERE id='r'", [])?
         let res: http.TestRes = http.call_exchange(post_form("/recipes/r/chat/$answer/accept", U1, "back=%2Frecipes%2Fr"))
         assert header_of(res, "Set-Cookie").starts_with("recipe_flash=change_stale;")
-        assert change_state_of(answer.clone())? == "ready"
+        assert change_state_of(answer)? == "ready"
         assert library.recipe_snapshot(U1, "r")?.ingredients[0].name == "eggs"
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
         let html: str = body_of(http.call_exchange(get_as("/recipes/r/chat", U1)))
@@ -617,12 +617,12 @@ test "src/tests/chat.rs denying a proposal leaves the recipe as it was" {
         seed_recipes()?
         seed_blocks()?
         let before: recipe.Snapshot = library.recipe_snapshot(U1, "r")?
-        let answer: str = seed_proposal("Made vegan", vegan(before.clone()))?
+        let answer: str = seed_proposal("Made vegan", vegan(before))?
         let res: http.TestRes = http.call_exchange(post_form("/recipes/r/chat/$answer/deny", U1, "back=%2Frecipes%2Fr"))
         assert res.status == 303u16
         assert header_of(res, "Location") == "/recipes/r#recipe-chat"
         assert header_of(res, "Set-Cookie").starts_with("recipe_flash=change_declined;")
-        assert change_state_of(answer.clone())? == "discarded"
+        assert change_state_of(answer)? == "discarded"
         assert library.recipe_snapshot(U1, "r")? == before
         assert count_rows("SELECT COUNT(*) FROM recipe_chat_messages WHERE role='change'", [])? == 0i64
         let _ = http.call_exchange(post_form("/recipes/r/chat/$answer/accept", U1, "back=%2Frecipes%2Fr"))
@@ -805,7 +805,7 @@ test "src/tests/chat.rs a ready row from before proposals renders and cannot be 
         seed_blocks()?
         let before: recipe.Snapshot = library.recipe_snapshot(U1, "r")?
         let answer: str = library.start_chat_turn(U1, "r", "Make it vegan")? ?? (fail web.Error.Ai)
-        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='I will make it vegan.',change_state='ready' WHERE id=?", [sql.text(answer.clone())])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='I will make it vegan.',change_state='ready' WHERE id=?", [sql.text(answer)])?
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
         let html: str = body_of(http.call_exchange(get_as("/recipes/r/chat", U1)))
         assert html.contains("This change can no longer be shown.")
@@ -855,8 +855,8 @@ test "src/tests/chat.rs a refused proposal says the change was not made" {
         let _ = sqlite.migrate_embedded()?
         seed_recipes()?
         let answer: str = library.start_chat_turn(U1, "r", "Make it vegan")? ?? (fail web.Error.Ai)
-        library.finish_chat_answer(U1, "r", answer.clone(), "Swapped the eggs for tofu.", "", library.AnswerProposal.Refused)?
-        assert change_state_of(answer.clone())? == "failed"
+        library.finish_chat_answer(U1, "r", answer, "Swapped the eggs for tofu.", "", library.AnswerProposal.Refused)?
+        assert change_state_of(answer)? == "failed"
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
         let html: str = body_of(http.call_exchange(get_as("/recipes/r/chat", U1)))
         assert html.contains("Swapped the eggs for tofu.")
@@ -887,27 +887,27 @@ test "src/tests/chat.rs an answer turn stores the reply sources and proposal or 
             "Made vegan",
             "",
             [recipe.Source { title: "Example", url: "https://example.com" }],
-            .Some { value: vegan(before.clone()) },
+            .Some { value: vegan(before) },
         )
-        answer_turn(U1, "r", answer.clone(), "job-1")?
-        let rows = sql.query_as<ThreadDbRow>("SELECT id,role,status,content,change_state FROM recipe_chat_messages WHERE id=?", [sql.text(answer.clone())])?
+        answer_turn(U1, "r", answer, "job-1")?
+        let rows = sql.query_as<ThreadDbRow>("SELECT id,role,status,content,change_state FROM recipe_chat_messages WHERE id=?", [sql.text(answer)])?
         assert rows.len() == 1u64
         assert rows[0].status == "done" && rows[0].content == "Swapped the eggs for tofu."
         assert rows[0].change_state == "ready"
         // A reply with no proposal may offer a change as a button.
         let answer_offer: str = library.start_chat_turn(U1, "r", "Can I make it sweeter?")? ?? (fail web.Error.Ai)
         FakeChatControl.set_reply("Add a spoon of honey.", "", "  Add honey!!? ", [], .None)
-        answer_turn(U1, "r", answer_offer.clone(), "job-offer")?
+        answer_turn(U1, "r", answer_offer, "job-offer")?
         let after_offer = library.chat_thread(U1, "r")?
         assert after_offer[after_offer.len() - 1u64].offer == "Add honey"
         // Invalid proposal is refused and says the change was not made.
         let answer2: str = library.start_chat_turn(U1, "r", "Make it sweet")? ?? (fail web.Error.Ai)
-        let mut_bad: recipe.Proposal = proposal_over(before.clone())
+        let mut_bad: recipe.Proposal = proposal_over(before)
         mut_bad.servings = .Some(6i64)
         let mut_bad_proposal: recipe.Proposal = mut_bad
         mut_bad_proposal.ingredients[0].from = .Some(5u64)
         FakeChatControl.set_reply("I tried.", "Bad", "", [], .Some { value: mut_bad_proposal })
-        answer_turn(U1, "r", answer2.clone(), "job-2")?
+        answer_turn(U1, "r", answer2, "job-2")?
         assert change_state_of(answer2)? == "failed"
         // Empty reply fails the turn (the job records a failed answer).
         let answer3: str = library.start_chat_turn(U1, "r", "And now?")? ?? (fail web.Error.Ai)
@@ -946,7 +946,7 @@ test "src/tests/chat.rs model text in answers and proposals is escaped" {
         mut_after.steps[0].text = "$script Simmer."
         mut_after.steps[0].ingredients = [script.clone()]
         let answer: str = seed_proposal("<img src=x onerror=alert(1)>", mut_after)?
-        let _ = sql.exec("UPDATE recipe_chat_messages SET content=? WHERE id=?", [sql.text("Done $script <a href=\"javascript:alert(1)\">x</a>"), sql.text(answer.clone())])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET content=? WHERE id=?", [sql.text("Done $script <a href=\"javascript:alert(1)\">x</a>"), sql.text(answer)])?
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
         let html: str = body_of(http.call_exchange(get_as("/recipes/r/chat", U1)))
         for raw in ["<script>alert", "<svg onload", "<img src=x", "href=\"javascript:"] {
@@ -1066,13 +1066,13 @@ test "src/tests/chat.rs a ready row from before proposals can be dismissed" {
         let _ = sqlite.migrate_embedded()?
         seed_recipes()?
         let answer: str = library.start_chat_turn(U1, "r", "Make it vegan")? ?? (fail web.Error.Ai)
-        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='OK',change_state='ready' WHERE id=?", [sql.text(answer.clone())])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content='OK',change_state='ready' WHERE id=?", [sql.text(answer)])?
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
         let fragment: str = body_of(http.call_exchange(htmx_get("/recipes/r/chat?back=%2Frecipes%2Fr", U1)))
         assert fragment.contains("/recipes/r/chat/$answer/deny")
         let denied: http.TestRes = http.call_exchange(post_form("/recipes/r/chat/$answer/deny", U1, "back=%2Frecipes%2Fr"))
         assert denied.status == 303u16
-        assert change_state_of(answer.clone())? == "discarded"
+        assert change_state_of(answer)? == "discarded"
         let after: str = body_of(http.call_exchange(htmx_get("/recipes/r/chat?back=%2Frecipes%2Fr", U1)))
         assert !after.contains("/recipes/r/chat/$answer/deny")
     }
@@ -1094,7 +1094,7 @@ test "src/tests/chat.rs an offer stays on its answer and becomes undo once appli
         seed_blocks()?
         let button = "<button class=\"compact is-offer\">Make it vegan</button>"
         let offered: str = library.start_chat_turn(U1, "r", "Is it vegan?")? ?? (fail web.Error.Ai)
-        library.finish_chat_answer(U1, "r", offered.clone(), "No.", "", library.AnswerProposal.Offer("Make it vegan"))?
+        library.finish_chat_answer(U1, "r", offered, "No.", "", library.AnswerProposal.Offer("Make it vegan"))?
         let later: str = library.start_chat_turn(U1, "r", "How long?")? ?? (fail web.Error.Ai)
         library.finish_chat_answer(U1, "r", later, "An hour.", "", library.AnswerProposal.NoChange)?
         let _ = http.call_exchange(post_form("/recipes/r/chat/drawer", U1, "open=on&back=%2Frecipes%2Fr"))
@@ -1102,8 +1102,8 @@ test "src/tests/chat.rs an offer stays on its answer and becomes undo once appli
         assert html.contains(button)
         assert html.contains("No.</p>\n      \n      \n      \n      <form class=\"chat-offer\"")
         let before: recipe.Snapshot = library.recipe_snapshot(U1, "r")?
-        let run: str = seed_proposal("Made vegan", vegan(before.clone()))?
-        let _ = sql.exec("UPDATE recipe_chat_messages SET offered_by=? WHERE id=?", [sql.text(offered.clone()), sql.text(run.clone())])?
+        let run: str = seed_proposal("Made vegan", vegan(before))?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET offered_by=? WHERE id=?", [sql.text(offered), sql.text(run)])?
         let _ = library.accept_chat_proposal(U1, "r", run)?
         let applied: str = body_of(http.call_exchange(get_as("/recipes/r/chat", U1)))
         assert !applied.contains(button)
@@ -1127,10 +1127,10 @@ test "chat: offered tidies model text and the prompt notes offers and pressed bu
     assert offered("...") == ""
     assert offered("line\nbreak") == ""
     let sixty: str = std.text.repeat("a", 60u64)
-    assert offered(sixty.clone()) == sixty
+    assert offered(sixty) == sixty
     assert offered(std.text.repeat("a", 61u64)) == ""
     for wide in [std.text.repeat("é", 60u64), std.text.repeat("😀", 60u64)] {
-        assert offered(wide.clone()) == wide
+        assert offered(wide) == wide
     }
     assert offered(std.text.repeat("é", 61u64)) == ""
     assert offered(std.text.repeat("😀", 61u64)) == ""
@@ -1167,7 +1167,7 @@ test "chat: pressing an offer asks for its change and saves it at once" {
         seed_blocks()?
         let before: recipe.Snapshot = library.recipe_snapshot(U1, "r")?
         let offered_answer: str = library.start_chat_turn(U1, "r", "Is it vegan?")? ?? (fail web.Error.Ai)
-        library.finish_chat_answer(U1, "r", offered_answer.clone(), "No.", "", library.AnswerProposal.Offer("Make it vegan"))?
+        library.finish_chat_answer(U1, "r", offered_answer, "No.", "", library.AnswerProposal.Offer("Make it vegan"))?
         let pressed: http.TestRes = http.call_exchange(post_form("/recipes/r/chat/$offered_answer/offer", U1, "back=%2Frecipes%2Fr"))
         assert pressed.status == 303u16
         let thread = library.chat_thread(U1, "r")?
@@ -1184,8 +1184,8 @@ test "chat: pressing an offer asks for its change and saves it at once" {
         assert again_pending.status == 303u16 && header_of(again_pending, "Set-Cookie") == ""
         assert library.chat_thread(U1, "r")?.len() == 4u64
         FakeChatControl.set_mode(1i64)
-        FakeChatControl.set_reply("Swapped the eggs.", "Made vegan", "", [], .Some { value: vegan(before.clone()) })
-        answer_turn(U1, "r", run_id.clone(), "job-offer")?
+        FakeChatControl.set_reply("Swapped the eggs.", "Made vegan", "", [], .Some { value: vegan(before) })
+        answer_turn(U1, "r", run_id, "job-offer")?
         let after = library.chat_thread(U1, "r")?
         assert after[3].status == "done" && after[3].change_state == "applied" && !after[3].saved_json.is_empty()
         assert library.recipe_snapshot(U1, "r")? != before
@@ -1255,10 +1255,10 @@ test "table: keep clips a long answer and a no-op deny carries no notice" {
         seed_recipes()?
         let answer: str = library.start_chat_turn(U1, "r", "Keep this?")? ?? (fail web.Error.Ai)
         let long: str = std.text.repeat("a", library.MAX_NOTE_CHARS + 37u64)
-        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content=? WHERE id=?", [sql.text(long), sql.text(answer.clone())])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET status='done',content=? WHERE id=?", [sql.text(long), sql.text(answer)])?
         let kept: http.TestRes = http.call_exchange(post_form("/recipes/r/chat/$answer/note", U1, "back=%2Frecipes%2Fr"))
         assert kept.status == 303u16
-        let body: str = sql.scalar<str>("SELECT body FROM recipe_notes WHERE chat_message_id=?", [sql.text(answer.clone())])?
+        let body: str = sql.scalar<str>("SELECT body FROM recipe_notes WHERE chat_message_id=?", [sql.text(answer)])?
         assert std.text.char_count(body) == library.MAX_NOTE_CHARS
         assert body.ends_with("…")
         let denied: http.TestRes = http.call_exchange(post_form("/recipes/r/chat/$answer/deny", U1, "back=%2Frecipes%2Fr"))
@@ -1290,11 +1290,11 @@ test "table: accept and undo call RecipeRefresh" {
 
         let after_accept: recipe.Snapshot = library.recipe_snapshot(U1, "r")?
         let offered_answer: str = library.start_chat_turn(U1, "r", "Is it vegan?")? ?? (fail web.Error.Ai)
-        library.finish_chat_answer(U1, "r", offered_answer.clone(), "No.", "", library.AnswerProposal.Offer("Change it"))?
+        library.finish_chat_answer(U1, "r", offered_answer, "No.", "", library.AnswerProposal.Offer("Change it"))?
         let renamed: recipe.Proposal = proposal_over(after_accept)
         renamed.title = "Renamed"
         let run: str = seed_proposal("Rename", renamed)?
-        let _ = sql.exec("UPDATE recipe_chat_messages SET offered_by=? WHERE id=?", [sql.text(offered_answer.clone()), sql.text(run.clone())])?
+        let _ = sql.exec("UPDATE recipe_chat_messages SET offered_by=? WHERE id=?", [sql.text(offered_answer), sql.text(run)])?
         match library.accept_chat_proposal(U1, "r", run)? {
             .Applied => (),
             _ => assert false,
@@ -1326,16 +1326,16 @@ test "chat: cancelled and stopped answers stay pending for startup" {
         let payload1: str = aiwire.canonical_json(aiwire.json_obj([
             ("user_id", aiwire.j_str(U1)),
             ("recipe_id", aiwire.j_str("r")),
-            ("answer_id", aiwire.j_str(first.clone())),
+            ("answer_id", aiwire.j_str(first)),
         ]))
         assert web.Jobs.start(web.NewJob { id: first.clone(), owner: U1, kind: "chat", lane: web.Lane.Answers, payload: payload1, key: "" }) is .Started
-        assert web.Jobs.cancel(U1, first.clone())
-        let job1: web.Job = match web.Jobs.get(U1, "chat", first.clone()) {
+        assert web.Jobs.cancel(U1, first)
+        let job1: web.Job = match web.Jobs.get(U1, "chat", first) {
             Option.Some(j) => j,
             Option.None => { assert false; return },
         }
         let _ = web.JobWork.run(job1)
-        let pending1: str = sql.scalar<str>("SELECT status FROM recipe_chat_messages WHERE id=?", [sql.text(first.clone())])?
+        let pending1: str = sql.scalar<str>("SELECT status FROM recipe_chat_messages WHERE id=?", [sql.text(first)])?
         assert pending1 == "pending"
         library.fail_interrupted_chats()?
         let msg1: str = sql.scalar<str>("SELECT content FROM recipe_chat_messages WHERE id=?", [sql.text(first)])?
@@ -1345,11 +1345,11 @@ test "chat: cancelled and stopped answers stay pending for startup" {
         let payload2: str = aiwire.canonical_json(aiwire.json_obj([
             ("user_id", aiwire.j_str(U1)),
             ("recipe_id", aiwire.j_str("r")),
-            ("answer_id", aiwire.j_str(second.clone())),
+            ("answer_id", aiwire.j_str(second)),
         ]))
         assert web.Jobs.start(web.NewJob { id: second.clone(), owner: U1, kind: "chat", lane: web.Lane.Answers, payload: payload2, key: "" }) is .Started
         web.Jobs.stop()
-        let job2: web.Job = match web.Jobs.get(U1, "chat", second.clone()) {
+        let job2: web.Job = match web.Jobs.get(U1, "chat", second) {
             Option.Some(j) => j,
             Option.None => { assert false; return },
         }

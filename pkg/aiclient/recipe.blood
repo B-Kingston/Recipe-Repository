@@ -74,7 +74,7 @@ pub fn generate(input: GenerateInput) -> aiwire.GeneratedReply needs { llm.Model
         cancel: input.cancel,
     }
     let reply: llm.Reply = llm.send(req)?
-    check_generation_stop(reply.clone(), label.clone())?
+    check_generation_stop(reply, label)?
     let text: str = reply.text()
     let searched: bool = reply.served_search
     if search_mode is prompts.SearchMode.Grounded && !searched {
@@ -95,7 +95,7 @@ pub fn generate(input: GenerateInput) -> aiwire.GeneratedReply needs { llm.Model
         _ => .Null,
     }
     let accept_unverifiable: bool = search_mode is prompts.SearchMode.GapFill && searched
-    let sources: Vec<recipe.Source> = verified_sources(claimed, reply.citations.clone(), accept_unverifiable)
+    let sources: Vec<recipe.Source> = verified_sources(claimed, reply.citations, accept_unverifiable)
     if search_mode is prompts.SearchMode.Grounded && sources.len() == 0u64 {
         fail llm.Error.output("$label did not use any valid web-search sources.")
     }
@@ -134,7 +134,7 @@ pub fn clean(input: CleanInput) -> str needs { llm.Model } fails { llm.Error } {
         cancel: input.cancel,
     }
     let reply: llm.Reply = llm.send(req)?
-    check_generation_stop(reply.clone(), input.label)?
+    check_generation_stop(reply, input.label)?
     cleaned_evidence(reply.text())?
 }
 
@@ -187,7 +187,7 @@ priv fn remember_seen(mut seen: Vec<llm.Citation>, text: str) {
     for p in search_result_pages(text) {
         let url: str = p.url
         let title: str = p.title
-        if !title.is_empty() || !has_seen(seen.clone(), url.clone()) {
+        if !title.is_empty() || !has_seen(seen, url) {
             remember_page(mut seen, url, title)
         }
     }
@@ -219,7 +219,7 @@ priv fn finish_call(calls: Vec<llm.CalledTool>) -> Option<llm.CalledTool> {
 }
 
 priv fn same_call(a: llm.CalledTool, b: llm.CalledTool) -> bool {
-    a.id == b.id && a.name == b.name && aiwire.canonical_json(a.input.clone()) == aiwire.canonical_json(b.input.clone())
+    a.id == b.id && a.name == b.name && aiwire.canonical_json(a.input) == aiwire.canonical_json(b.input)
 }
 
 /// Answers one recipe-chat turn through the active model layer.
@@ -230,14 +230,14 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
     let use_hosted: bool = searching && input.hosted_search
     let use_api: bool = searching && !use_hosted && (match input.web_search { .Some(_) => true, .None => false })
     let search_mode_label: str = if use_hosted { "hosted" } else if use_api { "api" } else { "none" }
-    let library: ChatLibrary = chat_library(input.library.clone())
-    let original_draft: Option<recipe.Proposal> = recipe_draft(input.recipe.clone())
+    let library: ChatLibrary = chat_library(input.library)
+    let original_draft: Option<recipe.Proposal> = recipe_draft(input.recipe)
     let has_draft: bool = match original_draft { .Some(_) => true, .None => false }
     let original: recipe.Proposal = match original_draft {
         .Some(d) => d,
         .None => recipe.Proposal { title: "", description: "", servings: Option.None, prep_minutes: Option.None, cook_minutes: Option.None, ingredients: [], steps: [] },
     }
-    let draft: recipe.Proposal = copy_draft(original.clone())
+    let draft: recipe.Proposal = copy_draft(original)
     let seen: Vec<llm.Citation> = []
     let tools: Vec<llm.Tool> = chat_tools()
     if use_hosted || use_api { tools.push(web_search_tool()) }
@@ -245,7 +245,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
         for t in edit_tools() { tools.push(t.clone()) }
     }
     tools.push(answer_tool())
-    let messages: Vec<llm.Message> = [llm.Message.user(input.prompt.clone())]
+    let messages: Vec<llm.Message> = [llm.Message.user(input.prompt)]
     let tool_calls: Vec<str> = []
     let searches: u64 = 0u64
     let empty_retried: bool = false
@@ -262,14 +262,14 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
             deadline_ms: input.deadline_ms,
             cancel: input.cancel,
         }
-        let reply: llm.Reply = llm.send(req.clone())?
+        let reply: llm.Reply = llm.send(req)?
         if !empty_retried && reply.stop is .EndTurn || !empty_retried && reply.stop is .ToolUse {
             if !reply.has_tool_use() && mediatext.uni_trim(reply.text()).is_empty() {
                 empty_retried = true
-                reply = llm.send(req.clone())?
+                reply = llm.send(req)?
             }
         }
-        check_chat_stop(reply.clone())?
+        check_chat_stop(reply)?
         let calls: Vec<llm.CalledTool> = reply.tool_calls()
         if calls.len() == 0u64 {
             let text: str = reply.text()
@@ -281,7 +281,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                 .None => .Null,
             }
             let answer: ChatAnswer = chat_reply(text)?
-            let proposal: Option<recipe.Proposal> = current_proposal(has_draft, original.clone(), draft.clone())
+            let proposal: Option<recipe.Proposal> = current_proposal(has_draft, original, draft)
             let changed: bool = match proposal { .Some(_) => true, .None => false }
             let label: str = if changed { answer.label } else { "" }
             let offer: str = if changed { "" } else { answer.offer }
@@ -292,17 +292,17 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                 tool_calls,
                 search: search_mode_label,
                 proposal,
-                sources: chat_sources(claimed, seen.clone()),
+                sources: chat_sources(claimed, seen),
             }
         }
-        let finish_opt: Option<llm.CalledTool> = finish_call(calls.clone())
+        let finish_opt: Option<llm.CalledTool> = finish_call(calls)
         if (match finish_opt { .Some(_) => true, .None => false }) {
             let finish: llm.CalledTool = match finish_opt { .Some(f) => f, .None => calls[0].clone() }
             for i in 0..calls.len() {
                 let c: llm.CalledTool = calls[i].clone()
                 if same_call(c, finish) { continue }
                 tool_calls.push(c.name.clone())
-                if has_draft && is_edit_tool(c.name.clone()) {
+                if has_draft && is_edit_tool(c.name) {
                     let _ = run_edit_tool(mut draft, c.name, c.input)
                 }
             }
@@ -315,7 +315,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                 ("offer", jstr(offer_raw)),
             ]))
             let answer: ChatAnswer = chat_reply(text)?
-            let proposal: Option<recipe.Proposal> = current_proposal(has_draft, original.clone(), draft.clone())
+            let proposal: Option<recipe.Proposal> = current_proposal(has_draft, original, draft)
             let changed: bool = match proposal { .Some(_) => true, .None => false }
             let label: str = if changed { answer.label } else { "" }
             let offer: str = if changed { "" } else { answer.offer }
@@ -327,18 +327,18 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                 tool_calls,
                 search: search_mode_label,
                 proposal,
-                sources: chat_sources(claimed, seen.clone()),
+                sources: chat_sources(claimed, seen),
             }
         }
         if round == CHAT_TOOL_ROUNDS {
             for i in 0..calls.len() {
                 let c: llm.CalledTool = calls[i].clone()
                 tool_calls.push(c.name.clone())
-                if has_draft && is_edit_tool(c.name.clone()) {
+                if has_draft && is_edit_tool(c.name) {
                     let _ = run_edit_tool(mut draft, c.name, c.input)
                 }
             }
-            let edited: Option<recipe.Proposal> = current_proposal(has_draft, original.clone(), draft.clone())
+            let edited: Option<recipe.Proposal> = current_proposal(has_draft, original, draft)
             match edited {
                 .Some(p) => return ChatOutcome {
                     reply: CHAT_ROUNDS_OUT_REPLY.clone(),
@@ -346,7 +346,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                     tool_calls,
                     search: search_mode_label,
                     proposal: Option.Some(p),
-                    sources: chat_sources(.Null, seen.clone()),
+                    sources: chat_sources(.Null, seen),
                 },
                 .None => fail llm.Error.output("The model kept calling tools without answering."),
             }
@@ -363,7 +363,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
             if call_name == "answer" {
                 out = ToolOutput.err(answer_needs_reply_text())
             } else if call_name == "search_web" && (use_hosted || use_api) {
-                let q: str = search_query(call_args.clone())
+                let q: str = search_query(call_args)
                 if !q.is_empty() { searches += 1u64 }
                 if searches > CHAT_SEARCHES {
                     out = ToolOutput.err(searches_used_text(CHAT_SEARCHES))
@@ -372,7 +372,7 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                 } else if use_hosted {
                     match hosted_search_answer_with(model, q, input.deadline_ms, input.cancel) {
                         .Ok(text) => {
-                            remember_seen(mut seen, text.clone())
+                            remember_seen(mut seen, text)
                             out = ToolOutput.ok(text)
                         },
                         .Err(e) => out = ToolOutput.err("${e.message} Answer without the web."),
@@ -381,23 +381,23 @@ pub fn chat(input: ChatInput) -> ChatOutcome needs { llm.Model, https.Https } fa
                     let cfg: WebSearchConfig = match input.web_search { .Some(c) => c, .None => WebSearchConfig { provider: "", api_key: "" } }
                     let key: str = cfg.api_key.clone()
                     let searched: Result<Vec<SearchResult>, SearchError> = try {
-                        .Ok(web_search(cfg, q.clone())?)
+                        .Ok(web_search(cfg, q)?)
                     } catch {
                         e => .Err(e),
                     }
                     match searched {
                         .Ok(results) => {
                             let text: str = format_search_results(q, results)
-                            remember_seen(mut seen, text.clone())
+                            remember_seen(mut seen, text)
                             out = ToolOutput.ok(text)
                         },
                         .Err(e) => out = ToolOutput.err("${llm.redact(e.message, key)} Answer without the web."),
                     }
                 }
-            } else if has_draft && is_edit_tool(call_name.clone()) {
-                out = run_edit_tool(mut draft, call_name.clone(), call_args)
+            } else if has_draft && is_edit_tool(call_name) {
+                out = run_edit_tool(mut draft, call_name, call_args)
             } else {
-                out = run_chat_tool(library, call_name.clone(), call_args, input.can_see_photos)
+                out = run_chat_tool(library, call_name, call_args, input.can_see_photos)
             }
             let extra: str = if round == CHAT_TOOL_ROUNDS - 1u64 { CHAT_LAST_LOOKUP_NOTE.clone() } else { "" }
             results.push(tool_result_block_with(call_id, out, extra))

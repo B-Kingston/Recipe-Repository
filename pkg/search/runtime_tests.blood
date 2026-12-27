@@ -46,7 +46,7 @@ test "prototype warm embeds the folder texts once and caches them; a failure cac
         embed.TestCtrl.reset()
         let embedder: embed.Embedder = embed.Embedder.new("http://sidecar:8080")
         assert PrototypeCache.get() is .None
-        PrototypeCache.warm(embedder.clone())
+        PrototypeCache.warm(embedder)
         assert embed.TestCtrl.batch_count() == 9u64
         let texts: Vec<str> = embed.TestCtrl.texts()
         assert texts.len() == 134u64
@@ -62,7 +62,7 @@ test "prototype warm embeds the folder texts once and caches them; a failure cac
             },
             .None => assert false,
         }
-        PrototypeCache.warm(embedder.clone())
+        PrototypeCache.warm(embedder)
         assert embed.TestCtrl.batch_count() == 9u64
         let waited: Prototypes = PrototypeCache.wait(embedder)?
         assert waited.dishes.len() == 15u64
@@ -93,8 +93,8 @@ test "home.Search and home.Sorter live layers answer search, vectors, prototypes
         let now: str = "2026-01-01T00:00:00+00:00"
         let axis: Vec<f32> = Vec.with_capacity<f32>(embed.DIMENSIONS)
         for i in 0u64..embed.DIMENSIONS { if i == 0u64 { axis.push(1.0f32) } else { axis.push(0.0f32) } }
-        embed.TestCtrl.set_rule("Chicken soup", axis.clone())
-        embed.TestCtrl.set_rule("query: supper", axis.clone())
+        embed.TestCtrl.set_rule("Chicken soup", axis)
+        embed.TestCtrl.set_rule("query: supper", axis)
         TestIndexCtrl.add_recipe("r1", "u1", "Chicken soup", "A quick supper", now)
         TestIndexCtrl.add_block("b1", "r1", "step", 0i64, "Simmer the stock", "", "", 0i64)
         let found: home.SearchResult = home.Search.find("u1", "supper")
@@ -113,7 +113,7 @@ test "home.Search and home.Sorter live layers answer search, vectors, prototypes
         // A stale backlog leaves work for the background and reports Waiting.
         for i in 0u64..30u64 {
             let id: str = "s$i"
-            TestIndexCtrl.add_recipe(id.clone(), "u1", "Pending $i", "pending recipe", "2026-01-02T00:00:${i}+00:00")
+            TestIndexCtrl.add_recipe(id, "u1", "Pending $i", "pending recipe", "2026-01-02T00:00:${i}+00:00")
         }
         let waiting: home.SortResult = home.Sorter.sort("u1")
         assert waiting is home.SortResult.Waiting
@@ -147,8 +147,8 @@ test "ready starts one background prototype warm job and caches once" {
         scope {
             let runners = fork { web.run_jobs(web.Runners { answers: 1u64, imports: 1u64, upkeep: 1u64 }) }
             let embedder: embed.Embedder = embed.Embedder.new("http://sidecar:8080")
-            assert PrototypeCache.ready(embedder.clone()) is .None
-            assert PrototypeCache.ready(embedder.clone()) is .None
+            assert PrototypeCache.ready(embedder) is .None
+            assert PrototypeCache.ready(embedder) is .None
             assert r_wait_until(|| -> bool { !web.Jobs.busy("folder_warm") && PrototypeCache.get() is .Some(_) }, 200u64)
             assert embed.TestCtrl.batch_count() == 9u64
             assert PrototypeCache.ready(embedder) is .Some(_)
@@ -190,7 +190,7 @@ test "background refresh returns at once, cancels between batches and releases i
             let jobs: Vec<web.Job> = web.Jobs.list("u1", "search_refresh")
             assert jobs.len() == 1u64
             let job_id: str = jobs[0u64].id.clone()
-            assert web.Jobs.cancel("u1", job_id.clone())
+            assert web.Jobs.cancel("u1", job_id)
             let state: Option<web.JobState> = web.Jobs.wait(job_id, 5_000_000_000u64)
             assert state == .Some(web.JobState.Cancelled)
             assert TestIndexCtrl.embedding_count() == 40u64

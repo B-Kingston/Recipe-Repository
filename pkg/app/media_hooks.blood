@@ -20,9 +20,9 @@ pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.O
             },
         }
         let provider: str = try {
-            match settings.media_cleaner_setting(ai_user.clone())? {
+            match settings.media_cleaner_setting(ai_user)? {
                 .Some(p) => p,
-                .None => settings.ai_provider(ai_user.clone())?,
+                .None => settings.ai_provider(ai_user)?,
             }
         } catch {
             e => {
@@ -51,9 +51,9 @@ pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.O
             e => fail base.db_error("resolving the AI account", e),
         }
         let provider: str = try {
-            match settings.media_cleaner_setting(ai_user.clone())? {
+            match settings.media_cleaner_setting(ai_user)? {
                 .Some(p) => p,
-                .None => settings.ai_provider(ai_user.clone())?,
+                .None => settings.ai_provider(ai_user)?,
             }
         } catch {
             e => fail base.db_error("reading the cleaner provider", e),
@@ -71,7 +71,7 @@ pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.O
         let ai_user: str = try { settings.ai_account(user_id)? } catch {
             e => fail base.db_error("resolving the AI account", e),
         }
-        let provider: str = try { settings.ai_provider(ai_user.clone())? } catch {
+        let provider: str = try { settings.ai_provider(ai_user)? } catch {
             e => fail base.db_error("reading the AI provider", e),
         }
         let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch {
@@ -206,7 +206,7 @@ pub layer MediaMomentMatcher: drafts.MomentMatcher needs {
 } {
     fn on_new_draft(user_id: str, draft_id: str) {
         provide { sqlite.SqlDb } {
-        match mediapages.match_new_draft(user_id, draft_id.clone()) {
+        match mediapages.match_new_draft(user_id, draft_id) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => {
                 std.Log.warn("Step moments were not matched", [
@@ -258,8 +258,8 @@ pub layer AiAccountCleanup: accounts.AccountCleanup needs {
 } {
     fn forget_recipes(endpoints: Vec<str>, recipes: Vec<str>) {
         for endpoint in endpoints.clone() {
-            setup.ModelStore.forget(endpoint.clone())
-            aiworker.Worker.forget_models(endpoint.clone())
+            setup.ModelStore.forget(endpoint)
+            aiworker.Worker.forget_models(endpoint)
         }
         accounts.AccountCleanup.forget_recipes(endpoints, recipes)
     }

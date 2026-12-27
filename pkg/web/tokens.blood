@@ -236,7 +236,7 @@ priv fn live_owner(req: http.Request, access: Access) -> Option<str> needs { Liv
         .Raw => match bearer_token(req.header("Authorization") ?? "") {
             .Some(t) => {
                 let hash: str = token_hash(t)
-                if LiveTokens.has(.Device, hash.clone()) {
+                if LiveTokens.has(.Device, hash) {
                     Option.Some(LiveTokens.owner(.Device, hash) ?? "")
                 } else {
                     Option.None
@@ -247,7 +247,7 @@ priv fn live_owner(req: http.Request, access: Access) -> Option<str> needs { Liv
         .Session => {
             for t in server.request_cookie_all(req, "recipe_session") {
                 let hash: str = token_hash(t)
-                if LiveTokens.has(.Session, hash.clone()) { return Option.Some(LiveTokens.owner(.Session, hash) ?? "") }
+                if LiveTokens.has(.Session, hash) { return Option.Some(LiveTokens.owner(.Session, hash) ?? "") }
             }
             let tried: u64 = 0u64
             for list in server.request_cookie_all(req, "recipe_accounts") {
@@ -255,7 +255,7 @@ priv fn live_owner(req: http.Request, access: Access) -> Option<str> needs { Liv
                     if tried == 7u64 { return Option.None }
                     tried += 1u64
                     let hash: str = token_hash(t)
-                    if LiveTokens.has(.Session, hash.clone()) { return Option.Some(LiveTokens.owner(.Session, hash) ?? "") }
+                    if LiveTokens.has(.Session, hash) { return Option.Some(LiveTokens.owner(.Session, hash) ?? "") }
                 }
             }
             Option.None

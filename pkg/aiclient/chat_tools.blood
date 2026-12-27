@@ -207,7 +207,7 @@ priv fn format_chat_notes(library: ChatLibrary) -> str {
         if note.has_photo {
             header.push(" · has a photo (note_photo)")
         }
-        let body: str = mediatext.uni_trim(note.text.clone())
+        let body: str = mediatext.uni_trim(note.text)
         if body.is_empty() {
             blocks.push("$header\n(photo only)")
         } else {

@@ -232,7 +232,7 @@ pub fn moment_view(moment: library.StepMoment, still_seconds: [u64], still_base:
 pub fn social_source_url(sources: [views.Source]) -> Option<str> {
     for source in sources {
         let ok: bool = try {
-            let _ = mediatext.canonical_social_url(source.url.clone())?
+            let _ = mediatext.canonical_social_url(source.url)?
             true
         } catch {
             mediatext.UrlError.TooLong => false,

@@ -8,17 +8,17 @@ priv fn temp_root(token: str) -> str needs { std.sys.Env } {
 
 priv fn setup_fake(token: str, mode: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let root: str = temp_root(token)
-    match create_private_dir(root.clone()) {
+    match create_private_dir(root) {
         std.Result.Ok { value: _ } => (),
         std.Result.Err { error: _ } => (),
     }
-    std.sys.write_text(std.path.join(root.clone(), "mode"), mode)?
+    std.sys.write_text(std.path.join(root, "mode"), mode)?
     root
 }
 
 priv fn cleanup_fake(token: str) needs { std.sys.Env, std.sys.Fs } {
     let root: str = temp_root(token)
-    let exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { std.sys.IoError { .. } => false }
+    let exists: bool = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
     if exists {
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
     }
@@ -67,13 +67,13 @@ test "one_ytdlp_call_fetches_metadata_and_video_together" {
         defer cleanup_fake(token)
         let script: str = fake_ytdlp()
         let work: str = std.path.join(root, "work")
-        match create_private_dir(work.clone()) {
+        match create_private_dir(work) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => fail error,
         }
         let warnings: Vec<str> = Vec.new()
         let fetched = fetch_video_and_metadata(
-            script, token_url(token), work.clone(), [], mut warnings, deadline_after(30u64),
+            script, token_url(token), work, [], mut warnings, deadline_after(30u64),
         )
         let calls: Vec<str> = ytdlp_calls(token)
         assert calls.len() == 1u64
@@ -85,7 +85,7 @@ test "one_ytdlp_call_fetches_metadata_and_video_together" {
             Option.None => assert false,
         }
         match fetched.1 {
-            Option.Some { value: video } => assert std.path.join(work.clone(), "video.mp4") == video,
+            Option.Some { value: video } => assert std.path.join(work, "video.mp4") == video,
             Option.None => assert false,
         }
         assert warnings.is_empty()
@@ -103,7 +103,7 @@ test "a_failed_combined_call_falls_back_to_the_metadata_only_call" {
         defer cleanup_fake(token)
         let script: str = fake_ytdlp()
         let work: str = std.path.join(root, "work")
-        match create_private_dir(work.clone()) {
+        match create_private_dir(work) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => fail error,
         }
@@ -136,11 +136,11 @@ test "unreadable_combined_output_keeps_the_video_and_fetches_metadata_separately
         defer cleanup_fake(token)
         let script: str = fake_ytdlp()
         let work: str = std.path.join(root, "work")
-        match create_private_dir(work.clone()) {
+        match create_private_dir(work) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => fail error,
         }
-        std.sys.Fs.write(std.path.join(work.clone(), "video.mp4"), std.bytes.of_str("video"))?
+        std.sys.Fs.write(std.path.join(work, "video.mp4"), std.bytes.of_str("video"))?
         let warnings: Vec<str> = Vec.new()
         let fetched = fetch_video_and_metadata(
             script, token_url(token), work, [], mut warnings, deadline_after(30u64),
@@ -192,7 +192,7 @@ test "the_metadata_fallback_respects_the_job_deadline" {
         defer cleanup_fake(token)
         let script: str = fake_ytdlp()
         let work: str = std.path.join(root, "work")
-        match create_private_dir(work.clone()) {
+        match create_private_dir(work) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => fail error,
         }
@@ -253,20 +253,20 @@ test "the_frame_budget_counts_only_the_frames" {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent } {
         let root: str = temp_root("PIELINE_BUDGET")
         defer {
-            let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => () }
         }
-        let frames: str = std.path.join(std.path.join(root.clone(), "work"), "frames")
-        let work: str = std.path.join(root.clone(), "work")
-        match create_private_dir(frames.clone()) {
+        let frames: str = std.path.join(std.path.join(root, "work"), "frames")
+        let work: str = std.path.join(root, "work")
+        match create_private_dir(frames) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => fail error,
         }
         let big: Vec<u8> = Vec.with_capacity(4096u64)
         for _ in 0..4096u64 { big.push(0u8) }
-        std.sys.Fs.write(std.path.join(work.clone(), "video.mp4"), big.clone())?
+        std.sys.Fs.write(std.path.join(work, "video.mp4"), big)?
         let small: Vec<u8> = Vec.with_capacity(1024u64)
         for _ in 0..1024u64 { small.push(0u8) }
-        std.sys.Fs.write(std.path.join(frames.clone(), "frame-0001.jpg"), small)?
+        std.sys.Fs.write(std.path.join(frames, "frame-0001.jpg"), small)?
         let warnings: Vec<str> = Vec.new()
         assert within_budget(frames, 2048u64, "the OCR frame sample", mut warnings)
         assert warnings.is_empty()

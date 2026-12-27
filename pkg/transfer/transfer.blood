@@ -229,14 +229,14 @@ priv fn i64_of_value(v: std.json.Value) -> Result<i64, str> {
                 return .Err("invalid type: floating point `${text}`, expected i64")
             }
             if text.starts_with("-") {
-                match base.parse_i64(text.clone()) {
+                match base.parse_i64(text) {
                     .Some(n) => .Ok(n),
                     .None => .Err("invalid type: floating point `${text}`, expected i64"),
                 }
             } else {
-                match base.parse_i64(text.clone()) {
+                match base.parse_i64(text) {
                     .Some(n) => .Ok(n),
-                    .None => match parse_u64_text(text.clone()) {
+                    .None => match parse_u64_text(text) {
                         .Some(u) => .Err("invalid value: integer `$u`, expected i64"),
                         .None => .Err("invalid type: floating point `${text}`, expected i64"),
                     },
@@ -338,7 +338,7 @@ fn parse_step(v: std.json.Value) -> Result<TransferStep, str> {
             for item in list_items(list) {
                 match item.clone() {
                     .Str { value } => lines.push(value.clone()),
-                    _ => return .Err(invalid_type(item.clone(), "a string")),
+                    _ => return .Err(invalid_type(item, "a string")),
                 }
             }
             .Ok(TransferStep { text, ingredients: lines })
@@ -632,7 +632,7 @@ priv fn clean_plate_name(name: str) -> str {
 
 /// Checks one entry and turns it into a `RecipeData`.
 priv fn checked(number: u64, move recipe: TransferRecipe) -> Result<library.RecipeData, str> {
-    let title: str = scale.trim_unicode(recipe.title.clone())
+    let title: str = scale.trim_unicode(recipe.title)
     if title == "" { return .Err("Recipe $number: the title is required.") }
     let servings: Option<i64> = match non_negative(number, "servings", recipe.servings) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let choices: Vec<i64> = scale.serving_choices(servings, recipe.serving_choices.view_of())
@@ -641,23 +641,23 @@ priv fn checked(number: u64, move recipe: TransferRecipe) -> Result<library.Reci
     let ingredients: Vec<recipe.SnapshotIngredient> = []
     for index in 0u64..recipe.ingredients.len() {
         let ing = recipe.ingredients[index].clone()
-        let name: str = scale.trim_unicode(ing.name.clone())
+        let name: str = scale.trim_unicode(ing.name)
         if name == "" { return .Err("Recipe $number: ingredient ${index + 1u64} has no name.") }
         ingredients.push(recipe.SnapshotIngredient {
             name,
-            quantity: scale.trim_unicode(ing.quantity.clone()),
-            unit: scale.trim_unicode(ing.unit.clone()),
+            quantity: scale.trim_unicode(ing.quantity),
+            unit: scale.trim_unicode(ing.unit),
             optional: ing.optional,
         })
     }
     let steps: Vec<recipe.SnapshotStep> = []
     for index in 0u64..recipe.steps.len() {
         let step = recipe.steps[index].clone()
-        let text: str = scale.trim_unicode(step.text.clone())
+        let text: str = scale.trim_unicode(step.text)
         if text == "" { return .Err("Recipe $number: step ${index + 1u64} has no text.") }
         let lines: Vec<str> = []
         for line in step.ingredients {
-            let t: str = scale.trim_unicode(line.clone())
+            let t: str = scale.trim_unicode(line)
             if t != "" { lines.push(t) }
         }
         steps.push(recipe.SnapshotStep { text, ingredients: lines })
@@ -666,11 +666,11 @@ priv fn checked(number: u64, move recipe: TransferRecipe) -> Result<library.Reci
     let seen: Vec<str> = []
     for index in 0u64..recipe.sources.len() {
         let src = recipe.sources[index].clone()
-        let url: str = scale.trim_unicode(src.url.clone())
-        if !is_web_link(url.clone()) { return .Err("Recipe $number: source ${index + 1u64} is not a web link.") }
+        let url: str = scale.trim_unicode(src.url)
+        if !is_web_link(url) { return .Err("Recipe $number: source ${index + 1u64} is not a web link.") }
         if !seen.contains(url.clone()) {
             seen.push(url.clone())
-            sources.push(recipe.Source { title: scale.trim_unicode(src.title.clone()), url })
+            sources.push(recipe.Source { title: scale.trim_unicode(src.title), url })
         }
     }
     let photo: Option<Vec<u8>> = match recipe.photo {
@@ -680,11 +680,11 @@ priv fn checked(number: u64, move recipe: TransferRecipe) -> Result<library.Reci
         },
         .None => .None,
     }
-    let versions: Vec<library.VersionData> = match checked_versions(number, recipe.versions.clone()) {
+    let versions: Vec<library.VersionData> = match checked_versions(number, recipe.versions) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let chat: Vec<library.ChatData> = match checked_chat(number, recipe.chat.clone()) {
+    let chat: Vec<library.ChatData> = match checked_chat(number, recipe.chat) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -692,22 +692,22 @@ priv fn checked(number: u64, move recipe: TransferRecipe) -> Result<library.Reci
         0u64 => 1i64,
         _ => versions[versions.len() - 1u64].version.wrapping_add(1i64),
     }
-    let notes: Vec<library.NoteData> = match checked_notes(number, recipe.notes.clone(), newest_version, chat.len()) {
+    let notes: Vec<library.NoteData> = match checked_notes(number, recipe.notes, newest_version, chat.len()) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let folder: str = match home.Shelf.Dishes.pinnable(scale.trim_unicode(recipe.folder.clone())) {
+    let folder: str = match home.Shelf.Dishes.pinnable(scale.trim_unicode(recipe.folder)) {
         .Some(f) => f.slug,
         .None => "",
     }
-    let cuisine: str = match home.Shelf.Cuisines.pinnable(scale.trim_unicode(recipe.cuisine.clone())) {
+    let cuisine: str = match home.Shelf.Cuisines.pinnable(scale.trim_unicode(recipe.cuisine)) {
         .Some(f) => f.slug,
         .None => "",
     }
     .Ok(library.RecipeData {
         title,
-        plate_name: clean_plate_name(scale.trim_unicode(recipe.plate_name.clone())),
-        description: scale.trim_unicode(recipe.description.clone()),
+        plate_name: clean_plate_name(scale.trim_unicode(recipe.plate_name)),
+        description: scale.trim_unicode(recipe.description),
         servings,
         serving_choices: choices,
         prep_minutes,
@@ -738,7 +738,7 @@ fn checked_versions(number: u64, versions: Vec<TransferVersion>) -> Result<Vec<l
         if out.len() > 0u64 && version.version <= out[out.len() - 1u64].version {
             return .Err("Recipe $number: saved versions must be in ascending order, and version ${version.version} is not.")
         }
-        let snap_text: str = value_to_string(version.snapshot.clone())
+        let snap_text: str = value_to_string(version.snapshot)
         let snapshot: recipe.Snapshot = try {
             std.json.decode<recipe.Snapshot>(snap_text)?
         } catch {
@@ -747,13 +747,13 @@ fn checked_versions(number: u64, versions: Vec<TransferVersion>) -> Result<Vec<l
         if snapshot.schema_version != library.SNAPSHOT_SCHEMA_VERSION {
             return .Err("Recipe $number: version ${version.version} has a snapshot that could not be read.")
         }
-        let created_at: str = match timestamp(version.created_at.clone()) {
+        let created_at: str = match timestamp(version.created_at) {
             .Some(v) => v,
             .None => return .Err("Recipe $number: version ${version.version} has no valid date."),
         }
         out.push(library.VersionData {
             version: version.version,
-            label: scale.trim_unicode(version.label.clone()),
+            label: scale.trim_unicode(version.label),
             created_at,
             snapshot,
         })
@@ -766,9 +766,9 @@ fn checked_chat(number: u64, chat: Vec<TransferChat>) -> Result<Vec<library.Chat
     for index in 0u64..chat.len() {
         let message = chat[index].clone()
         let data: library.ChatData = match checked_chat_message(
-            number, index + 1u64, message.role.clone(), message.content.clone(),
-            message.status.clone(), message.change_label.clone(), message.change_state.clone(),
-            message.sources.clone(), message.created_at.clone(), false,
+            number, index + 1u64, message.role, message.content,
+            message.status, message.change_label, message.change_state,
+            message.sources, message.created_at, false,
         ) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
@@ -804,13 +804,13 @@ fn checked_chat_message(
     let sources: Vec<recipe.Source> = []
     for index in 0u64..source_list.len() {
         let source = source_list[index].clone()
-        let url: str = scale.trim_unicode(source.url.clone())
-        if !is_web_link(url.clone()) {
+        let url: str = scale.trim_unicode(source.url)
+        if !is_web_link(url) {
             return .Err("Recipe $number: chat message $place has a source that is not a web link.")
         }
-        sources.push(recipe.Source { title: scale.trim_unicode(source.title.clone()), url })
+        sources.push(recipe.Source { title: scale.trim_unicode(source.title), url })
     }
-    let created: str = match timestamp(created_at.clone()) {
+    let created: str = match timestamp(created_at) {
         .Some(v) => v,
         .None => return .Err("Recipe $number: chat message $place has no valid date."),
     }
@@ -818,7 +818,7 @@ fn checked_chat_message(
         role: role.clone(),
         content: content.clone(),
         status: status.clone(),
-        change_label: scale.trim_unicode(change_label.clone()),
+        change_label: scale.trim_unicode(change_label),
         change_state: change_state.clone(),
         sources,
         created_at: created,
@@ -827,7 +827,7 @@ fn checked_chat_message(
 
 /// The text of one note, trimmed with Windows line endings folded to `\n`.
 pub fn checked_note_body(number: u64, place: u64, body: str, has_photo: bool) -> Result<str, str> {
-    let text: str = scale.trim_unicode(body.clone()).replace("\r\n", "\n")
+    let text: str = scale.trim_unicode(body).replace("\r\n", "\n")
     if text == "" && !has_photo {
         return .Err("Recipe $number: note $place has no text and no photo.")
     }
@@ -836,11 +836,11 @@ pub fn checked_note_body(number: u64, place: u64, body: str, has_photo: bool) ->
 
 /// A note's two RFC3339 timestamps, rewritten in UTC.
 pub fn checked_note_dates(number: u64, place: u64, created_at: str, updated_at: str) -> Result<(str, str), str> {
-    let created: str = match timestamp(created_at.clone()) {
+    let created: str = match timestamp(created_at) {
         .Some(v) => v,
         .None => return .Err("Recipe $number: note $place has no valid date."),
     }
-    let updated: str = match timestamp(updated_at.clone()) {
+    let updated: str = match timestamp(updated_at) {
         .Some(v) => v,
         .None => return .Err("Recipe $number: note $place has no valid date."),
     }
@@ -881,7 +881,7 @@ fn checked_notes(
                 }
             },
         }
-        let dates: (str, str) = match checked_note_dates(number, place, note.created_at.clone(), note.updated_at.clone()) {
+        let dates: (str, str) = match checked_note_dates(number, place, note.created_at, note.updated_at) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
@@ -985,19 +985,19 @@ priv fn put_snapshot(mut out: std.bytes.Bytes, snap: recipe.Snapshot) {
     out.push_str("{\"cookMinutes\":")
     put_opt_i64(mut out, snap.cook_minutes)
     out.push_str(",\"description\":")
-    put_str(mut out, snap.description.clone())
+    put_str(mut out, snap.description)
     out.push_str(",\"ingredients\":[")
     for i in 0u64..snap.ingredients.len() {
         if i > 0u64 { out.push_byte(',') }
         let ing = snap.ingredients[i].clone()
         out.push_str("{\"name\":")
-        put_str(mut out, ing.name.clone())
+        put_str(mut out, ing.name)
         out.push_str(",\"optional\":")
         put_bool(mut out, ing.optional)
         out.push_str(",\"quantity\":")
-        put_str(mut out, ing.quantity.clone())
+        put_str(mut out, ing.quantity)
         out.push_str(",\"unit\":")
-        put_str(mut out, ing.unit.clone())
+        put_str(mut out, ing.unit)
         out.push_byte('}')
     }
     if snap.plate_name is .Some(plate) {
@@ -1022,7 +1022,7 @@ priv fn put_snapshot(mut out: std.bytes.Bytes, snap: recipe.Snapshot) {
             put_str(mut out, step.ingredients[j].clone())
         }
         out.push_str("],\"text\":")
-        put_str(mut out, step.text.clone())
+        put_str(mut out, step.text)
         out.push_byte('}')
     }
     out.push_str("],\"title\":")
@@ -1036,11 +1036,11 @@ priv fn base64_of(bytes: [u8]) -> str {
 
 priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
     out.push_str("{\"title\":")
-    put_str(mut out, data.title.clone())
+    put_str(mut out, data.title)
     out.push_str(",\"plateName\":")
-    put_str(mut out, data.plate_name.clone())
+    put_str(mut out, data.plate_name)
     out.push_str(",\"description\":")
-    put_str(mut out, data.description.clone())
+    put_str(mut out, data.description)
     out.push_str(",\"servings\":")
     put_opt_i64(mut out, data.servings)
     if data.serving_choices.len() > 0u64 {
@@ -1056,19 +1056,19 @@ priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
     out.push_str(",\"cookMinutes\":")
     put_opt_i64(mut out, data.cook_minutes)
     out.push_str(",\"folder\":")
-    put_str(mut out, data.folder.clone())
+    put_str(mut out, data.folder)
     out.push_str(",\"cuisine\":")
-    put_str(mut out, data.cuisine.clone())
+    put_str(mut out, data.cuisine)
     out.push_str(",\"ingredients\":[")
     for i in 0u64..data.ingredients.len() {
         if i > 0u64 { out.push_byte(',') }
         let ing = data.ingredients[i].clone()
         out.push_str("{\"name\":")
-        put_str(mut out, ing.name.clone())
+        put_str(mut out, ing.name)
         out.push_str(",\"quantity\":")
-        put_str(mut out, ing.quantity.clone())
+        put_str(mut out, ing.quantity)
         out.push_str(",\"unit\":")
-        put_str(mut out, ing.unit.clone())
+        put_str(mut out, ing.unit)
         out.push_str(",\"optional\":")
         put_bool(mut out, ing.optional)
         out.push_byte('}')
@@ -1078,7 +1078,7 @@ priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
         if i > 0u64 { out.push_byte(',') }
         let step = data.steps[i].clone()
         out.push_str("{\"text\":")
-        put_str(mut out, step.text.clone())
+        put_str(mut out, step.text)
         out.push_str(",\"ingredients\":[")
         for j in 0u64..step.ingredients.len() {
             if j > 0u64 { out.push_byte(',') }
@@ -1100,11 +1100,11 @@ priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
             out.push_str("{\"version\":")
             out.push_i64(ver.version)
             out.push_str(",\"label\":")
-            put_str(mut out, ver.label.clone())
+            put_str(mut out, ver.label)
             out.push_str(",\"createdAt\":")
-            put_str(mut out, ver.created_at.clone())
+            put_str(mut out, ver.created_at)
             out.push_str(",\"snapshot\":")
-            put_snapshot(mut out, ver.snapshot.clone())
+            put_snapshot(mut out, ver.snapshot)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -1115,19 +1115,19 @@ priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
             if i > 0u64 { out.push_byte(',') }
             let msg = data.chat[i].clone()
             out.push_str("{\"role\":")
-            put_str(mut out, msg.role.clone())
+            put_str(mut out, msg.role)
             out.push_str(",\"content\":")
-            put_str(mut out, msg.content.clone())
+            put_str(mut out, msg.content)
             out.push_str(",\"status\":")
-            put_str(mut out, msg.status.clone())
+            put_str(mut out, msg.status)
             out.push_str(",\"changeLabel\":")
-            put_str(mut out, msg.change_label.clone())
+            put_str(mut out, msg.change_label)
             out.push_str(",\"changeState\":")
-            put_str(mut out, msg.change_state.clone())
+            put_str(mut out, msg.change_state)
             out.push_str(",\"sources\":")
             put_sources(mut out, msg.sources.view_of())
             out.push_str(",\"createdAt\":")
-            put_str(mut out, msg.created_at.clone())
+            put_str(mut out, msg.created_at)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -1140,7 +1140,7 @@ priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
             out.push_str("{\"version\":")
             put_opt_i64(mut out, note.version)
             out.push_str(",\"body\":")
-            put_str(mut out, note.body.clone())
+            put_str(mut out, note.body)
             if note.photo is .Some(photo) {
                 out.push_str(",\"photo\":")
                 put_str(mut out, base64_of(photo.view_of()))
@@ -1151,9 +1151,9 @@ priv fn write_recipe(mut out: std.bytes.Bytes, data: library.RecipeData) {
                 .None => out.push_str("null"),
             }
             out.push_str(",\"createdAt\":")
-            put_str(mut out, note.created_at.clone())
+            put_str(mut out, note.created_at)
             out.push_str(",\"updatedAt\":")
-            put_str(mut out, note.updated_at.clone())
+            put_str(mut out, note.updated_at)
             out.push_byte('}')
         }
         out.push_byte(']')
@@ -1212,7 +1212,7 @@ pub fn export_all(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock 
 pub fn export_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let id: str = call.param("id")?
     let data: library.RecipeData = try { library.recipe_data(call.session.user_id, id)? } catch { e => fail sql_failure(e) }
-    let stem: str = file_stem(data.title.clone())
+    let stem: str = file_stem(data.title)
     json_download("$stem.json", [data])
 }
 
@@ -1273,7 +1273,7 @@ pub fn import(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std
     } catch {
         std.Malformed { .. } => return refused(call, ["The file is not UTF-8 text."])?,
     }
-    if scale.trim_unicode(text.clone()) == "" {
+    if scale.trim_unicode(text) == "" {
         return refused(call, ["Choose a JSON file to import."])?
     }
     let entries: Vec<library.RecipeData> = match read(text) {

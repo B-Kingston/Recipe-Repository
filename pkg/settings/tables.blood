@@ -170,7 +170,7 @@ pub fn ai_provider(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
 /// with a key (a custom OpenAI-compatible server may have none). A subscription never
 /// counts as configured.
 pub fn provider_configured(user_id: str, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if pi_provider_for(provider.clone()).is_some() { return false }
+    if pi_provider_for(provider).is_some() { return false }
     match find_endpoint(user_id, provider)? {
         .Some(endpoint) => scale.trim_unicode(endpoint.api_key) != "" || endpoint.spec == OPENAI_COMPATIBLE_SPEC,
         .None => false,
@@ -293,26 +293,26 @@ pub fn ai_account(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
 
 /// Whether the AI setup serving `user_id` (own or shared) can run with an API key.
 pub fn ai_ready(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    if own_ai_configured(user_id.clone())? { return true }
-    let ai_user: str = ai_account(user_id.clone())?
+    if own_ai_configured(user_id)? { return true }
+    let ai_user: str = ai_account(user_id)?
     if ai_user == user_id { return false }
-    let provider: str = ai_provider(ai_user.clone())?
+    let provider: str = ai_provider(ai_user)?
     provider_configured(ai_user, provider)?
 }
 
 /// Whether the video cleaner serving `user_id` can run with its API-key provider.
 pub fn media_cleaner_ready(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
     let ai_user: str = ai_account(user_id)?
-    let provider: str = match media_cleaner_setting(ai_user.clone())? {
+    let provider: str = match media_cleaner_setting(ai_user)? {
         .Some(p) => p,
-        .None => ai_provider(ai_user.clone())?,
+        .None => ai_provider(ai_user)?,
     }
     provider_configured(ai_user, provider)?
 }
 
 /// Whether `user_id`'s own chosen provider is a stored subscription login.
 priv fn own_subscription_login(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let provider: str = ai_provider(user_id.clone())?
+    let provider: str = ai_provider(user_id)?
     match pi_provider_for(provider) {
         .Some(pi_provider) => pi_credential(user_id, pi_provider)?.is_some(),
         .None => false,
@@ -325,18 +325,18 @@ priv fn own_subscription_login(user_id: str) -> bool needs { sql.Db } fails { sq
 /// one) land on home as in Rust; the subscription is still not configured/ready for AI
 /// use anywhere else.
 pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    match ai_onboarding_state(user_id.clone())? {
+    match ai_onboarding_state(user_id)? {
         .Some(_) => return false,
         .None => (),
     }
-    if own_subscription_login(user_id.clone())? { return false }
-    let grants: Vec<(str, str)> = ai_grants_received(user_id.clone())?
+    if own_subscription_login(user_id)? { return false }
+    let grants: Vec<(str, str)> = ai_grants_received(user_id)?
     for grant in grants {
         if own_subscription_login(grant.0)? { return false }
     }
     let ai_user: str = ai_account(user_id)?
-    let provider: str = ai_provider(ai_user.clone())?
-    match pi_provider_for(provider.clone()) {
+    let provider: str = ai_provider(ai_user)?
+    match pi_provider_for(provider) {
         .Some(pi_provider) => pi_credential(ai_user, pi_provider)?.is_none(),
         .None => !provider_configured(ai_user, provider)?,
     }

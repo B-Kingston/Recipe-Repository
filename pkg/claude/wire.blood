@@ -604,7 +604,7 @@ priv fn parse_models_page(data: std.json.Value) -> (Vec<str>, Option<str>) {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 match str_field(items.get(i).clone(), "id") {
-                    .Some(id) => if !mediatext.uni_trim(id.clone()).is_empty() && !unique.contains(id.clone()) { unique.push(id) },
+                    .Some(id) => if !mediatext.uni_trim(id).is_empty() && !unique.contains(id.clone()) { unique.push(id) },
                     .None => (),
                 }
             }

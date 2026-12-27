@@ -136,7 +136,7 @@ priv fn sorted_recipes(st: StoreState, user_id: Option<str>) -> Vec<StoredRecipe
 
 priv fn candidate_matches(st: StoreState, recipe: StoredRecipe, all: bool) -> bool {
     if all { return true }
-    match embedding_index(st, recipe.id.clone()) {
+    match embedding_index(st, recipe.id) {
         .None => true,
         .Some(i) => {
             let emb: StoredEmbedding = st.embeddings[i].clone()
@@ -152,7 +152,7 @@ priv fn memory_index_sources(st: StoreState, user_id: Option<str>) -> Vec<librar
             id: r.id.clone(),
             title: r.title.clone(),
             description: r.description.clone(),
-            blocks: blocks_for(st, r.id.clone()),
+            blocks: blocks_for(st, r.id),
         })
     }
     out
@@ -161,15 +161,15 @@ priv fn memory_index_sources(st: StoreState, user_id: Option<str>) -> Vec<librar
 priv fn memory_index_candidates(st: StoreState, user_id: Option<str>, all: bool) -> Vec<library.IndexCandidate> {
     let out: Vec<library.IndexCandidate> = []
     for r in sorted_recipes(st, user_id) {
-        if !candidate_matches(st, r.clone(), all) { continue }
-        let stored: Option<str> = match embedding_index(st, r.id.clone()) {
+        if !candidate_matches(st, r, all) { continue }
+        let stored: Option<str> = match embedding_index(st, r.id) {
             .Some(i) => {
                 let emb: StoredEmbedding = st.embeddings[i].clone()
                 if emb.vector_len == embed.DIMENSIONS * 4u64 { .Some(emb.document) } else { .None }
             },
             .None => .None,
         }
-        let built_from: Option<str> = match embedding_index(st, r.id.clone()) {
+        let built_from: Option<str> = match embedding_index(st, r.id) {
             .Some(i) => .Some(st.embeddings[i].updated_at.clone()),
             .None => .None,
         }
@@ -178,7 +178,7 @@ priv fn memory_index_candidates(st: StoreState, user_id: Option<str>, all: bool)
                 id: r.id.clone(),
                 title: r.title.clone(),
                 description: r.description.clone(),
-                blocks: blocks_for(st, r.id.clone()),
+                blocks: blocks_for(st, r.id),
             },
             updated_at: r.updated_at.clone(),
             stored,
@@ -267,7 +267,7 @@ pub layer IndexStore.Memory: IndexStore, TestIndexCtrl {
             let out: Vec<Indexed> = []
             for emb in st.embeddings {
                 if emb.vector_len != embed.DIMENSIONS * 4u64 { continue }
-                match recipe_index(st, emb.recipe_id.clone()) {
+                match recipe_index(st, emb.recipe_id) {
                     .Some(ri) => {
                         let recipe: StoredRecipe = st.recipes[ri].clone()
                         if recipe.user_id == user_id {
@@ -292,7 +292,7 @@ pub layer IndexStore.Memory: IndexStore, TestIndexCtrl {
 
     fn keyword_search_selected(user_id: str) -> bool fails { Error } {
         std.sync.Shared.with_mutex<StoreState, bool>(state, |mut st: StoreState| -> bool {
-            string_vec_contains(st.keyword_users.clone(), user_id)
+            string_vec_contains(st.keyword_users, user_id)
         })
     }
 
@@ -423,7 +423,7 @@ pub layer IndexSlots.Memory: IndexSlots {
     fn claim(user_id: str) -> bool {
         std.sync.Shared.with_mutex<SlotsState, bool>(state, |mut st: SlotsState| -> bool {
             if st.backfilling { return false }
-            if string_vec_contains(st.users.clone(), user_id.clone()) { return false }
+            if string_vec_contains(st.users, user_id.clone()) { return false }
             st.users.push(user_id.clone())
             true
         })
@@ -458,7 +458,7 @@ pub shareable service SearchBackground {
 /// Runs the background refresh in place (deterministic tests and threadless callers).
 pub layer SearchBackground.Inline: SearchBackground needs { IndexStore, embed.Embeddings, IndexSlots, std.Log } {
     fn spawn_refresh(embedder: embed.Embedder, user_id: str) {
-        defer IndexSlots.release(user_id.clone())
+        defer IndexSlots.release(user_id)
         let result: Result<RefreshOutcome, Error> = try {
             .Ok(refresh_index(embedder, .Some(user_id.clone()), std.u64.MAX)?)
         } catch {
@@ -494,7 +494,7 @@ pub layer SearchBackground.Jobs: SearchBackground needs { web.Jobs, IndexSlots, 
         })
         match outcome {
             .Started => (),
-            _ => IndexSlots.release(user_id.clone()),
+            _ => IndexSlots.release(user_id),
         }
     }
     fn cancelled(id: str) -> bool { web.Jobs.cancelled(id) }

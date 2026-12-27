@@ -191,7 +191,7 @@ priv fn rediscover_live(
 }
 
 priv fn check_endpoint_impl(endpoint: settings.Endpoint) -> aiwire.LoginCheck needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, std.Log, sql.Db } fails { web.Error } {
-    let check: setup.LoginCheck = check_endpoint_key(endpoint.clone())
+    let check: setup.LoginCheck = check_endpoint_key(endpoint)
     match check {
         .Works => {
             try { settings.mark_login_refused(settings.Login.Endpoint { id: endpoint.id.clone() }, false)? } catch { e => fail db_web("clearing a refused login", e) }
@@ -220,7 +220,7 @@ pub layer Worker.Live(timeouts: Timeouts): Worker needs {
     fn generate(input: GenerateInput) -> GenerateReply fails { web.Error } {
         provide { sqlite.SqlDb } {
         let job_id: str = input.job.clone()
-        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
         defer web.Jobs.leave(job_id, web.Slot.Ai(""))
         generate_step(input, timeouts.clone())?
 
@@ -229,7 +229,7 @@ pub layer Worker.Live(timeouts: Timeouts): Worker needs {
     fn chat(input: ChatInput) -> aiwire.ChatReply fails { web.Error } {
         provide { sqlite.SqlDb } {
         let job_id: str = input.job.clone()
-        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
         defer web.Jobs.leave(job_id, web.Slot.Ai(""))
         chat_step(input, timeouts.clone())?
 
@@ -238,7 +238,7 @@ pub layer Worker.Live(timeouts: Timeouts): Worker needs {
     fn clean(input: CleanInput) -> str fails { web.Error } {
         provide { sqlite.SqlDb } {
         let job_id: str = input.job.clone()
-        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
         defer web.Jobs.leave(job_id, web.Slot.Ai(""))
         clean_step(input, timeouts.clone())?
 
@@ -247,7 +247,7 @@ pub layer Worker.Live(timeouts: Timeouts): Worker needs {
     fn list_models(source: ModelSource, job: str) -> Vec<str> fails { web.Error } {
         provide { sqlite.SqlDb } {
         let job_id: str = job.clone()
-        if !web.Jobs.enter(job_id.clone(), web.Slot.Ai("")) { fail web.Error.Ai }
+        if !web.Jobs.enter(job_id, web.Slot.Ai("")) { fail web.Error.Ai }
         defer web.Jobs.leave(job_id, web.Slot.Ai(""))
         list_source_models(source, job)?
 
@@ -273,7 +273,7 @@ pub layer Worker.Live(timeouts: Timeouts): Worker needs {
     fn discover_models(source: ModelSource, job: str) -> Vec<str> {
         provide { sqlite.SqlDb } {
         let key: str = ModelSource.key(source)
-        match cache_fresh(cache, key.clone()) {
+        match cache_fresh(cache, key) {
             .Some(models) => return models,
             .None => (),
         }

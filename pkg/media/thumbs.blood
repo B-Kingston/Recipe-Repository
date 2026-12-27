@@ -498,10 +498,10 @@ pub fn extract_thumbnails_impl(
         return Vec.new()
     }
     let out_dir: str = std.path.join(workdir, "thumbs")
-    match create_private_dir(out_dir.clone()) {
+    match create_private_dir(out_dir) {
         std.Result.Ok { value: _ } => (),
         std.Result.Err { error } => {
-            warnings.push("Could not create the thumbnail directory: ${io_error_text(error.kind, error.path.clone())}")
+            warnings.push("Could not create the thumbnail directory: ${io_error_text(error.kind, error.path)}")
             return Vec.new()
         },
     }
@@ -517,8 +517,8 @@ pub fn extract_thumbnails_impl(
         buffer.push_bytes(raw.view_of()[start..start + frame_bytes])
         let centroid = saliency_centroid(buffer, ANALYSIS_WIDTH, analysis_height)
         let (x, y, side) = square_crop_window(width, height, centroid.0, centroid.1)
-        let out_path: str = std.path.join(out_dir.clone(), "thumb-${choice_index}.jpg")
-        let args2: Vec<str> = thumbnail_crop_args(sample, video_path.clone(), out_path.clone(), side, x, y)
+        let out_path: str = std.path.join(out_dir, "thumb-${choice_index}.jpg")
+        let args2: Vec<str> = thumbnail_crop_args(sample, video_path, out_path, side, x, y)
         match run_ffmpeg(args2.view_of(), timeout2, 1_048_576u64) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error } => {
@@ -527,14 +527,14 @@ pub fn extract_thumbnails_impl(
                 continue
             },
         }
-        let jpeg: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(out_path.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let jpeg: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(out_path)?) } catch { std.sys.IoError { .. } => Option.None }
         match jpeg {
             Option.Some { value: bytes } => if bytes.len() > 2u64 {
                 candidates.push(library.ThumbCandidate { seconds: rounded_sample_seconds(sample.t), jpeg: bytes })
             } else { warnings.push("A cropped thumbnail came back empty.") },
             Option.None => warnings.push("A cropped thumbnail came back empty."),
         }
-        try { std.sys.Fs.remove(out_path.clone())? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.remove(out_path)? } catch { std.sys.IoError { .. } => () }
     }
     if rank_enabled && candidates.len() > 1u64 {
         match rank_by_dish_margin(candidates, dish_hint, deadline_ns) {

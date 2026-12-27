@@ -227,9 +227,9 @@ priv fn start_worker(spec: WorkerSpec) -> std.Result<LiveWorker, str> needs {
     std.sys.Process, std.sys.ProcSys, std.tasks.Tasks, std.sys.Fs, proc.Observer,
 } {
     if spec.program.starts_with("/") {
-        let exists: bool = try { std.sys.Fs.exists(spec.program.clone())? } catch { std.sys.IoError { .. } => false }
+        let exists: bool = try { std.sys.Fs.exists(spec.program)? } catch { std.sys.IoError { .. } => false }
         if !exists {
-            return std.Result.Err { error: "could not start the ${spec.label} worker ${debug_quote(spec.program.clone())}: NotFound (os error 2)" }
+            return std.Result.Err { error: "could not start the ${spec.label} worker ${debug_quote(spec.program)}: NotFound (os error 2)" }
         }
     }
     let cmd: std.sys.Command = make_worker_cmd(spec)
@@ -250,7 +250,7 @@ priv fn start_worker(spec: WorkerSpec) -> std.Result<LiveWorker, str> needs {
         },
         std.Result.Err { error: e } => {
             let detail: str = io_error_text(e.kind, e.path.clone())
-            let msg: str = "could not start the ${spec.label} worker ${debug_quote(spec.program.clone())}: $detail"
+            let msg: str = "could not start the ${spec.label} worker ${debug_quote(spec.program)}: $detail"
             std.Result.Err { error: msg }
         },
     }
@@ -260,7 +260,7 @@ priv fn push_stderr_line(mut sink: StderrSink, text: str) needs { proc.Observer 
     let trimmed: str = mediatext.uni_trim(text)
     if trimmed.len() == 0u64 { return }
     let warn: bool = trimmed.starts_with("request failed:") || trimmed.starts_with("{\"error\"")
-    proc.Observer.stderr_line(sink.label.clone(), trimmed.clone(), warn)
+    proc.Observer.stderr_line(sink.label, trimmed, warn)
     if sink.tail.len() >= STDERR_TAIL_LINES {
         let old: Vec<str> = std.mem.take(mut sink.tail)
         for i in 1u64..old.len() { sink.tail.push(old[i].clone()) }
@@ -563,13 +563,13 @@ priv fn check_worker_response(line: [u8], id: u64, label: str) -> WorkerExchange
     if !(value is std.json.Value.Object { .. }) {
         return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: not a JSON object" }
     }
-    match ju64(value.clone(), "id") {
+    match ju64(value, "id") {
         Option.Some { value: got } => if got != id {
             return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: the response id does not match the request" }
         },
         Option.None => return WorkerExchange.Broken { message: "the ${label} worker returned an unreadable response: the response id does not match the request" },
     }
-    match jbool(value.clone(), "ok") {
+    match jbool(value, "ok") {
         Option.Some { value: ok } => if ok {
             match jget(value, "result") {
                 Option.Some { value: result } => WorkerExchange.Answer { ok: true, value: result, error: "" },

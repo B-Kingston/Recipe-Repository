@@ -949,7 +949,7 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
         let credential: str = "{\"type\":\"oauth\",\"access\":\"sk-ant-secret-1234\",\"refresh\":\"r\",\"expires\":1}"
         let _ = sql.exec(
             "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','anthropic',?1,'2026-01-01T00:00:00+00:00')",
-            [sql.text(credential.clone())],
+            [sql.text(credential)],
         )?
         set_setting("u1", "ai_provider", "claude")?
         let body: str = settings_body("u1")
@@ -1264,7 +1264,7 @@ test "300 random settings and onboarding requests stay account scoped" {
             } else {
                 "provider=bob-ep&model=model-$i&enabled=on"
             }
-            let r: http.TestRes = send(req_post(route.clone(), "bob-id", body))
+            let r: http.TestRes = send(req_post(route, "bob-id", body))
             assert r.status == 303u16 || r.status == 200u16
             i += 1u64
         }

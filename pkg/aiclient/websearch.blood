@@ -119,7 +119,7 @@ priv fn join_snippets(parts: Vec<str>) -> str {
 /// for the model and never carry the key.
 pub fn web_search(config: WebSearchConfig, query: str) -> Vec<SearchResult> needs { https.Https } fails { SearchError } {
     let provider: str = config.provider
-    let label: str = search_label(provider.clone())
+    let label: str = search_label(provider)
     if provider != "brave" && provider != "exa" && provider != "tavily" {
         fail SearchError.new("Unknown search provider $provider.", false)
     }
@@ -127,7 +127,7 @@ pub fn web_search(config: WebSearchConfig, query: str) -> Vec<SearchResult> need
         fail SearchError.new("$label cannot use the saved search key: it has spaces or characters a key never has.", true)
     }
     // Fixed provider hosts: refuse private DNS/addresses like every other outbound call.
-    let req: https.Request = search_request(config.clone(), query)
+    let req: https.Request = search_request(config, query)
     let sent: Result<https.Response, https.Error> = try {
         .Ok(https.Https.send(req, Option.None)?)
     } catch {
@@ -340,7 +340,7 @@ priv fn search_result_pages(text: str) -> Vec<llm.Citation> {
                             let title: str = if alone && index > 0u64 { numbered_title(lines[index - 1u64]) } else { "" }
                             if !title.is_empty() {
                                 remember_page(mut pages, url, title)
-                            } else if !has_page(pages, url.clone()) {
+                            } else if !has_page(pages, url) {
                                 pages.push(llm.Citation { url, title: "" })
                             }
                         },
@@ -435,8 +435,8 @@ priv fn chat_sources(claimed: std.json.Value, seen: Vec<llm.Citation>) -> Vec<re
                 let url_raw: str = text_of(field(entry, "url"))
                 let norm: Option<str> = llm.normalize_source_url(url_raw)
                 let url: str = match norm { .Some(u) => u, .None => continue }
-                if !has_page(seen, url.clone()) { continue }
-                if has_page(picked, url.clone()) { continue }
+                if !has_page(seen, url) { continue }
+                if has_page(picked, url) { continue }
                 let title: str = mediatext.uni_trim(text_of(field(entry, "title")))
                 picked.push(llm.Citation { url, title })
             }
@@ -454,12 +454,12 @@ priv fn chat_sources(claimed: std.json.Value, seen: Vec<llm.Citation>) -> Vec<re
         let url: str = chosen[i].url.clone()
         let title: str = chosen[i].title.clone()
         if title.is_empty() {
-            match find_page(seen, url.clone()) {
+            match find_page(seen, url) {
                 .Some(t) => if !t.is_empty() { title = t },
                 .None => (),
             }
         }
-        if title.is_empty() { title = host_fallback(url.clone()) }
+        if title.is_empty() { title = host_fallback(url) }
         out.push(recipe.Source { title, url })
     }
     out

@@ -85,7 +85,7 @@ test "mutation table F1-F8: folder prototypes, best, margins, filing, memory blo
     let folder_choice: FilingChoice = FilingChoice.new(.Dishes, "", .Some(DISH_FOLDERS[12u64].clone()))
     let cuisine_choice: FilingChoice = FilingChoice.new(.Cuisines, "", .Some(CUISINES[1u64].clone()))
     let filing: Filing = Filing { folder: folder_choice.clone(), cuisine: cuisine_choice }
-    assert Filing.summary(filing.clone()) == "Desserts & sweets · French"
+    assert Filing.summary(filing) == "Desserts & sweets · French"
     let other_choice: FilingChoice = FilingChoice.new(.Cuisines, "", .Some(OTHER_CUISINE.clone()))
     let only_other: Filing = Filing { folder: FilingChoice.new(.Dishes, "", .None), cuisine: other_choice }
     assert Filing.summary(only_other) == ""

@@ -27,12 +27,12 @@ priv fn decode_job_result(text: str) -> Result<str, web.Error> {
         .Some(v) => v,
         .None => return Result.Err { error: web.Error.Internal("a draft job result was not JSON") },
     }
-    let ok: bool = aiwire.json_bool(aiwire.json_field_or_null(value.clone(), "ok")) ?? false
+    let ok: bool = aiwire.json_bool(aiwire.json_field_or_null(value, "ok")) ?? false
     if ok {
         let id: str = aiwire.json_string(aiwire.json_field_or_null(value, "id")) ?? ""
         return Result.Ok { value: id }
     }
-    let kind: str = aiwire.json_string(aiwire.json_field_or_null(value.clone(), "kind")) ?? "ai"
+    let kind: str = aiwire.json_string(aiwire.json_field_or_null(value, "kind")) ?? "ai"
     let message: str = aiwire.json_string(aiwire.json_field_or_null(value, "message")) ?? ""
     Result.Err { error: decode_error(kind, message) }
 }
@@ -70,7 +70,7 @@ pub fn start_draft_job(
         Result.Ok { value } => value,
         Result.Err { error } => return Result.Err { error },
     }
-    let payload: str = job_payload(user_id.clone(), prompt, evidence_json, attribution, job_id.clone(), alter_from)
+    let payload: str = job_payload(user_id, prompt, evidence_json, attribution, job_id.clone(), alter_from)
     let started: web.Start = web.Jobs.start(web.NewJob {
         id: job_id.clone(),
         owner: user_id.clone(),
@@ -220,14 +220,14 @@ pub fn generate_recipe(call: web.Call) -> server.Reply needs {
     let raw_prompt: str = form.need("prompt")?
     let channels: mediatext.MediaChannels = channels_of(form)
     let prompt: str = base.required(raw_prompt, "Recipe idea or URL")?
-    match check_prompt_length(prompt.clone()) {
+    match check_prompt_length(prompt) {
         .Ok(_) => (),
-        .Err(error) => return add_page_error(call, call.session.user_id.clone(), error, prompt, channels)?,
+        .Err(error) => return add_page_error(call, call.session.user_id, error, prompt, channels)?,
     }
     let user_id: str = call.session.user_id.clone()
-    match prompts.route_prompt(prompt.clone()) {
+    match prompts.route_prompt(prompt) {
         .Video { url, notes } => {
-            match start_import(user_id.clone(), url, notes, channels) {
+            match start_import(user_id, url, notes, channels) {
                 .Ok(run_id) => server.Reply.redirect("/ai/import/$run_id"),
                 .Err(error) => add_page_error(call, user_id, error, prompt, channels)?,
             }
@@ -237,7 +237,7 @@ pub fn generate_recipe(call: web.Call) -> server.Reply needs {
             add_page_error(call, user_id, error, prompt, channels)?
         }
         .Research => {
-            match start_draft_job(user_id.clone(), prompt.clone(), "", Option.None, "") {
+            match start_draft_job(user_id, prompt, "", Option.None, "") {
                 .Ok(id) => {
                     if web.Jobs.enter_slow(web.SlowWork.Generation) {
                         generate_sync(call, user_id, id, prompt, channels)?
@@ -281,9 +281,9 @@ pub fn draft_moment_views(
     if social_source_url(sources) is Option.None { return out }
     let enabled: bool = try { settings.step_moments_enabled(user_id)? } catch { e => fail base.db_error("reading the step-moments setting", e) }
     if !enabled { return out }
-    let moments: Vec<library.StepMoment> = try { library.draft_step_moments(id.clone())? } catch { e => fail base.db_error("reading draft moments", e) }
+    let moments: Vec<library.StepMoment> = try { library.draft_step_moments(id)? } catch { e => fail base.db_error("reading draft moments", e) }
     if moments.is_empty() { return out }
-    let stills: Vec<u64> = try { library.draft_still_seconds(id.clone())? } catch { e => fail base.db_error("reading draft stills", e) }
+    let stills: Vec<u64> = try { library.draft_still_seconds(id)? } catch { e => fail base.db_error("reading draft stills", e) }
     let still_base: str = "/ai/drafts/$id/stills"
     for moment in moments {
         if moment.step_index < step_count {
@@ -305,12 +305,12 @@ priv fn render_draft_page(
     prompt: str,
 ) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log } fails { web.Error } {
     let draft: library.Draft = try {
-        library.find_draft(user_id.clone(), id.clone())?
+        library.find_draft(user_id, id)?
     } catch {
         sql.Error.NotFound => fail web.Error.NotFound,
         e => fail base.db_error("reading a draft", e),
     }
-    let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json.clone())?
+    let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json)?
     match recipe.normalize_generated(mut generated) {
         .Ok(_) => (),
         .Err(error) => {
@@ -318,16 +318,16 @@ priv fn render_draft_page(
             fail web.Error.Ai
         },
     }
-    let evidence: Option<mediatext.MediaEvidence> = parse_evidence(draft.evidence_json.clone())?
-    let thumb_rows: Vec<library.ThumbRow> = try { library.find_draft_thumbnails(user_id.clone(), id.clone())? } catch { e => fail base.db_error("reading draft thumbnails", e) }
+    let evidence: Option<mediatext.MediaEvidence> = parse_evidence(draft.evidence_json)?
+    let thumb_rows: Vec<library.ThumbRow> = try { library.find_draft_thumbnails(user_id, id)? } catch { e => fail base.db_error("reading draft thumbnails", e) }
     let thumbs: Vec<views.DraftThumbView> = []
     for row in thumb_rows {
         let index: u64 = if row.idx < 0i64 { 0u64 } else { row.idx.to_u64() }
         let seconds: u64 = if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }
         thumbs.push(views.DraftThumbView { index, seconds })
     }
-    let sources: Vec<recipe.Source> = decode_sources(draft.sources_json.clone())?
-    let step_moments: Vec<Option<views.MomentView>> = draft_moment_views(user_id, id.clone(), sources.clone(), generated.steps.len())?
+    let sources: Vec<recipe.Source> = decode_sources(draft.sources_json)?
+    let step_moments: Vec<Option<views.MomentView>> = draft_moment_views(user_id, id, sources, generated.steps.len())?
     let view_sources: Vec<views.Source> = []
     for source in sources { view_sources.push(convert_source(source)) }
     let view_evidence: Option<views.MediaEvidence> = match evidence {
@@ -383,12 +383,12 @@ priv fn draft_job_ended(
     job: web.Job,
 ) -> server.Reply needs { pages.Pages, sql.Db, std.sys.Clock, std.Log, web.Jobs, base.Settings } fails { web.Error } {
     match job.state {
-        .Queued | .Running => draft_waiting_page(call, job.id.clone()),
+        .Queued | .Running => draft_waiting_page(call, job.id),
         .Cancelled => expired_response(call)?,
         .Done(text) => match decode_job_result(text) {
             .Ok(made) => draft_page_or_expired(call, user_id, made, "", "")?,
             .Err(error) => {
-                let prompt: str = job_field(job.payload.clone(), "prompt")
+                let prompt: str = job_field(job.payload, "prompt")
                 let alter_from: str = job_field(job.payload, "alter_from")
                 if alter_from != "" {
                     draft_page_or_expired(call, user_id, alter_from, shown_error(error), prompt)?
@@ -398,7 +398,7 @@ priv fn draft_job_ended(
             },
         },
         .Failed(message) => {
-            let prompt: str = job_field(job.payload.clone(), "prompt")
+            let prompt: str = job_field(job.payload, "prompt")
             let alter_from: str = job_field(job.payload, "alter_from")
             let error: web.Error = web.Error.Internal(message.clone())
             if alter_from != "" {
@@ -418,14 +418,14 @@ pub fn draft_page(call: web.Call) -> server.Reply needs {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let found: Result<library.Draft, sql.Error> = try {
-        Result.Ok { value: library.find_draft(user_id.clone(), id.clone())? }
+        Result.Ok { value: library.find_draft(user_id, id)? }
     } catch {
         e => Result.Err { error: e }
     }
     match found {
         .Ok(_) => draft_page_or_expired(call, user_id, id, "", "")?,
         .Err(sql.Error.NotFound) => {
-            match web.Jobs.get(user_id.clone(), "draft", id.clone()) {
+            match web.Jobs.get(user_id, "draft", id) {
                 .Some(job) => draft_job_ended(call, user_id, job)?,
                 .None => expired_response(call)?,
             }
@@ -441,7 +441,7 @@ pub fn alter_draft(call: web.Call) -> server.Reply needs {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let draft: library.Draft = try {
-        library.find_draft(user_id.clone(), id.clone())?
+        library.find_draft(user_id, id)?
     } catch {
         sql.Error.NotFound => return expired_response(call)?,
         e => fail base.db_error("reading a draft", e),
@@ -449,18 +449,18 @@ pub fn alter_draft(call: web.Call) -> server.Reply needs {
     let form: web.Form = call.form()?
     let raw_prompt: str = form.need("prompt")?
     let prompt: str = base.required(raw_prompt, "Comments")?
-    match check_prompt_length(prompt.clone()) {
+    match check_prompt_length(prompt) {
         .Ok(_) => (),
         .Err(error) => return draft_page_or_expired(call, user_id, id, shown_error(error), prompt)?,
     }
-    let full: str = prompts.alteration_prompt(prompt.clone(), draft.recipe_json.clone())
-    let evidence: Option<mediatext.MediaEvidence> = parse_evidence(draft.evidence_json.clone())?
+    let full: str = prompts.alteration_prompt(prompt, draft.recipe_json)
+    let evidence: Option<mediatext.MediaEvidence> = parse_evidence(draft.evidence_json)?
     let attribution: Option<recipe.Source> = match evidence {
-        .Some(e) => Option.Some { value: recipe.Source { title: mediatext.MediaEvidence.source_title(e.clone()), url: e.source_url.clone() } },
+        .Some(e) => Option.Some { value: recipe.Source { title: mediatext.MediaEvidence.source_title(e), url: e.source_url.clone() } },
         .None => Option.None,
     }
     let evidence_arg: str = if evidence is Option.Some { .. } { draft.evidence_json.clone() } else { "" }
-    match start_draft_job(user_id.clone(), full, evidence_arg, attribution, id.clone()) {
+    match start_draft_job(user_id, full, evidence_arg, attribution, id) {
         .Ok(new_id) => {
             if web.Jobs.enter_slow(web.SlowWork.Generation) {
                 alter_sync(call, user_id, id, new_id, prompt)?
@@ -492,13 +492,13 @@ pub fn apply_draft(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, 
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let draft: library.Draft = try {
-        library.find_draft(user_id.clone(), id.clone())?
+        library.find_draft(user_id, id)?
     } catch {
         sql.Error.NotFound => return expired_response(call)?,
         e => fail base.db_error("reading a draft", e),
     }
     let form: web.Form = call.form()?
-    let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json.clone())?
+    let generated: recipe.GeneratedRecipe = decode_generated(draft.recipe_json)?
     match recipe.normalize_generated(mut generated) {
         .Ok(_) => (),
         .Err(error) => {
@@ -506,8 +506,8 @@ pub fn apply_draft(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, 
             fail web.Error.Ai
         },
     }
-    let sources: Vec<recipe.Source> = decode_sources(draft.sources_json.clone())?
-    let chart: recipe.ChartRecipe = recipe.ChartRecipe.from_generated(generated.clone())
+    let sources: Vec<recipe.Source> = decode_sources(draft.sources_json)?
+    let chart: recipe.ChartRecipe = recipe.ChartRecipe.from_generated(generated)
     let chart_json: str = std.json.encode(chart)
     let thumbnail: Option<Vec<u8>> = match form.get("thumbnail") {
         .Some(raw) => {
@@ -519,7 +519,7 @@ pub fn apply_draft(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, 
                     .Some(n) => n,
                     .None => fail web.Error.BadRequest("The selected dish photo was not recognised."),
                 }
-                try { library.find_draft_thumbnail_jpeg(user_id.clone(), id.clone(), idx)? } catch { e => fail base.db_error("reading a draft thumbnail", e) }
+                try { library.find_draft_thumbnail_jpeg(user_id, id, idx)? } catch { e => fail base.db_error("reading a draft thumbnail", e) }
             }
         }
         .None => Option.None,
@@ -544,7 +544,7 @@ pub fn draft_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
         Result.Err { error } => fail error,
     }
     let user_id: str = call.session.user_id.clone()
-    try { library.find_draft(user_id.clone(), id.clone())? } catch {
+    try { library.find_draft(user_id, id)? } catch {
         sql.Error.NotFound => fail web.Error.NotFound,
         e => fail base.db_error("reading a draft", e),
     }
@@ -566,7 +566,7 @@ pub fn draft_still(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
         Result.Ok { value } => value,
         Result.Err { error } => fail error,
     }
-    let jpeg: Option<Vec<u8>> = try { library.find_draft_still(call.session.user_id.clone(), id, seconds)? } catch { e => fail base.db_error("reading a draft still", e) }
+    let jpeg: Option<Vec<u8>> = try { library.find_draft_still(call.session.user_id, id, seconds)? } catch { e => fail base.db_error("reading a draft still", e) }
     match jpeg {
         .Some(bytes) => {
             let etag: str = etag_hex(bytes.view_of())
@@ -579,8 +579,8 @@ pub fn draft_still(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
 /// `POST /ai/drafts/{id}/cancel`: discards a draft and its candidates, and stops its job.
 pub fn cancel_draft(call: web.Call) -> server.Reply needs { sql.Db, web.Jobs } fails { web.Error } {
     let id: str = call.param("id")?
-    let _ = web.Jobs.cancel(call.session.user_id.clone(), id.clone())
-    let _ = try { library.cancel_draft(call.session.user_id.clone(), id)? } catch { e => fail base.db_error("cancelling a draft", e) }
+    let _ = web.Jobs.cancel(call.session.user_id, id)
+    let _ = try { library.cancel_draft(call.session.user_id, id)? } catch { e => fail base.db_error("cancelling a draft", e) }
     server.Reply.redirect("/")
 }
 

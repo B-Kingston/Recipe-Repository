@@ -285,9 +285,9 @@ priv fn bm25_result(user_id: str, query: str) -> home.SearchResult needs { Index
 }
 
 priv fn find_in_slot(embedder: embed.Embedder, user_id: str, query: str) -> home.SearchResult needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground, SidecarHealth, std.Log } {
-    let bounded: embed.Embedder = embed.Embedder.with_timeout(embedder.clone(), SEARCH_TIMEOUT_NS)
+    let bounded: embed.Embedder = embed.Embedder.with_timeout(embedder, SEARCH_TIMEOUT_NS)
     let checked: Result<Outcome, Error> = try {
-        Result.Ok { value: search_attempt_with(.Some(bounded), .Some(embedder.clone()), user_id.clone(), query.clone())? }
+        Result.Ok { value: search_attempt_with(.Some(bounded), .Some(embedder.clone()), user_id, query)? }
     } catch {
         e => Result.Err { error: e }
     }
@@ -306,7 +306,7 @@ priv fn find_in_slot(embedder: embed.Embedder, user_id: str, query: str) -> home
 
 priv fn sort_in_slot(embedder: embed.Embedder, user_id: str) -> home.SortResult needs { IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, std.Log } {
     let result: Result<u64, Error> = try {
-        let remaining: u64 = refresh_user(embedder.clone(), user_id)?
+        let remaining: u64 = refresh_user(embedder, user_id)?
         let _: Prototypes = PrototypeCache.wait(embedder.interactive())?
         Result.Ok { value: remaining }
     } catch {
@@ -348,9 +348,9 @@ priv fn vectors_live(user_id: str) -> Map<str, Vec<f32>> needs {
         .None => return out,
     }
     if SidecarHealth.ok() {
-        let _ = PrototypeCache.ready(embedder.clone())
-        if IndexSlots.claim(user_id.clone()) {
-            SearchBackground.spawn_refresh(embedder, user_id.clone())
+        let _ = PrototypeCache.ready(embedder)
+        if IndexSlots.claim(user_id) {
+            SearchBackground.spawn_refresh(embedder, user_id)
         }
     }
     let entries: Result<Vec<Indexed>, Error> = try {
@@ -377,8 +377,8 @@ priv fn sort_live(user_id: str) -> home.SortResult needs {
     if !SidecarHealth.ok() {
         // If another pass already holds this account's indexing slot it is still working
         // (or waiting on a held sidecar), which Rust reports as Waiting rather than Failed.
-        if !IndexSlots.claim(user_id.clone()) { return home.SortResult.Waiting }
-        IndexSlots.release(user_id.clone())
+        if !IndexSlots.claim(user_id) { return home.SortResult.Waiting }
+        IndexSlots.release(user_id)
         return home.SortResult.Failed
     }
     if !web.Jobs.enter_slow(.Search) { return home.SortResult.Waiting }
@@ -438,17 +438,17 @@ pub fn start_backfill() needs { base.Settings, web.Jobs, std.sys.Clock } {
 }
 
 priv fn run_backfill_job(job_id: str, embedder: embed.Embedder) -> bool needs { web.Jobs, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, std.Log } {
-    if web.Jobs.cancelled(job_id.clone()) { return true }
-    PrototypeCache.warm(embedder.clone())
-    if web.Jobs.cancelled(job_id.clone()) { return true }
+    if web.Jobs.cancelled(job_id) { return true }
+    PrototypeCache.warm(embedder)
+    if web.Jobs.cancelled(job_id) { return true }
     IndexSlots.set_backfilling(true)
     defer IndexSlots.set_backfilling(false)
     let outcome: Result<u64, Error> = try {
-        .Ok(reindex_cancelled(job_id.clone(), embedder)?)
+        .Ok(reindex_cancelled(job_id, embedder)?)
     } catch {
         e => .Err(e),
     }
-    if web.Jobs.cancelled(job_id.clone()) { return true }
+    if web.Jobs.cancelled(job_id) { return true }
     match outcome {
         .Ok(refreshed) => std.Log.info("Library search index is up to date", [std.log.Field.Uint("refreshed", refreshed)]),
         .Err(error) => std.Log.warn("Library search backfill failed; searches will index recipes on demand", [std.log.Field.Str("error", error.message.clone())]),
@@ -463,15 +463,15 @@ priv fn job_refresh(job: web.Job) -> web.JobState needs { web.Jobs, IndexStore, 
         std.json.Bad { .. } => return web.JobState.Failed("search refresh job has an unreadable payload"),
     }
     let user_id: str = payload.user_id.clone()
-    defer IndexSlots.release(user_id.clone())
-    if web.Jobs.cancelled(job.id.clone()) { return web.JobState.Cancelled }
-    let embedder: embed.Embedder = embed.Embedder.new(payload.base_url.clone()).with_timeout(payload.timeout_ns)
+    defer IndexSlots.release(user_id)
+    if web.Jobs.cancelled(job.id) { return web.JobState.Cancelled }
+    let embedder: embed.Embedder = embed.Embedder.new(payload.base_url).with_timeout(payload.timeout_ns)
     let outcome: Result<RefreshOutcome, Error> = try {
-        .Ok(refresh_index_cancelled(job.id.clone(), embedder, .Some(user_id.clone()), std.u64.MAX)?)
+        .Ok(refresh_index_cancelled(job.id, embedder, .Some(user_id.clone()), std.u64.MAX)?)
     } catch {
         e => .Err(e),
     }
-    if web.Jobs.cancelled(job.id.clone()) { return web.JobState.Cancelled }
+    if web.Jobs.cancelled(job.id) { return web.JobState.Cancelled }
     match outcome {
         .Ok(value) => {
             std.Log.info("Library search index refreshed", [std.log.Field.Uint("refreshed", value.refreshed)])
@@ -490,9 +490,9 @@ priv fn job_folder_warm(job: web.Job) -> web.JobState needs { web.Jobs, Prototyp
     } catch {
         std.json.Bad { .. } => return web.JobState.Failed("folder warm job has an unreadable payload"),
     }
-    let embedder: embed.Embedder = embed.Embedder.new(payload.base_url.clone()).with_timeout(payload.timeout_ns)
-    PrototypeCache.warm_job(job.id.clone(), embedder)
-    if web.Jobs.cancelled(job.id.clone()) { web.JobState.Cancelled } else { web.JobState.Done("") }
+    let embedder: embed.Embedder = embed.Embedder.new(payload.base_url).with_timeout(payload.timeout_ns)
+    PrototypeCache.warm_job(job.id, embedder)
+    if web.Jobs.cancelled(job.id) { web.JobState.Cancelled } else { web.JobState.Done("") }
 }
 
 priv fn job_backfill(job: web.Job) -> web.JobState needs { web.Jobs, base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, std.Log, std.sys.Clock } {
@@ -500,7 +500,7 @@ priv fn job_backfill(job: web.Job) -> web.JobState needs { web.Jobs, base.Settin
         .Some(e) => e,
         .None => return web.JobState.Done(""),
     }
-    if run_backfill_job(job.id.clone(), embedder) { web.JobState.Cancelled } else { web.JobState.Done("") }
+    if run_backfill_job(job.id, embedder) { web.JobState.Cancelled } else { web.JobState.Done("") }
 }
 
 /// Job chain link for search refreshes, folder warm and the startup backfill.

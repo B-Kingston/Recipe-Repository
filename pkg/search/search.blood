@@ -241,7 +241,7 @@ pub fn recipe_document(title: str, description: str, blocks: Vec<recipe.Block>) 
     let step_number: u64 = 1u64
     for block in ordered {
         if block.section == "step" {
-            let text: str = squash(block.text.clone())
+            let text: str = squash(block.text)
             if text.len() > 0u64 {
                 steps.push("${step_number}. $text")
                 step_number += 1u64
@@ -271,7 +271,7 @@ pub fn tokens(text: str) -> Vec<str> {
     for word in words {
         if word.len() == 0u64 { continue }
         let lower: str = scale.lower_unicode(word)
-        if stopword(lower.clone()) { continue }
+        if stopword(lower) { continue }
         out.push(stem(lower))
     }
     out
@@ -529,11 +529,11 @@ pub fn keyword_rank(query: str, documents: Vec<(str, Vec<str>)>) -> Vec<str> {
 
 /// Staleness check: a recipe whose stored vector does not match its current document.
 pub fn stale_documents(user_id: Option<str>, all: bool) -> Vec<StaleDocument> needs { IndexStore } fails { Error } {
-    let candidates: Vec<library.IndexCandidate> = IndexStore.index_candidates(user_id.clone(), all)?
+    let candidates: Vec<library.IndexCandidate> = IndexStore.index_candidates(user_id, all)?
     let stale: Vec<StaleDocument> = []
     for candidate in candidates {
         let source: library.IndexSource = candidate.source.clone()
-        let document: str = recipe_document(source.title.clone(), source.description.clone(), source.blocks.clone())
+        let document: str = recipe_document(source.title, source.description, source.blocks)
         let stored_matches: bool = match candidate.stored {
             .Some(text) => text == document,
             .None => false,
@@ -546,7 +546,7 @@ pub fn stale_documents(user_id: Option<str>, all: bool) -> Vec<StaleDocument> ne
                 .None => false,
             }
             if !built_matches {
-                IndexStore.confirm_embedding(source.id.clone(), document, candidate.updated_at.clone())?
+                IndexStore.confirm_embedding(source.id, document, candidate.updated_at)?
             }
         }
     }
@@ -644,34 +644,34 @@ pub fn page_embedder(embedder: embed.Embedder) -> embed.Embedder {
 
 /// Embeds a user's stale recipes, up to `INLINE_REFRESH` now; the rest go to `SearchBackground`.
 pub fn refresh_user(embedder: embed.Embedder, user_id: str) -> u64 needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
-    refresh_user_with(embedder.clone(), embedder, user_id)?
+    refresh_user_with(embedder, embedder, user_id)?
 }
 
 /// As [[refresh_user]], with a page-bounded inline embedder and the full configured embedder for
 /// any work handed to a background job.
 pub fn refresh_user_with(embedder: embed.Embedder, background: embed.Embedder, user_id: str) -> u64 needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
-    if !IndexSlots.claim(user_id.clone()) {
+    if !IndexSlots.claim(user_id) {
         let stale: Vec<StaleDocument> = stale_documents(.Some(user_id.clone()), false)?
         return stale.len()
     }
-    let interactive: embed.Embedder = page_embedder(embedder.clone())
+    let interactive: embed.Embedder = page_embedder(embedder)
     let outcome: RefreshOutcome = try {
         refresh_index(interactive, .Some(user_id.clone()), INLINE_REFRESH)?
     } catch {
         e => {
-            IndexSlots.release(user_id.clone())
+            IndexSlots.release(user_id)
             spawn_background_refresh(background, user_id)
             fail e
         },
     }
-    IndexSlots.release(user_id.clone())
+    IndexSlots.release(user_id)
     if outcome.remaining == 0u64 { return 0u64 }
     spawn_background_refresh(background, user_id)
     outcome.remaining
 }
 
 priv fn spawn_background_refresh(embedder: embed.Embedder, user_id: str) needs { IndexSlots, SearchBackground } {
-    if IndexSlots.claim(user_id.clone()) {
+    if IndexSlots.claim(user_id) {
         SearchBackground.spawn_refresh(embedder, user_id)
     }
 }
@@ -692,7 +692,7 @@ pub fn search_attempt(embedder: Option<embed.Embedder>, user_id: str, query: str
 /// As [[search_attempt]], with `page` bounding the inline embedding work and `background` kept
 /// for any refresh job spawned after a timeout or leftover stale recipes.
 pub fn search_attempt_with(page: Option<embed.Embedder>, background: Option<embed.Embedder>, user_id: str, query: str) -> Outcome needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
-    if IndexStore.keyword_search_selected(user_id.clone())? {
+    if IndexStore.keyword_search_selected(user_id)? {
         return keyword_search(user_id, query)?
     }
     let some_page: embed.Embedder = match page {
@@ -703,7 +703,7 @@ pub fn search_attempt_with(page: Option<embed.Embedder>, background: Option<embe
         .Some(e) => e,
         .None => some_page.clone(),
     }
-    match ranked_with(some_page, some_background, user_id.clone(), query.clone())? {
+    match ranked_with(some_page, some_background, user_id, query)? {
         .Results(outcome) => outcome,
         .Unindexed(waiting) => {
             let out: Outcome = keyword_search(user_id, query)?
@@ -716,7 +716,7 @@ pub fn search_attempt_with(page: Option<embed.Embedder>, background: Option<embe
 /// Searches one user's library with the configured engine and BM25 fallback.
 pub fn search(embedder: Option<embed.Embedder>, user_id: str, query: str) -> Outcome needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground, std.Log } fails { Error } {
     let checked: Result<Outcome, Error> = try {
-        Result.Ok { value: search_attempt(embedder, user_id.clone(), query.clone())? }
+        Result.Ok { value: search_attempt(embedder, user_id, query)? }
     } catch {
         e => Result.Err { error: e },
     }
@@ -734,18 +734,18 @@ pub fn keyword_search(user_id: str, query: str) -> Outcome needs { IndexStore } 
     let sources: Vec<library.IndexSource> = IndexStore.index_sources(.Some(user_id.clone()))?
     let documents: Vec<(str, Vec<str>)> = Vec.with_capacity<(str, Vec<str>)>(sources.len())
     for source in sources {
-        let terms: Vec<str> = keyword_terms(source.title.clone(), source.description.clone(), source.blocks.clone())
+        let terms: Vec<str> = keyword_terms(source.title, source.description, source.blocks)
         documents.push((source.id.clone(), move terms))
     }
     Outcome { ids: keyword_rank(query, documents), notice: "" }
 }
 
 priv fn ranked(embedder: embed.Embedder, user_id: str, query: str) -> Ranked needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
-    ranked_with(embedder.clone(), embedder, user_id, query)?
+    ranked_with(embedder, embedder, user_id, query)?
 }
 
 priv fn ranked_with(embedder: embed.Embedder, background: embed.Embedder, user_id: str, query: str) -> Ranked needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground } fails { Error } {
-    let remaining: u64 = refresh_user_with(embedder.clone(), background, user_id.clone())?
+    let remaining: u64 = refresh_user_with(embedder, background, user_id)?
     let notice: str = if remaining > 0u64 { indexing_note(remaining) } else { "" }
     let entries: Vec<Indexed> = IndexStore.indexed_recipes(user_id)?
     if remaining > entries.len() {
@@ -754,7 +754,7 @@ priv fn ranked_with(embedder: embed.Embedder, background: embed.Embedder, user_i
     if entries.is_empty() {
         return Ranked.Results(Outcome { ids: [], notice })
     }
-    let query_inputs: Vec<embed.Input> = [embed.Input.Text(embed.query(query.clone()))]
+    let query_inputs: Vec<embed.Input> = [embed.Input.Text(embed.query(query))]
     let vectors: Vec<Vec<f32>> = embed_call(page_embedder(embedder), query_inputs)?
     if vectors.len() == 0u64 { fail Error { message: "embedding service returned no query vector" } }
     let vector: Vec<f32> = vectors[0u64].clone()
@@ -767,7 +767,7 @@ pub fn backfill(embedder: embed.Embedder) needs { IndexStore, embed.Embeddings, 
         std.Log.warn("The embedding service never answered; searches will index recipes on demand", [])
         return
     }
-    PrototypeCache.warm(embedder.clone())
+    PrototypeCache.warm(embedder)
     IndexSlots.set_backfilling(true)
     defer IndexSlots.set_backfilling(false)
     let outcome: Result<u64, Error> = try {
@@ -794,7 +794,7 @@ pub fn reindex(embedder: embed.Embedder) -> u64 needs { IndexStore, embed.Embedd
 
 /// `reindex` for a background job that checks cancellation between batches.
 pub fn reindex_cancelled(cancel_id: str, embedder: embed.Embedder) -> u64 needs { IndexStore, embed.Embeddings, SearchBackground, std.Log } fails { Error } {
-    if model_changed(embedder.clone())? {
+    if model_changed(embedder)? {
         std.Log.warn("The embedding model changed; every recipe is indexed again", [])
         IndexStore.clear_embeddings()?
     }

@@ -404,7 +404,7 @@ pub fn create_draft(
     expires_at: str,
 ) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let id: str = fresh_id()?
-    create_draft_as(user_id, id.clone(), recipe_json, sources_json, evidence_json, now, expires_at)?
+    create_draft_as(user_id, id, recipe_json, sources_json, evidence_json, now, expires_at)?
     id
 }
 

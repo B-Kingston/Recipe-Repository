@@ -137,7 +137,7 @@ priv fn choose_new_pair_code(taken: Set<str>) -> str needs { std.sys.Random } fa
     let chosen: str = ""
     loop {
         let code: str = new_pair_code()?
-        if pair_code_available(taken, code.clone()) {
+        if pair_code_available(taken, code) {
             chosen = code
             break
         }
@@ -150,7 +150,7 @@ pub fn insert_device(user_id: str, name: str) -> DeviceToken needs { sql.Db, std
     let token: str = new_token()?
     let id: str = fresh_id()?
     let now: str = stamp_now()
-    let hash: str = token_hash(token.clone())
+    let hash: str = token_hash(token)
     let _ = q_exec(sql"
         INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at)
         VALUES($id,$user_id,$hash,$name,$now,$now)
@@ -166,7 +166,7 @@ pub fn insert_device_checked(user_id: str, name: str, expected_hash: str) -> Opt
     let token: str = new_token()?
     let id: str = fresh_id()?
     let now: str = stamp_now()
-    let hash: str = token_hash(token.clone())
+    let hash: str = token_hash(token)
     let inserted: i64 = q_exec(sql"
         INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at)
         SELECT $id,$user_id,$hash,$name,$now,$now
@@ -180,8 +180,8 @@ pub fn insert_device_checked(user_id: str, name: str, expected_hash: str) -> Opt
 /// insert and this registration; it removes the row's hash after commit, so add first
 /// and undo here when the row is already gone.
 pub fn register_device_live(token: DeviceToken) needs { sql.Db, web.LiveTokens } fails { web.Error } {
-    let hash: str = token_hash(token.token.clone())
-    web.LiveTokens.add(.Device, hash.clone())
+    let hash: str = token_hash(token.token)
+    web.LiveTokens.add(.Device, hash)
     match lookup_device(token.token)? {
         .Some(device) => web.LiveTokens.set_owner(.Device, hash, device.user_id),
         .None => web.LiveTokens.remove(.Device, hash),
@@ -234,7 +234,7 @@ pub fn authenticate_device_list(token: str) -> Option<(SyncDevice, Vec<DeviceRow
         provide { sql.InTx(tx.id()) } {
             match authenticate_device(token)? {
                 .Some(device) => {
-                    let list: Vec<DeviceRow> = list_devices(device.user_id.clone())?
+                    let list: Vec<DeviceRow> = list_devices(device.user_id)?
                     Option.Some((device, list))
                 },
                 .None => Option.None,
@@ -311,7 +311,7 @@ pub fn revoke_devices(user_id: str) -> () needs { sql.Db } fails { web.Error } {
 /// only its hash with a 10-minute expiry, and return the code.
 pub fn create_pair_code(user_id: str) -> CreatedPairCode needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
     let now_text: str = stamp_now()
-    let now_stamp: UtcStamp = parse_utc(now_text.clone()) ?? now_utc()
+    let now_stamp: UtcStamp = parse_utc(now_text) ?? now_utc()
     let expires_at: str = format_rfc3339(add_seconds(now_stamp, PAIR_MINUTES * 60i64))
     tx_write_web<CreatedPairCode, web.Error>(|mut tx: sql.Tx| -> CreatedPairCode {
         provide { sql.InTx(tx.id()) } {
@@ -323,7 +323,7 @@ pub fn create_pair_code(user_id: str) -> CreatedPairCode needs { sql.Db, std.sys
             for i in 0..rows.len() { let _ = taken.insert(rows[i].code_hash.clone()) }
             let taken_empty: bool = taken.is_empty()
             let code: str = choose_new_pair_code(taken)?
-            let hash: str = token_hash(code.clone())
+            let hash: str = token_hash(code)
             let _ = q_exec(sql"
                 INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES($hash,$user_id,$expires_at)
             ")?
@@ -336,7 +336,7 @@ pub fn create_pair_code(user_id: str) -> CreatedPairCode needs { sql.Db, std.sys
 /// expired, used, or invalidated.
 pub fn pair_code_user_at(code_raw: str, now: str) -> Option<str> needs { sql.Db } fails { web.Error } {
     let code: str = scale.trim_unicode(code_raw)
-    if !is_pair_code(code.clone()) { return .None }
+    if !is_pair_code(code) { return .None }
     let hash: str = token_hash(code)
     let row: Option<PairUserRow> = q_opt(sql"
         SELECT user_id FROM sync_pair_codes WHERE code_hash = $hash AND expires_at > $now
@@ -359,7 +359,7 @@ pub fn pair_with_code(code_raw: str, raw_name: str) -> Option<DeviceToken> needs
     let name: str = device_name(raw_name)?
     let now_text: str = stamp_now()
     let code: str = scale.trim_unicode(code_raw)
-    if !is_pair_code(code.clone()) { return .None }
+    if !is_pair_code(code) { return .None }
     let hash: str = token_hash(code)
     tx_write_web<Option<DeviceToken>, web.Error>(|mut tx: sql.Tx| -> Option<DeviceToken> {
         provide { sql.InTx(tx.id()) } {
@@ -447,8 +447,8 @@ pub fn qr_svg_path(content: str) -> (u64, str) needs { Qr } fails { web.Error } 
 
 /// The pairing QR view: payload and `(size, path)` from the Qr service.
 pub fn pairing_view(base_url: str, code: str) -> PairingView needs { Qr } fails { web.Error } {
-    let url: str = pairing_url(base_url.clone(), code.clone())
-    let (svg_size, svg_path): (u64, str) = qr_svg_path(url.clone())?
+    let url: str = pairing_url(base_url, code)
+    let (svg_size, svg_path): (u64, str) = qr_svg_path(url)?
     PairingView {
         code: code.clone(),
         url,

@@ -80,15 +80,15 @@ priv fn opt_string(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
 priv fn parse_model(v: std.json.Value) -> Result<Model, str> {
     match v {
         .Object { .. } => {
-            let family: Option<str> = match opt_string(v.clone(), "family") {
+            let family: Option<str> = match opt_string(v, "family") {
                 .Ok(x) => x,
                 .Err(e) => return .Err(e),
             }
-            let release_date: Option<str> = match opt_string(v.clone(), "release_date") {
+            let release_date: Option<str> = match opt_string(v, "release_date") {
                 .Ok(x) => x,
                 .Err(e) => return .Err(e),
             }
-            let status: Option<str> = match opt_string(v.clone(), "status") {
+            let status: Option<str> = match opt_string(v, "status") {
                 .Ok(x) => x,
                 .Err(e) => return .Err(e),
             }
@@ -200,7 +200,7 @@ pub fn newer_model(catalog: Catalog, provider: str, current: str) -> Option<str>
         if !(date > released) { continue }
         if model.status is .Some(_) { continue }
         if !model.tool_call { continue }
-        if shape(id.clone()) != current_shape { continue }
+        if shape(id) != current_shape { continue }
         let better: bool = match best {
             .None => true,
             .Some(previous) => date > best_date || (date == best_date && id > previous),
@@ -220,11 +220,11 @@ pub fn parse_update(text: str) -> Option<Update> {
         .Object { .. } => (),
         _ => return .None,
     }
-    let current: str = match json_field(root.clone(), "current") {
+    let current: str = match json_field(root, "current") {
         .Some(.Str { value }) => value,
         _ => return .None,
     }
-    let newer: str = match json_field(root.clone(), "newer") {
+    let newer: str = match json_field(root, "newer") {
         .Some(.Str { value }) => value,
         _ => return .None,
     }
@@ -281,12 +281,12 @@ priv fn active(user_id: str) -> Option<Active> needs { sql.Db } fails { sql.Erro
     if ai_user != user_id { return .None }
     let chosen: str = settings.ai_provider(user_id)?
     // This app has no subscription models; only its own API endpoints count.
-    if settings.pi_provider_for(chosen.clone()) is .Some(_) { return .None }
+    if settings.pi_provider_for(chosen) is .Some(_) { return .None }
     let endpoint: settings.Endpoint = match settings.find_endpoint(user_id, chosen)? {
         .Some(e) => e,
         .None => return .None,
     }
-    let native: bool = settings.endpoint_has_web_search(endpoint.spec.clone(), endpoint.base_url.clone())
+    let native: bool = settings.endpoint_has_web_search(endpoint.spec, endpoint.base_url)
     let spec: str = endpoint.spec.clone()
     let provider: str = if spec == settings.OPENAI_SPEC && native {
         "openai"
@@ -313,13 +313,13 @@ priv fn active(user_id: str) -> Option<Active> needs { sql.Db } fails { sql.Erro
     } else {
         return .None
     }
-    let model: str = settings.endpoint_model(endpoint.clone())
+    let model: str = settings.endpoint_model(endpoint)
     .Some(Active { provider, model, endpoint })
 }
 
 /// The finding to show `user_id`: still about the model in use, and not dismissed.
 pub fn pending(user_id: str) -> Option<Update> needs { sql.Db } fails { sql.Error } {
-    let found: str = match settings.app_setting(user_id.clone(), FOUND_SETTING)? {
+    let found: str = match settings.app_setting(user_id, FOUND_SETTING)? {
         .Some(v) => v,
         .None => return .None,
     }
@@ -328,7 +328,7 @@ pub fn pending(user_id: str) -> Option<Update> needs { sql.Db } fails { sql.Erro
         .Some(u) => u,
         .None => return .None,
     }
-    let dismissed: Option<str> = settings.app_setting(user_id.clone(), DISMISSED_SETTING)?
+    let dismissed: Option<str> = settings.app_setting(user_id, DISMISSED_SETTING)?
     if dismissed is .Some(x) && x == update.newer { return .None }
     let current: Option<str> = match active(user_id)? {
         .Some(a) => .Some(a.model),
@@ -381,18 +381,18 @@ priv fn parse_model_ids(text: str) -> (Vec<str>, bool, str) {
     let ids: Vec<str> = []
     let more: bool = false
     let last: str = ""
-    let root: std.json.Value = match settings.parse_json(text.clone()) {
+    let root: std.json.Value = match settings.parse_json(text) {
         .Some(v) => v,
         .None => return (ids, false, last),
     }
-    let data: Option<std.json.Value> = json_field(root.clone(), "data")
+    let data: Option<std.json.Value> = json_field(root, "data")
     match data {
         .Some(.List { items }) => {
             for i in 0u64..items.len() {
                 let item: std.json.Value = items.get(i).clone()
                 match json_field(item, "id") {
                     .Some(.Str { value }) => {
-                        if scale.trim_unicode(value.clone()) != "" && !ids.contains(value.clone()) {
+                        if scale.trim_unicode(value) != "" && !ids.contains(value.clone()) {
                             ids.push(value)
                         }
                     },
@@ -402,7 +402,7 @@ priv fn parse_model_ids(text: str) -> (Vec<str>, bool, str) {
         },
         _ => (),
     }
-    match json_field(root.clone(), "has_more") {
+    match json_field(root, "has_more") {
         .Some(.Bool { value }) => more = value,
         _ => (),
     }
@@ -416,7 +416,7 @@ priv fn parse_model_ids(text: str) -> (Vec<str>, bool, str) {
 priv fn anthropic_list_request(url: str, key: str) -> https.Request {
     https.Request.get(url.clone())
         .with_header("User-Agent", "recipe-repository")
-        .with_header("x-api-key", key.clone())
+        .with_header("x-api-key", key)
         .with_header("anthropic-version", "2023-06-01")
         .with_timeouts(10_000u64, MODEL_LIST_TIMEOUT_MS)
         .with_max_response_bytes(MAX_RESPONSE_BYTES)
@@ -424,13 +424,13 @@ priv fn anthropic_list_request(url: str, key: str) -> https.Request {
 
 priv fn endpoint_models(endpoint: settings.Endpoint) -> Vec<str> needs { https.Https, std.sys.Clock } {
     let spec: str = endpoint.spec.clone()
-    let base: str = scale.trim_unicode(endpoint.base_url.clone())
-    let key: str = scale.trim_unicode(endpoint.api_key.clone())
+    let base: str = scale.trim_unicode(endpoint.base_url)
+    let key: str = scale.trim_unicode(endpoint.api_key)
     if base == "" { return [] }
     let ids: Vec<str> = []
     if spec == settings.ANTHROPIC_SPEC && key != "" {
         let after: str = ""
-        let models_url: str = anthropic_models_url(base.clone())
+        let models_url: str = anthropic_models_url(base)
         for _ in 0u64..MODEL_LIST_MAX_PAGES {
             let full: str = if after == "" {
                 "$models_url?limit=1000"
@@ -477,10 +477,10 @@ priv fn endpoint_models(endpoint: settings.Endpoint) -> Vec<str> needs { https.H
 
 priv fn check_account(user_id: str, catalog: Catalog) -> () needs { sql.Db, std.sys.Clock, https.Https } fails { sql.Error } {
     let found: str = ""
-    match active(user_id.clone())? {
+    match active(user_id)? {
         .Some(active) => {
             let current: str = active.model.clone()
-            match newer_model(catalog, active.provider, current.clone()) {
+            match newer_model(catalog, active.provider, current) {
                 .Some(newer) => {
                     let listed: bool = endpoint_models(active.endpoint).contains(newer.clone())
                     // No Pi rebuild notice in this port: only a model the
@@ -513,7 +513,7 @@ pub fn check() -> Result<(), str> needs { sql.Db, std.sys.Clock, https.Https, st
         .Err(e) => return .Err("database: $e"),
     }
     for user_id in users {
-        match (try { check_account(user_id.clone(), catalog)? }) {
+        match (try { check_account(user_id, catalog)? }) {
             .Ok(_) => (),
             .Err(e) => std.Log.warn("Newer-model check failed for an account", [std.log.Field.Str("error", std.text.show(e))]),
         }
@@ -546,7 +546,7 @@ pub layer UpdateWork: web.JobWork needs { web.JobWork, web.Jobs, https.Https, sq
     fn run(job: web.Job) -> web.JobState {
         provide { sqlite.SqlDb } {
         if job.kind != JOB_KIND { return web.JobWork.run(job) }
-        watch(job.id.clone())
+        watch(job.id)
         .Done("")
 
         }}

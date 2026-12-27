@@ -421,7 +421,7 @@ priv fn has_invalid_api_key(s: str) -> bool {
         for x in ["", "x-"] {
             for sep2 in seps {
                 let needle: str = "invalid${sep1}${x}api${sep2}key"
-                if s.contains(needle.clone()) { return true }
+                if s.contains(needle) { return true }
             }
         }
     }
@@ -435,11 +435,11 @@ priv fn is_auth_detail(detail: str) -> bool {
     low.contains("oauth refresh failed")
         || low.contains("invalid_grant")
         || low.contains("http 401")
-        || has_status_401(low.clone())
+        || has_status_401(low)
         || low.contains("authentication_error")
-        || has_invalid_api_key(low.clone())
+        || has_invalid_api_key(low)
         || low.contains("incorrect api key")
-        || has_auth_401_pair(low.clone())
+        || has_auth_401_pair(low)
         || low.contains("token_expired")
         || low.contains("authentication token is expired")
         || low.contains("authentication token has been invalidated")
@@ -450,7 +450,7 @@ priv fn is_auth_detail(detail: str) -> bool {
 /// `permission_error` is not. `detail` must already be redacted and bounded.
 pub fn http_error(status: u16, detail: str, retry_after_ms: Option<u64>) -> Error {
     let code: u64 = status.to_u64()
-    let auth: bool = code == 401u64 || is_auth_detail(detail.clone())
+    let auth: bool = code == 401u64 || is_auth_detail(detail)
     let kind: ErrorKind = if auth {
         ErrorKind.Auth
     } else if code == 429u64 {

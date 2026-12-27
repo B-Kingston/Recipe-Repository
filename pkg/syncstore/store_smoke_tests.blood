@@ -47,18 +47,18 @@ test "smoke: push a recipe, pull it, update it and delete it" {
         let _ = sqlite.migrate_embedded()?
         let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x','2026-01-01T00:00:00+00:00')", [])?
         let id: str = make_recipe_id()
-        let doc: syncmerge.PushDoc = smoke_recipe_doc(id.clone(), "Soup", "2026-01-02T00:00:00+00:00")
+        let doc: syncmerge.PushDoc = smoke_recipe_doc(id, "Soup", "2026-01-02T00:00:00+00:00")
         let outcome: PushOutcome = push("u1", [doc])?
         assert outcome.next > 0i64
         let rev: i64 = outcome.revs.get(id.clone())?
         assert rev > 0i64
-        let updated_at: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id = ?", [sql.text(id.clone())])?
+        let updated_at: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id = ?", [sql.text(id)])?
         assert updated_at == "2026-01-02T00:00:00+00:00"
         let page: ChangesPage = changes("u1", .Some("0"), .None)?
         assert page.docs.len() == 1u64
         assert page.docs[0].rev == rev
         assert page.more == false && page.reset == false
-        let blocks: i64 = sql.scalar<i64>("SELECT count(*) FROM recipe_blocks WHERE recipe_id = ?", [sql.text(id.clone())])?
+        let blocks: i64 = sql.scalar<i64>("SELECT count(*) FROM recipe_blocks WHERE recipe_id = ?", [sql.text(id)])?
         assert blocks == 2i64
         let uses: i64 = sql.scalar<i64>("SELECT count(*) FROM recipe_step_ingredients", [])?
         assert uses == 1i64
@@ -76,7 +76,7 @@ test "smoke: push a recipe, pull it, update it and delete it" {
         assert removed.next > rev
         let left: i64 = sql.scalar<i64>("SELECT count(*) FROM recipes", [])?
         assert left == 0i64
-        let deleted: i64 = sql.scalar<i64>("SELECT deleted FROM sync_docs WHERE doc_id = ?", [sql.text(id.clone())])?
+        let deleted: i64 = sql.scalar<i64>("SELECT deleted FROM sync_docs WHERE doc_id = ?", [sql.text(id)])?
         assert deleted == 1i64
     }
 }

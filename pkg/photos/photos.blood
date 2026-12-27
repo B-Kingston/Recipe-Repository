@@ -41,7 +41,7 @@ priv fn boundary_for(ctx: server.Ctx) -> str fails { web.Error } {
 
 priv fn find_owned_recipe(user_id: str, recipe_id: str) needs { sql.Db } fails { web.Error } {
     try {
-        let _ = library.find_recipe(user_id, recipe_id.clone())?
+        let _ = library.find_recipe(user_id, recipe_id)?
     } catch { e => fail sql_failure(e) }
     ()
 }
@@ -58,7 +58,7 @@ pub fn recipe_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
 pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, std.sys.Random, Images, web.Jobs } fails { web.Error } {
     let boundary: str = boundary_for(call.ctx)?
     let recipe_id: str = call.param("id")?
-    find_owned_recipe(call.session.user_id, recipe_id.clone())?
+    find_owned_recipe(call.session.user_id, recipe_id)?
     let cursor = multipart.Cursor.new(call.ctx.body(), boundary, multipart.Limits.defaults())
     let uploaded: Option<Vec<u8>> = .None
     let done: bool = false
@@ -92,7 +92,7 @@ pub fn upload_thumbnail(call: web.Call) -> server.Reply needs { sql.Db, std.sys.
         ImageError.BadImage => fail web.Error.BadRequest("That file is not an image this server can process."),
     }
     try {
-        library.set_uploaded_thumbnail(call.session.user_id, recipe_id.clone(), jpeg)?
+        library.set_uploaded_thumbnail(call.session.user_id, recipe_id, jpeg)?
     } catch { e => fail sql_failure(e) }
     redirect_recipe(recipe_id)
 }
@@ -108,16 +108,16 @@ pub fn choose_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
         .None => fail web.Error.BadRequest("The selected dish photo was not recognised."),
     }
     try {
-        library.choose_thumbnail(call.session.user_id, recipe_id.clone(), idx)?
+        library.choose_thumbnail(call.session.user_id, recipe_id, idx)?
     } catch { e => fail sql_failure(e) }
     redirect_recipe(recipe_id)
 }
 
 pub fn discard_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
     let recipe_id: str = call.param("id")?
-    find_owned_recipe(call.session.user_id, recipe_id.clone())?
+    find_owned_recipe(call.session.user_id, recipe_id)?
     try {
-        library.delete_recipe_thumbnails(recipe_id.clone())?
+        library.delete_recipe_thumbnails(recipe_id)?
     } catch { e => fail sql_failure(e) }
     redirect_recipe(recipe_id)
 }
@@ -125,7 +125,7 @@ pub fn discard_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails 
 pub fn remove_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails { web.Error } {
     let recipe_id: str = call.param("id")?
     try {
-        library.remove_recipe_thumbnail(call.session.user_id, recipe_id.clone())?
+        library.remove_recipe_thumbnail(call.session.user_id, recipe_id)?
     } catch { e => fail sql_failure(e) }
     redirect_recipe(recipe_id)
 }
@@ -133,12 +133,12 @@ pub fn remove_thumbnail(call: web.Call) -> server.Reply needs { sql.Db } fails {
 pub fn start_thumbnail_recompute(call: web.Call) -> server.Reply needs { sql.Db, PhotoJobs } fails { web.Error } {
     let recipe_id: str = call.param("id")?
     let recipe = try {
-        library.find_recipe(call.session.user_id, recipe_id.clone())?
+        library.find_recipe(call.session.user_id, recipe_id)?
     } catch { e => fail sql_failure(e) }
     if !PhotoJobs.thumbs_enabled() {
         fail web.Error.BadRequest("Dish-photo frame picking is disabled on this server.")
     }
-    let sources = try { library.sources(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let sources = try { library.sources(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
     let video_url: str = match PhotoJobs.social_source(sources) {
         .Some(u) => u,
         .None => fail web.Error.BadRequest("This recipe has no social-video source to re-pick frames from."),
@@ -146,23 +146,23 @@ pub fn start_thumbnail_recompute(call: web.Call) -> server.Reply needs { sql.Db,
     if !PhotoJobs.ready() {
         fail web.Error.Internal("Photo jobs are not provided.")
     }
-    let _ = PhotoJobs.start_recompute(call.session.user_id, recipe_id.clone(), recipe.title, video_url)
+    let _ = PhotoJobs.start_recompute(call.session.user_id, recipe_id, recipe.title, video_url)
     redirect_recipe(recipe_id)
 }
 
 pub fn start_moment_capture(call: web.Call) -> server.Reply needs { sql.Db, PhotoJobs } fails { web.Error } {
     let recipe_id: str = call.param("id")?
-    find_owned_recipe(call.session.user_id, recipe_id.clone())?
+    find_owned_recipe(call.session.user_id, recipe_id)?
     if !PhotoJobs.embedder_available() {
         fail web.Error.BadRequest("Video step moments need the embedding service (EMBEDDING_URL).")
     }
     let enabled: bool = try {
-        settings.step_moments_enabled(call.session.user_id.clone())?
+        settings.step_moments_enabled(call.session.user_id)?
     } catch { e => fail sql_failure(e) }
     if !enabled {
         fail web.Error.BadRequest("Video step moments are turned off in Settings.")
     }
-    let sources = try { library.sources(call.session.user_id, recipe_id.clone())? } catch { e => fail sql_failure(e) }
+    let sources = try { library.sources(call.session.user_id, recipe_id)? } catch { e => fail sql_failure(e) }
     let video_url: str = match PhotoJobs.social_source(sources) {
         .Some(u) => u,
         .None => fail web.Error.BadRequest("This recipe has no social-video source to find step moments in."),
@@ -170,7 +170,7 @@ pub fn start_moment_capture(call: web.Call) -> server.Reply needs { sql.Db, Phot
     if !PhotoJobs.ready() {
         fail web.Error.Internal("Photo jobs are not provided.")
     }
-    let _ = PhotoJobs.start_moments(call.session.user_id, recipe_id.clone(), video_url)
+    let _ = PhotoJobs.start_moments(call.session.user_id, recipe_id, video_url)
     redirect_recipe(recipe_id)
 }
 

@@ -51,15 +51,15 @@ pub layer MediaPages: web.Feature needs {
 
 pub fn import_run_page(call: web.Call) -> server.Reply needs { RunStore, pages.Pages } fails { web.Error } {
     let run_id: str = call.param("run_id")?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id.clone(), "import", run_id.clone()) {
+    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "import", run_id) {
         Option.Some { value: s } => s,
         Option.None => fail web.Error.NotFound,
     }
     if snap.states.is_empty() { fail web.Error.NotFound }
     let frames_base: str = "/ai/import/${run_id}/frames"
     let first: DebugUrlState = duplicate_state(snap.states[0].clone())
-    let retry: str = retry_url(first.source_url.clone())
-    let evidence: views.DebugUrlView = debug_url_view(duplicate_state(first.clone()), frames_base, 0u64)
+    let retry: str = retry_url(first.source_url)
+    let evidence: views.DebugUrlView = debug_url_view(duplicate_state(first), frames_base, 0u64)
     let finished: bool = snap.pending == 0u64
     let sources: Vec<views.ImportSourceView> = import_sources(first, snap.meta.channels, finished)
     let draft_url: Option<str> = match snap.draft_id {
@@ -114,7 +114,7 @@ fn parse_since(call: web.Call) -> u64 fails { web.Error } {
 pub fn import_events(call: web.Call) -> server.Reply needs { RunStore } fails { web.Error } {
     let run_id: str = call.param("run_id")?
     let since: u64 = parse_since(call)?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id.clone(), "import", run_id) {
+    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "import", run_id) {
         Option.Some { value: s } => s,
         Option.None => fail web.Error.NotFound,
     }
@@ -134,10 +134,10 @@ pub fn import_events(call: web.Call) -> server.Reply needs { RunStore } fails { 
 }
 
 pub fn run_frame(snap: RunSnapshot, url_index: u64, file: str) -> server.Reply needs { std.sys.Fs } fails { web.Error } {
-    if !valid_frame_file(file.clone()) || url_index >= snap.meta.urls.len() {
+    if !valid_frame_file(file) || url_index >= snap.meta.urls.len() {
         fail web.Error.NotFound
     }
-    let frames: str = std.path.join(snap.meta.dir.clone(), "frames")
+    let frames: str = std.path.join(snap.meta.dir, "frames")
     let dir: str = std.path.join(frames, "$url_index")
     let path: str = std.path.join(dir, file)
     let bytes: Vec<u8> = try {
@@ -153,7 +153,7 @@ pub fn run_frame(snap: RunSnapshot, url_index: u64, file: str) -> server.Reply n
 
 fn parse_index(call: web.Call) -> u64 fails { web.Error } {
     let text: str = call.param("url_index")?
-    match parse_since_number(text.clone()) {
+    match parse_since_number(text) {
         std.Result.Ok { value: n } => n,
         std.Result.Err { error: _ } => fail web.Error.Rejected { status: 400u16, message: "Invalid URL: Cannot parse value at index 1 with value `$text` to a `u64`" },
     }
@@ -163,7 +163,7 @@ pub fn import_frame(call: web.Call) -> server.Reply needs { RunStore, std.sys.Fs
     let run_id: str = call.param("run_id")?
     let index: u64 = parse_index(call)?
     let file: str = call.param("file")?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id.clone(), "import", run_id) {
+    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "import", run_id) {
         Option.Some { value: s } => s,
         Option.None => fail web.Error.NotFound,
     }
@@ -174,7 +174,7 @@ pub fn media_debug_frame(call: web.Call) -> server.Reply needs { RunStore, std.s
     let run_id: str = call.param("run_id")?
     let index: u64 = parse_index(call)?
     let file: str = call.param("file")?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id.clone(), "debug", run_id) {
+    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "debug", run_id) {
         Option.Some { value: s } => s,
         Option.None => fail web.Error.NotFound,
     }
@@ -187,7 +187,7 @@ fn debug_page_response(
     urls_value: str,
 ) -> server.Reply needs { RunStore, pages.Pages, std.sys.Clock } fails { web.Error } {
     let now: u64 = std.sys.Clock.now()
-    let raw: Vec<RunSummary> = RunStore.list_owner(call.session.user_id.clone(), "debug")
+    let raw: Vec<RunSummary> = RunStore.list_owner(call.session.user_id, "debug")
     // Newest first, stable on equal instants.
     let order: Vec<u64> = Vec.with_capacity(raw.len())
     for i in 0..raw.len() { order.push(i) }
@@ -238,7 +238,7 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
     prune_runs()
     let form: web.Form = call.form()?
     let raw_urls: str = form.need("urls")?
-    let (urls, errors): (Vec<str>, Vec<str>) = parse_debug_urls(raw_urls.clone())
+    let (urls, errors): (Vec<str>, Vec<str>) = parse_debug_urls(raw_urls)
     let error: str = ""
     for i in 0..errors.len() {
         if error.len() > 0u64 { error.push(" ") }
@@ -253,12 +253,12 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
     let run_id: str = base.new_id()?
     let dir: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-media-debug-${run_id}")
     for index in 0..urls.len() {
-        let frames: str = std.path.join(std.path.join(dir.clone(), "frames"), "$index")
+        let frames: str = std.path.join(std.path.join(dir, "frames"), "$index")
         match media.create_private_dir(frames) {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error: e } => {
-                try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
-                let detail: str = media.io_error_text(e.kind, e.path.clone())
+                try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+                let detail: str = media.io_error_text(e.kind, e.path)
                 fail web.Error.Internal("Could not create the debug directory: $detail")
             },
         }
@@ -274,15 +274,15 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
         notes: "",
         created_ns: now,
     }
-    match insert_run(run_id.clone(), meta) {
+    match insert_run(run_id, meta) {
         AddOutcome.Added { evicted } => cleanup_run_dirs(evicted),
         AddOutcome.Full { evicted } => {
             cleanup_run_dirs(evicted)
-            try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
             return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
         },
         AddOutcome.Exists => {
-            try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
             return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
         },
     }
@@ -297,7 +297,7 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
         .Started => (),
         _ => {
             match RunStore.remove(run_id) { Option.Some { value: m } => cleanup_run_dirs([m]), Option.None => () }
-            try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
             return debug_page_response(call, "There are already several media jobs running. Wait for one to finish.", raw_urls)?
         },
     }
@@ -306,7 +306,7 @@ pub fn media_debug_start(call: web.Call) -> server.Reply needs {
 
 pub fn media_debug_run_page(call: web.Call) -> server.Reply needs { RunStore, pages.Pages } fails { web.Error } {
     let run_id: str = call.param("run_id")?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id.clone(), "debug", run_id.clone()) {
+    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "debug", run_id) {
         Option.Some { value: s } => s,
         Option.None => fail web.Error.NotFound,
     }
@@ -314,7 +314,7 @@ pub fn media_debug_run_page(call: web.Call) -> server.Reply needs { RunStore, pa
     let finished: bool = snap.pending == 0u64
     let urls: Vec<views.DebugUrlView> = Vec.with_capacity(snap.states.len())
     for i in 0..snap.states.len() {
-        urls.push(debug_url_view(duplicate_state(snap.states[i].clone()), frames_base.clone(), i))
+        urls.push(debug_url_view(duplicate_state(snap.states[i].clone()), frames_base, i))
     }
     let view: views.MediaDebugRunView = views.MediaDebugRunView {
         account_menu: Option.None,
@@ -335,23 +335,23 @@ pub fn start_import(
 ) -> str needs {
     web.Jobs, RunStore, media.Cleaner, std.sys.Clock, std.sys.Fs, std.sys.Random, media.MediaEnv,
 } fails { web.Error } {
-    if char_count(notes.clone()) > media.MAX_IMPORT_NOTES_CHARS {
+    if char_count(notes) > media.MAX_IMPORT_NOTES_CHARS {
         fail web.Error.BadRequest("Keep the text around the video link under 4000 characters.")
     }
     if !channels.any() {
         fail web.Error.BadRequest("Tick at least one source under Video options: caption, speech, or on-screen text.")
     }
     let source_url: str = media.canonical_social_url(raw_url)?
-    try { media.Cleaner.ensure_cleaner(owner.clone())? } catch { e => fail e }
-    try { media.Cleaner.ensure_ai(owner.clone())? } catch { e => fail e }
+    try { media.Cleaner.ensure_cleaner(owner)? } catch { e => fail e }
+    try { media.Cleaner.ensure_ai(owner)? } catch { e => fail e }
     prune_runs()
     let run_id: str = base.new_id()?
     let dir: str = std.path.join(media.MediaEnv.values().temp_dir, "kindle-recipes-media-import-${run_id}")
-    let frames_dir: str = std.path.join(std.path.join(dir.clone(), "frames"), "0")
+    let frames_dir: str = std.path.join(std.path.join(dir, "frames"), "0")
     match media.create_private_dir(frames_dir) {
         std.Result.Ok { value: _ } => (),
         std.Result.Err { error: e } => {
-            let detail: str = media.io_error_text(e.kind, e.path.clone())
+            let detail: str = media.io_error_text(e.kind, e.path)
             fail web.Error.Internal("Could not create the import progress directory: $detail")
         },
     }
@@ -367,15 +367,15 @@ pub fn start_import(
         notes: notes.clone(),
         created_ns: now,
     }
-    match insert_run(run_id.clone(), meta) {
+    match insert_run(run_id, meta) {
         AddOutcome.Added { evicted } => cleanup_run_dirs(evicted),
         AddOutcome.Full { evicted } => {
             cleanup_run_dirs(evicted)
-            try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
             fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
         },
         AddOutcome.Exists => {
-            try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
             fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
         },
     }
@@ -390,7 +390,7 @@ pub fn start_import(
         .Started => run_id,
         _ => {
             match RunStore.remove(run_id) { Option.Some { value: m } => cleanup_run_dirs([m]), Option.None => () }
-            try { std.sys.Fs.remove_tree(dir.clone())? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
             fail web.Error.BadRequest("There are already several media jobs running. Wait for one to finish and try again.")
         },
     }
@@ -421,9 +421,9 @@ pub fn start_recompute_job(
     video_url: str,
 ) -> bool needs { web.Jobs, std.sys.Random, media.MediaEnv } {
     let key: str = "thumbnails/${recipe_id}"
-    if web.Jobs.busy(key.clone()) { return false }
+    if web.Jobs.busy(key) { return false }
     let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }
-    let payload: str = thumbnail_payload(recipe_id.clone(), title, video_url)
+    let payload: str = thumbnail_payload(recipe_id, title, video_url)
     match web.Jobs.start(web.NewJob {
         id: job_id, owner: user_id.clone(), kind: "thumbnails",
         lane: web.Lane.Upkeep, payload, key,
@@ -439,9 +439,9 @@ pub fn start_moments_job(
     video_url: str,
 ) -> bool needs { web.Jobs, std.sys.Random, media.MediaEnv } {
     let key: str = "moments/${recipe_id}"
-    if web.Jobs.busy(key.clone()) { return false }
+    if web.Jobs.busy(key) { return false }
     let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }
-    let payload: str = moments_payload(recipe_id.clone(), video_url)
+    let payload: str = moments_payload(recipe_id, video_url)
     match web.Jobs.start(web.NewJob {
         id: job_id, owner: user_id.clone(), kind: "moments",
         lane: web.Lane.Upkeep, payload, key,
@@ -461,7 +461,7 @@ pub fn photo_embedder_available() -> bool needs { media.Ranker } {
 
 /// A deleted account's runs disappear with their retained frames (Rust `forget_media_runs`).
 pub fn forget_owner(owner: str) needs { RunStore, web.Jobs, std.sys.Fs } {
-    web.Jobs.forget_owner(owner.clone())
+    web.Jobs.forget_owner(owner)
     let gone: Vec<RunMeta> = RunStore.remove_owner(owner)
     cleanup_run_dirs(gone)
 }

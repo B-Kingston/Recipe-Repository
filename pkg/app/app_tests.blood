@@ -318,7 +318,7 @@ priv const PROBE_TOKEN: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 priv fn seed_probe_account() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: str = base.stamp()
-    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x',?1)", [sql.text(now.clone())])?
+    let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x',?1)", [sql.text(now)])?
     let _ = sql.exec(
         "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,'u1',?2,'2099-01-01T00:00:00+00:00')",
         [sql.text(web.token_hash(PROBE_TOKEN)), sql.text(now)],
@@ -601,7 +601,7 @@ test "MediaVideoImport starts a media import run" {
             mediatext.MediaChannels { description: true, audio: false, ocr: false },
         )?
         assert id.len() > 0u64
-        match mediapages.RunStore.get_owned("u1", "import", id.clone()) {
+        match mediapages.RunStore.get_owned("u1", "import", id) {
             Option.Some { value: snap } => assert snap.meta.urls[0] == "https://www.instagram.com/p/ABC123/",
             Option.None => assert false,
         }

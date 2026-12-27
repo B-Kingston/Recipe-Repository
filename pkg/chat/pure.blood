@@ -169,8 +169,8 @@ priv fn convert_item(item: textdiff.ItemChange) -> views.ItemChange {
     views.ItemChange {
         kind: textdiff.ItemKind.as_str(item.kind),
         place: item.place.clone(),
-        words: convert_segments(item.words.clone()),
-        uses: convert_segments(item.uses.clone()),
+        words: convert_segments(item.words),
+        uses: convert_segments(item.uses),
         moved_from: item.moved_from.clone(),
     }
 }
@@ -270,9 +270,9 @@ pub fn chat_prompt(
     for i in 0u64..end {
         let row: library.ChatMessage = thread[i].clone()
         if row.role == "user" {
-            earlier.push("Cook: ${textdiff.clip(row.content.clone(), MAX_HISTORY_ROW_CHARS)}")
+            earlier.push("Cook: ${textdiff.clip(row.content, MAX_HISTORY_ROW_CHARS)}")
         } else if row.role == "assistant" && row.status == "done" {
-            let line: str = "Assistant: ${textdiff.clip(row.content.clone(), MAX_HISTORY_ROW_CHARS)}"
+            let line: str = "Assistant: ${textdiff.clip(row.content, MAX_HISTORY_ROW_CHARS)}"
             if !row.offer.is_empty() {
                 line.push(" [Offered as a button: ${row.offer}]")
             }
@@ -328,8 +328,8 @@ pub fn chat_library(
         let has_photo: bool = note.photo_jpeg is Option.Some { .. }
         notes_out.push(aiwire.ChatNote {
             version: note.version,
-            created_at: library.display_timestamp(note.created_at.clone()),
-            text: textdiff.clip(note.body.clone(), MAX_CHAT_NOTE_CHARS),
+            created_at: library.display_timestamp(note.created_at),
+            text: textdiff.clip(note.body, MAX_CHAT_NOTE_CHARS),
             has_photo,
             photo,
         })

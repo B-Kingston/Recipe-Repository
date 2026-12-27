@@ -379,8 +379,8 @@ pub fn filing_choice_shown(choice: views.FilingChoice) -> str {
 
 /// "Desserts & sweets · French", or empty when neither is known.
 pub fn filing_summary(f: views.Filing) -> str {
-    let folder: str = filing_choice_shown(f.folder.clone())
-    let cuisine: str = filing_choice_shown(f.cuisine.clone())
+    let folder: str = filing_choice_shown(f.folder)
+    let cuisine: str = filing_choice_shown(f.cuisine)
     let out: str = ""
     if folder != "" && folder != OTHER_CUISINE.name {
         out.push(folder)
@@ -411,7 +411,7 @@ pub fn filing(user_id: str, recipe_id: str) -> views.Filing needs { sql.Db, Sear
         .Some(_) => library.recipe_vector(recipe_id)?,
         .None => .None,
     }
-    let folder_auto: Option<Folder> = automatic(.Dishes, vector.clone(), prototypes.clone())
+    let folder_auto: Option<Folder> = automatic(.Dishes, vector, prototypes)
     let cuisine_auto: Option<Folder> = automatic(.Cuisines, vector, prototypes)
     views.Filing {
         folder: filing_choice(.Dishes, pin.folder, folder_auto),

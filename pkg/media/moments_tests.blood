@@ -107,7 +107,7 @@ test "music_only_audio_falls_back_to_frames" {
 // src/tests/moments.rs: a_weak_spoken_step_takes_its_frame_only_between_its_spoken_neighbours
 test "a_weak_spoken_step_takes_its_frame_only_between_its_spoken_neighbours" {
     let steps: Vec<Vec<f32>> = [norm_axis(0u64, 0.3f32), norm_axis(1u64, 0.3f32), norm_axis(2u64, 0.3f32)]
-    assert weak_case(steps.clone(), 20.0f64) == [
+    assert weak_case(steps, 20.0f64) == [
         (0u64, 6u64, library.MomentKind.Audio),
         (1u64, 20u64, library.MomentKind.Frame),
         (2u64, 30u64, library.MomentKind.Audio),
@@ -177,9 +177,9 @@ test "stills_spread_over_an_audio_window_and_around_a_frame" {
     let available: Vec<u64> = Vec.new()
     for n in 0..21u64 { available.push(n * 2u64) }
     let audio = library.StepMoment { step_index: 0u64, seconds: 18u64, source: library.MomentKind.Audio }
-    assert stills_around(available.clone(), audio) == [20u64, 24u64, 28u64]
+    assert stills_around(available, audio) == [20u64, 24u64, 28u64]
     let frame = library.StepMoment { step_index: 0u64, seconds: 10u64, source: library.MomentKind.Frame }
-    assert stills_around(available.clone(), frame) == [8u64, 10u64, 12u64]
+    assert stills_around(available, frame) == [8u64, 10u64, 12u64]
     let end = library.StepMoment { step_index: 0u64, seconds: 40u64, source: library.MomentKind.Frame }
     assert stills_around(available, end) == [38u64, 40u64]
 }

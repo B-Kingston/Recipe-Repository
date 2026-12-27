@@ -52,7 +52,7 @@ pub fn sort_library(call: web.Call) -> server.Reply needs { Sorter, web.Jobs } f
     if !Sorter.available() { return server.flash_redirect("/", "sort_failed") }
     if !web.Jobs.enter_slow(web.SlowWork.Search) { return server.flash_redirect("/", "sort_failed") }
     defer web.Jobs.leave_slow(web.SlowWork.Search)
-    match Sorter.sort(call.session.user_id.clone()) {
+    match Sorter.sort(call.session.user_id) {
         .Sorted => server.Reply.redirect("/"),
         .Waiting => server.flash_redirect("/", "sort_waiting"),
         .Failed => server.flash_redirect("/", "sort_failed"),
@@ -66,15 +66,15 @@ pub fn update_filing(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clo
     let raw_cuisine: str = form.get("cuisine") ?? ""
     let folder: str = scale.trim_unicode(raw_folder)
     let cuisine: str = scale.trim_unicode(raw_cuisine)
-    if folder != "" && Shelf.Dishes.pinnable(folder.clone()) is .None {
+    if folder != "" && Shelf.Dishes.pinnable(folder) is .None {
         fail web.Error.BadRequest("Unknown folder.")
     }
-    if cuisine != "" && Shelf.Cuisines.pinnable(cuisine.clone()) is .None {
+    if cuisine != "" && Shelf.Cuisines.pinnable(cuisine) is .None {
         fail web.Error.BadRequest("Unknown cuisine.")
     }
     let recipe_id: str = call.param("id")?
     try {
-        library.set_recipe_pin(call.session.user_id, recipe_id.clone(), folder, cuisine)?
+        library.set_recipe_pin(call.session.user_id, recipe_id, folder, cuisine)?
     } catch { e => fail sql_failure(e) }
     server.Reply.redirect("/recipes/$recipe_id")
 }
@@ -122,7 +122,7 @@ priv fn sort_a_to_z(mut cards: Vec<library.LibraryCard>) {
     let entries: Vec<SortEntry> = Vec.with_capacity(n)
     let i: u64 = 0u64
     for card in move taken {
-        entries.push(SortEntry { key: library.a_to_z_sort_key(card.title.clone()), index: i, card: move card })
+        entries.push(SortEntry { key: library.a_to_z_sort_key(card.title), index: i, card: move card })
         i += 1u64
     }
     entries.sort_by { a, b =>
@@ -148,10 +148,10 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
     web.validate_query(fields, ["q", "folder"], [])?
     let raw_q: str = fields.get("q") ?? ""
     let query: str = normalize_query(raw_q)
-    let view: Option<Shelf> = try { library_view(user_id.clone())? } catch { e => fail sql_failure(e) }
-    let in_group: bool = try { library.in_group(user_id.clone())? } catch { e => fail sql_failure(e) }
-    let group_view: bool = in_group && { let gv: bool = try { group_view_selected(user_id.clone())? } catch { e => fail sql_failure(e) }; gv }
-    let cards: Vec<library.LibraryCard> = try { library.library_cards(user_id.clone())? } catch { e => fail sql_failure(e) }
+    let view: Option<Shelf> = try { library_view(user_id)? } catch { e => fail sql_failure(e) }
+    let in_group: bool = try { library.in_group(user_id)? } catch { e => fail sql_failure(e) }
+    let group_view: bool = in_group && { let gv: bool = try { group_view_selected(user_id)? } catch { e => fail sql_failure(e) }; gv }
+    let cards: Vec<library.LibraryCard> = try { library.library_cards(user_id)? } catch { e => fail sql_failure(e) }
     let total: u64 = cards.len()
     let open: Option<(Shelf, Folder)> = if query == "" {
         match fields.get("folder") {
@@ -167,14 +167,14 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
     let stack_rows: Vec<views.Stack> = []
     let open_folder: Option<views.OpenFolder> = .None
     if query != "" {
-        let outcome: SearchResult = Search.find(user_id.clone(), query.clone())
+        let outcome: SearchResult = Search.find(user_id, query)
         let by_id: Map<str, library.LibraryCard> = Map.new<str, library.LibraryCard>()
         let dup_cards: Vec<library.LibraryCard> = cards.clone()
         for card in move dup_cards { let cid: str = card.id.clone(); by_id.insert(move cid, move card) }
         let found: Vec<library.LibraryCard> = []
-        match match_query(query.clone()) {
+        match match_query(query) {
             .Some((shelf, folder)) => {
-                let filed: Map<str, str> = try { shelve(user_id.clone(), shelf)? } catch { e => fail sql_failure(e) }
+                let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail sql_failure(e) }
                 let members: Vec<library.LibraryCard> = []
                 for card in cards {
                     if filed.lookup(card.id.clone()) is .Some(slug) && slug == folder.slug {
@@ -199,7 +199,7 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
     } else {
         match open {
             .Some((shelf, folder)) => {
-                let filed: Map<str, str> = try { shelve(user_id.clone(), shelf)? } catch { e => fail sql_failure(e) }
+                let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail sql_failure(e) }
                 let members: Vec<library.LibraryCard> = []
                 for card in cards {
                     if filed.lookup(card.id.clone()) is .Some(slug) && slug == folder.slug {
@@ -224,14 +224,14 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
                     notice = "Couldn’t reach the sorting service. Try again shortly."
                 }
                 if group_view {
-                    let shared: Vec<library.LibraryCard> = try { library.group_cards(user_id.clone())? } catch { e => fail sql_failure(e) }
+                    let shared: Vec<library.LibraryCard> = try { library.group_cards(user_id)? } catch { e => fail sql_failure(e) }
                     sort_a_to_z(mut shared)
                     recipes = shared
                 } else {
                     match view {
                         .Some(shelf) => {
                             if total > 0u64 {
-                                let filed: Map<str, str> = try { shelve(user_id.clone(), shelf)? } catch { e => fail sql_failure(e) }
+                                let filed: Map<str, str> = try { shelve(user_id, shelf)? } catch { e => fail sql_failure(e) }
                                 stack_rows = home.stacks(shelf, filed, cards)
                             } else {
                                 let plain: Vec<library.LibraryCard> = cards
@@ -250,13 +250,13 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
         }
     }
     try {
-        library.attach_ingredients(user_id.clone(), mut recipes)?
+        library.attach_ingredients(user_id, mut recipes)?
     } catch { e => fail sql_failure(e) }
     library.stamp_added(mut recipes)
     let update: Option<views.ModelUpdate> = .None
     if query == "" && open_folder is .None {
         let found: Option<model_updates.Update> = try {
-            model_updates.pending(user_id.clone())?
+            model_updates.pending(user_id)?
         } catch { e => fail sql_failure(e) }
         match found {
             .Some(u) => {
@@ -291,7 +291,7 @@ pub fn home_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter,
 }
 
 pub fn library_page(call: web.Call) -> server.Reply needs { sql.Db, Search, Sorter, pages.Pages } fails { web.Error } {
-    let onboarding: bool = try { needs_ai_onboarding(call.session.user_id.clone())? } catch { e => fail sql_failure(e) }
+    let onboarding: bool = try { needs_ai_onboarding(call.session.user_id)? } catch { e => fail sql_failure(e) }
     if onboarding {
         return server.Reply.redirect("/onboarding")
     }

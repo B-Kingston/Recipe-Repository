@@ -195,11 +195,11 @@ test "real_video_yields_diverse_decodable_candidates" {
             return
         }
         let root: str = std.path.join(MediaEnv.values().temp_dir, "kindle-recipes-thumbs-test-1")
-        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
-        defer cleanup_dir(root.clone())
-        let video: str = std.path.join(root.clone(), "clip.mp4")
-        encode_fixture(video.clone())
-        let probe = match probe_video(video.clone()) {
+        match create_private_dir(root) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer cleanup_dir(root)
+        let video: str = std.path.join(root, "clip.mp4")
+        encode_fixture(video)
+        let probe = match probe_video(video) {
             std.Result.Ok { value: p } => p,
             std.Result.Err { error: _ } => { assert false; mediatext.VideoProbe { width: 0u32, height: 0u32, frame_rate: 0.0f64, duration_seconds: Option.None } },
         }
@@ -208,7 +208,7 @@ test "real_video_yields_diverse_decodable_candidates" {
         let deadline: u64 = deadline_after_secs(120u64)
         let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
         let candidates: Vec<library.ThumbCandidate> = extract_thumbnails_impl(
-            video, probe, root.clone(), [], Option.Some { value: 12u64 }, "", false, mut warnings, deadline, "", cancel,
+            video, probe, root, [], Option.Some { value: 12u64 }, "", false, mut warnings, deadline, "", cancel,
         )
         std.tasks.CancelSource.close(move cancel)
         assert !candidates.is_empty()
@@ -233,11 +233,11 @@ test "rotated_phone_video_is_cropped_in_display_orientation" {
             return
         }
         let root: str = std.path.join(MediaEnv.values().temp_dir, "kindle-recipes-thumbs-test-2")
-        match create_private_dir(root.clone()) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
-        defer cleanup_dir(root.clone())
-        let flat: str = std.path.join(root.clone(), "flat.mp4")
-        let rotated: str = std.path.join(root.clone(), "rotated.mp4")
-        encode_fixture(flat.clone())
+        match create_private_dir(root) { std.Result.Ok { value: _ } => (), std.Result.Err { error: _ } => () }
+        defer cleanup_dir(root)
+        let flat: str = std.path.join(root, "flat.mp4")
+        let rotated: str = std.path.join(root, "rotated.mp4")
+        encode_fixture(flat)
         // ffmpeg 5 records rotation from stream metadata; ffmpeg 8 only accepts the
         // display-rotation input option. Try the metadata form first, then the newer form.
         let args: Vec<str> = ["-i", flat.clone(), "-c", "copy", "-metadata:s:v:0", "rotate=90", rotated.clone()]
@@ -245,21 +245,21 @@ test "rotated_phone_video_is_cropped_in_display_orientation" {
             std.Result.Ok { value: _ } => (),
             std.Result.Err { error: _ } => assert false,
         }
-        let rotated_ok: bool = match probe_video(rotated.clone()) {
+        let rotated_ok: bool = match probe_video(rotated) {
             std.Result.Ok { value: p } => p.width == 360u32 && p.height == 640u32,
             std.Result.Err { error: _ } => false,
         }
         if !rotated_ok {
             let cleanup: Vec<str> = Vec.new()
             let _ = cleanup
-            let _ = try { std.sys.Fs.remove(rotated.clone())? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove(rotated)? } catch { std.sys.IoError { .. } => () }
             let args2: Vec<str> = ["-display_rotation", "90", "-i", flat.clone(), "-c", "copy", rotated.clone()]
             match run_ffmpeg(args2.view_of(), 120_000_000_000u64, 1_048_576u64) {
                 std.Result.Ok { value: _ } => (),
                 std.Result.Err { error: _ } => assert false,
             }
         }
-        let probe = match probe_video(rotated.clone()) {
+        let probe = match probe_video(rotated) {
             std.Result.Ok { value: p } => p,
             std.Result.Err { error: _ } => { assert false; mediatext.VideoProbe { width: 0u32, height: 0u32, frame_rate: 0.0f64, duration_seconds: Option.None } },
         }
@@ -267,7 +267,7 @@ test "rotated_phone_video_is_cropped_in_display_orientation" {
         let warnings: Vec<str> = Vec.new()
         let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
         let candidates = extract_thumbnails_impl(
-            rotated, probe, root.clone(), [], Option.Some { value: 12u64 }, "", false, mut warnings,
+            rotated, probe, root, [], Option.Some { value: 12u64 }, "", false, mut warnings,
             deadline_after_secs(120u64), "", cancel,
         )
         std.tasks.CancelSource.close(move cancel)

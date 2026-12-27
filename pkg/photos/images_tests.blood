@@ -133,13 +133,13 @@ test "trailing data after the first image keeps every accepted format working" {
     assert library.image_demuxer(webp.view_of()) == Option.Some { value: "webp_pipe" }
     assert library.image_demuxer(gif.view_of()) == Option.Some { value: "gif_pipe" }
     // First bytes decide only: motion photos and edits carry extra data behind the image.
-    let with_mp4: Vec<u8> = appended(jpeg.clone(), std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of())
-    let with_jpeg: Vec<u8> = appended(jpeg.clone(), jpeg.view_of())
-    let with_padding: Vec<u8> = appended(jpeg.clone(), [0u8, 0u8, 0u8, 0x55u8, 0xAAu8])
+    let with_mp4: Vec<u8> = appended(jpeg, std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of())
+    let with_jpeg: Vec<u8> = appended(jpeg, jpeg.view_of())
+    let with_padding: Vec<u8> = appended(jpeg, [0u8, 0u8, 0u8, 0x55u8, 0xAAu8])
     let without_eoi: Vec<u8> = jpeg[0..jpeg.len() - 2u64].to_vec()
-    let png_tail: Vec<u8> = appended(png_bytes.clone(), std.bytes.of_str("junk after png").view_of())
-    let webp_tail: Vec<u8> = appended(webp.clone(), std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of())
-    let gif_tail: Vec<u8> = appended(gif.clone(), std.bytes.of_str("trailing gif data").view_of())
+    let png_tail: Vec<u8> = appended(png_bytes, std.bytes.of_str("junk after png").view_of())
+    let webp_tail: Vec<u8> = appended(webp, std.bytes.of_str("\x00\x00\x00\x18ftypmp42").view_of())
+    let gif_tail: Vec<u8> = appended(gif, std.bytes.of_str("trailing gif data").view_of())
     for sample in [with_mp4.view_of(), with_jpeg.view_of(), with_padding.view_of(), without_eoi.view_of(), png_tail.view_of(), webp_tail.view_of(), gif_tail.view_of()] {
         assert library.is_supported_image(sample)
     }

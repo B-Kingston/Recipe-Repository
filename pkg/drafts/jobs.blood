@@ -79,7 +79,7 @@ pub fn create_generated_draft_as(
 ) -> str needs {
     sql.Db, std.Log, std.sys.Clock, std.sys.Random, aiworker.Worker,
 } fails { web.Error } {
-    let evidence: bool = !scale.trim_unicode(evidence_json.clone()).is_empty()
+    let evidence: bool = !scale.trim_unicode(evidence_json).is_empty()
     let input: aiworker.GenerateInput = aiworker.GenerateInput {
         user_id: user_id.clone(),
         prompt: prompt.clone(),
@@ -108,7 +108,7 @@ pub fn create_generated_draft_as(
         if draft_id == "" {
             library.create_draft(user_id, recipe_json, sources_json, evidence_json, now, expires_at)?
         } else {
-            library.create_draft_as(user_id, draft_id.clone(), recipe_json, sources_json, evidence_json, now, expires_at)?
+            library.create_draft_as(user_id, draft_id, recipe_json, sources_json, evidence_json, now, expires_at)?
         }
     } catch {
         sql.Error.NotFound => fail web.Error.NotFound,
@@ -124,23 +124,23 @@ priv fn run_draft_job(job: web.Job) -> str needs {
         .Some(v) => v,
         .None => fail web.Error.Internal("a draft job payload was not JSON"),
     }
-    let user_id: str = field_str(payload.clone(), "user_id")
-    let prompt: str = field_str(payload.clone(), "prompt")
-    let evidence_json: str = field_str(payload.clone(), "evidence_json")
-    let title: str = field_str(payload.clone(), "attribution_title")
-    let url: str = field_str(payload.clone(), "attribution_url")
-    let draft_id: str = field_str(payload.clone(), "draft_id")
+    let user_id: str = field_str(payload, "user_id")
+    let prompt: str = field_str(payload, "prompt")
+    let evidence_json: str = field_str(payload, "evidence_json")
+    let title: str = field_str(payload, "attribution_title")
+    let url: str = field_str(payload, "attribution_url")
+    let draft_id: str = field_str(payload, "draft_id")
     let alter_from: str = field_str(payload, "alter_from")
     let attribution: Option<recipe.Source> = if title.is_empty() && url.is_empty() {
         Option.None
     } else {
         Option.Some { value: recipe.Source { title, url } }
     }
-    let id: str = create_generated_draft_as(user_id.clone(), prompt, evidence_json, attribution, job.id.clone(), draft_id)?
+    let id: str = create_generated_draft_as(user_id, prompt, evidence_json, attribution, job.id, draft_id)?
     if alter_from != "" {
-        try { library.copy_draft_thumbnails(alter_from.clone(), id.clone())? } catch { e => fail base.db_error("copying draft thumbnails", e) }
-        try { library.copy_draft_moment_pool(alter_from, id.clone())? } catch { e => fail base.db_error("copying draft moments", e) }
-        MomentMatcher.on_new_draft(user_id, id.clone())
+        try { library.copy_draft_thumbnails(alter_from, id)? } catch { e => fail base.db_error("copying draft thumbnails", e) }
+        try { library.copy_draft_moment_pool(alter_from, id)? } catch { e => fail base.db_error("copying draft moments", e) }
+        MomentMatcher.on_new_draft(user_id, id)
     }
     encode_ok(id)
 }

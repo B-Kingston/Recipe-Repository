@@ -138,7 +138,7 @@ pub fn cleaner_configured(user_id: str) -> bool needs { sql.Db, std.Log } {
 pub fn social_source_url(sources: Vec<recipe.Source>) -> Option<str> {
     for source in sources {
         let ok: Option<str> = try {
-            Option.Some(mediatext.canonical_social_url(source.url.clone())?)
+            Option.Some(mediatext.canonical_social_url(source.url)?)
         } catch {
             mediatext.UrlError.TooLong => Option.None,
             mediatext.UrlError.Invalid => Option.None,

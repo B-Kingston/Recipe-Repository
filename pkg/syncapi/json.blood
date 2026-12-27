@@ -431,7 +431,7 @@ priv fn json_pair_object(src: [u8], at: u64) -> (str, str, u64) fails { web.Erro
             device_name = value
             pos = after_val
         } else {
-            pos = json_skip_value(src, colon + 1u64, key.clone())?
+            pos = json_skip_value(src, colon + 1u64, key)?
         }
         let sep: u64 = json_skip_ws(src, pos)
         if sep >= src.len { fail json_eof(src, sep, "") }
@@ -534,7 +534,7 @@ priv fn json_login_object(src: [u8], at: u64) -> (str, str, str, u64) fails { we
             device_name = v
             pos = after
         } else {
-            pos = json_skip_value(src, colon + 1u64, key.clone())?
+            pos = json_skip_value(src, colon + 1u64, key)?
         }
         let sep: u64 = json_skip_ws(src, pos)
         if sep >= src.len { fail json_eof(src, sep, "") }
@@ -657,7 +657,7 @@ priv fn json_parse_push_doc_object(src: [u8], at: u64, base: str) -> (syncmerge.
                 pos = after
             }
         } else {
-            pos = json_skip_value(src, colon + 1u64, key.clone())?
+            pos = json_skip_value(src, colon + 1u64, key)?
         }
         let sep: u64 = json_skip_ws(src, pos)
         if sep >= src.len { fail json_eof(src, sep, base) }
@@ -785,7 +785,7 @@ pub fn parse_push_request(src: [u8]) -> Vec<syncmerge.PushDoc> fails { web.Error
                 docs = v
                 pos = after
             } else {
-                pos = json_skip_value(src, colon + 1u64, key.clone())?
+                pos = json_skip_value(src, colon + 1u64, key)?
             }
             let sep: u64 = json_skip_ws(src, pos)
             if sep >= src.len { fail json_eof(src, sep, "") }

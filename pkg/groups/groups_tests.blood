@@ -59,7 +59,7 @@ priv fn account(name: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Er
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let _ = sql.exec(
         "INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,?2,'',?3)",
-        [sql.text(id.clone()), sql.text(name.clone()), sql.text(base.stamp_of(now))],
+        [sql.text(id), sql.text(name), sql.text(base.stamp_of(now))],
     )?
     let token: str = name.clone()
     let pad: str = "a".repeat(43u64 - token.len)
@@ -68,7 +68,7 @@ priv fn account(name: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Er
     let _ = sql.exec(
         "INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,?2,?3,?4)",
         [
-            sql.text(accounts.token_hash(token.clone())),
+            sql.text(accounts.token_hash(token)),
             sql.text(id),
             sql.text(base.stamp_of(now)),
             sql.text(base.stamp_of(std.time.Timestamp { ns: expires_ns })),
@@ -81,15 +81,15 @@ priv fn insert_group_members(members: [str], at: u64, group: str) needs { sql.Db
     if at >= members.len { return }
     let _ = sql.exec(
         "INSERT INTO group_members(user_id,group_id,joined_at) VALUES(?1,?2,?3)",
-        [sql.text(members[at].clone()), sql.text(group.clone()), sql.text(base.stamp())],
+        [sql.text(members[at].clone()), sql.text(group), sql.text(base.stamp())],
     )?
     insert_group_members(members, at + 1u64, group)?
 }
 
 priv fn form_group(members: [str]) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, web.Error } {
     let group: str = base.new_id()?
-    let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES(?1,?2)", [sql.text(group.clone()), sql.text(base.stamp())])?
-    insert_group_members(members, 0u64, group.clone())?
+    let _ = sql.exec("INSERT INTO account_groups(id,created_at) VALUES(?1,?2)", [sql.text(group), sql.text(base.stamp())])?
+    insert_group_members(members, 0u64, group)?
     group
 }
 
@@ -106,13 +106,13 @@ priv fn connect_codex(user_id: str) needs { sql.Db, std.sys.Clock } fails { sql.
     let _ = sql.exec(
         "INSERT INTO ai_endpoints(id,user_id,name,spec,base_url,api_key,model,created_at,updated_at)
          VALUES(?1,?2,'OpenAI','openai','https://api.openai.com/v1','sk-test','','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')",
-        [sql.text(id.clone()), sql.text(user_id.clone())],
+        [sql.text(id), sql.text(user_id)],
     )?
     settings.set_app_setting(user_id, "ai_provider", id)?
 }
 
 priv fn disconnect_ai(user_id: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql.exec("DELETE FROM ai_endpoints WHERE user_id=?1", [sql.text(user_id.clone())])?
+    let _ = sql.exec("DELETE FROM ai_endpoints WHERE user_id=?1", [sql.text(user_id)])?
     let _ = sql.exec("DELETE FROM app_settings WHERE user_id=?1 AND key='ai_provider'", [sql.text(user_id)])?
 }
 
@@ -307,21 +307,21 @@ test "without_mail_an_invite_shows_its_link_and_stores_only_hashes" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice: str = account("alice")?
-        let res: http.TestRes = invite_route(alice.clone(), "Jane.Doe@Example.com")
+        let res: http.TestRes = invite_route(alice, "Jane.Doe@Example.com")
         assert res.status == 200u16
         let page: str = text_of(res)
         assert page.contains("Copy this link and send it yourself.")
         assert page.contains("Invite for J***@Example.com —")
         assert !page.contains("Jane.Doe")
-        let token: str = link_token(page.clone(), "http://recipes.local:3000")
+        let token: str = link_token(page, "http://recipes.local:3000")
 
         let rows: Vec<TestInviteRow> = sql.query_as<TestInviteRow>("SELECT token_hash, email_masked, inviter_id FROM group_invites", [])?
         assert rows.len() == 1u64
-        assert rows[0u64].token_hash == accounts.token_hash(token.clone())
+        assert rows[0u64].token_hash == accounts.token_hash(token)
         assert rows[0u64].email_masked == "J***@Example.com"
         assert rows[0u64].inviter_id == "alice-id"
         let stored: str = every_stored_text()?
-        assert !stored.contains(token.clone())
+        assert !stored.contains(token)
         assert !scale.lower_unicode(stored).contains("jane.doe")
 
         // The pending invite is listed by the panel, masked, never with the token.
@@ -331,7 +331,7 @@ test "without_mail_an_invite_shows_its_link_and_stores_only_hashes" {
         assert !p.invites[0u64].email.contains(token)
 
         // Inviting the same address again replaces the earlier link.
-        let res2: http.TestRes = invite_route(alice.clone(), "jane.doe@example.com")
+        let res2: http.TestRes = invite_route(alice, "jane.doe@example.com")
         let page2: str = text_of(res2)
         let second: str = link_token(page2, "http://recipes.local:3000")
         assert second != token
@@ -355,7 +355,7 @@ test "bad_addresses_and_too_many_invites_are_refused" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice: str = account("alice")?
-        let bad: http.TestRes = invite_route(alice.clone(), "not-an-address")
+        let bad: http.TestRes = invite_route(alice, "not-an-address")
         assert bad.status == 200u16
         assert text_of(bad).contains("Enter an email address like name@example.com.")
         assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
@@ -366,7 +366,7 @@ test "bad_addresses_and_too_many_invites_are_refused" {
         let id: str = str_of("SELECT id FROM group_invites LIMIT 1", [])?
         let cancel: http.TestRes = send(post_form("/settings/group/invites/${id}/cancel", Option.Some(alice.clone()), ""))
         assert cancel.status == 303u16
-        let res: http.TestRes = invite_route(alice.clone(), "one-more@example.com")
+        let res: http.TestRes = invite_route(alice, "one-more@example.com")
         let page: str = text_of(res)
         assert page.contains("You have sent 20 invites today.")
         assert !page.contains("recipes.local:3000/invites/")
@@ -396,7 +396,7 @@ test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
         let alice: str = account("alice")?
         let bob: str = account("bob")?
         let carol: str = account("carol")?
-        let page: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let page: str = text_of(invite_route(alice, "bob@example.com"))
         let token: str = link_token(page, "http://recipes.local:3000")
 
         let own_page: str = text_of(send(get_req("/invites/${token}", Option.Some(alice.clone()))))
@@ -420,7 +420,7 @@ test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
         assert text_of(used).contains("This invite has ended")
         assert group_of_route("carol-id")? is .None
 
-        let page2: str = text_of(invite_route(bob.clone(), "carol@example.com"))
+        let page2: str = text_of(invite_route(bob, "carol@example.com"))
         let token2: str = link_token(page2, "http://recipes.local:3000")
         let _ = send(post_form("/invites/${token2}/accept", Option.Some(carol.clone()), ""))
         assert group_of_route("carol-id")? == Option.Some(g.clone())
@@ -430,7 +430,7 @@ test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
 
         // An existing member sees the member page, and accepting an invite to the
         // group they already belong to consumes it.
-        let page_member: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let page_member: str = text_of(invite_route(alice, "bob@example.com"))
         let token_member: str = link_token(page_member, "http://recipes.local:3000")
         let member_view: str = text_of(send(get_req("/invites/${token_member}", Option.Some(bob.clone()))))
         assert member_view.contains("bob is already in alice’s group.")
@@ -457,7 +457,7 @@ test "declining_cancelling_and_expiry_end_an_invite" {
         let _ = sqlite.migrate_embedded()?
         let alice: str = account("alice")?
         let bob: str = account("bob")?
-        let page: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let page: str = text_of(invite_route(alice, "bob@example.com"))
         let token: str = link_token(page, "http://recipes.local:3000")
         let anon_page: str = text_of(send(get_req("/invites/${token}", Option.None)))
         assert anon_page.contains("Create account and join")
@@ -467,7 +467,7 @@ test "declining_cancelling_and_expiry_end_an_invite" {
         assert count_one("SELECT COUNT(*) FROM group_invites", [])? == 0i64
         assert group_of_route("alice-id")? is .None
 
-        let page2: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let page2: str = text_of(invite_route(alice, "bob@example.com"))
         let token2: str = link_token(page2, "http://recipes.local:3000")
         let id: str = str_of("SELECT id FROM group_invites", [])?
         let wrong: http.TestRes = send(post_form("/settings/group/invites/${id}/cancel", Option.Some(bob.clone()), ""))
@@ -477,7 +477,7 @@ test "declining_cancelling_and_expiry_end_an_invite" {
         let gone_page: str = text_of(send(get_req("/invites/${token2}", Option.Some(bob.clone()))))
         assert gone_page.contains("This invite has ended")
 
-        let page3: str = text_of(invite_route(alice.clone(), "bob@example.com"))
+        let page3: str = text_of(invite_route(alice, "bob@example.com"))
         let token3: str = link_token(page3, "http://recipes.local:3000")
         let _ = sql.exec("UPDATE group_invites SET expires_at = '2026-01-01T00:00:00+00:00'", [])?
         let declined_expired: http.TestRes = send(post_form("/invites/${token3}/decline", Option.None, ""))
@@ -507,7 +507,7 @@ test "a_signed_out_visitor_can_create_an_account_through_an_invite" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice: str = account("alice")?
-        let page: str = text_of(invite_route(alice.clone(), "dana@example.com"))
+        let page: str = text_of(invite_route(alice, "dana@example.com"))
         let token: str = link_token(page, "http://recipes.local:3000")
 
         let short_res: http.TestRes = send(post_form("/invites/${token}/signup", Option.None, "username=dana&password=short&confirm_password=short"))
@@ -518,14 +518,14 @@ test "a_signed_out_visitor_can_create_an_account_through_an_invite" {
 
         let res: http.TestRes = send(post_form("/invites/${token}/signup", Option.None, "username=dana&password=dana-secret&confirm_password=dana-secret"))
         assert res.status == 303u16 && location(res) == "/settings#settings-group"
-        let session: str = cookie_set(res.clone(), "recipe_session") ?? ""
+        let session: str = cookie_set(res, "recipe_session") ?? ""
         assert session != ""
-        assert set_cookies(res.clone()).contains("recipe_flash=group_joined")
+        assert set_cookies(res).contains("recipe_flash=group_joined")
         let dana_id: str = str_of("SELECT id FROM users WHERE username='dana'", [])?
         assert dana_id != ""
-        assert group_of_route(dana_id.clone())? == group_of_route("alice-id")?
-        assert group_of_route(dana_id.clone())? is .Some(_)
-        let p: views.GroupPanel = panel(dana_id.clone(), "", extras_default())?
+        assert group_of_route(dana_id)? == group_of_route("alice-id")?
+        assert group_of_route(dana_id)? is .Some(_)
+        let p: views.GroupPanel = panel(dana_id, "", extras_default())?
         assert p.members.len() == 2u64
 
         let used: http.TestRes = send(post_form("/invites/${token}/signup", Option.None, "username=eve&password=eve-secret1&confirm_password=eve-secret1"))
@@ -551,7 +551,7 @@ test "an_account_in_another_group_must_leave_it_first" {
         let carol: str = account("carol")?
         let _dave: str = account("dave")?
         let _ = form_group(["carol-id", "dave-id"])?
-        let page: str = text_of(invite_route(alice.clone(), "carol@example.com"))
+        let page: str = text_of(invite_route(alice, "carol@example.com"))
         let token: str = link_token(page, "http://recipes.local:3000")
         let invite_page: str = text_of(send(get_req("/invites/${token}", Option.Some(carol.clone()))))
         assert invite_page.contains("carol is already in another group")
@@ -587,9 +587,9 @@ test "leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group" {
         let group: str = form_group(["alice-id", "bob-id", "carol-id"])?
         connect_codex("alice-id")?
         connect_codex("bob-id")?
-        grant_ai(group.clone(), "alice-id", "carol-id", "2026-01-01T00:00:00+00:00")?
-        grant_ai(group.clone(), "bob-id", "carol-id", "2026-02-01T00:00:00+00:00")?
-        grant_ai(group.clone(), "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        grant_ai(group, "alice-id", "carol-id", "2026-01-01T00:00:00+00:00")?
+        grant_ai(group, "bob-id", "carol-id", "2026-02-01T00:00:00+00:00")?
+        grant_ai(group, "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
         seed_recipe("alice-id", "alice-soup", true)?
         seed_recipe("bob-id", "bob-stew", true)?
         assert settings.ai_account("carol-id")? == "alice-id"
@@ -632,7 +632,7 @@ test "leaving deletes grants both ways and unshares the leaver's recipes" {
         let group: str = form_group(["alice-id", "bob-id"])?
         connect_codex("alice-id")?
         connect_codex("bob-id")?
-        grant_ai(group.clone(), "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        grant_ai(group, "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
         seed_recipe("alice-id", "alice-soup", true)?
         seed_recipe("bob-id", "bob-stew", true)?
         // Call through the account-deletion transaction hook.
@@ -702,8 +702,8 @@ test "ai_resolution_prefers_own_then_the_chosen_or_earliest_grant" {
         let group: str = form_group(["alice-id", "bob-id", "carol-id"])?
         connect_codex("alice-id")?
         connect_codex("bob-id")?
-        grant_ai(group.clone(), "bob-id", "carol-id", "2026-02-01T00:00:00+00:00")?
-        grant_ai(group.clone(), "alice-id", "carol-id", "2026-03-01T00:00:00+00:00")?
+        grant_ai(group, "bob-id", "carol-id", "2026-02-01T00:00:00+00:00")?
+        grant_ai(group, "alice-id", "carol-id", "2026-03-01T00:00:00+00:00")?
         assert settings.ai_account("carol-id")? == "bob-id"
         let p: views.GroupPanel = panel("carol-id", "", extras_default())?
         assert p.received.len() == 2u64
@@ -813,12 +813,12 @@ test "the_api_key_and_full_addresses_never_reach_logs_or_pages" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice: str = account("alice")?
-        let res: http.TestRes = invite_route(alice.clone(), "jane.doe@example.com")
+        let res: http.TestRes = invite_route(alice, "jane.doe@example.com")
         assert res.status == 200u16
         let page: str = text_of(res)
         assert page.contains("Copy this link and send it yourself.")
-        let token: str = link_token(page.clone(), "http://recipes.local:3000")
-        let bad: http.TestRes = invite_route(alice.clone(), "bad address@example.com")
+        let token: str = link_token(page, "http://recipes.local:3000")
+        let bad: http.TestRes = invite_route(alice, "bad address@example.com")
         let refused: str = text_of(bad)
         let p: views.GroupPanel = panel("alice-id", "", extras_default())?
         let _ = p.invites.len()
@@ -880,7 +880,7 @@ test "no_mail_recovery_routes_match_rust" {
         let email_post: http.TestRes = send(post_form("/settings/email", Option.Some(alice.clone()), "email=x@example.com"))
         assert email_post.status == 404u16
         let email_bad: http.TestRes = send(http.TestReq.post("/settings/email").host("recipes.local:3000")
-            .header("Cookie", alice.clone())
+            .header("Cookie", alice)
             .header("Content-Type", "application/json").body_text("{}"))
         assert email_bad.status == 415u16
     }
@@ -899,7 +899,7 @@ test "shown_link_uses_public_base_url_when_set_and_host_otherwise" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice: str = account("alice")?
-        let page: str = text_of(invite_route(alice.clone(), "jane@example.com"))
+        let page: str = text_of(invite_route(alice, "jane@example.com"))
         assert page.contains("https://reciperepository.app/invites/")
         assert link_base(public_base_url("ftp://wrong.example"), Option.Some("host.example:3000")) == "http://host.example:3000"
         assert link_base(public_base_url("https://reciperepository.app///"), Option.None) == "https://reciperepository.app"
@@ -922,16 +922,16 @@ test "prune_invites_keeps_live_invites_and_recent_sends" {
         let _ = sql.exec(
             "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at)
              VALUES('live','h-live','alice-id','eh','l***@example.test',?1,'2099-01-01T00:00:00+00:00')",
-            [sql.text(now.clone())],
+            [sql.text(now)],
         )?
         let _ = sql.exec(
             "INSERT INTO group_invites(id,token_hash,inviter_id,email_hash,email_masked,created_at,expires_at)
              VALUES('dead','h-dead','alice-id','eh2','d***@example.test',?1,'2020-01-01T00:00:00+00:00')",
-            [sql.text(now.clone())],
+            [sql.text(now)],
         )?
         let _ = sql.exec(
             "INSERT INTO group_invite_sends(id,user_id,sent_at) VALUES('recent','alice-id',?1)",
-            [sql.text(now.clone())],
+            [sql.text(now)],
         )?
         let _ = sql.exec(
             "INSERT INTO group_invite_sends(id,user_id,sent_at) VALUES('old','alice-id','2020-01-01T00:00:00+00:00')",
@@ -977,11 +977,11 @@ test "leave_deletes_grants_in_both_directions" {
         let _b: str = account("bob")?
         let _c: str = account("carol")?
         let group: str = form_group(["alice-id", "bob-id", "carol-id"])?
-        grant_ai(group.clone(), "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
-        grant_ai(group.clone(), "bob-id", "alice-id", "2026-01-02T00:00:00+00:00")?
-        grant_ai(group.clone(), "carol-id", "alice-id", "2026-01-03T00:00:00+00:00")?
-        grant_ai(group.clone(), "alice-id", "carol-id", "2026-01-04T00:00:00+00:00")?
-        grant_ai(group.clone(), "bob-id", "carol-id", "2026-01-05T00:00:00+00:00")?
+        grant_ai(group, "alice-id", "bob-id", "2026-01-01T00:00:00+00:00")?
+        grant_ai(group, "bob-id", "alice-id", "2026-01-02T00:00:00+00:00")?
+        grant_ai(group, "carol-id", "alice-id", "2026-01-03T00:00:00+00:00")?
+        grant_ai(group, "alice-id", "carol-id", "2026-01-04T00:00:00+00:00")?
+        grant_ai(group, "bob-id", "carol-id", "2026-01-05T00:00:00+00:00")?
         let done: Result<(), sql.Error> = try {
             sql.tx_write(|mut tx: sql.Tx| -> () {
                 provide { sql.InTx(tx.id()) } {

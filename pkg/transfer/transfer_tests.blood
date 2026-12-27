@@ -231,7 +231,7 @@ test "src/tests/transfer.rs photo versions chat and notes round trip between acc
         seed_user("ann")?
         seed_user("bob")?
         let text: str = file_of(full_recipe())
-        let r = import_text("ann", text.clone())?
+        let r = import_text("ann", text)?
         assert r is .Ok(_)
         let id: str = first_recipe_id("ann")?
         let response: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_ANN))
@@ -240,25 +240,25 @@ test "src/tests/transfer.rs photo versions chat and notes round trip between acc
         let r2 = import_text("bob", exported)?
         assert r2 is .Ok(_)
         let bob: str = first_recipe_id("bob")?
-        let photo: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id=?", [sql.text(bob.clone())])?
+        let photo: Option<Vec<u8>> = sql.scalar_opt<Vec<u8>>("SELECT thumbnail_jpeg FROM recipes WHERE id=?", [sql.text(bob)])?
         let bytes: Vec<u8> = match photo { .Some(v) => v, .None => [] }
         assert bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8
-        let vers = sql.query_as<VersionLabelRow>("SELECT version,label FROM recipe_versions WHERE recipe_id=? ORDER BY version", [sql.text(bob.clone())])?
+        let vers = sql.query_as<VersionLabelRow>("SELECT version,label FROM recipe_versions WHERE recipe_id=? ORDER BY version", [sql.text(bob)])?
         assert vers.len() == 4u64
         assert vers[0u64].version == 1i64 && vers[0u64].label == "Recipe created with AI"
         assert vers[1u64].version == 4i64 && vers[1u64].label == "Chat: Less salt"
         assert vers[2u64].version == 5i64 && vers[2u64].label == "Imported from JSON"
         assert vers[3u64].version == 6i64 && vers[3u64].label == "Imported from JSON"
-        let last: i64 = sql.scalar<i64>("SELECT last_version FROM recipe_version_counters WHERE recipe_id=?", [sql.text(bob.clone())])?
+        let last: i64 = sql.scalar<i64>("SELECT last_version FROM recipe_version_counters WHERE recipe_id=?", [sql.text(bob)])?
         assert last == 6i64
-        let chats = sql.query_as<ChatCheckRow>("SELECT id,role,change_state,proposal_json,proposal_base,sources_json FROM recipe_chat_messages WHERE recipe_id=? ORDER BY rowid", [sql.text(bob.clone())])?
+        let chats = sql.query_as<ChatCheckRow>("SELECT id,role,change_state,proposal_json,proposal_base,sources_json FROM recipe_chat_messages WHERE recipe_id=? ORDER BY rowid", [sql.text(bob)])?
         assert chats.len() == 3u64
         assert chats[0u64].role == "user" && chats[1u64].role == "assistant" && chats[2u64].role == "change"
         assert chats[1u64].change_state == "applied"
         for c in chats { assert c.proposal_json == "" && c.proposal_base == "" }
         assert chats[1u64].sources_json.contains("https://example.com/salt")
         assert chats[0u64].sources_json == ""
-        let notes = sql.query_as<NoteCheckRow>("SELECT version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id FROM recipe_notes WHERE recipe_id=? ORDER BY created_at", [sql.text(bob.clone())])?
+        let notes = sql.query_as<NoteCheckRow>("SELECT version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id FROM recipe_notes WHERE recipe_id=? ORDER BY created_at", [sql.text(bob)])?
         assert notes.len() == 3u64
         assert notes[0u64].version is .None && notes[0u64].body == "Lovely." && !notes[0u64].has_photo
         assert notes[1u64].version == .Some(4i64) && notes[1u64].body == "" && notes[1u64].has_photo
@@ -295,8 +295,8 @@ test "src/tests/transfer.rs pending answers and proposals do not travel" {
         let r = import_text("ann", file_of(r#"{"title":"Soup"}"#))?
         assert r is .Ok(_)
         let id: str = first_recipe_id("ann")?
-        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,change_state,proposal_json,proposal_base,created_at) VALUES('m1','ann',?,'assistant','pending','','{\"secret\":1}','base',?)", [sql.text(id.clone()), sql.text(NOW)])?
-        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,change_state,proposal_json,proposal_base,created_at) VALUES('m2','ann',?,'assistant','done','ready','{\"secret\":1}','base',?)", [sql.text(id.clone()), sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,change_state,proposal_json,proposal_base,created_at) VALUES('m1','ann',?,'assistant','pending','','{\"secret\":1}','base',?)", [sql.text(id), sql.text(NOW)])?
+        let _ = sql.exec("INSERT INTO recipe_chat_messages(id,user_id,recipe_id,role,status,change_state,proposal_json,proposal_base,created_at) VALUES('m2','ann',?,'assistant','done','ready','{\"secret\":1}','base',?)", [sql.text(id), sql.text(NOW)])?
         let res: http.TestRes = http.call_exchange(get_req("/recipes/$id/export", TOKEN_ANN))
         let exported: str = text_of(res)
         assert !exported.contains("secret")
@@ -306,7 +306,7 @@ test "src/tests/transfer.rs pending answers and proposals do not travel" {
 }
 
 priv fn refused_saves_nothing(recipe: str, expected: str) needs { sql.Db, photos.Images, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    let result = import_text("ann", file_of(recipe.clone()))?
+    let result = import_text("ann", file_of(recipe))?
     match result {
         .Err(errors) => assert errors == [expected.clone()],
         .Ok(_) => assert false,

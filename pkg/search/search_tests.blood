@@ -53,13 +53,13 @@ priv fn stale_ids(items: Vec<StaleDocument>) -> Vec<str> {
 
 priv fn store_unit(stale: StaleDocument) -> () needs { IndexStore } fails { Error } {
     let vector: Vec<f32> = unit_axis(0u64)
-    IndexStore.store_embedding(stale.id.clone(), stale.document.clone(), vector, stale.updated_at.clone())?
+    IndexStore.store_embedding(stale.id, stale.document, vector, stale.updated_at)?
 }
 
 priv fn seed_search_db() needs { TestIndexCtrl } {
     let now: str = "2026-01-01T00:00:00+00:00"
-    TestIndexCtrl.add_recipe("r", "u1", "Test", "A quick supper", now.clone())
-    TestIndexCtrl.add_recipe("other", "u2", "Other", "", now.clone())
+    TestIndexCtrl.add_recipe("r", "u1", "Test", "A quick supper", now)
+    TestIndexCtrl.add_recipe("other", "u2", "Other", "", now)
 }
 
 // src/tests/search.rs: rank_keeps_only_scores_within_the_cutoff_of_the_best
@@ -129,7 +129,7 @@ test "src/tests/search.rs a_recipe_without_content_embeds_its_title_alone" {
 test "src/tests/search.rs the_document_is_capped_in_bytes_on_a_character_boundary" {
     let blocks: Vec<recipe.Block> = []
     let long: str = repeat_chars("é", 7000u64)
-    let document: str = recipe_document(repeat_chars("T", 300u64), long, blocks.clone())
+    let document: str = recipe_document(repeat_chars("T", 300u64), long, blocks)
     let expected: str = "title: ${repeat_chars("T", 200u64)} | text: ${repeat_chars("é", 3000u64)}"
     assert document == expected
     let odd: str = "a${repeat_chars("é", 5000u64)}"
@@ -182,7 +182,7 @@ test "src/tests/search.rs only_the_full_check_rebuilds_documents_of_unedited_rec
     provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
         seed_search_db()
         for stale in stale_documents(.None, false)? {
-            store_unit(stale.clone())?
+            store_unit(stale)?
         }
         TestIndexCtrl.set_embedding_document("r", "an older format")
         assert stale_documents(.None, false)?.len() == 0u64
@@ -208,7 +208,7 @@ test "src/tests/search.rs storing_a_vector_for_a_deleted_or_since_edited_recipe_
     provide { std.sys.Clock.Live, std.Log.Null, std.tasks.PoolTasks, embed.Embeddings.Test, IndexStore.Memory, IndexSlots.Memory, SearchBackground.Inline } {
         seed_search_db()
         let vector: Vec<f32> = unit_axis(0u64)
-        IndexStore.store_embedding("gone", "document", vector.clone(), "2026-01-01T00:00:00+00:00")?
+        IndexStore.store_embedding("gone", "document", vector, "2026-01-01T00:00:00+00:00")?
         let stale: Vec<StaleDocument> = stale_documents(.Some("u1"), false)?
         TestIndexCtrl.set_recipe_text("r", "Edited", "A quick supper", "t1")
         IndexStore.store_embedding(stale[0u64].id.clone(), stale[0u64].document.clone(), vector, stale[0u64].updated_at.clone())?
@@ -265,10 +265,10 @@ test "src/tests/search.rs singular_and_plural_meet_on_one_word" {
     for pair in pairs { assert tokens(pair.0) == tokens(pair.1) }
     let no_blocks: Vec<recipe.Block> = []
     let docs: Vec<(str, Vec<str>)> = [
-        doc_of("cookies", "Chocolate chip cookies", "", no_blocks.clone()),
+        doc_of("cookies", "Chocolate chip cookies", "", no_blocks),
         doc_of("brownies", "Fudgy brownies", "", no_blocks),
     ]
-    assert keyword_rank("cookie", docs.clone()) == ["cookies"]
+    assert keyword_rank("cookie", docs) == ["cookies"]
     assert keyword_rank("brownie", docs) == ["brownies"]
 }
 
@@ -287,13 +287,13 @@ test "src/tests/search.rs keyword_rank_finds_words_anywhere_and_ranks_title_matc
     let no_blocks: Vec<recipe.Block> = []
     let docs: Vec<(str, Vec<str>)> = [
         doc_of("salad", "Fattoush", "A bread salad.", steps),
-        doc_of("rub", "Sumac rub", "", no_blocks.clone()),
+        doc_of("rub", "Sumac rub", "", no_blocks),
         doc_of("dip", "Dip", "", ingredients),
-        doc_of("cake", "Cake", "A sponge.", no_blocks.clone()),
+        doc_of("cake", "Cake", "A sponge.", no_blocks),
     ]
-    assert keyword_rank("Sumac", docs.clone()) == ["rub", "dip", "salad"]
-    assert keyword_rank("the and of", docs.clone()).len() == 0u64
-    assert keyword_rank("saffron", docs.clone()).len() == 0u64
+    assert keyword_rank("Sumac", docs) == ["rub", "dip", "salad"]
+    assert keyword_rank("the and of", docs).len() == 0u64
+    assert keyword_rank("saffron", docs).len() == 0u64
     let empty: Vec<(str, Vec<str>)> = []
     assert keyword_rank("sumac", empty).len() == 0u64
 }
@@ -302,9 +302,9 @@ test "src/tests/search.rs keyword_rank_finds_words_anywhere_and_ranks_title_matc
 test "src/tests/search.rs keyword_rank_prefers_recipes_matching_more_and_rarer_words" {
     let no_blocks: Vec<recipe.Block> = []
     let docs: Vec<(str, Vec<str>)> = [
-        doc_of("both", "Chicken and rice", "", no_blocks.clone()),
-        doc_of("chicken", "Roast chicken", "", no_blocks.clone()),
-        doc_of("rice", "Rice pudding", "", no_blocks.clone()),
+        doc_of("both", "Chicken and rice", "", no_blocks),
+        doc_of("chicken", "Roast chicken", "", no_blocks),
+        doc_of("rice", "Rice pudding", "", no_blocks),
         doc_of("soup", "Soup", "Chicken stock.", no_blocks),
     ]
     let ranked: Vec<str> = keyword_rank("chicken rice", docs)
@@ -329,7 +329,7 @@ test "src/tests/search.rs web_addresses_are_left_out_of_what_is_indexed" {
     assert squash("see https://example.com/thai-curry now") == "see now"
     assert squash("  plain   words ") == "plain words"
     let no_blocks: Vec<recipe.Block> = []
-    let document: str = recipe_document("Tomato rice", "Leftover rice ([pbs.org](https://www.pbs.org/spanish-rice))", no_blocks.clone())
+    let document: str = recipe_document("Tomato rice", "Leftover rice ([pbs.org](https://www.pbs.org/spanish-rice))", no_blocks)
     assert !document.contains("spanish")
     let terms: Vec<str> = keyword_terms("Tomato rice", "From https://example.com/spanish-rice", no_blocks)
     let found: bool = false
@@ -345,10 +345,10 @@ test "src/tests/search.rs while_another_pass_indexes_a_library_a_search_only_cou
         embed.TestCtrl.set_model(1u64)
         let embedder: embed.Embedder = embed.Embedder.new("http://fake")
         assert IndexSlots.claim("held-user")
-        assert refresh_user(embedder.clone(), "held-user")? == 2u64
+        assert refresh_user(embedder, "held-user")? == 2u64
         assert embed.TestCtrl.texts().len() == 0u64
         IndexSlots.release("held-user")
-        assert refresh_user(embedder.clone(), "held-user")? == 0u64
+        assert refresh_user(embedder, "held-user")? == 0u64
         assert embed.TestCtrl.texts().len() == 2u64
         assert refresh_user(embedder, "held-user")? == 0u64
         assert embed.TestCtrl.texts().len() == 2u64
@@ -361,7 +361,7 @@ test "src/tests/search.rs a_new_embedding_model_rebuilds_every_vector" {
         seed_search_db()
         embed.TestCtrl.set_model(1u64)
         let old_model: embed.Embedder = embed.Embedder.new("http://old")
-        assert reindex(old_model.clone())? == 2u64
+        assert reindex(old_model)? == 2u64
         assert reindex(old_model)? == 0u64
         embed.TestCtrl.set_model(2u64)
         let new_model: embed.Embedder = embed.Embedder.new("http://new")

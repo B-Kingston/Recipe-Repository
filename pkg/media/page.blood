@@ -11,7 +11,7 @@ pub fn fetch_page_metadata(url: str) -> PageMetadata needs { https.Https, std.sy
     let sent: std.Result<https.Response, https.Error> = try {
         std.Result.Ok(https.send_approved(req, 5u32, |hop: https.RedirectHop| -> bool {
             if hop.previous >= 5u32 { return false }
-            safe_redirect_url(hop.to_url.clone())
+            safe_redirect_url(hop.to_url)
         })?)
     } catch {
         e => std.Result.Err { error: e },
@@ -25,10 +25,10 @@ pub fn fetch_page_metadata(url: str) -> PageMetadata needs { https.Https, std.sy
     }
     let html: str = std.text.from_utf8_lossy(response.body.view_of())
     let title_tags: [str; 2] = ["og:title", "twitter:title"]
-    let title_meta: Option<str> = first_meta(html.clone(), title_tags)
+    let title_meta: Option<str> = first_meta(html, title_tags)
     let title: str = match title_meta {
         Option.Some { value: v } => v,
-        Option.None => mediatext.page_title(html.clone()) ?? "",
+        Option.None => mediatext.page_title(html) ?? "",
     }
     let desc_tags: [str; 3] = ["og:description", "description", "twitter:description"]
     let description: str = first_meta(html, desc_tags) ?? ""
@@ -49,7 +49,7 @@ priv fn safe_redirect_url(raw: str) -> bool {
 
 priv fn first_meta(html: str, names: [str]) -> Option<str> {
     for i in 0..names.len() {
-        match mediatext.page_meta(html.clone(), names[i].clone()) {
+        match mediatext.page_meta(html, names[i].clone()) {
             Option.Some { value: raw } => {
                 let decoded: str = mediatext.decode_entities(raw)
                 return Option.Some { value: mediatext.bounded_text(decoded, DESCRIPTION_MAX_CHARS) }

@@ -71,7 +71,7 @@ priv fn recipe_doc(doc_id: str, base_rev: i64, title: str, updated_at: str) -> s
         base_rev,
         deleted: false,
         blobs: Vec.new<str>(),
-        body: .Some(syncmerge.RecipeBody.to_value(recipe_body_for(doc_id.clone(), title, updated_at))),
+        body: .Some(syncmerge.RecipeBody.to_value(recipe_body_for(doc_id, title, updated_at))),
     }
 }
 
@@ -187,8 +187,8 @@ test "src/tests/sync.rs push_is_all_or_nothing_with_conflicts_and_missing_blobs"
         let id1: str = "11111111-1111-4111-8111-111111111111"
         let id2: str = "22222222-2222-4222-8222-222222222222"
 
-        let bad1: syncmerge.PushDoc = recipe_doc(id1.clone(), 0i64, "Good", "2026-01-01T00:00:00+00:00")
-        let bad2: syncmerge.PushDoc = recipe_doc(id2.clone(), 0i64, "", "2026-01-01T00:00:00+00:00")
+        let bad1: syncmerge.PushDoc = recipe_doc(id1, 0i64, "Good", "2026-01-01T00:00:00+00:00")
+        let bad2: syncmerge.PushDoc = recipe_doc(id2, 0i64, "", "2026-01-01T00:00:00+00:00")
         let bad_result: Result<PushOutcome, web.Error> = try { push("u1", [bad1, bad2])? }
         let bad_msg: str = match bad_result {
             .Ok(_) => "",
@@ -201,20 +201,20 @@ test "src/tests/sync.rs push_is_all_or_nothing_with_conflicts_and_missing_blobs"
         let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes", [])?
         assert count == 0i64
 
-        let created: PushOutcome = push("u1", [recipe_doc(id1.clone(), 0i64, "Soup", "2026-01-02T00:00:00+00:00")])?
+        let created: PushOutcome = push("u1", [recipe_doc(id1, 0i64, "Soup", "2026-01-02T00:00:00+00:00")])?
         let rev1: i64 = created.revs.get(id1.clone())?
         assert rev1 > 0i64 && created.next >= rev1
-        let updated_at: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id=?", [sql.text(id1.clone())])?
+        let updated_at: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id=?", [sql.text(id1)])?
         assert updated_at == "2026-01-02T00:00:00+00:00"
 
-        let updated: PushOutcome = push("u1", [recipe_doc(id1.clone(), rev1, "Stew", "2026-01-03T00:00:00+00:00")])?
+        let updated: PushOutcome = push("u1", [recipe_doc(id1, rev1, "Stew", "2026-01-03T00:00:00+00:00")])?
         let rev2: i64 = updated.revs.get(id1.clone())?
         assert rev2 > rev1
 
         let conflict_result: Result<PushOutcome, web.Error> = try {
             push("u1", [
-                recipe_doc(id1.clone(), rev1, "Old", "2026-01-04T00:00:00+00:00"),
-                recipe_doc(id2.clone(), 0i64, "New", "2026-01-04T00:00:00+00:00"),
+                recipe_doc(id1, rev1, "Old", "2026-01-04T00:00:00+00:00"),
+                recipe_doc(id2, 0i64, "New", "2026-01-04T00:00:00+00:00"),
             ])?
         }
         let conflicts_json: str = match conflict_result {
@@ -229,9 +229,9 @@ test "src/tests/sync.rs push_is_all_or_nothing_with_conflicts_and_missing_blobs"
         assert conflicts_json.contains("\"rev\":${rev2}")
         assert conflicts_json.contains("\"title\":\"Stew\"")
         assert !conflicts_json.contains("baseRev")
-        let title_after: str = sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(id1.clone())])?
+        let title_after: str = sql.scalar<str>("SELECT title FROM recipes WHERE id=?", [sql.text(id1)])?
         assert title_after == "Stew"
-        let other_count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(id2.clone())])?
+        let other_count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(id2)])?
         assert other_count == 0i64
 
         // Missing blob refuses the whole batch.
@@ -248,7 +248,7 @@ test "src/tests/sync.rs push_is_all_or_nothing_with_conflicts_and_missing_blobs"
         }
         let missing_result: Result<PushOutcome, web.Error> = try {
             push("u1", [
-                recipe_doc(id2.clone(), 0i64, "New", "2026-01-04T00:00:00+00:00"),
+                recipe_doc(id2, 0i64, "New", "2026-01-04T00:00:00+00:00"),
                 photo_doc,
             ])?
         }
@@ -260,7 +260,7 @@ test "src/tests/sync.rs push_is_all_or_nothing_with_conflicts_and_missing_blobs"
             }
         }
         assert missing_blobs == [missing_id]
-        let other_count2: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(id2.clone())])?
+        let other_count2: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM recipes WHERE id=?", [sql.text(id2)])?
         assert other_count2 == 0i64
     }
 }

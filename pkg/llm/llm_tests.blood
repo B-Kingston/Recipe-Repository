@@ -17,7 +17,7 @@ test "header_safe_key accepts printable ASCII keys only, up to 4096 bytes" {
     assert !header_safe_key("sk-abc\u{7f}")
     let max: str = ""
     for _i in 0..4096u64 { max.push("k") }
-    assert header_safe_key(max.clone())
+    assert header_safe_key(max)
     max.push("k")
     assert !header_safe_key(max)
 }

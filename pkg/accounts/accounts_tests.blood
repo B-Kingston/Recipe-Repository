@@ -127,14 +127,14 @@ pub layer GroupLeave.Test: GroupLeave needs { sqlite.Db } {
     fn leave_group_in(tx_id: u64, user_id: str) fails { sql.Error } {
         provide { sqlite.SqlDb } {
         provide { sql.InTx(tx_id) } {
-            let group: Option<str> = sql.scalar_opt<str>("SELECT group_id FROM group_members WHERE user_id = ?1", [sql.text(user_id.clone())])?
+            let group: Option<str> = sql.scalar_opt<str>("SELECT group_id FROM group_members WHERE user_id = ?1", [sql.text(user_id)])?
             let .Some(group_id) = group else { return }
-            let _ = sql.exec("DELETE FROM ai_grants WHERE granter_id = ?1 OR grantee_id = ?1", [sql.text(user_id.clone())])?
-            let _ = sql.exec("DELETE FROM group_members WHERE user_id = ?1", [sql.text(user_id.clone())])?
-            let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE user_id = ?1 AND shared <> 0", [sql.text(user_id.clone())])?
-            let left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM group_members WHERE group_id = ?1", [sql.text(group_id.clone())])?
+            let _ = sql.exec("DELETE FROM ai_grants WHERE granter_id = ?1 OR grantee_id = ?1", [sql.text(user_id)])?
+            let _ = sql.exec("DELETE FROM group_members WHERE user_id = ?1", [sql.text(user_id)])?
+            let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE user_id = ?1 AND shared <> 0", [sql.text(user_id)])?
+            let left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM group_members WHERE group_id = ?1", [sql.text(group_id)])?
             if left <= 1i64 {
-                let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE shared <> 0 AND user_id IN (SELECT user_id FROM group_members WHERE group_id = ?1)", [sql.text(group_id.clone())])?
+                let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE shared <> 0 AND user_id IN (SELECT user_id FROM group_members WHERE group_id = ?1)", [sql.text(group_id)])?
                 let _ = sql.exec("DELETE FROM account_groups WHERE id = ?1", [sql.text(group_id)])?
             }
         }
@@ -275,7 +275,7 @@ priv fn add_account(db_username: str, password: str) -> str needs { Passwords, s
         .Ok(h) => h,
         .Err(_) => fail web.Error.Internal("test password hash failed"),
     }
-    let _ = db_ok("adding test account", try { insert_user(id.clone(), db_username.clone(), hash, base.stamp(), false)? })?
+    let _ = db_ok("adding test account", try { insert_user(id, db_username, hash, base.stamp(), false)? })?
     id
 }
 
@@ -294,7 +294,7 @@ priv fn give_session(user_id: str, token: str) -> str needs { sql.Db, std.sys.Cl
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let now_text: str = base.stamp_of(now)
     let expires: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
-    let _ = db_ok("inserting test session", try { insert_session(token_hash(token), user_id.clone(), now_text, expires)? })?
+    let _ = db_ok("inserting test session", try { insert_session(token_hash(token), user_id, now_text, expires)? })?
     "recipe_session=${token}"
 }
 
@@ -353,19 +353,19 @@ pub layer TestHome: web.Feature needs { web.Feature, pages.Pages } {
 test "Passwords: hashes verify and reject" {
     provide { std.sys.Random.Live, Passwords.Test } {
         let hash: str = Passwords.hash("hunter2")?
-        assert Passwords.verify("hunter2", hash.clone())
-        assert !Passwords.verify("nope", hash.clone())
+        assert Passwords.verify("hunter2", hash)
+        assert !Passwords.verify("nope", hash)
         assert !Passwords.verify("hunter2", "not a password hash")
         assert !Passwords.verify("hunter2", "")
         // Different hashes for the same password (fresh salt), both verify.
         let hash2: str = Passwords.hash("hunter2")?
-        assert hash != hash2 && Passwords.verify("hunter2", hash2.clone())
+        assert hash != hash2 && Passwords.verify("hunter2", hash2)
         // Unknown account goes through the dummy path and always false.
         assert !Passwords.verify_or_dummy(.None, "hunter2")?
         assert Passwords.verify_or_dummy(.Some(hash), "hunter2")?
         // Malformed PHC strings never trap.
         for bad in ["$$argon2id$$v=19$$m=19456,t=2,p=1$$!!$$!!", "$$argon2id$$v=18$$m=1,t=1,p=1$$YWJjZGVmZw$$YWJjZA", "$$$$$$$$", "$$argon2id$$v=19$$m=0,t=2,p=1$$YWJjZGVmZ2hpamts$$YWJjZGVmZ2hpamts"] {
-            assert !Passwords.verify("x", bad.clone())
+            assert !Passwords.verify("x", bad)
         }
     }
 }
@@ -508,10 +508,10 @@ test "login checks credentials and returns to the requested page" {
             assert headers.len() == 2u64
             assert headers[0].contains("HttpOnly") && headers[0].contains("SameSite=Lax")
             let cookie: str = set_cookie(res) ?? ""
-            let token: str = token_of(cookie.clone())
-            assert token_hash(token.clone()).len() == 64u64
+            let token: str = token_of(cookie)
+            assert token_hash(token).len() == 64u64
             // The sessions table keeps only the token hash.
-            let stored: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(token_hash(token.clone()))])?
+            let stored: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(token_hash(token))])?
             assert stored == 1i64
             let raw_rows: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(token)])?
             assert raw_rows == 0i64
@@ -542,7 +542,7 @@ test "sessions expire, extend once a day, and end on logout" {
         let bob_res: http.TestRes = sign_in_via("bob", "bob-secret")
         assert bob_res.status == 303u16
         let bob: str = set_cookie(bob_res) ?? ""
-        let bob_token: str = token_of(bob.clone())
+        let bob_token: str = token_of(bob)
         let page: http.TestRes = http.call_exchange(get_req("/", .Some(bob.clone())))
         assert page.status == 200u16
 
@@ -596,8 +596,8 @@ test "reset password requires the current password and updates login" {
 
         let wrong: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=wrong&new_password=reset-secret&confirm_password=reset-secret"))
         assert wrong.status == 200u16 && text_of(wrong).contains("Current password is incorrect.")
-        let stored: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id.clone())])?
-        assert Passwords.verify("secret-pass", stored.clone())
+        let stored: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id)])?
+        assert Passwords.verify("secret-pass", stored)
 
         let blank: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=secret-pass&new_password=+++&confirm_password=+++"))
         assert blank.status == 200u16 && text_of(blank).contains("New password is required.")
@@ -605,7 +605,7 @@ test "reset password requires the current password and updates login" {
             let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=secret-pass&new_password=${c.0}&confirm_password=${c.1}"))
             assert res.status == 200u16 && text_of(res).contains(c.2)
         }
-        let stored_again: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id.clone())])?
+        let stored_again: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id)])?
         assert Passwords.verify("secret-pass", stored_again)
 
         let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(setup_cookie.clone()), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
@@ -615,8 +615,8 @@ test "reset password requires the current password and updates login" {
         for line in flash_lines { if line.starts_with("recipe_flash=password_changed;") { has_flash = true } }
         assert has_flash
         let new_cookie: str = set_cookie(changed) ?? ""
-        let new_stored: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id.clone())])?
-        assert Passwords.verify("reset-secret", new_stored.clone())
+        let new_stored: str = sql.scalar<str>("SELECT password_hash FROM users WHERE id = ?1", [sql.text(alice_id)])?
+        assert Passwords.verify("reset-secret", new_stored)
         assert !Passwords.verify("secret-pass", new_stored)
 
         for old in [setup_cookie.clone(), other_device.clone()] {
@@ -644,16 +644,16 @@ test "the account menu creates accounts and switches between them" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice_cookie: str = setup_alice()?
-        let alice: str = token_of(alice_cookie.clone())
+        let alice: str = token_of(alice_cookie)
         let alice_id: str = user_id_of("alice")?
 
-        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), []))))
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice, []))))
         let body: str = text_of(page)
         assert body.contains("data-account-menu")
         assert body.contains("<p><span class=\"account-name\">alice</span>")
         assert body.contains("href=\"/accounts/new\"")
         assert !body.contains("Sign out of all accounts")
-        let new_page: http.TestRes = http.call_exchange(get_req("/accounts/new", .Some(browser(alice.clone(), []))))
+        let new_page: http.TestRes = http.call_exchange(get_req("/accounts/new", .Some(browser(alice, []))))
         assert new_page.status == 200u16
 
         let bad_forms: Vec<(str, str)> = [
@@ -669,26 +669,26 @@ test "the account menu creates accounts and switches between them" {
             assert text_of(res).contains(c.1)
         }
 
-        let created: http.TestRes = http.call_exchange(post_form("/accounts/new", .Some(browser(alice.clone(), [])), "username=+bob+&password=bob-secret&confirm_password=bob-secret"))
+        let created: http.TestRes = http.call_exchange(post_form("/accounts/new", .Some(browser(alice, [])), "username=+bob+&password=bob-secret&confirm_password=bob-secret"))
         assert created.status == 303u16 && location(created) == "/"
         let bob: str = cookie_set(created, "recipe_session") ?? ""
         assert bob != alice
         assert cookie_set(created, "recipe_accounts") == .Some(alice.clone())
-        assert web.LiveTokens.has(.Session, token_hash(bob.clone()))
+        assert web.LiveTokens.has(.Session, token_hash(bob))
         let bob_id: str = user_id_of("bob")?
 
-        let bob_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(bob.clone(), [alice.clone()]))))
+        let bob_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(bob, [alice.clone()]))))
         assert set_cookies(bob_page).len() == 0u64
         let body2: str = text_of(bob_page)
         assert body2.contains("<p><span class=\"account-name\">bob</span>")
         assert body2.contains("name=\"user_id\" value=\"${alice_id}\"")
         assert body2.contains("Sign out of all accounts")
 
-        let switched: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(bob.clone(), [alice.clone()])), "user_id=${alice_id}"))
+        let switched: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(bob, [alice.clone()])), "user_id=${alice_id}"))
         assert switched.status == 303u16 && location(switched) == "/"
         assert cookie_set(switched, "recipe_session") == .Some(alice.clone())
         assert cookie_set(switched, "recipe_accounts") == .Some(bob.clone())
-        let alice_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), [bob.clone()]))))
+        let alice_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice, [bob.clone()]))))
         assert alice_page.status == 200u16
 
         let _carol_id: str = add_account("carol", "carol-secret")?
@@ -697,13 +697,13 @@ test "the account menu creates accounts and switches between them" {
             assert res.status == 303u16 && location(res) == "/login"
             assert set_cookies(res).len() == 0u64
         }
-        let menu_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), [bob.clone()]))))
+        let menu_page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice, [bob.clone()]))))
         let menu_body: str = text_of(menu_page)
         assert menu_body.contains("name=\"user_id\" value=\"${bob_id}\"")
         assert menu_body.contains("<span class=\"account-name\">bob</span>")
         assert menu_body.contains("href=\"/login\">Sign in to another account</a>")
         assert !menu_body.contains("carol")
-        let single: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), []))))
+        let single: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice, []))))
         let single_body: str = text_of(single)
         assert !single_body.contains("Switch account")
         assert !single_body.contains("bob") && !single_body.contains("carol")
@@ -725,7 +725,7 @@ test "signing in adds an account and signing out falls back to the next" {
         let alice: str = token_of(setup_alice()?)
         let _carol_id: str = add_account("carol", "carol-secret")?
 
-        let add_page: http.TestRes = http.call_exchange(get_req("/login?username=carol", .Some(browser(alice.clone(), []))))
+        let add_page: http.TestRes = http.call_exchange(get_req("/login?username=carol", .Some(browser(alice, []))))
         let add_body: str = text_of(add_page)
         assert add_body.contains("Add an account")
         assert add_body.contains("name=\"username\" type=\"text\" value=\"carol\"")
@@ -734,12 +734,12 @@ test "signing in adds an account and signing out falls back to the next" {
         assert !plain_body.contains("Add an account")
         assert !plain_body.contains("data-account-menu")
 
-        let added: http.TestRes = http.call_exchange(post_form("/login", .Some(browser(alice.clone(), [])), "username=carol&password=carol-secret"))
+        let added: http.TestRes = http.call_exchange(post_form("/login", .Some(browser(alice, [])), "username=carol&password=carol-secret"))
         assert added.status == 303u16
         let carol: str = cookie_set(added, "recipe_session") ?? ""
         assert cookie_set(added, "recipe_accounts") == .Some(alice.clone())
 
-        let again: http.TestRes = http.call_exchange(post_form("/login", .Some(browser(carol.clone(), [alice.clone()])), "username=carol&password=carol-secret"))
+        let again: http.TestRes = http.call_exchange(post_form("/login", .Some(browser(carol, [alice.clone()])), "username=carol&password=carol-secret"))
         let carol_again: str = cookie_set(again, "recipe_session") ?? ""
         assert carol_again != carol
         assert cookie_set(again, "recipe_accounts") == .Some(alice.clone())
@@ -747,15 +747,15 @@ test "signing in adds an account and signing out falls back to the next" {
         assert sessions == 1i64
         let carol: str = carol_again
 
-        let out: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(carol.clone(), [alice.clone()]))))
+        let out: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(carol, [alice.clone()]))))
         assert out.status == 303u16 && location(out) == "/"
         let out_cookies: Vec<str> = set_cookies(out)
         assert out_cookies.len() == 2u64
         assert out_cookies[0u64] == "recipe_session=${alice}" && out_cookies[1u64] == "recipe_accounts="
-        let gone: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol.clone(), []))))
+        let gone: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol, []))))
         assert location(gone) == "/login"
 
-        let last: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(alice.clone(), []))))
+        let last: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(alice, []))))
         assert location(last) == "/login"
         assert set_cookies(last) == ["recipe_session=", "recipe_accounts="]
     }
@@ -780,14 +780,14 @@ test "an ended session hands over to a remembered account" {
 
         let past: str = base.stamp_of(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 60_000_000_000i64 })
         let _ = sql.exec("UPDATE sessions SET expires_at = ?1 WHERE user_id = (SELECT id FROM users WHERE username = 'carol')", [sql.text(past)])?
-        let res: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol.clone(), [alice.clone(), "junk", dave.clone(), carol.clone()]))))
+        let res: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol, [alice.clone(), "junk", dave.clone(), carol.clone()]))))
         assert res.status == 200u16
         let cookies: Vec<str> = set_cookies(res)
         assert cookies.len() == 2u64
         assert cookies[0u64] == "recipe_session=${alice}" && cookies[1u64] == "recipe_accounts=${dave}"
         assert text_of(res).contains("<p><span class=\"account-name\">alice</span>")
 
-        let all: http.TestRes = http.call_exchange(post_empty("/logout/all", .Some(browser(alice.clone(), [dave.clone()]))))
+        let all: http.TestRes = http.call_exchange(post_empty("/logout/all", .Some(browser(alice, [dave.clone()]))))
         assert location(all) == "/login"
         assert set_cookies(all) == ["recipe_session=", "recipe_accounts="]
         let left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE user_id <> (SELECT id FROM users WHERE username = 'carol')", [])?
@@ -811,10 +811,10 @@ test "signing out of an account that already ended keeps the others" {
         let _carol_id: str = add_account("carol", "carol-secret")?
         let carol: str = token_of(set_cookie(sign_in_via("carol", "carol-secret")) ?? "")
         let _ = sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(alice_id)])?
-        let res: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(alice.clone(), [carol.clone()]))))
+        let res: http.TestRes = http.call_exchange(post_empty("/logout", .Some(browser(alice, [carol.clone()]))))
         assert location(res) == "/"
         assert set_cookies(res) == ["recipe_session=${carol}", "recipe_accounts="]
-        let still: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol.clone(), []))))
+        let still: http.TestRes = http.call_exchange(get_req("/", .Some(browser(carol, []))))
         assert still.status == 200u16
     }
 }
@@ -835,14 +835,14 @@ test "a handler that sets the session cookie is not undone by the daily extensio
         let _bob_id: str = add_account("bob", "bob-secret")?
         let bob: str = token_of(set_cookie(sign_in_via("bob", "bob-secret")) ?? "")
         let due: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, 2i64) })
-        let _ = sql.exec("UPDATE sessions SET expires_at = ?1", [sql.text(due.clone())])?
+        let _ = sql.exec("UPDATE sessions SET expires_at = ?1", [sql.text(due)])?
 
-        let switched: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(bob.clone(), [alice.clone()])), "user_id=${alice_id}"))
+        let switched: http.TestRes = http.call_exchange(post_form("/accounts/switch", .Some(browser(bob, [alice.clone()])), "user_id=${alice_id}"))
         assert location(switched) == "/"
         assert set_cookies(switched) == ["recipe_session=${alice}", "recipe_accounts=${bob}"]
 
         let _ = sql.exec("UPDATE sessions SET expires_at = ?1", [sql.text(due)])?
-        let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(browser(alice.clone(), [bob.clone()])), "current_password=secret-pass&new_password=newer-pass&confirm_password=newer-pass"))
+        let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(browser(alice, [bob.clone()])), "current_password=secret-pass&new_password=newer-pass&confirm_password=newer-pass"))
         assert location(changed) == "/settings#settings-account"
         let session_lines: Vec<str> = headers_of(changed, "Set-Cookie")
         let new_session: Option<str> = .None
@@ -875,13 +875,13 @@ test "a browser remembers no more accounts than fit behind the active one" {
         let remembered: Vec<str> = []
         for n in 1u64..=8u64 {
             let id: str = "user${n}"
-            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,?1,'x',?2)", [sql.text(id.clone()), sql.text(now_text)])?
+            let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,?1,'x',?2)", [sql.text(id), sql.text(now_text)])?
             let token: str = "$n"
             token.push("t".repeat(42u64))
-            let _ = sql.exec("INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,?2,?3,?4)", [sql.text(token_hash(token.clone())), sql.text(id.clone()), sql.text(now_text), sql.text(expires)])?
+            let _ = sql.exec("INSERT INTO sessions(token_hash,user_id,created_at,expires_at) VALUES(?1,?2,?3,?4)", [sql.text(token_hash(token)), sql.text(id), sql.text(now_text), sql.text(expires)])?
             remembered.push(token)
         }
-        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), remembered))))
+        let page: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice, remembered))))
         let body: str = text_of(page)
         assert body.contains("name=\"user_id\" value=\"user7\"")
         assert !body.contains("user8")
@@ -1015,28 +1015,28 @@ test "deleting an account removes everything it owns and nothing else" {
         let bob: str = token_of(set_cookie(sign_in_via("bob", "bob-secret")) ?? "")
         let alice_elsewhere_res: http.TestRes = sign_in_via("alice", "secret-pass")
         let alice_elsewhere: str = set_cookie(alice_elsewhere_res) ?? ""
-        seed_account(alice_id.clone())?
-        seed_account(bob_id.clone())?
-        let alice_before: Vec<(str, i64)> = owned_rows(alice_id.clone())?
-        let bob_before: Vec<(str, i64)> = owned_rows(bob_id.clone())?
+        seed_account(alice_id)?
+        seed_account(bob_id)?
+        let alice_before: Vec<(str, i64)> = owned_rows(alice_id)?
+        let bob_before: Vec<(str, i64)> = owned_rows(bob_id)?
         for c in alice_before.clone() { assert c.1 > 0i64 }
         for c in bob_before.clone() { assert c.1 > 0i64 }
 
-        let page: http.TestRes = http.call_exchange(get_req("/settings/delete-account", .Some(browser(alice.clone(), [bob.clone()]))))
+        let page: http.TestRes = http.call_exchange(get_req("/settings/delete-account", .Some(browser(alice, [bob.clone()]))))
         assert page.status == 200u16
         let body: str = text_of(page)
         assert body.contains("Delete account alice</button>")
         assert body.contains("action=\"/settings/delete-account\" hx-boost=\"false\" data-confirm=")
         assert body.contains("href=\"/settings\">Cancel</a>")
         assert !body.contains("current_password")
-        assert owned_rows(alice_id.clone())? == alice_before
+        assert owned_rows(alice_id)? == alice_before
 
-        let deleted: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(browser(alice.clone(), [bob.clone()]))))
+        let deleted: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(browser(alice, [bob.clone()]))))
         assert deleted.status == 303u16 && location(deleted) == "/"
         assert cookie_set(deleted, "recipe_session") == .Some(bob.clone())
         assert cookie_set(deleted, "recipe_accounts") == .Some("")
         assert cookie_set(deleted, "recipe_flash") == .Some("account_deleted")
-        for c in owned_rows(alice_id.clone())? {
+        for c in owned_rows(alice_id)? {
             assert c.1 == 0i64
         }
         let orphans: i64 = sql.scalar<i64>(
@@ -1046,7 +1046,7 @@ test "deleting an account removes everything it owns and nothing else" {
             [],
         )?
         assert orphans == 0i64
-        assert owned_rows(bob_id.clone())? == bob_before
+        assert owned_rows(bob_id)? == bob_before
 
         // The login page shows the deleted notice (the home page's notice belongs to recipes).
         let notice: http.TestRes = http.call_exchange(get_req("/login", .Some("recipe_session=${bob}; recipe_flash=account_deleted")))
@@ -1074,15 +1074,15 @@ test "deleting the last account signs out and leads to setup" {
         let _ = sqlite.migrate_embedded()?
         let alice: str = token_of(setup_alice()?)
         let alice_id: str = user_id_of("alice")?
-        seed_account(alice_id.clone())?
-        let res: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(browser(alice.clone(), []))))
+        seed_account(alice_id)?
+        let res: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(browser(alice, []))))
         assert res.status == 303u16 && location(res) == "/login"
         assert cookie_set(res, "recipe_session") == .Some("")
         assert cookie_set(res, "recipe_accounts") == .Some("")
         for c in owned_rows(alice_id)? { assert c.1 == 0i64 }
         let setup: http.TestRes = http.call_exchange(get_req("/login", .Some("recipe_flash=account_deleted")))
         assert setup.status == 303u16 && location(setup) == "/setup"
-        let gone: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice.clone(), []))))
+        let gone: http.TestRes = http.call_exchange(get_req("/", .Some(browser(alice, []))))
         assert gone.status == 303u16 && location(gone) == "/setup"
     }
 }
@@ -1105,7 +1105,7 @@ test "deleting an account warns about members sharing its AI logins" {
     } {
         let _ = sqlite.migrate_embedded()?
         let alice: str = token_of(setup_alice()?)
-        let page: http.TestRes = http.call_exchange(get_req("/settings/delete-account", .Some(browser(alice.clone(), []))))
+        let page: http.TestRes = http.call_exchange(get_req("/settings/delete-account", .Some(browser(alice, []))))
         let body: str = text_of(page)
         assert body.contains("This account shares its AI logins with your group.")
         assert body.contains("bob generates recipes with them now and loses them with this account.")
@@ -1417,7 +1417,7 @@ test "wrong current passwords are limited per user" {
         let _first: str = setup_alice()?
         let alice_id: str = user_id_of("alice")?
         let token: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let cookie: str = give_session(alice_id.clone(), token)?
+        let cookie: str = give_session(alice_id, token)?
         for _ in 0..10u64 {
             let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(cookie.clone()), "current_password=wrong&new_password=reset-secret&confirm_password=reset-secret"))
             assert res.status == 200u16
@@ -1474,7 +1474,7 @@ test "one address creates a limited number of accounts per hour" {
         let reply_taken: server.Reply = create_account(web.Call { ctx: ctx_taken, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
         assert raw_body(reply_taken).contains("That username is taken.")
         let form9: str = "username=cook9&password=new-secret&confirm_password=new-secret"
-        let ctx9: server.Ctx = raw_create_ctx(peer_a, form9.clone())
+        let ctx9: server.Ctx = raw_create_ctx(peer_a, form9)
         let reply9: server.Reply = create_account(web.Call { ctx: ctx9, session: web.Session { user_id: alice_id.clone(), menu: .None, cookies: [] } })?
         assert raw_status(reply9) == 429u16
         let body9: str = raw_body(reply9)
@@ -1567,7 +1567,7 @@ test "rule: passwords are Argon2 PHC hashes matching Rust and stored exactly" {
     provide { std.sys.Random.Live, Passwords.Test } {
         // Real Rust-generated PHC hash from pkg/secure/testdata/rust_fixtures.txt.
         let rust_phc: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$CU7c6U3pMDHN4sklFs/yWQ$$NMAYQGSptTOKVxQ2XVPSRAnaNdgJJ4VEpLFDLX3Qp1M"
-        assert Passwords.verify("correct horse battery staple", rust_phc.clone())
+        assert Passwords.verify("correct horse battery staple", rust_phc)
         assert !Passwords.verify("wrong password", rust_phc)
     }
     provide {
@@ -1584,7 +1584,7 @@ test "rule: passwords are Argon2 PHC hashes matching Rust and stored exactly" {
         let hash: str = sql.scalar<str>("SELECT password_hash FROM users WHERE username='alice'", [])?
         assert hash.starts_with("$$argon2id$$v=19$$m=")
         assert !hash.contains("spaced")
-        assert Passwords.verify(" spaced ", hash.clone())
+        assert Passwords.verify(" spaced ", hash)
         assert !Passwords.verify("spaced", hash)
         let login: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=+spaced+"))
         assert login.status == 303u16
@@ -1652,60 +1652,60 @@ test "rule: session tokens, cookies and LiveTokens stay in step" {
         let _ = sqlite.migrate_embedded()?
         // Random 32-byte base64url tokens: 43 chars, valid shape, unique.
         let first: str = new_token()?
-        assert first.len() == 43u64 && is_token(first.clone())
+        assert first.len() == 43u64 && is_token(first)
         let second: str = new_token()?
         assert second.len() == 43u64 && second != first
         assert !is_token("short") && !is_token("!".repeat(43u64)) && !is_token("a".repeat(44u64))
 
         let setup: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=secret-pass&confirm_password=secret-pass"))
         let cookie: str = set_cookie(setup) ?? ""
-        let token: str = token_of(cookie.clone())
-        let hash: str = token_hash(token.clone())
+        let token: str = token_of(cookie)
+        let hash: str = token_hash(token)
         assert hash.len() == 64u64
         let line: str = headers_of(setup, "Set-Cookie")[0u64].clone()
         assert line.starts_with("recipe_session=") && line.contains("; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax")
         assert !line.contains("Secure")
-        assert web.LiveTokens.has(.Session, hash.clone())
-        let rows: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(hash.clone())])?
+        assert web.LiveTokens.has(.Session, hash)
+        let rows: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(hash)])?
         assert rows == 1i64
 
         // Login creates a session and adds its hash to LiveTokens.
         let login: http.TestRes = http.call_exchange(post_form("/login", .None, "username=alice&password=secret-pass"))
         let login_cookie: str = set_cookie(login) ?? ""
         let login_token: str = token_of(login_cookie)
-        let login_hash: str = token_hash(login_token.clone())
-        assert web.LiveTokens.has(.Session, login_hash.clone())
+        let login_hash: str = token_hash(login_token)
+        assert web.LiveTokens.has(.Session, login_hash)
         // Logout deletes the row and removes the hash.
         let out: http.TestRes = http.call_exchange(post_empty("/logout", .Some(login_cookie)))
         assert out.status == 303u16
-        assert !web.LiveTokens.has(.Session, login_hash.clone())
-        let rows2: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(login_hash.clone())])?
+        assert !web.LiveTokens.has(.Session, login_hash)
+        let rows2: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM sessions WHERE token_hash = ?1", [sql.text(login_hash)])?
         assert rows2 == 0i64
 
         // Password change ends all sessions (removing their live hashes), deletes reset links
         // and device creds, and adds the new session hash.
         let alice_id: str = user_id_of("alice")?
-        let _ = sql.exec("INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES('reset-one',?1,'reset',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
-        let _ = sql.exec("INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES('verify-one',?1,'verify',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
-        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('dev1',?1,'devtok','Phone',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
-        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('code1',?1,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
-        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES(?1,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES('reset-one',?1,'reset',?2,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO email_tokens(token_hash,user_id,purpose,created_at,expires_at) VALUES('verify-one',?1,'verify',?2,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('dev1',?1,'devtok','Phone',?2,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('code1',?1,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES(?1,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
         let changed: http.TestRes = http.call_exchange(post_form("/settings/password", .Some(cookie.clone()), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
         assert changed.status == 303u16
-        assert !web.LiveTokens.has(.Session, hash.clone())
+        assert !web.LiveTokens.has(.Session, hash)
         let new_cookie: str = set_cookie(changed) ?? ""
-        let new_hash: str = token_hash(token_of(new_cookie.clone()))
-        assert web.LiveTokens.has(.Session, new_hash.clone())
-        let reset_left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'", [sql.text(alice_id.clone())])?
+        let new_hash: str = token_hash(token_of(new_cookie))
+        assert web.LiveTokens.has(.Session, new_hash)
+        let reset_left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'", [sql.text(alice_id)])?
         assert reset_left == 0i64
-        let verify_left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = 'verify'", [sql.text(alice_id.clone())])?
+        let verify_left: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM email_tokens WHERE user_id = ?1 AND purpose = 'verify'", [sql.text(alice_id)])?
         assert verify_left == 1i64
-        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_devices WHERE user_id = ?1", [sql.text(alice_id.clone())])? == 0i64
-        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_codes WHERE user_id = ?1", [sql.text(alice_id.clone())])? == 0i64
-        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_invalidations WHERE user_id = ?1", [sql.text(alice_id.clone())])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_devices WHERE user_id = ?1", [sql.text(alice_id)])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_codes WHERE user_id = ?1", [sql.text(alice_id)])? == 0i64
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sync_pair_invalidations WHERE user_id = ?1", [sql.text(alice_id)])? == 0i64
 
         // Deleting removes the live hashes of every session and sync device.
-        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('dev-del',?1,'dev-del-hash','Phone',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('dev-del',?1,'dev-del-hash','Phone',?2,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
         web.LiveTokens.add(.Device, "dev-del-hash")
         let deleted: http.TestRes = http.call_exchange(post_empty("/settings/delete-account", .Some(new_cookie)))
         assert deleted.status == 303u16
@@ -1721,7 +1721,7 @@ test "rule: session tokens, cookies and LiveTokens stay in step" {
         let _ = insert_user("u1", "alice", "hash", base.stamp(), false)?
         let future: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(std.sys.Clock.wall().ns, 30i64) })
         let token_hash_text: str = token_hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        let _ = insert_session(token_hash_text.clone(), "u1", base.stamp(), future)?
+        let _ = insert_session(token_hash_text, "u1", base.stamp(), future)?
         let n: u64 = load_live_tokens()?
         assert n == 1u64
         assert web.LiveTokens.has(.Session, token_hash_text)
@@ -1962,11 +1962,11 @@ test "sign out everywhere revokes device sessions for every held account and cle
         let alice_id: str = user_id_of("alice")?
         let bob_id: str = add_account("bob", "bob-secret")?
         let bob: str = token_of(set_cookie(sign_in_via("bob", "bob-secret")) ?? "")
-        let bob_hash: str = token_hash(bob.clone())
-        let alice_hash: str = token_hash(alice.clone())
-        assert web.LiveTokens.has(.Session, alice_hash.clone())
-        assert web.LiveTokens.has(.Session, bob_hash.clone())
-        let res: http.TestRes = http.call_exchange(post_empty("/logout/all", .Some(browser(alice.clone(), [bob.clone()]))))
+        let bob_hash: str = token_hash(bob)
+        let alice_hash: str = token_hash(alice)
+        assert web.LiveTokens.has(.Session, alice_hash)
+        assert web.LiveTokens.has(.Session, bob_hash)
+        let res: http.TestRes = http.call_exchange(post_empty("/logout/all", .Some(browser(alice, [bob.clone()]))))
         assert res.status == 303u16
         assert !web.LiveTokens.has(.Session, alice_hash)
         assert !web.LiveTokens.has(.Session, bob_hash)
@@ -2051,8 +2051,8 @@ test "expired session hashes leave LiveTokens when the next sign-in cleans them"
         let _ = sqlite.migrate_embedded()?
         let alice_cookie: str = setup_alice()?
         let alice: str = token_of(alice_cookie)
-        let old_hash: str = token_hash(alice.clone())
-        assert web.LiveTokens.has(.Session, old_hash.clone())
+        let old_hash: str = token_hash(alice)
+        assert web.LiveTokens.has(.Session, old_hash)
         let _ = sql.exec("UPDATE sessions SET expires_at = '2000-01-01T00:00:00+00:00'", [])?
         let login: http.TestRes = sign_in_via("alice", "secret-pass")
         assert login.status == 303u16
@@ -2069,7 +2069,7 @@ test "prune_live_tokens drops expired session hashes while keeping live ones" {
         let now: std.time.Timestamp = std.sys.Clock.wall()
         let future: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, 30i64) })
         let past: str = base.stamp_of(std.time.Timestamp { ns: now.ns - 60_000_000_000i64 })
-        let _ = insert_session("old-hash", "u1", past.clone(), past)?
+        let _ = insert_session("old-hash", "u1", past, past)?
         let _ = insert_session("live-hash", "u1", past, future)?
         web.LiveTokens.add_owned(.Session, "old-hash", "u1")
         web.LiveTokens.add_owned(.Session, "live-hash", "u1")
@@ -2086,7 +2086,7 @@ test "setup first-user insert refuses a second user with first=true" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
         let now: str = base.stamp()
-        assert insert_user("u1", "alice", "hash-a", now.clone(), false)? == 1i64
+        assert insert_user("u1", "alice", "hash-a", now, false)? == 1i64
         assert insert_user("u2", "bob", "hash-b", now, true)? == 0i64
         assert sql.scalar<i64>("SELECT COUNT(*) FROM users", [])? == 1i64
     }
@@ -2143,7 +2143,7 @@ pub layer Passwords.StaleOnVerify: Passwords needs { sqlite.Db, std.sys.Random }
         provide { sqlite.SqlDb } {
         let ok: bool = match stored {
             .Some(hash) => {
-                let matched: bool = password == "secret-pass" && test_verify_password(password, hash.clone())
+                let matched: bool = password == "secret-pass" && test_verify_password(password, hash)
                 if matched {
                     let changed: Result<i64, sql.Error> = try { update_password_hash("u1", "changed-hash", hash)? }
                     if changed is .Err(_) { fail secure.CryptoError.Argon2Failed }
@@ -2195,7 +2195,7 @@ pub layer Passwords.StaleOnPasswordChange: Passwords needs { sqlite.Db, std.sys.
                 .Err(_) => fail secure.CryptoError.Argon2Failed,
             }
             let .Some(uid) = user_id else { fail secure.CryptoError.Argon2Failed }
-            let current: Option<str> = match (try { password_hash_of(uid.clone())? }) {
+            let current: Option<str> = match (try { password_hash_of(uid)? }) {
                 .Ok(v) => v,
                 .Err(_) => fail secure.CryptoError.Argon2Failed,
             }
@@ -2243,7 +2243,7 @@ test "session insert is conditional on the checked password hash" {
     } {
         let _ = sqlite.migrate_embedded()?
         let now: str = base.stamp()
-        let _ = insert_user("u1", "alice", "hash-a", now.clone(), false)?
+        let _ = insert_user("u1", "alice", "hash-a", now, false)?
         let bad: Option<str> = start_session_checked("u1", "wrong-hash")?
         assert bad is .None
         assert sql.scalar<i64>("SELECT COUNT(*) FROM sessions", [])? == 0i64
@@ -2290,13 +2290,13 @@ test "password change removes old session and device live hashes and adds the ne
     } {
         let _ = sqlite.migrate_embedded()?
         let alice_cookie: str = setup_alice()?
-        let alice: str = token_of(alice_cookie.clone())
+        let alice: str = token_of(alice_cookie)
         let alice_id: str = user_id_of("alice")?
-        let old_hash: str = token_hash(alice.clone())
-        let extra_cookie: str = give_session(alice_id.clone(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        let old_hash: str = token_hash(alice)
+        let extra_cookie: str = give_session(alice_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
         let extra: str = token_of(extra_cookie)
         let extra_hash: str = token_hash(extra)
-        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('d1',?1,'device-hash','Phone',?2,?2)", [sql.text(alice_id.clone()), sql.text(base.stamp())])?
+        let _ = sql.exec("INSERT INTO sync_devices(id,user_id,token_hash,name,created_at,last_seen_at) VALUES('d1',?1,'device-hash','Phone',?2,?2)", [sql.text(alice_id), sql.text(base.stamp())])?
         web.LiveTokens.add(.Device, "device-hash")
         let res: http.TestRes = http.call_exchange(post_form("/settings/password", .Some("recipe_session=${alice}"), "current_password=secret-pass&new_password=reset-secret&confirm_password=reset-secret"))
         assert res.status == 303u16

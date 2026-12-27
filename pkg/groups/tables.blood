@@ -89,7 +89,7 @@ pub fn find_invite(token: str) -> Option<Invite> needs { sql.Db, std.sys.Clock }
 pub fn prune_invites() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let now_text: str = base.stamp_of(now)
-    let removed: i64 = sql.exec("DELETE FROM group_invites WHERE expires_at <= ?1", [sql.text(now_text.clone())])?
+    let removed: i64 = sql.exec("DELETE FROM group_invites WHERE expires_at <= ?1", [sql.text(now_text)])?
     let cutoff_ns: i64 = now.ns.saturating_sub(86_400_000_000_000i64)
     let cutoff: str = base.stamp_of(std.time.Timestamp { ns: cutoff_ns })
     let _ = sql.exec("DELETE FROM group_invite_sends WHERE sent_at <= ?1", [sql.text(cutoff)])?
@@ -103,15 +103,15 @@ pub fn prune_invites() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error 
 pub fn leave_group_in_tx(user_id: str) -> () needs { sql.Db } fails { sql.Error } {
     let group_opt: Option<str> = group_of(user_id)?
     let .Some(group_id) = group_opt else { return }
-    let _ = sql.exec("DELETE FROM ai_grants WHERE granter_id = ?1 OR grantee_id = ?1", [sql.text(user_id.clone())])?
-    let _ = sql.exec("DELETE FROM group_members WHERE user_id = ?1", [sql.text(user_id.clone())])?
-    let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE user_id = ?1 AND shared <> 0", [sql.text(user_id.clone())])?
+    let _ = sql.exec("DELETE FROM ai_grants WHERE granter_id = ?1 OR grantee_id = ?1", [sql.text(user_id)])?
+    let _ = sql.exec("DELETE FROM group_members WHERE user_id = ?1", [sql.text(user_id)])?
+    let _ = sql.exec("UPDATE recipes SET shared = 0 WHERE user_id = ?1 AND shared <> 0", [sql.text(user_id)])?
     let left: i64 = sql"SELECT COUNT(*) FROM group_members WHERE group_id = $group_id".scalar<i64>()?
     if left <= 1i64 {
         let _ = sql.exec(
             "UPDATE recipes SET shared = 0
              WHERE shared <> 0 AND user_id IN (SELECT user_id FROM group_members WHERE group_id = ?1)",
-            [sql.text(group_id.clone())],
+            [sql.text(group_id)],
         )?
         let _ = sql.exec("DELETE FROM account_groups WHERE id = ?1", [sql.text(group_id)])?
     }
@@ -178,8 +178,8 @@ priv fn accept_in_tx(token: str, user_id: str) -> (Acceptance, str) needs { sql.
     let invite_opt: Option<Invite> = find_invite(token)?
     let .Some(invite) = invite_opt else { return (Acceptance.Gone, "") }
     if invite.inviter_id == user_id { return (Acceptance.OwnInvite, "") }
-    let theirs: Option<str> = group_of(invite.inviter_id.clone())?
-    let mine: Option<str> = group_of(user_id.clone())?
+    let theirs: Option<str> = group_of(invite.inviter_id)?
+    let mine: Option<str> = group_of(user_id)?
     let same_group: bool = match (mine.clone(), theirs.clone()) {
         (.Some(a), .Some(b)) => a == b,
         _ => false,
@@ -197,17 +197,17 @@ priv fn accept_in_tx(token: str, user_id: str) -> (Acceptance, str) needs { sql.
             .Some(g) => g,
             .None => {
                 let g: str = library.fresh_id()?
-                let _ = sql.exec("INSERT INTO account_groups (id, created_at) VALUES (?1, ?2)", [sql.text(g.clone()), sql.text(now.clone())])?
+                let _ = sql.exec("INSERT INTO account_groups (id, created_at) VALUES (?1, ?2)", [sql.text(g), sql.text(now)])?
                 let _ = sql.exec(
                     "INSERT INTO group_members (user_id, group_id, joined_at) VALUES (?1, ?2, ?3)",
-                    [sql.text(invite.inviter_id.clone()), sql.text(g.clone()), sql.text(now.clone())],
+                    [sql.text(invite.inviter_id), sql.text(g), sql.text(now)],
                 )?
                 g
             },
         }
         let _ = sql.exec(
             "INSERT INTO group_members (user_id, group_id, joined_at) VALUES (?1, ?2, ?3)",
-            [sql.text(user_id.clone()), sql.text(group_id), sql.text(now)],
+            [sql.text(user_id), sql.text(group_id), sql.text(now)],
         )?
     }
     let _ = sql.exec("DELETE FROM group_invites WHERE id = ?1", [sql.text(invite.id)])?
@@ -221,7 +221,7 @@ pub fn ai_dependents_of(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.E
     let .Some(group_id) = group_opt else { return [] }
     let out: Vec<str> = []
     for member in members(group_id)? {
-        if member.id != user_id && settings.ai_account(member.id.clone())? == user_id {
+        if member.id != user_id && settings.ai_account(member.id)? == user_id {
             out.push(member.username.clone())
         }
     }
@@ -239,7 +239,7 @@ pub fn panel(user_id: str, flash: str, extras: views.GroupExtras) -> views.Group
         .Some(group_id) => members(group_id)?,
         .None => [],
     }
-    let granted: Vec<str> = settings.ai_grantees(user_id.clone())?
+    let granted: Vec<str> = settings.ai_grantees(user_id)?
     let grants: Vec<views.GrantChoice> = Vec.with_capacity(group_members.len())
     for member in group_members {
         if member.id != user_id {
@@ -248,10 +248,10 @@ pub fn panel(user_id: str, flash: str, extras: views.GroupExtras) -> views.Group
             grants.push(views.GrantChoice { id: member.id.clone(), username: member.username.clone(), checked: check })
         }
     }
-    let ai_user: str = settings.ai_account(user_id.clone())?
-    let granters: Vec<(str, str)> = settings.ai_grants_received(user_id.clone())?
-    let picked: Option<str> = settings.app_setting(user_id.clone(), settings.AI_SOURCE_SETTING)?
-    let marked: str = choose_marked(ai_user.clone(), picked, granters.clone())
+    let ai_user: str = settings.ai_account(user_id)?
+    let granters: Vec<(str, str)> = settings.ai_grants_received(user_id)?
+    let picked: Option<str> = settings.app_setting(user_id, settings.AI_SOURCE_SETTING)?
+    let marked: str = choose_marked(ai_user, picked, granters)
     let received: Vec<views.GrantChoice> = Vec.with_capacity(granters.len())
     for pair in granters {
         received.push(views.GrantChoice {
@@ -273,11 +273,11 @@ pub fn panel(user_id: str, flash: str, extras: views.GroupExtras) -> views.Group
     views.GroupPanel {
         members: group_members,
         user_id: user_id.clone(),
-        invites: pending_invites(user_id.clone())?,
+        invites: pending_invites(user_id)?,
         mail_enabled: false,
         notice: notice,
         extras: extras.clone(),
-        can_grant: settings.own_ai_configured(user_id.clone())?,
+        can_grant: settings.own_ai_configured(user_id)?,
         grants: grants,
         received: received,
         uses_own_ai: ai_user == user_id,
@@ -291,9 +291,9 @@ priv fn contains_granter(granters: Vec<(str, str)>, id: str) -> bool {
 
 priv fn choose_marked(ai_user: str, picked: Option<str>, granters: Vec<(str, str)>) -> str {
     if granters.len() == 0u64 { return "" }
-    if contains_granter(granters.clone(), ai_user.clone()) { return ai_user.clone() }
+    if contains_granter(granters, ai_user) { return ai_user.clone() }
     match picked {
-        .Some(p) => if contains_granter(granters.clone(), p.clone()) { return p.clone() },
+        .Some(p) => if contains_granter(granters, p) { return p.clone() },
         .None => (),
     }
     granters[0u64].0.clone()

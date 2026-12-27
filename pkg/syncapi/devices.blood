@@ -6,7 +6,7 @@ pub layer DevicesPanel: setup.DevicesPanel needs { sqlite.Db } {
     fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn panel(user_id: str, flash: str, extras: setup.DeviceExtras) -> views.DevicesPanel fails { web.Error } {
         provide { sqlite.SqlDb } {
-        let rows: Vec<syncstore.DeviceRow> = syncstore.list_devices(user_id.clone())?
+        let rows: Vec<syncstore.DeviceRow> = syncstore.list_devices(user_id)?
         let devices: Vec<views.DeviceView> = Vec.with_capacity<views.DeviceView>(rows.len())
         for i in 0..rows.len() {
             let row: syncstore.DeviceRow = rows[i]
@@ -18,8 +18,8 @@ pub layer DevicesPanel: setup.DevicesPanel needs { sqlite.Db } {
             devices.push(views.DeviceView {
                 id: row.id.clone(),
                 name: row.name.clone(),
-                created: library.display_timestamp(row.created_at.clone()),
-                last_sync: library.display_timestamp(row.last_seen_at.clone()),
+                created: library.display_timestamp(row.created_at),
+                last_sync: library.display_timestamp(row.last_seen_at),
                 ignored_notice,
             })
         }

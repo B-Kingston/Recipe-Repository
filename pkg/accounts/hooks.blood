@@ -77,9 +77,9 @@ priv fn device_hashes_of(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.
 
 /// Runs inside the current transaction (`sql.InTx` binds `sql.Db`).
 priv fn revoke_devices_db(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let device_hashes: Vec<str> = device_hashes_of(user_id.clone())?
-    let _ = sql.exec("DELETE FROM sync_devices WHERE user_id = ?1", [sql.text(user_id.clone())])?
-    let _ = sql.exec("DELETE FROM sync_pair_codes WHERE user_id = ?1", [sql.text(user_id.clone())])?
+    let device_hashes: Vec<str> = device_hashes_of(user_id)?
+    let _ = sql.exec("DELETE FROM sync_devices WHERE user_id = ?1", [sql.text(user_id)])?
+    let _ = sql.exec("DELETE FROM sync_pair_codes WHERE user_id = ?1", [sql.text(user_id)])?
     let _ = sql.exec("DELETE FROM sync_pair_invalidations WHERE user_id = ?1", [sql.text(user_id)])?
     device_hashes
 }

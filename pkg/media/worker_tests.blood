@@ -316,8 +316,8 @@ fi
         std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks,
         proc.Observer.Silent, Workers.TestSpec(spec_a, spec_b),
     } {
-        let _ = try { std.sys.Fs.remove_tree(a.clone())? } catch { std.sys.IoError { .. } => () }
-        let _ = try { std.sys.Fs.remove_tree(b.clone())? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove_tree(a)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.remove_tree(b)? } catch { std.sys.IoError { .. } => () }
         scope {
             let t1 = fork {
                 match Workers.transcribe(req_ping(), 20_000_000_000u64) {
@@ -333,8 +333,8 @@ fi
             }
             let ok1: bool = t1.join_ok()
             let ok2: bool = t2.join_ok()
-            let _ = try { std.sys.Fs.remove_tree(a.clone())? } catch { std.sys.IoError { .. } => () }
-            let _ = try { std.sys.Fs.remove_tree(b.clone())? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove_tree(a)? } catch { std.sys.IoError { .. } => () }
+            let _ = try { std.sys.Fs.remove_tree(b)? } catch { std.sys.IoError { .. } => () }
             assert ok1 && ok2
         }
     }

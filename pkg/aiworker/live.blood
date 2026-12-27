@@ -74,12 +74,12 @@ priv struct CleanPrepared {
 }
 
 priv fn resolve_endpoint(user_id: str) -> settings.Endpoint needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(user_id.clone())? } catch { e => fail db_web("resolving the AI account", e) }
-    let provider: str = try { settings.ai_provider(ai_user.clone())? } catch { e => fail db_web("reading the AI provider", e) }
-    if setup.is_subscription_provider(provider.clone()) { fail web.Error.AiNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user.clone(), provider.clone())? } catch { e => fail db_web("checking the AI provider", e) }
+    let ai_user: str = try { setup.api_account(user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let provider: str = try { settings.ai_provider(ai_user)? } catch { e => fail db_web("reading the AI provider", e) }
+    if setup.is_subscription_provider(provider) { fail web.Error.AiNotConfigured }
+    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail db_web("checking the AI provider", e) }
     if !configured { fail web.Error.AiNotConfigured }
-    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user.clone(), provider.clone())? } catch { e => fail db_web("reading an AI endpoint", e) }
+    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail db_web("reading an AI endpoint", e) }
     match found {
         .Some(ep) => ep,
         .None => fail web.Error.AiNotConfigured,
@@ -87,13 +87,13 @@ priv fn resolve_endpoint(user_id: str) -> settings.Endpoint needs { sql.Db } fai
 }
 
 priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePrepared needs { sql.Db, base.Settings } fails { web.Error } {
-    let ep: settings.Endpoint = resolve_endpoint(input.user_id.clone())?
-    let ai_user: str = try { setup.api_account(input.user_id.clone())? } catch { e => fail db_web("resolving the AI account", e) }
-    let effort: str = try { settings.selected_effort(ai_user.clone(), settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
-    let system: str = try { settings.measurement_system(input.user_id.clone())? } catch { e => fail db_web("reading the measurement system", e) }
+    let ep: settings.Endpoint = resolve_endpoint(input.user_id)?
+    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
+    let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail db_web("reading the measurement system", e) }
     let units: Option<str> = settings.measurement_rule(system)
     let requested: prompts.SearchMode = prompts.generation_search_mode(base.Settings.config().search_grounding, input.evidence)
-    let search_mode: prompts.SearchMode = aiwire.endpoint_search_mode(ep.spec.clone(), ep.base_url.clone(), requested)
+    let search_mode: prompts.SearchMode = aiwire.endpoint_search_mode(ep.spec, ep.base_url, requested)
     let system_prompt: str = prompts.generation_system_prompt(input.evidence, search_mode, units, aiwire.recipe_schema())
     let guidance: str = prompts.retry_guidance(input.evidence, search_mode)
     let info: CallInfo = CallInfo {
@@ -107,7 +107,7 @@ priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePr
         info,
         prompt: input.prompt.clone(),
         system_prompt,
-        model: settings.endpoint_model(ep.clone()),
+        model: settings.endpoint_model(ep),
         effort,
         search_mode,
         label: endpoint_label(ep),
@@ -116,10 +116,10 @@ priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePr
 }
 
 priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs { sql.Db, base.Settings } fails { web.Error } {
-    let ep: settings.Endpoint = resolve_endpoint(input.user_id.clone())?
-    let ai_user: str = try { setup.api_account(input.user_id.clone())? } catch { e => fail db_web("resolving the AI account", e) }
-    let effort: str = try { settings.selected_effort(ai_user.clone(), settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
-    let stored_key: Option<settings.WebSearchKey> = try { settings.web_search_key(ai_user.clone())? } catch { e => fail db_web("reading the search key", e) }
+    let ep: settings.Endpoint = resolve_endpoint(input.user_id)?
+    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
+    let stored_key: Option<settings.WebSearchKey> = try { settings.web_search_key(ai_user)? } catch { e => fail db_web("reading the search key", e) }
     let search_key: Option<aiwire.SearchKey> = match stored_key.clone() {
         .Some(k) => Option.Some(aiwire.SearchKey { provider: k.provider.clone(), api_key: k.api_key.clone() }),
         .None => Option.None,
@@ -136,8 +136,8 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
         } },
         .None => Option.None,
     }
-    let hosted_search: bool = aiwire.RecipeBackend.has_web_search(aiwire.RecipeBackend.Endpoint(endpoint_info(ep.clone())))
-    let system: str = try { settings.measurement_system(input.user_id.clone())? } catch { e => fail db_web("reading the measurement system", e) }
+    let hosted_search: bool = aiwire.RecipeBackend.has_web_search(aiwire.RecipeBackend.Endpoint(endpoint_info(ep)))
+    let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail db_web("reading the measurement system", e) }
     let system_prompt: str = aiwire.chat_system_prompt(settings.measurement_rule(system))
     let can_see_photos: bool = ep.spec != settings.OPENAI_COMPATIBLE_SPEC
     let info: CallInfo = CallInfo {
@@ -151,13 +151,13 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
         info,
         prompt: input.prompt.clone(),
         system_prompt,
-        model: settings.endpoint_model(ep.clone()),
+        model: settings.endpoint_model(ep),
         effort,
         search_mode,
         web_search,
         hosted_search,
         library: input.library.clone(),
-        recipe: aiwire.snapshot_to_value(input.snapshot.clone()),
+        recipe: aiwire.snapshot_to_value(input.snapshot),
         label: endpoint_label(ep),
         can_see_photos,
         search_key_provider,
@@ -165,24 +165,24 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
 }
 
 priv fn prepare_clean(input: CleanInput, timeouts: Timeouts) -> CleanPrepared needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(input.user_id.clone())? } catch { e => fail db_web("resolving the AI account", e) }
-    let chosen: Option<str> = try { settings.media_cleaner_setting(ai_user.clone())? } catch { e => fail db_web("reading the cleaner provider", e) }
+    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let chosen: Option<str> = try { settings.media_cleaner_setting(ai_user)? } catch { e => fail db_web("reading the cleaner provider", e) }
     let provider: str = match chosen {
         .Some(p) => p,
-        .None => try { settings.ai_provider(ai_user.clone())? } catch { e => fail db_web("reading the AI provider", e) },
+        .None => try { settings.ai_provider(ai_user)? } catch { e => fail db_web("reading the AI provider", e) },
     }
-    if setup.is_subscription_provider(provider.clone()) { fail web.Error.MediaCleanerNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user.clone(), provider.clone())? } catch { e => fail db_web("checking the cleaner provider", e) }
+    if setup.is_subscription_provider(provider) { fail web.Error.MediaCleanerNotConfigured }
+    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail db_web("checking the cleaner provider", e) }
     if !configured { fail web.Error.MediaCleanerNotConfigured }
-    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user.clone(), provider.clone())? } catch { e => fail db_web("reading a cleaner endpoint", e) }
+    let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail db_web("reading a cleaner endpoint", e) }
     let ep: settings.Endpoint = match found {
         .Some(ep) => ep,
         .None => fail web.Error.MediaCleanerNotConfigured,
     }
-    let cleaner_model: Option<str> = try { settings.media_cleaner_model(ai_user.clone())? } catch { e => fail db_web("reading the cleaner model", e) }
+    let cleaner_model: Option<str> = try { settings.media_cleaner_model(ai_user)? } catch { e => fail db_web("reading the cleaner model", e) }
     let model: str = match cleaner_model {
         .Some(m) => m,
-        .None => settings.endpoint_model(ep.clone()),
+        .None => settings.endpoint_model(ep),
     }
     let info: CallInfo = CallInfo {
         endpoint: ep.clone(),
@@ -207,7 +207,7 @@ priv fn log_request_generate(prep: GeneratePrepared, prompt: str, attempt: u64) 
 }
 
 priv fn log_request_chat(prep: ChatPrepared, attempt: u64) needs { std.Log } {
-    let library_log: std.json.Value = aiwire.chat_library_log(prep.library.clone())
+    let library_log: std.json.Value = aiwire.chat_library_log(prep.library)
     std.Log.info("LLM chat request", [
         std.log.Field.Str("provider", prep.info.endpoint.spec.clone()),
         std.log.Field.Str("model", prep.model.clone()),
@@ -222,7 +222,7 @@ priv fn log_request_chat(prep: ChatPrepared, attempt: u64) needs { std.Log } {
 }
 
 priv fn log_request_clean(prep: CleanPrepared, attempt: u64) needs { std.Log } {
-    let prompt: str = prompts.cleaner_prompt(prep.evidence.clone())
+    let prompt: str = prompts.cleaner_prompt(prep.evidence)
     std.Log.info("LLM media-cleaner request", [
         std.log.Field.Str("provider", prep.info.endpoint.spec.clone()),
         std.log.Field.Str("model", prep.model.clone()),
@@ -238,7 +238,7 @@ priv fn log_response(info: CallInfo, attempt: u64, elapsed_ms: u64, response: st
         std.log.Field.Str("provider", info.endpoint.spec.clone()),
         std.log.Field.Uint("attempt", attempt),
         std.log.Field.Uint("elapsed_ms", elapsed_ms),
-        std.log.Field.Str("response", llm.redact(response, info.endpoint.api_key.clone())),
+        std.log.Field.Str("response", llm.redact(response, info.endpoint.api_key)),
     ])
 }
 
@@ -487,7 +487,7 @@ priv fn run_clean_loop(prep: CleanPrepared, cancel: Option<std.tasks.CancelToken
 /// Watches the job for cancellation and stops the provider call and retries.
 priv fn generate_with_model(prep: GeneratePrepared) -> GenerateReply needs { llm.Model, sql.Db, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs } fails { web.Error } {
     if prep.info.job.is_empty() {
-        return run_generate_loop(prep.clone(), Option.None)?
+        return run_generate_loop(prep, Option.None)?
     }
     let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let peer: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
@@ -504,7 +504,7 @@ priv fn generate_with_model(prep: GeneratePrepared) -> GenerateReply needs { llm
                 std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
             }
         }
-        let got: Result<GenerateReply, web.Error> = try { .Ok { value: run_generate_loop(prep.clone(), Option.Some(tok))? } } catch { e => .Err { error: e } }
+        let got: Result<GenerateReply, web.Error> = try { .Ok { value: run_generate_loop(prep, Option.Some(tok))? } } catch { e => .Err { error: e } }
         done.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move watcher)
         got
@@ -519,7 +519,7 @@ priv fn generate_with_model(prep: GeneratePrepared) -> GenerateReply needs { llm
 
 priv fn chat_with_model(prep: ChatPrepared) -> aiwire.ChatReply needs { llm.Model, https.Https, sql.Db, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs } fails { web.Error } {
     if prep.info.job.is_empty() {
-        return run_chat_loop(prep.clone(), Option.None)?
+        return run_chat_loop(prep, Option.None)?
     }
     let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let peer: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
@@ -536,7 +536,7 @@ priv fn chat_with_model(prep: ChatPrepared) -> aiwire.ChatReply needs { llm.Mode
                 std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
             }
         }
-        let got: Result<aiwire.ChatReply, web.Error> = try { .Ok { value: run_chat_loop(prep.clone(), Option.Some(tok))? } } catch { e => .Err { error: e } }
+        let got: Result<aiwire.ChatReply, web.Error> = try { .Ok { value: run_chat_loop(prep, Option.Some(tok))? } } catch { e => .Err { error: e } }
         done.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move watcher)
         got
@@ -551,7 +551,7 @@ priv fn chat_with_model(prep: ChatPrepared) -> aiwire.ChatReply needs { llm.Mode
 
 priv fn clean_with_model(prep: CleanPrepared) -> str needs { llm.Model, sql.Db, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs } fails { web.Error } {
     if prep.info.job.is_empty() {
-        return run_clean_loop(prep.clone(), Option.None)?
+        return run_clean_loop(prep, Option.None)?
     }
     let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let peer: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
@@ -568,7 +568,7 @@ priv fn clean_with_model(prep: CleanPrepared) -> str needs { llm.Model, sql.Db, 
                 std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
             }
         }
-        let got: Result<str, web.Error> = try { .Ok { value: run_clean_loop(prep.clone(), Option.Some(tok))? } } catch { e => .Err { error: e } }
+        let got: Result<str, web.Error> = try { .Ok { value: run_clean_loop(prep, Option.Some(tok))? } } catch { e => .Err { error: e } }
         done.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move watcher)
         got
@@ -596,8 +596,8 @@ priv fn base_url_is_private(base_url: str) -> bool {
 }
 
 priv fn claude_options(ep: settings.Endpoint) -> claude.ApiOptions {
-    let options: claude.ApiOptions = claude.ApiOptions.new(ep.api_key.clone()).at(ep.base_url.clone()).attempts(1u64)
-    if base_url_is_private(ep.base_url.clone()) {
+    let options: claude.ApiOptions = claude.ApiOptions.new(ep.api_key).at(ep.base_url).attempts(1u64)
+    if base_url_is_private(ep.base_url) {
         return options.allow_private()
     }
     options
@@ -618,39 +618,39 @@ priv fn openai_minimal_options(ep: settings.Endpoint) -> openai.Options needs { 
 }
 
 priv fn execute_generate(prep: GeneratePrepared) -> GenerateReply needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
-    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint.clone())
+    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint)
     if info.spec == "anthropic" {
-        return provide { claude.Api(claude_options(prep.info.endpoint.clone())) } { generate_with_model(prep.clone())? }
+        return provide { claude.Api(claude_options(prep.info.endpoint)) } { generate_with_model(prep)? }
     }
-    let options: openai.Options = openai_minimal_options(prep.info.endpoint.clone())
+    let options: openai.Options = openai_minimal_options(prep.info.endpoint)
     if aiclient.openai_uses_responses(info) {
-        return provide { openai.Responses(options) } { generate_with_model(prep.clone())? }
+        return provide { openai.Responses(options) } { generate_with_model(prep)? }
     }
-    provide { openai.Chat(options) } { generate_with_model(prep.clone())? }
+    provide { openai.Chat(options) } { generate_with_model(prep)? }
 }
 
 priv fn execute_chat(prep: ChatPrepared) -> aiwire.ChatReply needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
-    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint.clone())
+    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint)
     if info.spec == "anthropic" {
-        return provide { claude.Api(claude_options(prep.info.endpoint.clone())) } { chat_with_model(prep.clone())? }
+        return provide { claude.Api(claude_options(prep.info.endpoint)) } { chat_with_model(prep)? }
     }
-    let options: openai.Options = openai_options(prep.info.endpoint.clone())
+    let options: openai.Options = openai_options(prep.info.endpoint)
     if aiclient.openai_uses_responses(info) {
-        return provide { openai.Responses(options) } { chat_with_model(prep.clone())? }
+        return provide { openai.Responses(options) } { chat_with_model(prep)? }
     }
-    provide { openai.Chat(options) } { chat_with_model(prep.clone())? }
+    provide { openai.Chat(options) } { chat_with_model(prep)? }
 }
 
 priv fn execute_clean(prep: CleanPrepared) -> str needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
-    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint.clone())
+    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint)
     if info.spec == "anthropic" {
-        return provide { claude.Api(claude_options(prep.info.endpoint.clone())) } { clean_with_model(prep.clone())? }
+        return provide { claude.Api(claude_options(prep.info.endpoint)) } { clean_with_model(prep)? }
     }
-    let options: openai.Options = openai_minimal_options(prep.info.endpoint.clone())
+    let options: openai.Options = openai_minimal_options(prep.info.endpoint)
     if aiclient.openai_uses_responses(info) {
-        return provide { openai.Responses(options) } { clean_with_model(prep.clone())? }
+        return provide { openai.Responses(options) } { clean_with_model(prep)? }
     }
-    provide { openai.Chat(options) } { clean_with_model(prep.clone())? }
+    provide { openai.Chat(options) } { clean_with_model(prep)? }
 }
 
 priv fn list_models_once() -> Result<Vec<str>, llm.Error> needs { llm.Model } {
@@ -659,11 +659,11 @@ priv fn list_models_once() -> Result<Vec<str>, llm.Error> needs { llm.Model } {
 }
 
 priv fn list_endpoint_models(ep: settings.Endpoint) -> Result<Vec<str>, llm.Error> needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
-    let info: aiwire.EndpointInfo = endpoint_info(ep.clone())
+    let info: aiwire.EndpointInfo = endpoint_info(ep)
     if info.spec == "anthropic" {
-        return provide { claude.Api(claude_options(ep.clone())) } { list_models_once() }
+        return provide { claude.Api(claude_options(ep)) } { list_models_once() }
     }
-    let options: openai.Options = openai_options(ep.clone())
+    let options: openai.Options = openai_options(ep)
     if aiclient.openai_uses_responses(info) {
         return provide { openai.Responses(options) } { list_models_once() }
     }
@@ -701,12 +701,12 @@ priv fn check_openrouter_key(endpoint: settings.Endpoint) -> setup.LoginCheck ne
 /// providers' documented model lists require the key; custom servers are
 /// reported Unverified when their public listing answers.
 priv fn check_endpoint_key(endpoint: settings.Endpoint) -> setup.LoginCheck needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
-    if setup.is_openrouter_endpoint(endpoint.clone()) {
-        return check_openrouter_key(endpoint.clone())
+    if setup.is_openrouter_endpoint(endpoint) {
+        return check_openrouter_key(endpoint)
     }
-    let fetched: Result<Vec<str>, llm.Error> = list_endpoint_models(endpoint.clone())
+    let fetched: Result<Vec<str>, llm.Error> = list_endpoint_models(endpoint)
     match fetched {
-        .Ok { value: _ } => if setup.models_prove_key(endpoint.clone()) { .Works } else { .Unverified },
+        .Ok { value: _ } => if setup.models_prove_key(endpoint) { .Works } else { .Unverified },
         .Err { error } => if key_refusal_error(error) { .Refused } else { .Failed },
     }
 }

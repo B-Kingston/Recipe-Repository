@@ -64,7 +64,7 @@ priv fn invite_view(call: web.Call, token: str, error: str, username: str) -> vi
         recovery: false,
         email: "",
     }
-    let invite_opt: Option<Invite> = db_ok("loading invite", try { find_invite(token.clone())? })?
+    let invite_opt: Option<Invite> = db_ok("loading invite", try { find_invite(token)? })?
     let .Some(invite) = invite_opt else { return page }
     page.inviter = invite.inviter.clone()
     let viewer_opt: Option<str> = accounts.signed_in_user(call.ctx)?
@@ -72,10 +72,10 @@ priv fn invite_view(call: web.Call, token: str, error: str, username: str) -> vi
         page.state = INVITE_SIGNED_OUT
         return page
     }
-    let viewer_name: Option<str> = db_ok("loading username", try { accounts.username_of(viewer_id.clone())? })?
+    let viewer_name: Option<str> = db_ok("loading username", try { accounts.username_of(viewer_id)? })?
     page.viewer = viewer_name ?? ""
-    let mine: Option<str> = db_ok("loading group", try { group_of(viewer_id.clone())? })?
-    let theirs: Option<str> = db_ok("loading group", try { group_of(invite.inviter_id.clone())? })?
+    let mine: Option<str> = db_ok("loading group", try { group_of(viewer_id)? })?
+    let theirs: Option<str> = db_ok("loading group", try { group_of(invite.inviter_id)? })?
     page.state = if viewer_id == invite.inviter_id {
         INVITE_OWN
     } else if mine is .Some(_) && mine == theirs {
@@ -101,7 +101,7 @@ priv fn send_invite(call: web.Call) -> server.Reply needs { sql.Db, base.Setting
     if !SettingsPage.ready() { fail web.Error.Internal("settings page is not provided") }
     let address: str = trim(form.get("email") ?? "")
     let user_id: str = call.session.user_id.clone()
-    if !valid_email(address.clone()) {
+    if !valid_email(address) {
         let extras: views.GroupExtras = views.GroupExtras { invite_link: "", invite_to: "", error: "Enter an email address like name@example.com." }
         return SettingsPage.render(call, move extras)?
     }
@@ -110,7 +110,7 @@ priv fn send_invite(call: web.Call) -> server.Reply needs { sql.Db, base.Setting
     let since: str = base.stamp_of(std.time.Timestamp { ns: since_ns })
     let sent: i64 = db_ok("counting invites", try { sql.scalar<i64>(
         "SELECT COUNT(*) FROM group_invite_sends WHERE user_id = ?1 AND sent_at > ?2",
-        [sql.text(user_id.clone()), sql.text(since)],
+        [sql.text(user_id), sql.text(since)],
     )? })?
     if sent >= MAX_INVITES_PER_DAY {
         std.Log.warn("Group invite refused: daily limit reached", [std.log.Field.Str("user_id", user_id.clone())])
@@ -121,10 +121,10 @@ priv fn send_invite(call: web.Call) -> server.Reply needs { sql.Db, base.Setting
         }
         return SettingsPage.render(call, move extras)?
     }
-    let inviter_opt: Option<str> = db_ok("loading username", try { accounts.username_of(user_id.clone())? })?
+    let inviter_opt: Option<str> = db_ok("loading username", try { accounts.username_of(user_id)? })?
     let .Some(_inviter) = inviter_opt else { fail web.Error.NotFound }
-    let masked: str = mask_email(address.clone())
-    let hash: str = email_hash(address.clone())
+    let masked: str = mask_email(address)
+    let hash: str = email_hash(address)
     let token: str = accounts.new_token()?
     let now_text: str = base.stamp_of(now)
     let expires_text: str = base.stamp_of(std.time.Timestamp { ns: now.ns.saturating_add(604_800_000_000_000i64) })
@@ -201,12 +201,12 @@ priv fn update_ai_grants(call: web.Call) -> server.Reply needs { sql.Db, std.sys
     let _form: web.Form = call.form()?
     let fields: Vec<(str, str)> = call.ctx.form_fields().pairs()
     let user_id: str = call.session.user_id.clone()
-    let group_opt: Option<str> = db_ok("loading group", try { group_of(user_id.clone())? })?
+    let group_opt: Option<str> = db_ok("loading group", try { group_of(user_id)? })?
     let .Some(group_id) = group_opt else {
         fail web.Error.BadRequest("Join a group to share your AI logins.")
     }
     let member_ids: Vec<str> = []
-    for member in db_ok("loading members", try { members(group_id.clone())? })? {
+    for member in db_ok("loading members", try { members(group_id)? })? {
         if member.id != user_id { member_ids.push(member.id.clone()) }
     }
     let grantees: Vec<str> = []
@@ -219,13 +219,13 @@ priv fn update_ai_grants(call: web.Call) -> server.Reply needs { sql.Db, std.sys
         }
         grantees.push(value)
     }
-    let existing: Vec<str> = db_ok("loading grants", try { settings.ai_grantees(user_id.clone())? })?
+    let existing: Vec<str> = db_ok("loading grants", try { settings.ai_grantees(user_id)? })?
     let adds: bool = false
     for id in grantees.clone() {
         if !existing.contains(id) { adds = true; break }
     }
     if adds {
-        let own: bool = db_ok("loading AI setup", try { settings.own_ai_configured(user_id.clone())? })?
+        let own: bool = db_ok("loading AI setup", try { settings.own_ai_configured(user_id)? })?
         if !own { fail web.Error.BadRequest("Connect an AI provider of your own before sharing it.") }
     }
     let saved: Result<(), sql.Error> = try {
@@ -240,7 +240,7 @@ priv fn update_ai_source(call: web.Call) -> server.Reply needs { sql.Db, std.sys
     let form: web.Form = call.form()?
     let granter: str = form.get("granter") ?? ""
     let user_id: str = call.session.user_id.clone()
-    let granted: Vec<(str, str)> = db_ok("loading grants", try { settings.ai_grants_received(user_id.clone())? })?
+    let granted: Vec<(str, str)> = db_ok("loading grants", try { settings.ai_grants_received(user_id)? })?
     let found: bool = false
     for pair in granted {
         if pair.0 == granter { found = true; break }
@@ -249,7 +249,7 @@ priv fn update_ai_source(call: web.Call) -> server.Reply needs { sql.Db, std.sys
         fail web.Error.BadRequest("Choose a member who shares their AI logins with you.")
     }
     let saved: Result<(), sql.Error> = try {
-        settings.set_app_setting(user_id.clone(), settings.AI_SOURCE_SETTING.clone(), granter.clone())?
+        settings.set_app_setting(user_id, settings.AI_SOURCE_SETTING.clone(), granter)?
     }
     let _ = db_ok("saving AI source", saved)?
     server.flash_redirect("/settings#settings-group", "ai_source_saved")
@@ -260,7 +260,7 @@ priv fn accept_invite(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cl
     let user_id: str = call.session.user_id.clone()
     let token: str = call.param("token")?
     let _form: web.Form = call.form()?
-    let outcome: Acceptance = db_ok("accepting invite", try { accept(token.clone(), user_id)? })?
+    let outcome: Acceptance = db_ok("accepting invite", try { accept(token, user_id)? })?
     match outcome {
         .Joined => server.flash_redirect("/settings#settings-group", "group_joined"),
         .AlreadyMember => server.flash_redirect("/settings#settings-group", "group_already"),
@@ -278,7 +278,7 @@ priv fn decline_invite(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
     let token: str = call.param("token")?
     let removed: i64 = db_ok("declining invite", try { sql.exec(
         "DELETE FROM group_invites WHERE token_hash = ?1 AND expires_at > ?2",
-        [sql.text(accounts.token_hash(token.clone())), sql.text(base.stamp())],
+        [sql.text(accounts.token_hash(token)), sql.text(base.stamp())],
     )? })?
     let state: str = if removed > 0i64 { INVITE_DECLINED } else { INVITE_GONE }
     let view: views.InviteView = views.InviteView {
@@ -298,14 +298,14 @@ priv fn decline_invite(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
 /// checked and hashed, username unique), returning its id.
 priv fn add_user(username: str, password: str, confirm: str) -> str needs { sql.Db, accounts.Passwords, std.sys.Random, std.sys.Clock } fails { web.Error } {
     let name: str = accounts.check_new_username(username)?
-    accounts.check_new_password(password.clone(), confirm, "Password is required.")?
-    let hash: str = match (try { accounts.Passwords.hash(password.clone())? }) {
+    accounts.check_new_password(password, confirm, "Password is required.")?
+    let hash: str = match (try { accounts.Passwords.hash(password)? }) {
         .Ok(h) => h,
         .Err(_) => fail web.Error.Internal("password hashing failed"),
     }
     let id: str = base.new_id()?
     let created: i64 = db_ok("creating account", try {
-        accounts.insert_user(id.clone(), name.clone(), hash, base.stamp(), false)?
+        accounts.insert_user(id, name, hash, base.stamp(), false)?
     })?
     if created == 0i64 { fail web.Error.BadRequest(accounts.USERNAME_TAKEN.clone()) }
     id
@@ -319,23 +319,23 @@ priv fn signup_through_invite(call: web.Call) -> server.Reply needs { sql.Db, st
     let password: str = form.need("password")?
     let confirm: str = form.get("confirm_password") ?? ""
     let typed_email: str = form.get("email") ?? ""
-    let invite_opt: Option<Invite> = db_ok("loading invite", try { find_invite(token.clone())? })?
+    let invite_opt: Option<Invite> = db_ok("loading invite", try { find_invite(token)? })?
     let .Some(_invite) = invite_opt else {
         let view: views.InviteView = invite_view(call, token, "", "")?
         return pages.Pages.invite(call, move view, 200u16)?
     }
-    let created: Result<str, web.Error> = try { add_user(username.clone(), password.clone(), confirm.clone())? }
+    let created: Result<str, web.Error> = try { add_user(username, password, confirm)? }
     let user_id: str = match created {
         .Ok(id) => id,
         .Err(web.Error.BadRequest(message)) => {
-            let page: views.InviteView = invite_view(call, token.clone(), message.clone(), trim(username.clone()))?
-            page.email = trim(typed_email.clone())
+            let page: views.InviteView = invite_view(call, token, message.clone(), trim(username))?
+            page.email = trim(typed_email)
             return pages.Pages.invite(call, move page, 200u16)?
         },
         .Err(error) => fail error,
     }
     std.Log.info("Account created through a group invite", [std.log.Field.Str("user_id", user_id.clone())])
-    let outcome: Acceptance = db_ok("accepting invite", try { accept(token.clone(), user_id)? })?
+    let outcome: Acceptance = db_ok("accepting invite", try { accept(token, user_id)? })?
     let cookies: (str, str) = accounts.sign_in_browser(call.ctx, user_id.clone())?
     let key: str = if outcome is .Joined { "group_joined" } else { "account_created" }
     let res: http.Response = http.Response.empty(303u16)
@@ -353,11 +353,11 @@ priv fn update_share(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clo
     let shared: bool = (form.get("shared") ?? "") == "on"
     let user_id: str = call.session.user_id.clone()
     if shared {
-        let group_opt: Option<str> = db_ok("loading group", try { group_of(user_id.clone())? })?
+        let group_opt: Option<str> = db_ok("loading group", try { group_of(user_id)? })?
         if group_opt is .None { fail web.Error.BadRequest("Join a group in Settings to share recipes.") }
     }
     let outcome: Result<(), sql.Error> = try {
-        library.set_recipe_shared(user_id.clone(), id.clone(), shared)?
+        library.set_recipe_shared(user_id, id, shared)?
     }
     match outcome {
         .Ok(_) => (),

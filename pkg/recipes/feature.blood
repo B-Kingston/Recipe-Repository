@@ -36,7 +36,7 @@ pub fn recipe_view_query(query: str) -> str { web.recipe_view_query(query) }
 
 priv fn new_recipe(call: web.Call) -> server.Reply needs { pages.Pages, base.Settings, sql.Db, std.Log } fails { web.Error } {
     let url: str = parse_url_query(call.ctx)?
-    let view: views.AddRecipeView = build_add_recipe_page(call.session.user_id.clone(), url)
+    let view: views.AddRecipeView = build_add_recipe_page(call.session.user_id, url)
     pages.Pages.add_recipe(call, move view, 200u16)?
 }
 
@@ -44,7 +44,7 @@ priv fn recipe_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db,
     let id: str = call.param("id")?
     let query: RecipeQuery = parse_recipe_query(call.ctx)?
     let flash: str = call.ctx.flash()
-    let view: views.RecipeView = build_recipe_page(call.session.user_id.clone(), id, query, flash)?
+    let view: views.RecipeView = build_recipe_page(call.session.user_id, id, query, flash)?
     pages.Pages.recipe(call, move view, 200u16)?
 }
 
@@ -52,9 +52,9 @@ priv fn update_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cl
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let form: RecipeForm = parse_recipe_form(call)?
-    let rec: recipe.Recipe = try { library.find_recipe(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
-    let title: str = base.required(form.title.clone(), "Recipe title")?
-    let plate_name: str = recipe.clean_plate_name(form.plate_name.clone())
+    let rec: recipe.Recipe = try { library.find_recipe(user_id, id)? } catch { e => fail db_error(e) }
+    let title: str = base.required(form.title, "Recipe title")?
+    let plate_name: str = recipe.clean_plate_name(form.plate_name)
     if plate_name.is_empty() && scale.trim_unicode(form.plate_name) != "" {
         fail web.Error.BadRequest("Plate name must be one or two words, at most 16 characters.")
     }
@@ -79,7 +79,7 @@ priv fn update_recipe(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Cl
         prep_minutes,
         cook_minutes,
     }
-    let _ = try { library.update_recipe(user_id, id.clone(), details)? } catch { e => fail db_error(e) }
+    let _ = try { library.update_recipe(user_id, id, details)? } catch { e => fail db_error(e) }
     redirect_recipe(id)
 }
 
@@ -87,25 +87,25 @@ priv fn add_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, s
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let form: BlockForm = parse_block_form(call)?
-    let _ = try { library.find_recipe(user_id.clone(), id.clone())? } catch { e => fail db_error(e) }
+    let _ = try { library.find_recipe(user_id, id)? } catch { e => fail db_error(e) }
     let .Some(section) = form.section else { fail web.Error.BadRequest("Block section is required.") }
     if section != "ingredient" && section != "step" {
         fail web.Error.BadRequest("Invalid block section.")
     }
-    let text: str = base.required(form.text.clone(), "Block text")?
+    let text: str = base.required(form.text, "Block text")?
     let _ = try {
         library.add_block(
-            user_id.clone(),
-            id.clone(),
+            user_id,
+            id,
             section,
             text,
-            form.quantity.clone(),
-            form.unit.clone(),
+            form.quantity,
+            form.unit,
             form.optional,
-            form.step_ingredients.clone(),
+            form.step_ingredients,
         )?
     } catch { e => fail db_error(e) }
-    RecipeHooks.refresh_moments(user_id, id.clone())?
+    RecipeHooks.refresh_moments(user_id, id)?
     redirect_recipe(id)
 }
 
@@ -114,20 +114,20 @@ priv fn update_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks
     let block_id: str = call.param("block_id")?
     let user_id: str = call.session.user_id.clone()
     let form: BlockForm = parse_block_form(call)?
-    let text: str = base.required(form.text.clone(), "Block text")?
+    let text: str = base.required(form.text, "Block text")?
     let changed: bool = try {
         library.update_block(
-            user_id.clone(),
-            id.clone(),
+            user_id,
+            id,
             block_id,
             text,
-            form.quantity.clone(),
-            form.unit.clone(),
+            form.quantity,
+            form.unit,
             form.optional,
-            form.step_ingredients.clone(),
+            form.step_ingredients,
         )?
     } catch { e => fail db_error(e) }
-    if changed { RecipeHooks.refresh_moments(user_id, id.clone())? }
+    if changed { RecipeHooks.refresh_moments(user_id, id)? }
     redirect_recipe(id)
 }
 
@@ -142,7 +142,7 @@ priv fn move_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, 
     let parsed: Option<BlockForm> = parse_block_form_opt(call)
     let edit: Option<library.BlockEdit> = match parsed {
         .Some(form) => {
-            if scale.trim_unicode(form.text.clone()).is_empty() {
+            if scale.trim_unicode(form.text).is_empty() {
                 .None
             } else {
                 .Some(library.BlockEdit {
@@ -156,8 +156,8 @@ priv fn move_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks, 
         }
         .None => .None,
     }
-    let changed: bool = try { library.move_block(user_id.clone(), id.clone(), block_id, direction, edit)? } catch { e => fail db_error(e) }
-    if changed { RecipeHooks.refresh_moments(user_id, id.clone())? }
+    let changed: bool = try { library.move_block(user_id, id, block_id, direction, edit)? } catch { e => fail db_error(e) }
+    if changed { RecipeHooks.refresh_moments(user_id, id)? }
     redirect_recipe(id)
 }
 
@@ -165,14 +165,14 @@ priv fn delete_block(call: web.Call) -> server.Reply needs { sql.Db, RecipeHooks
     let id: str = call.param("id")?
     let block_id: str = call.param("block_id")?
     let user_id: str = call.session.user_id.clone()
-    let _ = try { library.delete_block(user_id.clone(), id.clone(), block_id)? } catch { e => fail db_error(e) }
-    RecipeHooks.refresh_moments(user_id, id.clone())?
+    let _ = try { library.delete_block(user_id, id, block_id)? } catch { e => fail db_error(e) }
+    RecipeHooks.refresh_moments(user_id, id)?
     redirect_recipe(id)
 }
 
 priv fn delete_page(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
     let id: str = call.param("id")?
-    let view: views.DeleteView = build_delete_page(call.session.user_id.clone(), id)?
+    let view: views.DeleteView = build_delete_page(call.session.user_id, id)?
     pages.Pages.delete_page(call, move view, 200u16)?
 }
 
@@ -194,7 +194,7 @@ priv fn view_version(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db
     let id: str = call.param("id")?
     let version: i64 = path_version(call)?
     let flash: str = call.ctx.flash()
-    let view: views.VersionView = build_version_page(call.session.user_id.clone(), id, version, flash)?
+    let view: views.VersionView = build_version_page(call.session.user_id, id, version, flash)?
     pages.Pages.version(call, move view, 200u16)?
 }
 
@@ -202,8 +202,8 @@ priv fn restore_version(call: web.Call) -> server.Reply needs { sql.Db, RecipeHo
     let id: str = call.param("id")?
     let version: i64 = path_version(call)?
     let user_id: str = call.session.user_id.clone()
-    let changed: bool = try { library.restore_version_checked(user_id.clone(), id.clone(), version)? } catch { e => fail version_error(e) }
-    if changed { RecipeHooks.refresh_moments(user_id, id.clone())? }
+    let changed: bool = try { library.restore_version_checked(user_id, id, version)? } catch { e => fail version_error(e) }
+    if changed { RecipeHooks.refresh_moments(user_id, id)? }
     redirect_recipe(id)
 }
 
@@ -211,7 +211,7 @@ priv fn delete_version(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
     let id: str = call.param("id")?
     let version: i64 = path_version(call)?
     let user_id: str = call.session.user_id.clone()
-    let outcome: library.VersionDeleteOutcome = try { library.delete_version(user_id, id.clone(), version)? } catch { e => fail db_error(e) }
+    let outcome: library.VersionDeleteOutcome = try { library.delete_version(user_id, id, version)? } catch { e => fail db_error(e) }
     match outcome {
         .Newest => fail web.Error.BadRequest("The newest version is the recipe as it is now, so it stays in the history."),
         .NotFound => fail web.Error.NotFound,

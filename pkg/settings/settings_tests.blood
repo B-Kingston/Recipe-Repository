@@ -313,7 +313,7 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
 
 priv fn stored_cred(user_id: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let id: str = "cred-${user_id}"
-    add_endpoint(id.clone(), user_id, "OpenAI", "openai", "https://api.openai.com/v1", "sk-cred", "")?
+    add_endpoint(id, user_id, "OpenAI", "openai", "https://api.openai.com/v1", "sk-cred", "")?
     set_app_setting(user_id, "ai_provider", id)?
 }
 

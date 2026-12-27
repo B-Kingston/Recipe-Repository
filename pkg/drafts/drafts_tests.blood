@@ -48,7 +48,7 @@ priv layer FakeAiMode.Memory: FakeAiMode {
 
 priv layer FakeAi: aiworker.Worker needs { FakeAiMode } {
     fn generate(input: aiworker.GenerateInput) -> aiworker.GenerateReply fails { web.Error } {
-        FakeAiMode.set_last_prompt(input.prompt.clone())
+        FakeAiMode.set_last_prompt(input.prompt)
         if FakeAiMode.mode() == 0i64 { fail web.Error.AiNotConfigured }
         aiworker.GenerateReply {
             recipe: sample_generated(),
@@ -306,11 +306,11 @@ test "src/tests/ai.rs applying a video draft moves its moments onto the recipe s
         assert res.status == 303u16
         let location: str = header_of(res, "Location")
         let recipe_id: str = location[9u64..location.len].clone()
-        let step_id: str = sql.scalar<str>("SELECT id FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=1", [sql.text(recipe_id.clone())])?
+        let step_id: str = sql.scalar<str>("SELECT id FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=1", [sql.text(recipe_id)])?
         let moments: i64 = count_of("SELECT COUNT(*) FROM recipe_step_moments WHERE step_id=? AND seconds=6 AND source='audio'", [sql.text(step_id)])?
         assert moments == 1i64
-        assert count_of("SELECT COUNT(*) FROM recipe_moment_vectors WHERE recipe_id=?", [sql.text(recipe_id.clone())])? == 3i64
-        assert count_of("SELECT COUNT(*) FROM recipe_moment_stills WHERE recipe_id=?", [sql.text(recipe_id.clone())])? == 9i64
+        assert count_of("SELECT COUNT(*) FROM recipe_moment_vectors WHERE recipe_id=?", [sql.text(recipe_id)])? == 3i64
+        assert count_of("SELECT COUNT(*) FROM recipe_moment_stills WHERE recipe_id=?", [sql.text(recipe_id)])? == 9i64
         assert count_of("SELECT COUNT(*) FROM draft_moment_vectors", [])? == 0i64
         assert count_of("SELECT COUNT(*) FROM draft_moment_stills", [])? == 0i64
         assert count_of("SELECT COUNT(*) FROM draft_step_moments", [])? == 0i64
@@ -363,16 +363,16 @@ test "src/tests/ai.rs a draft is saved as one new recipe" {
         let location: str = header_of(res, "Location")
         let recipe_id: str = location[9u64..location.len].clone()
         let labels: Vec<str> = try {
-            let rows = library.recipe_versions(U1, recipe_id.clone())?
+            let rows = library.recipe_versions(U1, recipe_id)?
             let out: Vec<str> = []
             for row in rows { out.push(row.label.clone()) }
             out
         } catch { e => fail e }
         assert labels == ["Recipe created with AI"]
-        let step0: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=0", [sql.text(recipe_id.clone())])?
+        let step0: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=0", [sql.text(recipe_id)])?
         assert step0 == "Heat pan."
-        let uses0: i64 = count_of("SELECT COUNT(*) FROM recipe_step_ingredients i JOIN recipe_blocks b ON b.id=i.step_id WHERE b.recipe_id=? AND b.position=0", [sql.text(recipe_id.clone())])?
-        let uses1: i64 = count_of("SELECT COUNT(*) FROM recipe_step_ingredients i JOIN recipe_blocks b ON b.id=i.step_id WHERE b.recipe_id=? AND b.position=1", [sql.text(recipe_id.clone())])?
+        let uses0: i64 = count_of("SELECT COUNT(*) FROM recipe_step_ingredients i JOIN recipe_blocks b ON b.id=i.step_id WHERE b.recipe_id=? AND b.position=0", [sql.text(recipe_id)])?
+        let uses1: i64 = count_of("SELECT COUNT(*) FROM recipe_step_ingredients i JOIN recipe_blocks b ON b.id=i.step_id WHERE b.recipe_id=? AND b.position=1", [sql.text(recipe_id)])?
         assert uses0 == 0i64 && uses1 == 1i64
         let again: http.TestRes = http.call_exchange(post_form("/ai/drafts/ta1/apply", U1, ""))
         assert again.status == 404u16
@@ -449,7 +449,7 @@ test "src/tests/ai.rs the card generates a draft and alter opens a new chain dra
             let loc: str = header_of(res, "Location")
             let draft_id: str = loc[11u64..loc.len].clone()
             assert loc.starts_with("/ai/drafts/")
-            let page: str = body_of(http.call_exchange(get_as(loc.clone(), U1)))
+            let page: str = body_of(http.call_exchange(get_as(loc, U1)))
             assert page.contains("Toast") && page.contains("Example")
             let alt: http.TestRes = http.call_exchange(post_form("/ai/drafts/td-alt/alter", U1, "prompt=Make+it+vegan"))
             assert alt.status == 303u16
@@ -499,7 +499,7 @@ test "draft pure helpers: stills, clock, sources, error envelope" {
     assert stills_around([0u64, 9223372036854775808u64, std.u64.MAX], zero_frame) == [std.u64.MAX, 9223372036854775808u64, 0u64]
     let encoded: str = encode_error(web.Error.AiLoginRefused("bad"))
     let value: std.json.Value = aiwire.parse_json(encoded) ?? std.json.Value.Null
-    assert aiwire.json_string(aiwire.json_field_or_null(value.clone(), "kind")) == .Some { value: "login_refused" }
+    assert aiwire.json_string(aiwire.json_field_or_null(value, "kind")) == .Some { value: "login_refused" }
     let decoded: web.Error = decode_error("login_refused", "bad")
     assert decoded is .AiLoginRefused { .. }
     assert generate_guidance(true).contains("Links are researched")
@@ -575,9 +575,9 @@ test "draft preview and apply show the normalized generated recipe" {
         assert res.status == 303u16
         let loc: str = header_of(res, "Location")
         let rid: str = loc[9u64..loc.len].clone()
-        let desc: str = sql.scalar<str>("SELECT description FROM recipes WHERE id=?", [sql.text(rid.clone())])?
+        let desc: str = sql.scalar<str>("SELECT description FROM recipes WHERE id=?", [sql.text(rid)])?
         assert desc == "A crisp slice."
-        let plate: str = sql.scalar<str>("SELECT plate_name FROM recipes WHERE id=?", [sql.text(rid.clone())])?
+        let plate: str = sql.scalar<str>("SELECT plate_name FROM recipes WHERE id=?", [sql.text(rid)])?
         assert plate == "Toast"
         let step: str = sql.scalar<str>("SELECT text FROM recipe_blocks WHERE recipe_id=? AND section='step' AND position=0", [sql.text(rid)])?
         assert step == "Heat the pan."
@@ -618,7 +618,7 @@ test "table: draft lifetime is exactly 24 hours from one clock reading" {
         let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES(?1,'u1','x','2026-01-01T00:00:00+00:00')", [sql.text(U1)])?
         FakeAiMode.set(1i64)
         let id: str = create_generated_draft(U1, "Toast", "", Option.None, "job-lifetime")?
-        let created: str = sql.scalar<str>("SELECT created_at FROM ai_drafts WHERE id=?", [sql.text(id.clone())])?
+        let created: str = sql.scalar<str>("SELECT created_at FROM ai_drafts WHERE id=?", [sql.text(id)])?
         let expires: str = sql.scalar<str>("SELECT expires_at FROM ai_drafts WHERE id=?", [sql.text(id)])?
         let span: i64 = timestamp_of(expires).ns - timestamp_of(created).ns
         assert span == 24i64 * 60i64 * 60i64 * 1_000_000_000i64
@@ -635,7 +635,7 @@ test "table: prompt length counts characters except carriage returns and accepts
         (std.text.repeat("é", 4000u64), true),
         (std.text.repeat("é", 4001u64), false),
     ] {
-        assert check_prompt_length(text.clone()).is_ok() == accepted
+        assert check_prompt_length(text).is_ok() == accepted
     }
 }
 
@@ -655,7 +655,7 @@ test "table: alter carries moment pool, evidence and the full alteration prompt"
         FakeAiMode.set(1i64)
         seed_draft("alt-carry", U1, "2099-01-01T00:00:00+00:00")?
         let evidence: str = "{\"source_url\":\"https://www.instagram.com/p/ABC/\",\"title\":\"Pasta\",\"description\":\"Caption\",\"duration_seconds\":42,\"audio_transcript\":\"spoken\",\"ocr\":[],\"warnings\":[],\"cleaned_recipe_text\":\"cleaned\"}"
-        let _ = sql.exec("UPDATE ai_drafts SET evidence_json=? WHERE id='alt-carry'", [sql.text(evidence.clone())])?
+        let _ = sql.exec("UPDATE ai_drafts SET evidence_json=? WHERE id='alt-carry'", [sql.text(evidence)])?
         let _ = sql.exec("INSERT INTO draft_moment_vectors(draft_id,kind,seconds,vector)VALUES('alt-carry','audio',0,x'00')", [])?
         let _ = sql.exec("INSERT INTO draft_moment_stills(draft_id,seconds,jpeg)VALUES('alt-carry',0,x'00')", [])?
         let new_id: str = scope {
@@ -668,9 +668,9 @@ test "table: alter carries moment pool, evidence and the full alteration prompt"
             runners.join_ok()
             loc[11u64..loc.len].clone()
         }
-        let stored_evidence: str = sql.scalar<str>("SELECT evidence_json FROM ai_drafts WHERE id=?", [sql.text(new_id.clone())])?
+        let stored_evidence: str = sql.scalar<str>("SELECT evidence_json FROM ai_drafts WHERE id=?", [sql.text(new_id)])?
         assert stored_evidence == evidence
-        let vectors: i64 = count_of("SELECT COUNT(*) FROM draft_moment_vectors WHERE draft_id=?", [sql.text(new_id.clone())])?
+        let vectors: i64 = count_of("SELECT COUNT(*) FROM draft_moment_vectors WHERE draft_id=?", [sql.text(new_id)])?
         let stills: i64 = count_of("SELECT COUNT(*) FROM draft_moment_stills WHERE draft_id=?", [sql.text(new_id)])?
         assert vectors == 1i64 && stills == 1i64
         let prompt: str = FakeAiMode.last_prompt()
@@ -694,7 +694,7 @@ test "table: apply trims the thumbnail choice" {
         seed_user(U1)?
         let choices: Vec<(str, str)> = [("trim-0", "1"), ("trim-1", "+1+"), ("trim-2", "+%091%09")]
         for (id, raw) in choices {
-            seed_draft_with_candidates(id.clone())?
+            seed_draft_with_candidates(id)?
             let res: http.TestRes = http.call_exchange(post_form("/ai/drafts/$id/apply", U1, "thumbnail=$raw"))
             assert res.status == 303u16
             let loc: str = header_of(res, "Location")

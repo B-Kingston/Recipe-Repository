@@ -452,7 +452,7 @@ test "src/tests/recipes.rs the_page_keeps_the_servings_on_its_forms_and_links" {
         let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('a','r','step',0,'First'),('b','r','step',1,'Second')", [])?
         let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('src','r',0,'Reel','https://www.instagram.com/reel/AbCdEf123/')", [])?
         let card: str = text_of(http.call_exchange(req_get("/recipes/r?serves=2", "u1")))
-        let back_count = count_of(card.clone(), r#"name="back" value="/recipes/r?serves=2""#)
+        let back_count = count_of(card, r#"name="back" value="/recipes/r?serves=2""#)
         assert back_count == 2u64
         assert card.contains(r#"hx-get="/recipes/r?serves=2" hx-trigger="every 3s""#)
         assert card.contains(r#"href="/recipes/r?serves=2">Check again</a>"#)
@@ -651,7 +651,7 @@ test "src/tests/recipes.rs deleting_a_recipe_takes_its_frame_candidates_along" {
         for recipe in ["r", "keep"] {
             let _ = sql.exec(
                 "INSERT INTO recipe_thumbnail_candidates(recipe_id,idx,seconds,jpeg) VALUES(?,0,1,X'FFD8FFD9')",
-                [sql.text(recipe.clone())],
+                [sql.text(recipe)],
             )?
         }
         let other: http.TestRes = http.call_exchange(req_post("/recipes/r/delete", "u2", ""))
@@ -736,14 +736,14 @@ test "src/tests/groups.rs a_member_saves_a_copy_of_a_shared_recipe_to_their_libr
         seed_user("mallory")?
         seed_group("g", ["alice-id", "bob-id"])?
         let now: str = "2026-05-01T00:00:00+00:00"
-        let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at,thumbnail_jpeg,chart_json,plate_name,servings,shared) VALUES('soup','Soup soup','alice-id',?,?,X'FFD8FF01','soup-chart','Bowl',2,1)", [sql.text(now.clone()), sql.text(now.clone())])?
+        let _ = sql.exec("INSERT INTO recipes(id,title,user_id,created_at,updated_at,thumbnail_jpeg,chart_json,plate_name,servings,shared) VALUES('soup','Soup soup','alice-id',?,?,X'FFD8FF01','soup-chart','Bowl',2,1)", [sql.text(now), sql.text(now)])?
         let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit) VALUES('soup-salt','soup','ingredient',0,'salt','1','tsp')", [])?
         let _ = sql.exec("INSERT INTO recipe_blocks(id,recipe_id,section,position,text) VALUES('soup-stir','soup','step',0,'Stir in the salt')", [])?
         let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('soup-use','soup-stir',0,'1 tsp salt')", [])?
         let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url) VALUES('soup-src','soup',0,'Blog','https://example.com/soup')", [])?
         let _ = sql.exec("INSERT INTO recipe_moment_stills(recipe_id,seconds,jpeg) VALUES('soup',4,X'FFD8FF02')", [])?
-        let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES('soup-note','alice-id','soup','Private note',?,?)", [sql.text(now.clone()), sql.text(now.clone())])?
-        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('soup-v1','soup',1,'Original recipe','{}',?)", [sql.text(now.clone())])?
+        let _ = sql.exec("INSERT INTO recipe_notes(id,user_id,recipe_id,body,created_at,updated_at) VALUES('soup-note','alice-id','soup','Private note',?,?)", [sql.text(now), sql.text(now)])?
+        let _ = sql.exec("INSERT INTO recipe_versions(id,recipe_id,version,label,snapshot,created_at) VALUES('soup-v1','soup',1,'Original recipe','{}',?)", [sql.text(now)])?
         let refused: http.TestRes = http.call_exchange(req_post("/recipes/soup/copy", "mallory", ""))
         assert refused.status == 404u16
         let copied: http.TestRes = http.call_exchange(req_post("/recipes/soup/copy", "bob-id", ""))
@@ -751,11 +751,11 @@ test "src/tests/groups.rs a_member_saves_a_copy_of_a_shared_recipe_to_their_libr
         let loc = header_of(copied, "Location")
         assert loc.starts_with("/recipes/")
         let copy: str = loc[9u64..loc.len()].clone()
-        let row = sql.query_one<CopyRow>("SELECT user_id,title,chart_json,plate_name,thumbnail_jpeg,shared FROM recipes WHERE id=?", [sql.text(copy.clone())])?
+        let row = sql.query_one<CopyRow>("SELECT user_id,title,chart_json,plate_name,thumbnail_jpeg,shared FROM recipes WHERE id=?", [sql.text(copy)])?
         assert row.user_id == "bob-id" && row.title == "Soup soup" && row.chart_json == "soup-chart"
         assert row.plate_name == "Bowl" && row.shared == 0i64
         assert row.thumbnail_jpeg == [0xffu8, 0xd8u8, 0xffu8, 0x01u8]
-        let uses = sql.query_as<IdRow>("SELECT s.text AS id FROM recipe_step_ingredients s JOIN recipe_blocks b ON b.id=s.step_id WHERE b.recipe_id=?", [sql.text(copy.clone())])?
+        let uses = sql.query_as<IdRow>("SELECT s.text AS id FROM recipe_step_ingredients s JOIN recipe_blocks b ON b.id=s.step_id WHERE b.recipe_id=?", [sql.text(copy)])?
         assert uses.len() == 1u64 && uses[0u64].id == "1 tsp salt"
         for (table, expected) in [("recipe_blocks", 2i64), ("recipe_sources", 1i64), ("recipe_notes", 0i64), ("recipe_versions", 0i64), ("recipe_moment_stills", 0i64)] {
             let n: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM $table WHERE recipe_id=?", [sql.text(copy)])?

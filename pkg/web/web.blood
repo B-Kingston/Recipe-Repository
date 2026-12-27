@@ -197,11 +197,11 @@ pub fn add_routes(mut b: http.RouterBuilder) needs { Feature } fails { http.Rout
     }
     for r in routes {
         let feature: u32 = (r.id >> 12u32) & 4095u32
-        if !asked.contains(feature) { fail refused(r.pattern.clone(), "no feature in the chain answers the number $feature: its layer asks call.is_for with another one, or a layer before it does not pass other requests on") }
+        if !asked.contains(feature) { fail refused(r.pattern, "no feature in the chain answers the number $feature: its layer asks call.is_for with another one, or a layer before it does not pass other requests on") }
         for o in routes {
             if (o.id >> 24u32) == (r.id >> 24u32) { continue }
-            if (o.id & 16_777_215u32) == (r.id & 16_777_215u32) { fail refused(r.pattern.clone(), "the feature uses its number ${r.id & 4095u32} with two access levels, here and for ${o.pattern}") }
-            if o.pattern == r.pattern { fail refused(r.pattern.clone(), "the methods of one path have two access levels") }
+            if (o.id & 16_777_215u32) == (r.id & 16_777_215u32) { fail refused(r.pattern, "the feature uses its number ${r.id & 4095u32} with two access levels, here and for ${o.pattern}") }
+            if o.pattern == r.pattern { fail refused(r.pattern, "the methods of one path have two access levels") }
         }
     }
     // Group the real routes by path and add the methods no route answers.
@@ -211,8 +211,8 @@ pub fn add_routes(mut b: http.RouterBuilder) needs { Feature } fails { http.Rout
     let policies: Vec<http.RoutePolicy> = []
     for r in routes {
         let allowed: u32 = 0u32
-        let sample: str = sample_path(r.pattern.clone())
-        let sample_bytes: Vec<u8> = std.bytes.of_str(sample.clone())
+        let sample: str = sample_path(r.pattern)
+        let sample_bytes: Vec<u8> = std.bytes.of_str(sample)
         let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
         for i in 0u64..METHOD_COUNT.to_u64() {
             match probe_router.match_bytes(method_at(i), sample_bytes.view_of(), mut spans) {

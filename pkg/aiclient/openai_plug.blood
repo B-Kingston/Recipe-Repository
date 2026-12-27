@@ -42,7 +42,7 @@ priv fn fireworks_account_from_model(model: str) -> str {
 /// path names the account for private-model listing when it is present.
 pub fn openai_options(ep: aiwire.EndpointInfo) -> openai.Options {
     let spec: str = mediatext.uni_trim(ep.spec)
-    let account: str = if spec == "fireworks" { fireworks_account_from_model(ep.model.clone()) } else { "" }
+    let account: str = if spec == "fireworks" { fireworks_account_from_model(ep.model) } else { "" }
     openai.Options {
         spec,
         base_url: mediatext.uni_trim(ep.base_url),

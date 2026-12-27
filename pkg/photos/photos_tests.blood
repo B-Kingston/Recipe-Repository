@@ -266,7 +266,7 @@ test "src/main.rs an unchanged image revalidates and a replaced one is sent agai
         // A new photo at the same URL no longer matches, so it is sent.
         let _ = sql.exec("UPDATE recipes SET thumbnail_jpeg=x'6E65772070686F746F' WHERE id='r1'", [])?
         let replaced: http.TestRes = http.call_exchange(
-            get_req("/recipes/r1/thumbnail", TOKEN1).header("If-None-Match", etag.clone()),
+            get_req("/recipes/r1/thumbnail", TOKEN1).header("If-None-Match", etag),
         )
         assert replaced.status == 200u16 && header_of(replaced, "ETag") != etag
         assert replaced.body == std.bytes.of_str("new photo")

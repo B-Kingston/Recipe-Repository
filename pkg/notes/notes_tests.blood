@@ -116,7 +116,7 @@ test "src/tests/notes.rs about_values_and_return_targets_are_checked" {
     assert parse_about("current")? is About.Current
     assert parse_about(" 3 ")? is About.Version(3i64)
     for bad in ["0", "-1", "v3", "latest"] {
-        let ok: bool = try { let _ = parse_about(bad.clone())?; true } catch { web.Error.BadRequest(_) => false, e => fail e }
+        let ok: bool = try { let _ = parse_about(bad)?; true } catch { web.Error.BadRequest(_) => false, e => fail e }
         assert !ok
     }
     assert return_target("r", "/recipes/r") == "/recipes/r"
@@ -250,7 +250,7 @@ test "src/tests/notes.rs notes_and_their_photos_are_private_to_the_account" {
         // Conditional GET is 304 and keeps ETag and Cache-Control.
         let etag: str = header_of(served, "ETag")
         let again: http.TestRes = http.call_exchange(
-            cookie_req("/recipes/r/notes/$id/photo", TOKEN1).header("If-None-Match", etag.clone()),
+            cookie_req("/recipes/r/notes/$id/photo", TOKEN1).header("If-None-Match", etag),
         )
         assert again.status == 304u16 && again.body.len() == 0u64
         assert header_of(again, "ETag") == etag && header_of(again, "Cache-Control") == "private, no-cache"

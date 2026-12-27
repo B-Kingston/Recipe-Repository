@@ -167,7 +167,7 @@ priv fn render_page(
 ) -> str fails { web.Error } {
     if std.sync.Atomic.load(active, std.sync.Ordering.Acquire) == 0u8 {
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-        let bad: Option<views.Error> = try { views.render_value_page(cache, kind.clone(), data, mut out)?; .None } catch { e => .Some(e) }
+        let bad: Option<views.Error> = try { views.render_value_page(cache, kind, data, mut out)?; .None } catch { e => .Some(e) }
         match bad { .Some(e) => fail web.Error.Internal("template error: ${e.message}"), .None => () }
         let html: str = try { out.into_str()? } catch { std.Malformed { .. } => fail web.Error.Internal("template output was not UTF-8") }
         return html

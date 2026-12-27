@@ -101,7 +101,7 @@ pub fn public_base_url(raw: str) -> Option<str> {
     if !scheme_ok || url.host == "" { return Option.None }
     let raw_href: str = url.href()
     // Rust's `url` crate leaves a literal caret as `^`; std.url percent-encodes it.
-    let href: str = restore_carets(trimmed.clone(), raw_href)
+    let href: str = restore_carets(trimmed, raw_href)
     let end: u64 = href.len()
     let stop: u64 = end
     while stop > 0u64 && href.byte(stop - 1u64) == '/' { stop -= 1u64 }
@@ -169,13 +169,13 @@ priv fn raw_caret_flags(raw: str) -> Vec<u64> {
 
 priv fn restore_carets(raw: str, href: str) -> str {
     let flags: Vec<u64> = raw_caret_flags(raw)
-    let sep: u64 = match find_opt(href.clone(), "://") {
+    let sep: u64 = match find_opt(href, "://") {
         .Some(i) => i + 3u64,
         .None => 0u64,
     }
-    let end_slash: Option<u64> = find_from(href.clone(), sep, "/")
-    let end_query: Option<u64> = find_from(href.clone(), sep, "?")
-    let end_hash: Option<u64> = find_from(href.clone(), sep, "#")
+    let end_slash: Option<u64> = find_from(href, sep, "/")
+    let end_query: Option<u64> = find_from(href, sep, "?")
+    let end_hash: Option<u64> = find_from(href, sep, "#")
     let authority_end: u64 = minimum3(end_slash, end_query, end_hash, href.len())
     let authority: str = href[sep..authority_end].clone()
     let cutoff: u64 = match find_opt(authority, "@") {

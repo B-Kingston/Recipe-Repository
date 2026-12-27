@@ -37,7 +37,7 @@ pub fn RunMeta.kind(m: RunMeta) -> str {
 }
 
 pub fn RunMeta.frames_dir(m: RunMeta, url_index: u64) -> str {
-    let p: str = std.path.join(m.dir.clone(), "frames")
+    let p: str = std.path.join(m.dir, "frames")
     let idx: str = "$url_index"
     std.path.join(p, idx)
 }
@@ -245,7 +245,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn add(id: str, meta: RunMeta, now_ns: u64) -> AddOutcome {
         std.sync.Shared.with_mutex<Vec<RunRecord>, AddOutcome>(entries, |mut list: Vec<RunRecord>| -> AddOutcome {
-            if find_record(list.clone(), id.clone()) is Option.Some { return AddOutcome.Exists }
+            if find_record(list, id.clone()) is Option.Some { return AddOutcome.Exists }
             let evicted: Vec<RunMeta> = prune_list(mut list, now_ns)
             if list.len() >= DEBUG_RUN_LIMIT {
                 return AddOutcome.Full { evicted }
@@ -262,7 +262,7 @@ pub layer RunStore.Memory: RunStore {
     }
 
     fn get(id: str) -> Option<RunSnapshot> {
-        if !active_run_id_ok(id.clone()) { return Option.None }
+        if !active_run_id_ok(id) { return Option.None }
         std.sync.Shared.with_mutex<Vec<RunRecord>, Option<RunSnapshot>>(entries, |mut list: Vec<RunRecord>| -> Option<RunSnapshot> {
             match find_record(list, id) {
                 Option.Some { value: i } => Option.Some { value: record_snapshot(list[i].clone()) },
@@ -272,7 +272,7 @@ pub layer RunStore.Memory: RunStore {
     }
 
     fn get_owned(owner: str, purpose: str, id: str) -> Option<RunSnapshot> {
-        if !active_run_id_ok(id.clone()) { return Option.None }
+        if !active_run_id_ok(id) { return Option.None }
         std.sync.Shared.with_mutex<Vec<RunRecord>, Option<RunSnapshot>>(entries, |mut list: Vec<RunRecord>| -> Option<RunSnapshot> {
             match find_record(list, id) {
                 Option.Some { value: i } => {
@@ -299,7 +299,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn record_event(id: str, event: std.json.Value) -> bool {
         std.sync.Shared.with_mutex<Vec<RunRecord>, bool>(entries, |mut list: Vec<RunRecord>| -> bool {
-            let idx: u64 = match find_record(list.clone(), id.clone()) {
+            let idx: u64 = match find_record(list, id.clone()) {
                 Option.Some { value: i } => i,
                 Option.None => return false,
             }
@@ -317,7 +317,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn set_status(id: str, index: u64, status: str) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list.clone(), id.clone()) {
+            let idx: u64 = match find_record(list, id.clone()) {
                 Option.Some { value: i } => i,
                 Option.None => return,
             }
@@ -336,7 +336,7 @@ pub layer RunStore.Memory: RunStore {
         status: str,
     ) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list.clone(), id.clone()) {
+            let idx: u64 = match find_record(list, id.clone()) {
                 Option.Some { value: i } => i,
                 Option.None => return,
             }
@@ -352,7 +352,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn append_url_warning(id: str, index: u64, message: str) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list.clone(), id.clone()) {
+            let idx: u64 = match find_record(list, id.clone()) {
                 Option.Some { value: i } => i,
                 Option.None => return,
             }
@@ -362,7 +362,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn set_draft(id: str, draft_id: str) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list.clone(), id.clone()) {
+            let idx: u64 = match find_record(list, id.clone()) {
                 Option.Some { value: i } => i,
                 Option.None => return,
             }
@@ -372,7 +372,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn set_pending(id: str, pending: u64) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list.clone(), id.clone()) {
+            let idx: u64 = match find_record(list, id.clone()) {
                 Option.Some { value: i } => i,
                 Option.None => return,
             }
@@ -388,7 +388,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn remove(id: str) -> Option<RunMeta> {
         std.sync.Shared.with_mutex<Vec<RunRecord>, Option<RunMeta>>(entries, |mut list: Vec<RunRecord>| -> Option<RunMeta> {
-            match find_record(list.clone(), id) {
+            match find_record(list, id) {
                 Option.Some { value: i } => match std.Vec.try_remove(mut list, i) {
                     Option.Some { value: rec } => Option.Some { value: rec.meta },
                     Option.None => Option.None,

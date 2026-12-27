@@ -182,7 +182,7 @@ pub fn start_session(user_id: str) -> str needs { sql.Db, web.LiveTokens, std.sy
     let now_text: str = base.stamp_of(now)
     let expires_text: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
     let hash: str = token_hash(token)
-    let _ = db_ok("creating session", try { insert_session(hash.clone(), user_id.clone(), now_text, expires_text)? })?
+    let _ = db_ok("creating session", try { insert_session(hash, user_id, now_text, expires_text)? })?
     web.LiveTokens.add_owned(.Session, hash, user_id)
     token
 }
@@ -196,9 +196,9 @@ pub fn start_session_checked(user_id: str, password_hash: str) -> Option<str> ne
     let now_text: str = base.stamp_of(now)
     let expires_text: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
     let hash: str = token_hash(token)
-    let created: i64 = db_ok("creating session", try { insert_session_checked(hash.clone(), user_id, now_text, expires_text, password_hash)? })?
+    let created: i64 = db_ok("creating session", try { insert_session_checked(hash, user_id, now_text, expires_text, password_hash)? })?
     if created == 0i64 { return Option.None }
-    web.LiveTokens.add_owned(.Session, hash, user_id.clone())
+    web.LiveTokens.add_owned(.Session, hash, user_id)
     Option.Some(token)
 }
 
@@ -209,7 +209,7 @@ pub fn create_session_cookie(user_id: str) -> str needs { sql.Db, web.LiveTokens
 /// Ends one session by token and removes its live-token entry.
 pub fn end_session(token: str) needs { sql.Db, web.LiveTokens } fails { web.Error } {
     let hash: str = token_hash(token)
-    let _ = db_ok("ending session", try { delete_session(hash.clone())? })?
+    let _ = db_ok("ending session", try { delete_session(hash)? })?
     web.LiveTokens.remove(.Session, hash)
 }
 
@@ -223,7 +223,7 @@ pub fn extend_session(token: str) needs { sql.Db, std.sys.Clock } fails { web.Er
 /// up to 8 in all; an older session of the same user ends, as does the oldest over the cap.
 pub fn sign_in_browser(ctx: server.Ctx, user_id: str) -> (str, str) needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
     let previous: Vec<BrowserSession> = browser_sessions(ctx)?
-    let token: str = start_session(user_id.clone())?
+    let token: str = start_session(user_id)?
     let others: Vec<str> = []
     for session in previous {
         if session.user_id != user_id && others.len() + 1u64 < MAX_BROWSER_ACCOUNTS {
@@ -240,7 +240,7 @@ pub fn sign_in_browser(ctx: server.Ctx, user_id: str) -> (str, str) needs { sql.
 /// trimmed. `None` leaves every existing session untouched.
 pub fn sign_in_browser_checked(ctx: server.Ctx, user_id: str, password_hash: str) -> Option<(str, str)> needs { sql.Db, web.LiveTokens, std.sys.Clock, std.sys.Random } fails { web.Error } {
     let previous: Vec<BrowserSession> = browser_sessions(ctx)?
-    let token: Option<str> = start_session_checked(user_id.clone(), password_hash)?
+    let token: Option<str> = start_session_checked(user_id, password_hash)?
     let .Some(token) = token else { return Option.None }
     let others: Vec<str> = []
     for session in previous {
@@ -264,7 +264,7 @@ pub fn load_account_menu(user_id: str, sessions: Vec<BrowserSession>) -> web.Acc
         if row.id == user_id {
             username = row.username.clone()
         } else {
-            others.push(web.MenuAccount { id: row.id.clone(), username: row.username.clone(), initial: initial(row.username.clone()) })
+            others.push(web.MenuAccount { id: row.id.clone(), username: row.username.clone(), initial: initial(row.username) })
         }
     }
     web.AccountMenu {
@@ -337,7 +337,7 @@ pub fn load_live_tokens() -> u64 needs { sql.Db, web.LiveTokens, std.sys.Clock }
     let live: u64 = 0u64
     for row in rows {
         if expired.contains(row.token_hash.clone()) { continue }
-        web.LiveTokens.add_owned(.Session, row.token_hash.clone(), row.user_id.clone())
+        web.LiveTokens.add_owned(.Session, row.token_hash, row.user_id)
         live += 1u64
     }
     live
