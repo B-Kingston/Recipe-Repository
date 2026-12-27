@@ -2,12 +2,6 @@
 /// plus the readable API errors and status reasons (F7, F8).
 namespace embed
 
-priv fn table_unit_axis(axis: u64) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity<f32>(DIMENSIONS)
-    for i in 0..DIMENSIONS { if i == axis { out.push(1.0f32) } else { out.push(0.0f32) } }
-    out
-}
-
 priv fn table_unit_json(axis: u64) -> str {
     let out: str = "["
     for i in 0..DIMENSIONS {
