@@ -463,7 +463,17 @@ priv fn run_clean_loop(prep: CleanPrepared, cancel: Option<std.tasks.CancelToken
     fail web.Error.Ai
 }
 
-/// Watches the job for cancellation and stops the provider call and retries.
+/// Cancels `peer`, and so the provider call and its retries, once the job is cancelled.
+priv fn cancel_with_job(job_id: str, peer: std.tasks.CancelSource, done: std.sync.Atomic<bool>) needs { std.sys.Clock, web.Jobs } {
+    while !done.load(std.sync.Ordering.Acquire) {
+        if web.Jobs.cancelled(job_id) {
+            std.tasks.CancelSource.cancel(peer)
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+    }
+}
+
 priv fn generate_with_model(prep: GeneratePrepared) -> GenerateReply needs { llm.Model, sql.Db, std.Log, std.sys.Clock, std.tasks.Tasks, web.Jobs } fails { web.Error } {
     if prep.info.job.is_empty() {
         return run_generate_loop(prep, Option.None)?
@@ -475,13 +485,7 @@ priv fn generate_with_model(prep: GeneratePrepared) -> GenerateReply needs { llm
     let outcome: Result<GenerateReply, web.Error> = scope {
         let job_id: str = prep.info.job.clone()
         let watcher = fork {
-            while !done.load(std.sync.Ordering.Acquire) {
-                if web.Jobs.cancelled(job_id.clone()) {
-                    std.tasks.CancelSource.cancel(peer)
-                    break
-                }
-                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
-            }
+            cancel_with_job(job_id, peer, done)
         }
         let got: Result<GenerateReply, web.Error> = try { .Ok { value: run_generate_loop(prep, Option.Some(tok))? } } catch { e => .Err { error: e } }
         done.store(true, std.sync.Ordering.Release)
@@ -507,13 +511,7 @@ priv fn chat_with_model(prep: ChatPrepared) -> aiwire.ChatReply needs { llm.Mode
     let outcome: Result<aiwire.ChatReply, web.Error> = scope {
         let job_id: str = prep.info.job.clone()
         let watcher = fork {
-            while !done.load(std.sync.Ordering.Acquire) {
-                if web.Jobs.cancelled(job_id.clone()) {
-                    std.tasks.CancelSource.cancel(peer)
-                    break
-                }
-                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
-            }
+            cancel_with_job(job_id, peer, done)
         }
         let got: Result<aiwire.ChatReply, web.Error> = try { .Ok { value: run_chat_loop(prep, Option.Some(tok))? } } catch { e => .Err { error: e } }
         done.store(true, std.sync.Ordering.Release)
@@ -539,13 +537,7 @@ priv fn clean_with_model(prep: CleanPrepared) -> str needs { llm.Model, sql.Db, 
     let outcome: Result<str, web.Error> = scope {
         let job_id: str = prep.info.job.clone()
         let watcher = fork {
-            while !done.load(std.sync.Ordering.Acquire) {
-                if web.Jobs.cancelled(job_id.clone()) {
-                    std.tasks.CancelSource.cancel(peer)
-                    break
-                }
-                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
-            }
+            cancel_with_job(job_id, peer, done)
         }
         let got: Result<str, web.Error> = try { .Ok { value: run_clean_loop(prep, Option.Some(tok))? } } catch { e => .Err { error: e } }
         done.store(true, std.sync.Ordering.Release)

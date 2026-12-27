@@ -15,6 +15,9 @@ test "json value parsing matches serde_json details" {
     assert (try { let _ = parse_json("{\"a\":\"\\ud800\"}")?; false } catch { JsonError { .. } => true })
     let nums: Value = parse_json("[-0, 0, -0.0, 0.0, 1e2, 18446744073709551615, -9223372036854775808]")?
     assert nums.encode() == "[-0.0,0,-0.0,0.0,100.0,18446744073709551615,-9223372036854775808]"
+    for bad in ["01", "-01", "+1", "-", "1.", ".5", "1e", "1e+"] {
+        assert (try { let _ = parse_json(bad)?; false } catch { JsonError { .. } => true })
+    }
     assert (try { let _ = parse_json("1e400")?; false } catch { JsonError { .. } => true })
     assert (try { let _ = parse_json("1e999999999999999999999")?; false } catch { JsonError { .. } => true })
     let z: Value = parse_json("1e-999999999999999999999")?

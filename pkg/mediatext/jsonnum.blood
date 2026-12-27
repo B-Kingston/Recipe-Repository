@@ -216,10 +216,10 @@ priv fn scan_serde_number(b: [u8], pos0: u64) -> NumScan fails { NumErr } {
     jn_number_start(positive, b, p)?
 }
 
-priv fn serde_number_f64_view(text: view str) -> Option<f64> {
-    let n: u64 = text.len()
+/// The f64 serde_json reads from a complete JSON number, or None when it is not one or too large.
+pub fn serde_number_f64(b: [u8]) -> Option<f64> {
+    let n: u64 = b.len
     if n == 0 { return Option.None }
-    let b: [u8] = text
     try {
         let scan: NumScan = scan_serde_number(b, 0)?
         if scan.end == n { Option.Some(scan.value) } else { Option.None }
@@ -231,7 +231,7 @@ priv fn serde_number_f64_view(text: view str) -> Option<f64> {
 /// A JSON value's number as f64 using serde_json's exact parser.
 pub fn json_f64(value: view std.json.Value) -> Option<f64> {
     match value {
-        .Number { value: n } => serde_number_f64_view(n.text),
+        .Number { value: n } => serde_number_f64(n.text),
         _ => Option.None,
     }
 }

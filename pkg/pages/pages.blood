@@ -91,42 +91,10 @@ priv struct RenderOutcome {
     priv message: str,
 }
 
-/// Threads waiting for a render change. Each registers a flag, checks its condition, then waits;
-/// every change sets all flags, so no change is missed.
-priv struct RenderBell { priv flags: std.sync.Mutex<Vec<std.sync.Shared<std.sync.WaitFlag>>> }
-
-priv fn render_bell_listen(bell: RenderBell) -> std.sync.Shared<std.sync.WaitFlag> {
-    let mine: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
-    let theirs: std.sync.Shared<std.sync.WaitFlag> = mine.share()
-    std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, ()>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| {
-        let i: u64 = 0u64
-        while i < all.len() {
-            if all[i].strong_count() > 1u64 { i += 1u64 } else if all.try_remove(i) is .Some(left) { left.release() }
-        }
-        all.push_linear(move theirs)
-    })
-    mine
-}
-
-priv fn render_bell_ring(bell: RenderBell) {
-    let all: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, Vec<std.sync.Shared<std.sync.WaitFlag>>>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| -> Vec<std.sync.Shared<std.sync.WaitFlag>> {
-        std.mem.replace(mut all, Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>())
-    })
-    all.drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| {
-        f.with(|w: std.sync.WaitFlag| { w.notify_all() })
-        f.release()
-    })
-}
-
-priv fn render_bell_end(move bell: RenderBell) {
-    let RenderBell { flags } = move bell
-    std.sync.Mutex.into_inner(move flags).drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| { f.release() })
-}
-
 /// Renders `data` on a worker's sealed template set, or inline before the workers start.
 priv fn render_page(
     table: std.sync.Mutex<RenderTable>,
-    bell: RenderBell,
+    bell: web.Bell,
     active: std.sync.Atomic<u8>,
     next_id: std.sync.Atomic<u64>,
     kind: str,
@@ -143,9 +111,9 @@ priv fn render_page(
     std.sync.Mutex.with<RenderTable, ()>(table, |mut t: RenderTable| {
         t.rows.push(RenderRow { id, kind: kind.clone(), data: Option.Some(move data) })
     })
-    render_bell_ring(bell)
+    web.Bell.ring(bell)
     loop {
-        let flag: std.sync.Shared<std.sync.WaitFlag> = render_bell_listen(bell)
+        let flag: std.sync.Shared<std.sync.WaitFlag> = web.Bell.listen(bell)
         let got: Option<RenderOutcome> = std.sync.Mutex.with<RenderTable, Option<RenderOutcome>>(table, |mut t: RenderTable| -> Option<RenderOutcome> {
             for i in 0u64..t.rows.len() {
                 if t.rows[i].id == id && t.rows[i].state == 2u8 {
@@ -174,11 +142,11 @@ priv fn render_page(
 
 priv fn take_render_job(
     table: std.sync.Mutex<RenderTable>,
-    bell: RenderBell,
+    bell: web.Bell,
     stopping: std.sync.Atomic<u8>,
 ) -> Option<RenderJob> {
     loop {
-        let flag: std.sync.Shared<std.sync.WaitFlag> = render_bell_listen(bell)
+        let flag: std.sync.Shared<std.sync.WaitFlag> = web.Bell.listen(bell)
         let job: Option<RenderJob> = std.sync.Mutex.with<RenderTable, Option<RenderJob>>(table, |mut t: RenderTable| -> Option<RenderJob> {
             for i in 0u64..t.rows.len() {
                 if t.rows[i].state == 0u8 {
@@ -208,7 +176,7 @@ priv fn take_render_job(
 
 priv fn finish_render_job(
     table: std.sync.Mutex<RenderTable>,
-    bell: RenderBell,
+    bell: web.Bell,
     id: u64,
     move outcome: RenderOutcome,
 ) {
@@ -224,7 +192,7 @@ priv fn finish_render_job(
             }
         }
     })
-    render_bell_ring(bell)
+    web.Bell.ring(bell)
 }
 
 priv fn render_job(mut renderer: views.Renderer, kind: str, data: html_template.Value) -> RenderOutcome {
@@ -242,7 +210,7 @@ priv fn render_job(mut renderer: views.Renderer, kind: str, data: html_template.
     }
 }
 
-priv fn render_worker_loop(table: std.sync.Mutex<RenderTable>, bell: RenderBell, stopping: std.sync.Atomic<u8>, mut renderer: views.Renderer) {
+priv fn render_worker_loop(table: std.sync.Mutex<RenderTable>, bell: web.Bell, stopping: std.sync.Atomic<u8>, mut renderer: views.Renderer) {
     loop {
         match take_render_job(table, bell, stopping) {
             .Some(job) => finish_render_job(table, bell, job.id, render_job(mut renderer, job.kind, job.data)),
@@ -251,7 +219,7 @@ priv fn render_worker_loop(table: std.sync.Mutex<RenderTable>, bell: RenderBell,
     }
 }
 
-priv fn render_worker_errors(table: std.sync.Mutex<RenderTable>, bell: RenderBell, stopping: std.sync.Atomic<u8>, message: str) {
+priv fn render_worker_errors(table: std.sync.Mutex<RenderTable>, bell: web.Bell, stopping: std.sync.Atomic<u8>, message: str) {
     loop {
         match take_render_job(table, bell, stopping) {
             .Some(job) => finish_render_job(table, bell, job.id, RenderOutcome { ok: false, text: "", message: message.clone() }),
@@ -264,11 +232,11 @@ priv fn render_worker_errors(table: std.sync.Mutex<RenderTable>, bell: RenderBel
 /// before the workers start (tests and the startup probe).
 pub layer Pages.Pool: Pages {
     let table: std.sync.Mutex<RenderTable> = std.sync.Mutex.new<RenderTable>(RenderTable { rows: [] })
-    let bell: RenderBell = RenderBell { flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()) }
+    let bell: web.Bell = web.Bell.new()
     let active: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
     let stopping: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
     let next_id: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
-    defer render_bell_end(move bell)
+    defer web.Bell.end(move bell)
 
     fn begin_render_pool() {
         std.sync.Atomic.store(stopping, 0u8, std.sync.Ordering.Release)
@@ -277,7 +245,7 @@ pub layer Pages.Pool: Pages {
 
     fn stop_render_pool() {
         std.sync.Atomic.store(stopping, 1u8, std.sync.Ordering.Release)
-        render_bell_ring(bell)
+        web.Bell.ring(bell)
     }
 
     fn render_worker() {

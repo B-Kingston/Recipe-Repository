@@ -102,37 +102,6 @@ priv fn prune_list(mut list: Vec<RunRecord>, now_ns: u64) -> Vec<RunMeta> {
     gone
 }
 
-/// Wakes waiters when a recipe's step-moment lock is released.
-priv struct MomentBell { priv flags: std.sync.Mutex<Vec<std.sync.Shared<std.sync.WaitFlag>>> }
-
-priv fn moment_bell_listen(bell: MomentBell) -> std.sync.Shared<std.sync.WaitFlag> {
-    let mine: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
-    let theirs: std.sync.Shared<std.sync.WaitFlag> = mine.share()
-    std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, ()>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| {
-        let i: u64 = 0u64
-        while i < all.len() {
-            if all[i].strong_count() > 1u64 { i += 1u64 } else if all.try_remove(i) is .Some(left) { left.release() }
-        }
-        all.push_linear(move theirs)
-    })
-    mine
-}
-
-priv fn moment_bell_ring(bell: MomentBell) {
-    let all: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, Vec<std.sync.Shared<std.sync.WaitFlag>>>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| -> Vec<std.sync.Shared<std.sync.WaitFlag>> {
-        std.mem.replace(mut all, Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>())
-    })
-    all.drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| {
-        f.with(|w: std.sync.WaitFlag| { w.notify_all() })
-        f.release()
-    })
-}
-
-priv fn moment_bell_end(move bell: MomentBell) {
-    let MomentBell { flags } = move bell
-    std.sync.Mutex.into_inner(move flags).drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| { f.release() })
-}
-
 /// One process's run table. Runs are ephemeral memory; frames live in the run's temp
 /// directory and are removed when the run is dropped.
 pub shareable service RunStore default RunStore.Memory {
@@ -169,10 +138,8 @@ pub layer RunStore.Memory: RunStore {
         std.sync.Shared.new_mutex<Vec<RunRecord>>(Vec.new<RunRecord>())
     let moment_locks: std.sync.Shared<std.sync.Mutex<Vec<str>>> =
         std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
-    let moment_bell: MomentBell = MomentBell {
-        flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()),
-    }
-    defer moment_bell_end(move moment_bell)
+    let moment_bell: web.Bell = web.Bell.new()
+    defer web.Bell.end(move moment_bell)
 
     fn add(id: str, meta: RunMeta, now_ns: u64) -> AddOutcome {
         std.sync.Shared.with_mutex<Vec<RunRecord>, AddOutcome>(entries, |mut list: Vec<RunRecord>| -> AddOutcome {
@@ -330,7 +297,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn moment_acquire(recipe_id: str) {
         loop {
-            let flag: std.sync.Shared<std.sync.WaitFlag> = moment_bell_listen(moment_bell)
+            let flag: std.sync.Shared<std.sync.WaitFlag> = web.Bell.listen(moment_bell)
             let got: bool = std.sync.Shared.with_mutex<Vec<str>, bool>(moment_locks, |mut held: Vec<str>| -> bool {
                 for i in 0..held.len() {
                     if held[i] == recipe_id { return false }
@@ -358,7 +325,7 @@ pub layer RunStore.Memory: RunStore {
                 i += 1u64
             }
         })
-        moment_bell_ring(moment_bell)
+        web.Bell.ring(moment_bell)
     }
 }
 

@@ -287,7 +287,8 @@ priv fn has_401(s: str, from: u64) -> Option<u64> {
     Option.None
 }
 
-priv fn ascii_at(s: str, at: u64, needle: str) -> bool {
+/// Whether the bytes of `needle` stand at `at`.
+pub fn ascii_at(s: str, at: u64, needle: str) -> bool {
     if at + needle.len() > s.len() { return false }
     for i in 0..needle.len() {
         if s.byte(at + i) != needle.byte(i) { return false }

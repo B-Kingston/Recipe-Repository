@@ -1,0 +1,40 @@
+/// A bell that wakes every thread waiting for a change.
+namespace web;
+
+/// Threads waiting for a change. Each registers a flag, checks its condition, then waits; a change
+/// sets every flag. So no change is missed. A flag only the bell still holds belongs to a thread
+/// that left; the next to listen drops it.
+pub struct Bell { priv flags: std.sync.Mutex<Vec<std.sync.Shared<std.sync.WaitFlag>>> }
+
+pub fn Bell.new() -> Bell {
+    Bell { flags: std.sync.Mutex.new<Vec<std.sync.Shared<std.sync.WaitFlag>>>(Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()) }
+}
+
+/// A flag the next [[Bell.ring]] sets; release it when done.
+pub fn Bell.listen(bell: Bell) -> std.sync.Shared<std.sync.WaitFlag> {
+    let mine: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let theirs: std.sync.Shared<std.sync.WaitFlag> = mine.share()
+    std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, ()>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| {
+        let i: u64 = 0u64
+        while i < all.len() {
+            if all[i].strong_count() > 1u64 { i += 1u64 } else if all.try_remove(i) is .Some(left) { left.release() }
+        }
+        all.push_linear(move theirs)
+    })
+    mine
+}
+
+pub fn Bell.ring(bell: Bell) {
+    let all: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Mutex.with<Vec<std.sync.Shared<std.sync.WaitFlag>>, Vec<std.sync.Shared<std.sync.WaitFlag>>>(bell.flags, |mut all: Vec<std.sync.Shared<std.sync.WaitFlag>>| -> Vec<std.sync.Shared<std.sync.WaitFlag>> {
+        std.mem.replace(mut all, Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>())
+    })
+    all.drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| {
+        f.with(|w: std.sync.WaitFlag| { w.notify_all() })
+        f.release()
+    })
+}
+
+pub fn Bell.end(move bell: Bell) {
+    let Bell { flags } = move bell
+    std.sync.Mutex.into_inner(move flags).drain_with(|move f: std.sync.Shared<std.sync.WaitFlag>| { f.release() })
+}

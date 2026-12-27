@@ -339,15 +339,22 @@ priv fn start_answer(
     chat_response(call, user_id, rec, back, "")?
 }
 
-/// `POST /recipes/{id}/chat`: asks a question; the answer runs as a background job.
-pub fn ask(call: web.Call) -> server.Reply needs {
-    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs,
-} fails { web.Error } {
+/// What every chat form starts from: the user, their recipe, the form and the page to go back to.
+priv fn open_form(call: web.Call) -> (str, recipe.Recipe, web.Form, str) needs { sql.Db } fails { web.Error } {
     let user_id: str = call.session.user_id.clone()
     ensure_enabled(user_id)?
     let id: str = call.param("id")?
     let rec: recipe.Recipe = recipe_of(user_id, id)?
     let form: web.Form = call.form()?
+    let back: str = return_target(rec.id, form.get("back") ?? "")
+    (user_id, rec, form, back)
+}
+
+/// `POST /recipes/{id}/chat`: asks a question; the answer runs as a background job.
+pub fn ask(call: web.Call) -> server.Reply needs {
+    pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs,
+} fails { web.Error } {
+    let (user_id, rec, form, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let raw_question: str = form.need("question")?
     let question: str = base.required(raw_question, "Question")?
     let qchars: u64 = 0u64
@@ -355,8 +362,6 @@ pub fn ask(call: web.Call) -> server.Reply needs {
     if qchars > MAX_QUESTION_CHARS {
         fail web.Error.BadRequest("Keep the question under 1000 characters.")
     }
-    let raw_back: str = form.get("back") ?? ""
-    let back: str = return_target(rec.id, raw_back)
     try { settings.set_app_setting(user_id, DRAWER_SETTING, "on")? } catch { e => fail base.db_error("saving the chat drawer", e) }
     let started: Option<str> = try {
         library.start_chat_turn(user_id, rec.id, question)?
@@ -372,11 +377,7 @@ pub fn ask(call: web.Call) -> server.Reply needs {
 
 /// `POST /recipes/{id}/chat/drawer`: remembers that the cook opened or closed the chat panel.
 pub fn toggle_drawer(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
-    let _ = recipe_of(user_id, id)?
-    let form: web.Form = call.form()?
+    let (user_id, _, form, _): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let open: bool = form.get("open") == Option.Some { value: "on" }
     let value: str = if open { "on" } else { "off" }
     try { settings.set_app_setting(user_id, DRAWER_SETTING, value)? } catch { e => fail base.db_error("saving the chat drawer", e) }
@@ -387,11 +388,8 @@ pub fn toggle_drawer(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clo
 pub fn run_offer(call: web.Call) -> server.Reply needs {
     pages.Pages, sql.Db, std.sys.Clock, std.sys.Random, web.Jobs,
 } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
+    let (user_id, rec, _, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let message_id: str = call.param("message_id")?
-    let rec: recipe.Recipe = recipe_of(user_id, id)?
     let thread: Vec<library.ChatMessage> = try { library.chat_thread(user_id, rec.id)? } catch { e => fail base.db_error("reading the chat thread", e) }
     let offer: Option<(u64, str)> = Option.None
     for i in 0u64..thread.len() {
@@ -399,8 +397,6 @@ pub fn run_offer(call: web.Call) -> server.Reply needs {
     }
     let .Some((at, text_offer)) = offer else { fail web.Error.NotFound }
     let current: recipe.Snapshot = try { library.recipe_snapshot(user_id, rec.id)? } catch { e => fail base.db_error("reading a recipe snapshot for chat", e) }
-    let form: web.Form = call.form()?
-    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
     try { settings.set_app_setting(user_id, DRAWER_SETTING, "on")? } catch { e => fail base.db_error("saving the chat drawer", e) }
     if offer_states_for(thread, current)[at] != "offer" {
         return chat_response(call, user_id, rec, back, "")?
@@ -421,13 +417,8 @@ pub fn run_offer(call: web.Call) -> server.Reply needs {
 pub fn undo_offer(call: web.Call) -> server.Reply needs {
     sql.Db, std.sys.Clock, std.sys.Random, RecipeRefresh,
 } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
+    let (user_id, rec, _, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let message_id: str = call.param("message_id")?
-    let rec: recipe.Recipe = recipe_of(user_id, id)?
-    let form: web.Form = call.form()?
-    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
     let to: str = "$back#recipe-chat"
     let outcome: library.AcceptOutcome = try {
         library.undo_offered_change(user_id, rec.id, message_id)?
@@ -446,11 +437,7 @@ pub fn undo_offer(call: web.Call) -> server.Reply needs {
 
 /// `POST /recipes/{id}/chat/clear`: deletes the user's conversation about this recipe.
 pub fn clear(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, web.Jobs } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
-    let rec: recipe.Recipe = recipe_of(user_id, id)?
-    let form: web.Form = call.form()?
+    let (user_id, rec, _, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let thread: Vec<library.ChatMessage> = try { library.chat_thread(user_id, rec.id)? } catch { e => fail base.db_error("reading the chat thread", e) }
     for row in thread {
         if row.role == "assistant" && row.status == "pending" {
@@ -458,7 +445,6 @@ pub fn clear(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, web.Jo
         }
     }
     try { library.clear_chat(user_id, rec.id)? } catch { e => fail base.db_error("clearing the chat", e) }
-    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
     chat_response(call, user_id, rec, back, "chat_cleared")?
 }
 
@@ -466,12 +452,8 @@ pub fn clear(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db, web.Jo
 pub fn keep_answer(call: web.Call) -> server.Reply needs {
     pages.Pages, sql.Db, std.sys.Clock, std.sys.Random,
 } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
+    let (user_id, rec, _, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let message_id: str = call.param("message_id")?
-    let rec: recipe.Recipe = recipe_of(user_id, id)?
-    let form: web.Form = call.form()?
     let text: str = match try { library.chat_answer_text(user_id, rec.id, message_id)? } catch { e => fail base.db_error("reading a chat answer", e) } {
         Option.Some { value } => value,
         Option.None => fail web.Error.NotFound,
@@ -482,7 +464,6 @@ pub fn keep_answer(call: web.Call) -> server.Reply needs {
     } catch {
         e => fail base.db_error("keeping a chat answer as a note", e),
     }
-    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
     chat_response(call, user_id, rec, back, "note_kept")?
 }
 
@@ -490,13 +471,8 @@ pub fn keep_answer(call: web.Call) -> server.Reply needs {
 pub fn accept_change(call: web.Call) -> server.Reply needs {
     sql.Db, std.sys.Clock, std.sys.Random, RecipeRefresh,
 } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
+    let (user_id, rec, _, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let message_id: str = call.param("message_id")?
-    let rec: recipe.Recipe = recipe_of(user_id, id)?
-    let form: web.Form = call.form()?
-    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
     let to: str = "$back#recipe-chat"
     let outcome: library.AcceptOutcome = try {
         library.accept_chat_proposal(user_id, rec.id, message_id)?
@@ -515,13 +491,8 @@ pub fn accept_change(call: web.Call) -> server.Reply needs {
 
 /// `POST /recipes/{id}/chat/{message_id}/deny`: dismisses the proposed change.
 pub fn decline_change(call: web.Call) -> server.Reply needs { pages.Pages, sql.Db } fails { web.Error } {
-    let user_id: str = call.session.user_id.clone()
-    ensure_enabled(user_id)?
-    let id: str = call.param("id")?
+    let (user_id, rec, _, back): (str, recipe.Recipe, web.Form, str) = open_form(call)?
     let message_id: str = call.param("message_id")?
-    let rec: recipe.Recipe = recipe_of(user_id, id)?
-    let form: web.Form = call.form()?
-    let back: str = return_target(rec.id.clone(), form.get("back") ?? "")
     let declined: bool = try {
         library.decline_chat_proposal(user_id, rec.id, message_id)?
     } catch {
