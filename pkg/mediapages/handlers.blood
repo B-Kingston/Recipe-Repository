@@ -37,11 +37,11 @@ pub layer MediaPages: web.Feature needs {
         match call.route() {
             R_IMPORT_PAGE => import_run_page(call)?,
             R_IMPORT_EVENTS => import_events(call)?,
-            R_IMPORT_FRAME => import_frame(call)?,
+            R_IMPORT_FRAME => owned_frame(call, "import")?,
             R_DEBUG_PAGE => media_debug_page(call)?,
             R_DEBUG_START => media_debug_start(call)?,
             R_DEBUG_RUN => media_debug_run_page(call)?,
-            R_DEBUG_FRAME => media_debug_frame(call)?,
+            R_DEBUG_FRAME => owned_frame(call, "debug")?,
             _ => fail web.Error.NotFound,
         }
 
@@ -158,22 +158,12 @@ fn parse_index(call: web.Call) -> u64 fails { web.Error } {
     }
 }
 
-pub fn import_frame(call: web.Call) -> server.Reply needs { RunStore, std.sys.Fs } fails { web.Error } {
+/// A retained frame of the caller's own run of this purpose.
+pub fn owned_frame(call: web.Call, purpose: str) -> server.Reply needs { RunStore, std.sys.Fs } fails { web.Error } {
     let run_id: str = call.param("run_id")?
     let index: u64 = parse_index(call)?
     let file: str = call.param("file")?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "import", run_id) {
-        Option.Some { value: s } => s,
-        Option.None => fail web.Error.NotFound,
-    }
-    run_frame(snap, index, file)?
-}
-
-pub fn media_debug_frame(call: web.Call) -> server.Reply needs { RunStore, std.sys.Fs } fails { web.Error } {
-    let run_id: str = call.param("run_id")?
-    let index: u64 = parse_index(call)?
-    let file: str = call.param("file")?
-    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, "debug", run_id) {
+    let snap: RunSnapshot = match RunStore.get_owned(call.session.user_id, purpose, run_id) {
         Option.Some { value: s } => s,
         Option.None => fail web.Error.NotFound,
     }
@@ -366,25 +356,30 @@ pub fn social_source_url(sources: Vec<recipe.Source>) -> Option<str> {
     Option.None
 }
 
-/// Service-level entry points for the photo feature's `PhotoJobs` seam: claim the recipe's
-/// slot and start the background job. False means the slot was already held (or jobs stopped).
+/// Claims the recipe's slot for one kind of upkeep job and starts it. False means the slot was
+/// already held (or jobs stopped).
+priv fn start_upkeep_job(
+    user_id: str,
+    recipe_id: str,
+    kind: str,
+    payload: str,
+) -> bool needs { web.Jobs, std.sys.Random } {
+    let key: str = "$kind/${recipe_id}"
+    if web.Jobs.busy(key) { return false }
+    let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }
+    web.Jobs.start(web.NewJob {
+        id: job_id, owner: user_id.clone(), kind: kind.clone(),
+        lane: web.Lane.Upkeep, payload: payload.clone(), key,
+    }) is .Started
+}
+
 pub fn start_recompute_job(
     user_id: str,
     recipe_id: str,
     title: str,
     video_url: str,
 ) -> bool needs { web.Jobs, std.sys.Random } {
-    let key: str = "thumbnails/${recipe_id}"
-    if web.Jobs.busy(key) { return false }
-    let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }
-    let payload: str = thumbnail_payload(recipe_id, title, video_url)
-    match web.Jobs.start(web.NewJob {
-        id: job_id, owner: user_id.clone(), kind: "thumbnails",
-        lane: web.Lane.Upkeep, payload, key,
-    }) {
-        .Started => true,
-        _ => false,
-    }
+    start_upkeep_job(user_id, recipe_id, "thumbnails", thumbnail_payload(recipe_id, title, video_url))
 }
 
 pub fn start_moments_job(
@@ -392,17 +387,7 @@ pub fn start_moments_job(
     recipe_id: str,
     video_url: str,
 ) -> bool needs { web.Jobs, std.sys.Random } {
-    let key: str = "moments/${recipe_id}"
-    if web.Jobs.busy(key) { return false }
-    let job_id: str = match (try { base.new_id()? }) { std.Result.Ok { value: v } => v, std.Result.Err { error: _ } => return false }
-    let payload: str = moments_payload(recipe_id, video_url)
-    match web.Jobs.start(web.NewJob {
-        id: job_id, owner: user_id.clone(), kind: "moments",
-        lane: web.Lane.Upkeep, payload, key,
-    }) {
-        .Started => true,
-        _ => false,
-    }
+    start_upkeep_job(user_id, recipe_id, "moments", moments_payload(recipe_id, video_url))
 }
 
 pub fn photo_thumbs_enabled() -> bool needs { media.MediaEnv } {

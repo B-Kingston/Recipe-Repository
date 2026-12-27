@@ -104,13 +104,10 @@ pub fn parse_debug_urls(raw: str) -> (Vec<str>, Vec<str>) {
 }
 
 pub fn absorb_event(mut states: Vec<DebugUrlState>, event: std.json.Value) {
-    let index: Option<u64> = media.ju64(event, "url")
-    if index is Option.None { return }
-    let idx: u64 = match index { Option.Some { value: v } => v, Option.None => return }
+    let .Some(idx) = media.ju64(event, "url") else { return }
     if idx >= states.len() { return }
-    let kind: Option<str> = media.jstr(event, "kind")
-    let k: str = match kind { Option.Some { value: v } => v, Option.None => return }
-    match k {
+    let .Some(kind) = media.jstr(event, "kind") else { return }
+    match kind {
         "description" => {
             states[idx].title = media.jstr(event, "title") ?? ""
             states[idx].description = media.jstr(event, "description") ?? ""
@@ -124,15 +121,7 @@ pub fn absorb_event(mut states: Vec<DebugUrlState>, event: std.json.Value) {
         "cleaned" => {
             states[idx].cleaned_recipe_text = media.jstr(event, "text") ?? ""
         },
-        "warning" => {
-            let message: str = media.jstr(event, "message") ?? ""
-            if message.len() > 0u64 {
-                let last_ok: bool = if states[idx].warnings.len() == 0u64 { false } else {
-                    states[idx].warnings[states[idx].warnings.len() - 1u64] == message
-                }
-                if !last_ok { states[idx].warnings.push(message) }
-            }
-        },
+        "warning" => append_warning_state(mut states[idx], media.jstr(event, "message") ?? ""),
         "ocr-captures" => {
             let captures: Vec<DebugCaptureRow> = Vec.new()
             for cap in media.jarray(event, "captures") {

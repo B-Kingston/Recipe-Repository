@@ -188,11 +188,10 @@ pub fn add(a: f32, b: f32) -> f32 {
 /// Scales a vector to unit length (a zero vector stays zero). The sum starts at -0.0.
 pub fn normalize(mut vector: Vec<f32>) {
     let sum: f32 = -0.0f32
-    let finite: bool = true
-    for v in vector {
-        if !is_finite_f32(v) { finite = false; break }
+    let finite: bool = for v in vector {
+        if !is_finite_f32(v) { break false }
         sum = sum + std.f32.black_box(v * v)
-    }
+    } else { true }
     if !finite {
         sum = -0.0f32
         for v in vector { sum = add(sum, mul(v, v)) }

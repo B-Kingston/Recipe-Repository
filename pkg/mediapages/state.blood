@@ -229,10 +229,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn record_event(id: str, event: std.json.Value) -> bool {
         std.sync.Shared.with_mutex<Vec<RunRecord>, bool>(entries, |mut list: Vec<RunRecord>| -> bool {
-            let idx: u64 = match find_record(list, id.clone()) {
-                Option.Some { value: i } => i,
-                Option.None => return false,
-            }
+            let .Some(idx) = find_record(list, id) else { return false }
             absorb_event(mut list[idx].states, event.clone())
             list[idx].history.push(media.canonical_json(event))
             while list[idx].history.len() > DEBUG_HISTORY_CAP {
@@ -244,10 +241,7 @@ pub layer RunStore.Memory: RunStore {
 
     fn set_status(id: str, index: u64, status: str) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list, id.clone()) {
-                Option.Some { value: i } => i,
-                Option.None => return,
-            }
+            let .Some(idx) = find_record(list, id) else { return }
             if index < list[idx].states.len() { list[idx].states[index].status = status.clone() }
         })
     }
@@ -263,10 +257,7 @@ pub layer RunStore.Memory: RunStore {
         status: str,
     ) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list, id.clone()) {
-                Option.Some { value: i } => i,
-                Option.None => return,
-            }
+            let .Some(idx) = find_record(list, id) else { return }
             if index >= list[idx].states.len() { return }
             list[idx].states[index].status = status.clone()
             list[idx].states[index].title = title.clone()
@@ -279,30 +270,21 @@ pub layer RunStore.Memory: RunStore {
 
     fn append_url_warning(id: str, index: u64, message: str) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list, id.clone()) {
-                Option.Some { value: i } => i,
-                Option.None => return,
-            }
+            let .Some(idx) = find_record(list, id) else { return }
             if index < list[idx].states.len() { append_warning_state(mut list[idx].states[index], message.clone()) }
         })
     }
 
     fn set_draft(id: str, draft_id: str) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list, id.clone()) {
-                Option.Some { value: i } => i,
-                Option.None => return,
-            }
+            let .Some(idx) = find_record(list, id) else { return }
             list[idx].draft_id = Option.Some { value: draft_id.clone() }
         })
     }
 
     fn set_pending(id: str, pending: u64) {
         std.sync.Shared.with_mutex<Vec<RunRecord>, ()>(entries, |mut list: Vec<RunRecord>| {
-            let idx: u64 = match find_record(list, id.clone()) {
-                Option.Some { value: i } => i,
-                Option.None => return,
-            }
+            let .Some(idx) = find_record(list, id) else { return }
             list[idx].pending = pending
         })
     }
@@ -329,7 +311,6 @@ pub layer RunStore.Memory: RunStore {
         std.sync.Shared.with_mutex<Vec<RunRecord>, Vec<RunMeta>>(entries, |mut list: Vec<RunRecord>| -> Vec<RunMeta> {
             let removed: Vec<RunMeta> = Vec.new()
             let i: u64 = list.len()
-            let i: u64 = i
             while i > 0u64 {
                 i -= 1u64
                 if list[i].meta.owner == owner {
@@ -381,7 +362,7 @@ pub layer RunStore.Memory: RunStore {
     }
 }
 
-priv fn append_warning_state(mut state: DebugUrlState, message: str) {
+fn append_warning_state(mut state: DebugUrlState, message: str) {
     if message.len() == 0u64 { return }
     if state.warnings.len() == 0u64 || state.warnings[state.warnings.len() - 1u64] != message {
         state.warnings.push(message.clone())

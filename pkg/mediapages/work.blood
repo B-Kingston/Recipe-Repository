@@ -673,13 +673,10 @@ pub fn spawn_recipe_refresh(user_id: str, recipe_id: str) needs {
     let ob: std.json.ObjectBuilder = std.json.object()
     ob.push("userId", std.json.Value.Str { value: user_id.clone() })
     ob.push("recipeId", std.json.Value.Str { value: recipe_id.clone() })
-    match web.Jobs.start(web.NewJob {
+    let _ = web.Jobs.start(web.NewJob {
         id: job_id, owner: user_id.clone(), kind: "moment-refresh", lane: web.Lane.Upkeep,
         payload: media.canonical_json(ob.finish()), key: "",
-    }) {
-        .Started => (),
-        _ => (),
-    }
+    })
 }
 
 priv fn run_moment_refresh_job(job: web.Job) -> web.JobState needs {
