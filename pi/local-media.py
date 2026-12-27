@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Local CPU speech-to-text and OCR helper for the recipe video importer.
 
-`serve` answers two commands over a JSON-lines protocol, for media the Rust
-app extracted with ffmpeg:
+`serve` answers two commands over a JSON-lines protocol, for media the server
+extracted with ffmpeg:
 
 * `transcribe` runs faster-whisper over a mono 16 kHz WAV.
 * `ocr` runs the lightweight RapidOCR ONNX detector/recognizer over
@@ -18,6 +18,7 @@ the benchmark measures what production runs.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -27,18 +28,9 @@ import time
 from pathlib import Path
 from typing import IO
 
-# Models stay loaded for the lifetime of the process, keyed by every parameter
-# that changes what gets built.
-_MODELS: dict[tuple[object, ...], object] = {}
 # Seconds spent importing libraries and building models so far; a request's
 # log line reports the share it paid (0 once the models are warm).
 _BUILD_SECONDS = [0.0]
-
-
-def _remember(key: tuple[object, ...], model: object, started: float) -> None:
-    _MODELS[key] = model
-    _BUILD_SECONDS[0] += time.perf_counter() - started
-
 
 # The command kind this process has loaded models for (see `_handle`).
 _KIND: list[str | None] = [None]
@@ -161,7 +153,7 @@ def _merge_rows(
 def _rapid_frame_reading(
     result: object, score_threshold: float, lang: str
 ) -> dict[str, object]:
-    """Turn one RapidOCR result into Contract A's frame entry.
+    """Turn one RapidOCR result into a response frame entry.
 
     Order matters: a box is dropped for low confidence or a wrong script first;
     the survivors are merged into visual rows; only then does the lone-word
@@ -214,37 +206,35 @@ def _skipped_frame() -> dict[str, object]:
     return {"text": "", "score": 0.0, "lines": [], "skipped": True}
 
 
+@functools.cache
 def _ocr_model() -> object:
-    key = ("ocr", _OCR_MODEL, _OCR_THREADS)
-    model = _MODELS.get(key)
-    if model is None:
-        started_build = time.perf_counter()
-        try:
-            from rapidocr import ModelType, RapidOCR
-        except ImportError as error:  # pragma: no cover - exercised in deployments
-            raise RuntimeError(
-                "RapidOCR is not installed; install rapidocr and onnxruntime"
-            ) from error
-        # One lightweight ONNX detector/recognizer pair per process. The tiny
-        # models are bundled with rapidocr, so no model download is needed.
-        model_type = ModelType(_OCR_MODEL)
-        model = RapidOCR(
-            params={
-                "Global.use_cls": False,
-                "Global.text_score": 0.0,
-                "Global.log_level": "error",
-                "Det.model_type": model_type,
-                "Rec.model_type": model_type,
-                "Det.limit_type": "max",
-                "Det.limit_side_len": 2000,
-                # Reuse the ONNX Runtime CPU arena between frames. Without it
-                # the two sessions repeated allocator growth and spiked near
-                # 420 MB RSS; the arena holds the same results around 200 MB.
-                "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
-                "EngineConfig.onnxruntime.intra_op_num_threads": _OCR_THREADS,
-            }
-        )
-        _remember(key, model, started_build)
+    started_build = time.perf_counter()
+    try:
+        from rapidocr import ModelType, RapidOCR
+    except ImportError as error:  # pragma: no cover - exercised in deployments
+        raise RuntimeError(
+            "RapidOCR is not installed; install rapidocr and onnxruntime"
+        ) from error
+    # One lightweight ONNX detector/recognizer pair per process. The tiny
+    # models are bundled with rapidocr, so no model download is needed.
+    model_type = ModelType(_OCR_MODEL)
+    model = RapidOCR(
+        params={
+            "Global.use_cls": False,
+            "Global.text_score": 0.0,
+            "Global.log_level": "error",
+            "Det.model_type": model_type,
+            "Rec.model_type": model_type,
+            "Det.limit_type": "max",
+            "Det.limit_side_len": 2000,
+            # Reuse the ONNX Runtime CPU arena between frames. Without it
+            # the two sessions repeated allocator growth and spiked near
+            # 420 MB RSS; the arena holds the same results around 200 MB.
+            "EngineConfig.onnxruntime.enable_cpu_mem_arena": True,
+            "EngineConfig.onnxruntime.intra_op_num_threads": _OCR_THREADS,
+        }
+    )
+    _BUILD_SECONDS[0] += time.perf_counter() - started_build
     return model
 
 
@@ -280,33 +270,31 @@ def ocr_frames(
     }
 
 
+@functools.cache
 def _whisper_model(model_name: str) -> object:
-    key = ("whisper", model_name)
-    pipeline = _MODELS.get(key)
-    if pipeline is None:
-        started_build = time.perf_counter()
-        try:
-            from faster_whisper import BatchedInferencePipeline, WhisperModel
-        except ImportError as error:  # pragma: no cover - exercised in deployments
-            raise RuntimeError(
-                "faster-whisper is not installed; install the media runtime"
-            ) from error
-        cache_dir = os.environ.get("MEDIA_MODEL_CACHE", "") or None
-        kwargs: dict[str, object] = {
-            "device": "cpu",
-            "compute_type": "int8",
-            "download_root": cache_dir,
-        }
-        try:
-            model = WhisperModel(model_name, **kwargs)
-        except (ValueError, RuntimeError):
-            # Some CPUs do not expose the integer kernels used by int8. The
-            # float32 fallback remains local and is more portable than failing
-            # the entire description/OCR import.
-            kwargs["compute_type"] = "float32"
-            model = WhisperModel(model_name, **kwargs)
-        pipeline = BatchedInferencePipeline(model=model)
-        _remember(key, pipeline, started_build)
+    started_build = time.perf_counter()
+    try:
+        from faster_whisper import BatchedInferencePipeline, WhisperModel
+    except ImportError as error:  # pragma: no cover - exercised in deployments
+        raise RuntimeError(
+            "faster-whisper is not installed; install the media runtime"
+        ) from error
+    cache_dir = os.environ.get("MEDIA_MODEL_CACHE", "") or None
+    kwargs: dict[str, object] = {
+        "device": "cpu",
+        "compute_type": "int8",
+        "download_root": cache_dir,
+    }
+    try:
+        model = WhisperModel(model_name, **kwargs)
+    except (ValueError, RuntimeError):
+        # Some CPUs do not expose the integer kernels used by int8. The
+        # float32 fallback remains local and is more portable than failing
+        # the entire description/OCR import.
+        kwargs["compute_type"] = "float32"
+        model = WhisperModel(model_name, **kwargs)
+    pipeline = BatchedInferencePipeline(model=model)
+    _BUILD_SECONDS[0] += time.perf_counter() - started_build
     return pipeline
 
 
@@ -416,7 +404,7 @@ def _protect_stdout() -> IO[str]:
 def _handle(request: dict[str, object]) -> dict[str, object]:
     command = request.get("command")
     started = time.perf_counter()
-    # The Rust client runs one worker per kind, keeping the Whisper and OCR
+    # The server runs one worker per kind, keeping the Whisper and OCR
     # runtimes in separate interpreters; a worker refuses the other kind
     # instead of mixing both model stacks in one process.
     if command in {"transcribe", "ocr"}:
@@ -476,13 +464,12 @@ def serve(channel: IO[str]) -> None:
     produces an error response and the worker keeps running. The worker exits
     when stdin closes or after `_IDLE_SECONDS` without a request.
     """
-    idle_seconds = _IDLE_SECONDS
     pending = b""
     while True:
         while b"\n" not in pending:
-            ready, _, _ = select.select([0], [], [], idle_seconds)
+            ready, _, _ = select.select([0], [], [], _IDLE_SECONDS)
             if not ready:
-                _log(f"worker idle for {idle_seconds:.0f}s; exiting")
+                _log(f"worker idle for {_IDLE_SECONDS:.0f}s; exiting")
                 return
             chunk = os.read(0, 1 << 16)
             if not chunk:
@@ -510,7 +497,7 @@ def serve(channel: IO[str]) -> None:
 
 
 def _response_line(response: dict[str, object]) -> str:
-    """One response line the Rust client can read. A result that is not
+    """One response line the server can read. A result that is not
     strict UTF-8 JSON (a NaN, a lone surrogate) becomes an error response
     rather than an unreadable line, which would cost the worker."""
     try:
@@ -547,6 +534,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception as error:  # The Rust caller reads this JSON line from stderr first.
+    except Exception as error:  # The caller reads this JSON line from stderr first.
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         raise
