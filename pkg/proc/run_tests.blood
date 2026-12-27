@@ -1,15 +1,9 @@
 namespace proc;
 
-priv fn sh_req(script: str) -> RunRequest {
-    let args: Vec<str> = ["-c", script.clone()]
-    RunRequest { program: "/bin/sh", args, stdin: Option.Some { value: std.bytes.of_str("") }, timeout_ns: 5_000_000_000u64, max_output_bytes: 1024u64 }
-}
-
-test "one-shot run captures stdin, stdout and status" {
+test "one-shot run captures stdout, stderr and status" {
     provide {  std.sys.Host, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
-        let stdin: Vec<u8> = std.bytes.of_str("hello")
-        let args: Vec<str> = ["-c", "cat; printf err >&2; exit 3"]
-        let req = RunRequest { program: "/bin/sh", args, stdin: Option.Some { value: stdin }, timeout_ns: 5_000_000_000u64, max_output_bytes: 1024u64 }
+        let args: Vec<str> = ["-c", "printf hello; printf err >&2; exit 3"]
+        let req = RunRequest { program: "/bin/sh", args, timeout_ns: 5_000_000_000u64, max_output_bytes: 1024u64 }
         let out = proc.run(req)?
         assert out.status is std.sys.Exit.Code { code: 3 }
         assert std.text.from_utf8_lossy(out.stdout.view_of()) == "hello"
@@ -18,16 +12,12 @@ test "one-shot run captures stdin, stdout and status" {
     }
 }
 
-test "missing program fails without leaking argv, env or stdin" {
+test "missing program fails without leaking argv" {
     provide {  std.sys.Host, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
         let args: Vec<str> = ["--secret-arg", "TOKEN123"]
-        let env: Vec<str> = ["API_KEY=SUPERSECRET"]
-        let stdin: Vec<u8> = std.bytes.of_str("private-stdin")
         let req = RunRequest {
             program: "/nonexistent/secret-program",
             args,
-            env: Option.Some { value: env },
-            stdin: Option.Some { value: stdin },
             timeout_ns: 1_000_000_000u64,
             max_output_bytes: 1024u64,
             safe_label: "helper",
@@ -40,9 +30,7 @@ test "missing program fails without leaking argv, env or stdin" {
                 let shown = std.text.show(e)
                 assert shown.contains("helper")
                 assert !shown.contains("secret-program")
-                assert !shown.contains("TOP_SECRET")
-                assert !shown.contains("SUPERSECRET")
-                assert !shown.contains("private-stdin")
+                assert !shown.contains("TOKEN123")
                 assert e.stage is RunStage.Spawn
                 assert e.kind is std.sys.IoKind.NotFound
                 true
@@ -164,34 +152,6 @@ test "one-shot run cuts a 100 MB stream and kills the writer" {
     }
 }
 
-test "one-shot run never deadlocks sending 5 MB to a child that reads none" {
-    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
-        let dir: TempDir = TempDir.create_in("/tmp", "kr-noread-")?
-        defer TempDir.close_quiet(move dir)
-        let marker: str = std.path.join(TempDir.path(dir), "pid")
-        let script: str = "echo $$$$ > '$marker'; sleep 30"
-        let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(5_242_880u64)
-        let payload: Vec<u8> = std.bytes.Bytes.into_vec(move big)
-        let args: Vec<str> = ["-c", script]
-        let req = RunRequest {
-            program: "/bin/sh",
-            args,
-            stdin: Option.Some { value: payload },
-            timeout_ns: 400_000_000u64,
-            max_output_bytes: 1024u64,
-        }
-        let started: u64 = std.sys.Clock.now()
-        let out = proc.run(req)?
-        assert out.timed_out
-        assert std.sys.Clock.now() - started < 3_000_000_000u64
-        assert out.status is std.sys.Exit.Signal { number: 9 }
-        let text: str = std.sys.Fs.read_text(marker)?
-        let pid: u64 = std.num.parse_u64(text.trim()) ?? 0u64
-        assert pid > 0u64
-        assert wait_gone(pid)
-    }
-}
-
 test "one-shot run handles a child that exits at once and signals" {
     provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
         let fast = RunRequest { program: "/bin/true", timeout_ns: 5_000_000_000u64, max_output_bytes: 1024u64 }
@@ -210,9 +170,9 @@ test "one-shot run rejects a non-executable file as a spawn denial" {
     provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
         let dir: TempDir = TempDir.create_in("/tmp", "kr-noexec-")?
         defer TempDir.close_quiet(move dir)
-        let f: TempFile = TempFile.create_in(TempDir.path(dir), "tool-", "", std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
-        defer TempFile.close_quiet(move f)
-        let req = RunRequest { program: TempFile.path(f), timeout_ns: 1_000_000_000u64, max_output_bytes: 1024u64 }
+        let tool: str = std.path.join(TempDir.path(dir), "tool")
+        std.sys.Fs.write(tool, std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        let req = RunRequest { program: tool, timeout_ns: 1_000_000_000u64, max_output_bytes: 1024u64 }
         let got: bool = try {
             let _ = proc.run(req)?
             false
@@ -237,30 +197,10 @@ test "one-shot run preserves invalid UTF-8 output as raw bytes" {
     }
 }
 
-test "one-shot run sends chosen environment, cwd and literal argv" {
+test "one-shot run passes argv literally, never through a shell" {
     provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
-        let dir: TempDir = TempDir.create_in("/tmp", "kr-cwd-")?
+        let dir: TempDir = TempDir.create_in("/tmp", "kr-argv-")?
         defer TempDir.close_quiet(move dir)
-        let env: Vec<str> = ["HOME=/chosen-home"]
-        let args: Vec<str> = ["-c", r#"printf '%s' "$HOME""#]
-        let env_req = RunRequest {
-            program: "/bin/sh",
-            args,
-            env: Option.Some { value: env },
-            timeout_ns: 5_000_000_000u64,
-            max_output_bytes: 1024u64,
-        }
-        let out = proc.run(env_req)?
-        assert std.text.from_utf8_lossy(out.stdout.view_of()) == "/chosen-home"
-        let cwd_req = RunRequest {
-            program: "/bin/pwd",
-            cwd: TempDir.path(dir),
-            timeout_ns: 5_000_000_000u64,
-            max_output_bytes: 1024u64,
-        }
-        let cwd_out = proc.run(cwd_req)?
-        let printed: str = std.text.from_utf8_lossy(cwd_out.stdout.view_of())
-        assert printed.trim() == std.sys.Fs.resolve(TempDir.path(dir))?.trim()
         let marker: str = std.path.join(TempDir.path(dir), "shell-ran")
         let literal: str = "$(touch '$marker') ; echo hacked"
         let argv_args: Vec<str> = [literal.clone()]
@@ -278,44 +218,6 @@ test "one-shot run gives children only fds 0, 1 and 2" {
         let out = proc.run(req)?
         assert out.status is std.sys.Exit.Code { code: 0 }
         assert std.text.from_utf8_lossy(out.stdout.view_of()) == ""
-    }
-}
-
-test "one-shot run cancels from another thread and kills the process group" {
-    provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
-        let dir: TempDir = TempDir.create_in("/tmp", "kr-cancel-")?
-        defer TempDir.close_quiet(move dir)
-        let marker: str = std.path.join(TempDir.path(dir), "pid")
-        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
-        let peer: std.tasks.CancelSource = std.tasks.CancelSource.share(src)
-        defer std.tasks.CancelSource.close(move src)
-        defer std.tasks.CancelSource.close(move peer)
-        let script: str = "echo $$$$ > '$marker'; sleep 30 & wait"
-        let req = run_shell_req(script, 30_000u64, 1024u64)
-        let outcome_res: std.Result<RunOutcome, RunError> = scope {
-            let canceller = fork {
-                wait_millis(120i64)
-                std.tasks.CancelSource.cancel(peer)
-            };
-            let ran: std.Result<RunOutcome, RunError> = try {
-                std.Result.Ok { value: proc.run_cancellable(req, src)? }
-            } catch {
-                e => std.Result.Err { error: e },
-            }
-            let _ = std.tasks.Task.join_ok(move canceller)
-            ran
-        }
-        let out: RunOutcome = match outcome_res {
-            std.Result.Ok { value } => value,
-            std.Result.Err { error } => fail error,
-        }
-        assert out.cancelled
-        assert !out.timed_out
-        assert out.status is std.sys.Exit.Signal { number: 9 }
-        let text: str = std.sys.Fs.read_text(marker)?
-        let pid: u64 = std.num.parse_u64(text.trim()) ?? 0u64
-        assert pid > 0u64
-        assert wait_gone(pid)
     }
 }
 
@@ -399,7 +301,7 @@ priv fn close_watcher_quiet(move w: std.sys.SignalWatcher) -> bool needs { std.s
     }
 }
 
-test "one-shot run and line worker work beside a server handling SIGTERM" {
+test "one-shot run works beside a server handling SIGTERM" {
     provide {  std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live , proc.Observer.Silent } {
         let watched: Vec<std.sys.Signal> = []
         watched.push(std.sys.Signal.Term)
@@ -430,11 +332,6 @@ test "one-shot run and line worker work beside a server handling SIGTERM" {
         let again = RunRequest { program: "/bin/true", timeout_ns: 5_000_000_000u64, max_output_bytes: 1024u64 }
         let out = proc.run(again)?
         assert out.status is std.sys.Exit.Code { code: 0 }
-        let line_pid: u64 = LineClient.with_worker(shell_spec("test", ECHO_PID, 1024u64)) { client =>
-            let reply = client.request_result(request_json("ping"), 5_000_000_000u64)?
-            std.Result.Ok { value: pid_of(reply) }
-        }?
-        assert line_pid > 0u64
     }
 }
 
@@ -509,7 +406,7 @@ test "one-shot run kills helpers after the leader exits normally, even while the
     }
 }
 
-test "one-shot run keeps its deadline and cancellation while a child is writing" {
+test "one-shot run keeps its deadline while a child is writing" {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent } {
         let writer: str = "while :; do printf 'x'; sleep 0.01; done"
         let started: u64 = std.sys.Clock.now()
@@ -517,32 +414,6 @@ test "one-shot run keeps its deadline and cancellation while a child is writing"
         assert out.timed_out && !out.cancelled && !out.truncated
         assert out.status is std.sys.Exit.Signal { number: 9 }
         assert std.sys.Clock.now() - started < 2_000_000_000u64
-        let src = std.tasks.CancelSource.new()
-        let peer = std.tasks.CancelSource.share(src)
-        defer std.tasks.CancelSource.close(move src)
-        defer std.tasks.CancelSource.close(move peer)
-        let req = run_shell_req(writer, 30_000u64, 1_000_000u64)
-        let cancelled_at: u64 = std.sys.Clock.now()
-        let outcome_res: std.Result<RunOutcome, RunError> = scope {
-            let canceller = fork {
-                wait_millis(100i64)
-                std.tasks.CancelSource.cancel(peer)
-            };
-            let ran: std.Result<RunOutcome, RunError> = try {
-                std.Result.Ok { value: proc.run_cancellable(req, src)? }
-            } catch {
-                e => std.Result.Err { error: e },
-            }
-            let _ = std.tasks.Task.join_ok(move canceller);
-            ran
-        }
-        let out2: RunOutcome = match outcome_res {
-            std.Result.Ok { value } => value,
-            std.Result.Err { error } => fail error,
-        }
-        assert out2.cancelled && !out2.timed_out && !out2.truncated
-        assert out2.status is std.sys.Exit.Signal { number: 9 }
-        assert std.sys.Clock.now() - cancelled_at < 2_000_000_000u64
     }
 }
 
@@ -563,34 +434,29 @@ test "one-shot run accepts u64 maximum timeout and cap without trapping" {
 }
 
 test "run forwards worker stderr lines through Observer without request details" {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Record } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent, ObserverEventLog.Memory, proc.Observer.Record } {
         let args: Vec<str> = ["-c", "printf 'first line\\nsecond line\\n' >&2; exit 4"]
-        let env: Vec<str> = ["SECRET_ENV=sk-secret-value"]
-        let stdin: Vec<u8> = std.bytes.of_str("private stdin")
         let req = RunRequest {
             program: "/bin/sh",
             args,
-            env: Option.Some { value: env },
-            stdin: Option.Some { value: stdin },
             timeout_ns: 5_000_000_000u64,
             max_output_bytes: 1024u64,
             safe_label: "helper",
         }
         let out = proc.run(req)?
         assert out.status is std.sys.Exit.Code { code: 4 }
-        let lines: Vec<proc.ObserverLine> = proc.ObserverControl.lines()
+        let lines: Vec<ObserverLine> = ObserverEventLog.lines()
         assert lines.len() == 2u64
         assert lines[0].label == "helper" && lines[0].line == "first line" && lines[0].warn
         assert lines[1].line == "second line" && lines[1].warn
         for item in lines {
-            assert !item.label.contains("SECRET") && !item.label.contains("secret")
-            assert !item.line.contains("sk-secret") && !item.line.contains("private stdin")
+            assert !item.label.contains("secret")
+            assert !item.line.contains("printf")
         }
-        proc.ObserverControl.clear()
         let ok_args: Vec<str> = ["-c", "echo note >&2"]
         let ok_req = RunRequest { program: "/bin/sh", args: ok_args, timeout_ns: 5_000_000_000u64, max_output_bytes: 1024u64, safe_label: "ok-helper" }
         let _ = proc.run(ok_req)?
-        let ok_lines: Vec<proc.ObserverLine> = proc.ObserverControl.lines()
+        let ok_lines: Vec<ObserverLine> = ObserverEventLog.lines()
         assert ok_lines.len() == 1u64 && ok_lines[0].line == "note" && !ok_lines[0].warn
         assert ok_lines[0].label == "ok-helper"
     }
@@ -664,31 +530,3 @@ exit 0
     }
 }
 
-test "one-shot run keeps output already written when cancelled" {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Runner.Live, proc.Observer.Silent } {
-        let src = std.tasks.CancelSource.new()
-        let peer = std.tasks.CancelSource.share(src)
-        defer std.tasks.CancelSource.close(move src)
-        defer std.tasks.CancelSource.close(move peer)
-        let req = run_shell_req("printf 'before\\n'; sleep 30", 30_000u64, 1024u64)
-        let outcome_res: std.Result<RunOutcome, RunError> = scope {
-            let canceller = fork {
-                wait_millis(100i64)
-                std.tasks.CancelSource.cancel(peer)
-            };
-            let ran: std.Result<RunOutcome, RunError> = try {
-                std.Result.Ok { value: proc.run_cancellable(req, src)? }
-            } catch {
-                e => std.Result.Err { error: e },
-            }
-            let _ = std.tasks.Task.join_ok(move canceller);
-            ran
-        }
-        let out: RunOutcome = match outcome_res {
-            std.Result.Ok { value } => value,
-            std.Result.Err { error } => fail error,
-        }
-        assert out.cancelled && !out.timed_out && !out.incomplete
-        assert std.text.from_utf8_lossy(out.stdout.view_of()) == "before\n"
-    }
-}

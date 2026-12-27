@@ -2,21 +2,17 @@
 namespace proc;
 
 /// A child process to run once. `args` never goes through a shell: `program` and every
-/// argument are separate words. `env = None` inherits this process's environment; `Some`
-/// replaces it with `KEY=VALUE` entries. `stdin = None` gives the child the null device;
-/// `Some(bytes)` feeds the bytes and then closes the pipe. `timeout_ns == 0` has no deadline.
-/// `max_output_bytes == 0` keeps all output; otherwise each stream is capped independently
-/// and the whole process group is killed when either grows past the cap.
+/// argument are separate words. The child inherits this process's environment and reads the
+/// null device. `timeout_ns == 0` has no deadline. `max_output_bytes == 0` keeps all output;
+/// otherwise each stream is capped independently and the whole process group is killed when
+/// either grows past the cap.
 pub struct RunRequest {
     pub program: str
     pub args: Vec<str> = Vec.new()
-    pub cwd: str = ""
-    pub env: Option<Vec<str>> = Option.None
-    pub stdin: Option<Vec<u8>> = Option.None
     pub timeout_ns: u64 = 0
     pub max_output_bytes: u64 = 8_388_608
-    /// A caller-chosen label that is safe to show in errors. Nothing from `program`,
-    /// `args`, `cwd`, `env` or `stdin` appears in an error unless it was put here.
+    /// A caller-chosen label that is safe to show in errors. Nothing from `program` or
+    /// `args` appears in an error unless it was put here.
     pub safe_label: str = ""
 }
 
@@ -29,7 +25,7 @@ pub struct RunOutcome {
     pub truncated: bool = false
     /// The deadline passed and the process group was killed.
     pub timed_out: bool = false
-    /// The caller cancelled the run and the process group was killed.
+    /// The enclosing task scope was cancelled and the process group was killed.
     pub cancelled: bool = false
     /// True when draining after the group kill hit a backstop (the request deadline or 2 s with
     /// no new output), e.g. an escaped setsid helper still held a pipe open. Output may be missing
@@ -46,8 +42,7 @@ pub enum RunStage {
 }
 
 /// A run that could not start or could not be watched. Only `safe_label` and the operating
-/// system's error kind are kept; request words, environment values and stdin are never copied
-/// here.
+/// system's error kind are kept; request words are never copied here.
 @derive(std.Eq, std.Show)
 pub struct RunError {
     pub stage: RunStage
@@ -64,10 +59,6 @@ priv fn build_command(req: RunRequest) -> std.sys.Command {
     for i in 0..req.args.len() {
         std.sys.arg(mut cmd, req.args[i])
     }
-    if req.cwd.len() > 0 {
-        std.sys.in_dir(mut cmd, req.cwd)
-    }
-    cmd.env = req.env.clone()
     cmd
 }
 
@@ -80,13 +71,11 @@ priv enum End {
     WaitFailed { kind: std.sys.IoKind }
 }
 
-priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, Observer } fails { RunError } {
+priv fn run_inner(req: RunRequest) -> RunOutcome needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, Observer } fails { RunError } {
     let started: u64 = std.sys.Clock.now()
     let cmd: std.sys.Command = build_command(req)
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
-    if req.stdin is Option.None {
-        opts.stdin = std.sys.StdinMode.Null
-    }
+    opts.stdin = std.sys.StdinMode.Null
     let child: std.sys.IoChild = try {
         std.sys.spawn_io(cmd, opts)?
     } catch {
@@ -101,12 +90,6 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let err: std.bytes.Bytes = std.bytes.Bytes.new()
-    let in_bytes: [u8] = match req.stdin {
-        Option.Some { value } => value.view_of(),
-        Option.None => [],
-    }
-    let in_pos: u64 = 0u64
-    let in_open: bool = req.stdin is Option.Some { .. }
     let out_open: bool = true
     let err_open: bool = true
     let truncated: bool = false
@@ -114,11 +97,10 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
     let backoff: u64 = 500_000u64
     // This loop ends on cancellation, the request deadline, the leader being observed exited
     // (peek_child_exit WNOWAIT), either output stream exceeding its cap, or a wait error. All
-    // reads and stdin writes are non-blocking; when nothing moved it sleeps adaptively (0.5 ms
-    // up to 25 ms, or 2 ms while large stdin remains) so idle children cost almost no CPU while
-    // stop/cancel and the deadline are still noticed within 25 ms.
+    // reads are non-blocking; when nothing moved it sleeps adaptively (0.5 ms up to 25 ms) so
+    // idle children cost almost no CPU while cancellation and the deadline are still noticed.
     let end: End = loop {
-        if cancelled() || std.tasks.scope_cancelled() { break End.Cancelled }
+        if std.tasks.scope_cancelled() { break End.Cancelled }
         let now: u64 = std.sys.Clock.now()
         if deadline > 0u64 && now >= deadline { break End.TimedOut }
         let peek: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try {
@@ -133,34 +115,6 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
         }
         let moved: bool = false
         let interrupted: bool = false
-        if in_open {
-            if in_pos >= in_bytes.len {
-                std.sys.IoChild.close_stdin(mut child)
-                in_open = false
-            } else {
-                let write_res: std.Result<u64, std.sys.IoError> = try {
-                    std.Result.Ok(std.sys.IoChild.write_some(mut child, in_bytes[in_pos..in_bytes.len])?)
-                } catch {
-                    e => std.Result.Err { error: e },
-                }
-                match write_res {
-                    std.Result.Ok { value } => {
-                        in_pos = std.u64.saturating_add(in_pos, value)
-                        moved = value > 0u64
-                        if in_pos >= in_bytes.len {
-                            std.sys.IoChild.close_stdin(mut child)
-                            in_open = false
-                        }
-                    },
-                    std.Result.Err { error } => if error.kind is std.sys.IoKind.WouldBlock {
-                        ()
-                    } else {
-                        std.sys.IoChild.close_stdin(mut child)
-                        in_open = false
-                    },
-                }
-            }
-        }
         if out_open {
             let r: std.Result<u64, std.sys.IoError> = try {
                 std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut out, 0u64)?)
@@ -212,7 +166,6 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
         } else {
             // This sleep ends at the backoff slice, an earlier request deadline, or the next
             // loop's cancellation check (at most 25 ms later).
-            let max_backoff: u64 = if in_open && in_pos < in_bytes.len { 2_000_000u64 } else { 25_000_000u64 }
             let wait_ns: u64 = if deadline > 0u64 {
                 let now2: u64 = std.sys.Clock.now()
                 if now2 >= deadline { 0u64 } else {
@@ -226,7 +179,7 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
                 std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
             }
             let doubled: u64 = std.u64.saturating_mul(backoff, 2u64)
-            backoff = if doubled > max_backoff { max_backoff } else { doubled }
+            backoff = if doubled > 25_000_000u64 { 25_000_000u64 } else { doubled }
         }
     };
     let capture: ShutdownCapture = shutdown_and_capture(
@@ -235,13 +188,9 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
         move out,
         move err,
         cap,
-        cap,
-        false,
         mut out_open,
         mut err_open,
-        SHUTDOWN_IDLE_NS,
         deadline,
-        cancelled,
         req.safe_label,
     )
     let elapsed_ns: u64 = std.sys.Clock.now() - started
@@ -256,90 +205,44 @@ priv fn run_inner(req: RunRequest, cancelled: || -> bool) -> RunOutcome needs { 
     }
     let clean_exit: bool = (end is End.Exited { .. }) && !was_truncated && !was_incomplete && !was_cancelled && (capture.status is std.sys.Exit.Code { code: 0 });
     log_stderr(req.safe_label, capture.stderr.view_of(), !clean_exit);
-    match end {
-        End.Exited { exit: _ } => RunOutcome {
-            status: final_status,
-            stdout: std.bytes.Bytes.into_vec(move capture.stdout),
-            stderr: std.bytes.Bytes.into_vec(move capture.stderr),
-            truncated: was_truncated,
-            timed_out: false,
-            cancelled: was_cancelled,
-            incomplete: was_incomplete,
-            elapsed_ms,
-        },
-        End.TimedOut => RunOutcome {
-            status: final_status,
-            stdout: std.bytes.Bytes.into_vec(move capture.stdout),
-            stderr: std.bytes.Bytes.into_vec(move capture.stderr),
-            truncated: was_truncated,
-            timed_out: true,
-            cancelled: was_cancelled,
-            incomplete: was_incomplete,
-            elapsed_ms,
-        },
-        End.Cancelled => RunOutcome {
-            status: final_status,
-            stdout: std.bytes.Bytes.into_vec(move capture.stdout),
-            stderr: std.bytes.Bytes.into_vec(move capture.stderr),
-            truncated: was_truncated,
-            timed_out: false,
-            cancelled: true,
-            incomplete: was_incomplete,
-            elapsed_ms,
-        },
-        End.Capped => RunOutcome {
-            status: final_status,
-            stdout: std.bytes.Bytes.into_vec(move capture.stdout),
-            stderr: std.bytes.Bytes.into_vec(move capture.stderr),
-            truncated: true,
-            timed_out: false,
-            cancelled: was_cancelled,
-            incomplete: was_incomplete,
-            elapsed_ms,
-        },
-        End.WaitFailed { kind } => fail RunError { stage: RunStage.Wait, kind, safe_label: req.safe_label.clone() },
+    if end is End.WaitFailed { kind } {
+        fail RunError { stage: RunStage.Wait, kind, safe_label: req.safe_label.clone() }
+    }
+    RunOutcome {
+        status: final_status,
+        stdout: std.bytes.Bytes.into_vec(move capture.stdout),
+        stderr: std.bytes.Bytes.into_vec(move capture.stderr),
+        truncated: was_truncated,
+        timed_out: end is End.TimedOut,
+        cancelled: was_cancelled,
+        incomplete: was_incomplete,
+        elapsed_ms,
     }
 }
 
 /// The process-runner service. `Live` runs real child processes; `Test` never starts one.
 pub shareable service Runner default Runner.Live {
     fn run(req: RunRequest) -> RunOutcome fails { RunError };
-    fn run_cancellable(req: RunRequest, cancel: std.tasks.CancelSource) -> RunOutcome fails { RunError };
 }
 
 pub layer Runner.Live: Runner needs { std.sys.Process, std.sys.Clock, std.sys.ProcSys, Observer } {
     fn run(req: RunRequest) -> RunOutcome fails { RunError } {
-        run_inner(req, || -> bool { false })?
-    }
-    fn run_cancellable(req: RunRequest, cancel: std.tasks.CancelSource) -> RunOutcome fails { RunError } {
-        run_inner(req, || -> bool { std.tasks.CancelSource.is_cancelled(cancel) })?
+        run_inner(req)?
     }
 }
 
 /// Deterministic layer for callers that only need the contract: an empty program fails
 /// `NotFound`; every other request succeeds with empty output and no time spent.
-priv fn test_run(req: RunRequest) -> RunOutcome fails { RunError } {
-    if req.program.len() == 0u64 {
-        fail RunError { stage: RunStage.Spawn, kind: std.sys.IoKind.NotFound, safe_label: req.safe_label.clone() }
-    }
-    RunOutcome { status: std.sys.Exit.Code { code: 0 }, stdout: Vec.new(), stderr: Vec.new() }
-}
-
 pub layer Runner.Test: Runner {
     fn run(req: RunRequest) -> RunOutcome fails { RunError } {
-        test_run(req)?
-    }
-    fn run_cancellable(req: RunRequest, _cancel: std.tasks.CancelSource) -> RunOutcome fails { RunError } {
-        test_run(req)?
+        if req.program.len() == 0u64 {
+            fail RunError { stage: RunStage.Spawn, kind: std.sys.IoKind.NotFound, safe_label: req.safe_label.clone() }
+        }
+        RunOutcome { status: std.sys.Exit.Code { code: 0 }, stdout: Vec.new(), stderr: Vec.new() }
     }
 }
 
 /// Runs one child once through the active `Runner` layer.
 pub fn run(req: RunRequest) -> RunOutcome needs { Runner } fails { RunError } {
     Runner.run(req)?
-}
-
-/// Runs one child once and kills its whole process group if `cancel` is cancelled.
-pub fn run_cancellable(req: RunRequest, cancel: std.tasks.CancelSource) -> RunOutcome needs { Runner } fails { RunError } {
-    Runner.run_cancellable(req, cancel)?
 }

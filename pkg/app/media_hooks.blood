@@ -280,14 +280,6 @@ pub layer LogObserver: proc.Observer needs { proc.Observer, std.Log } {
             std.log.Field.Str("error", kind.message()),
         ])
     }
-    fn shutdown_unclean(event: proc.ObserverShutdown) {
-        std.Log.warn("A worker did not shut down cleanly", [
-            std.log.Field.Str("worker", event.label),
-            std.log.Field.Bool("incomplete", event.incomplete),
-            std.log.Field.Bool("cancelled", event.cancelled),
-            std.log.Field.Bool("group_alive", event.group_alive),
-        ])
-    }
     fn log_info(message: str, fields: Vec<(str, str)>) {
         let summary: str = ""
         for i in 0..fields.len() {

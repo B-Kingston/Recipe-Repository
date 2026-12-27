@@ -64,7 +64,7 @@ have no `ready()` requirement and are checked by tests instead:
 - **Storage/settings:** `sql.Db` (opened in `main`), `pages.Pages.Pool(8)` +
   `pages.Pages.ErrorPage` (`Sealed` cannot be shared across workers, so each
   render worker builds its own `views.Renderer`), `base.Settings.Fixed`, `accounts.Passwords.Secure`,
-  `secure.Crypto.Live`, `https.Https.StrictLive`, `proc.KeyedLimiters.Live`,
+  `secure.Crypto.Live`, `https.Https.StrictLive`,
   `embed.Embeddings.Https`, `search.IndexStore.Library`,
   `search.IndexSlots.Memory`, `search.SearchBackground.Jobs`,
   `search.PrototypeCache.Live`, `syncstore.Library.Real`, `syncapi.Qr.Svg`,

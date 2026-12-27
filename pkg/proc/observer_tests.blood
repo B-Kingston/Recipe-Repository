@@ -1,0 +1,65 @@
+namespace proc;
+
+/// One forwarded child stderr line.
+struct ObserverLine {
+    label: str
+    line: str
+    warn: bool
+}
+
+/// One failed cleanup.
+struct ObserverCleanup {
+    label: str
+    path: str
+    kind: std.sys.IoKind
+}
+
+struct ObserverEvents {
+    lines: Vec<ObserverLine>,
+    cleanup: Vec<ObserverCleanup>,
+}
+
+/// Where [[Observer.Record]] keeps events. Reading a list empties it.
+shareable service ObserverEventLog {
+    fn add_line(line: ObserverLine);
+    fn add_cleanup(failure: ObserverCleanup);
+    fn lines() -> Vec<ObserverLine>;
+    fn cleanup_failures() -> Vec<ObserverCleanup>;
+}
+
+layer ObserverEventLog.Memory: ObserverEventLog {
+    let state: std.sync.Shared<std.sync.Mutex<ObserverEvents>> = std.sync.Shared.new_mutex<ObserverEvents>(
+        ObserverEvents { lines: Vec.new(), cleanup: Vec.new() },
+    )
+    fn add_line(line: ObserverLine) {
+        std.sync.Shared.with_mutex<ObserverEvents, ()>(state, |mut rec: ObserverEvents| {
+            rec.lines.push(ObserverLine { label: line.label.clone(), line: line.line.clone(), warn: line.warn })
+        })
+    }
+    fn add_cleanup(failure: ObserverCleanup) {
+        std.sync.Shared.with_mutex<ObserverEvents, ()>(state, |mut rec: ObserverEvents| {
+            rec.cleanup.push(ObserverCleanup { label: failure.label.clone(), path: failure.path.clone(), kind: failure.kind })
+        })
+    }
+    fn lines() -> Vec<ObserverLine> {
+        std.sync.Shared.with_mutex<ObserverEvents, Vec<ObserverLine>>(state, |mut rec: ObserverEvents| -> Vec<ObserverLine> {
+            std.mem.take(mut rec.lines)
+        })
+    }
+    fn cleanup_failures() -> Vec<ObserverCleanup> {
+        std.sync.Shared.with_mutex<ObserverEvents, Vec<ObserverCleanup>>(state, |mut rec: ObserverEvents| -> Vec<ObserverCleanup> {
+            std.mem.take(mut rec.cleanup)
+        })
+    }
+}
+
+/// Logs stderr lines and cleanup failures; everything else goes to the layer below.
+layer Observer.Record: Observer needs { Observer, ObserverEventLog } {
+    fn stderr_line(label: str, line: str, warn: bool) {
+        ObserverEventLog.add_line(ObserverLine { label: label.clone(), line: line.clone(), warn })
+    }
+    fn cleanup_failed(label: str, path: str, kind: std.sys.IoKind) {
+        ObserverEventLog.add_cleanup(ObserverCleanup { label: label.clone(), path: path.clone(), kind })
+    }
+    ..
+}

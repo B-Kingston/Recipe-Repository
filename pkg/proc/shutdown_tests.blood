@@ -43,31 +43,6 @@ priv fn sh_case_flags(kind: str) -> (bool, bool, bool, bool)
         let o = proc.run(sh_shell("sleep 30", 150_000_000u64, 1024u64))?
         return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
     }
-    if kind == "cancel" {
-        let src = std.tasks.CancelSource.new()
-        let peer = std.tasks.CancelSource.share(src)
-        defer std.tasks.CancelSource.close(move peer)
-        defer std.tasks.CancelSource.close(move src)
-        let req = sh_shell("printf 'before\\n'; sleep 30", 30_000_000_000u64, 1024u64)
-        let res: std.Result<RunOutcome, RunError> = scope {
-            let c = fork {
-                sh_sleep_ms(100u64)
-                std.tasks.CancelSource.cancel(peer)
-            }
-            let got: std.Result<RunOutcome, RunError> = try {
-                std.Result.Ok { value: proc.run_cancellable(req, src)? }
-            } catch {
-                e => std.Result.Err { error: e },
-            }
-            let _ = std.tasks.Task.join_ok(move c)
-            got
-        }
-        let o: RunOutcome = match res {
-            std.Result.Ok { value } => value,
-            std.Result.Err { error } => fail error,
-        }
-        return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
-    }
     if kind == "deadline" || kind == "backstop" {
         let dir: TempDir = TempDir.create_in("/tmp", "sh-case-")?
         defer TempDir.close_quiet(move dir)
@@ -89,26 +64,6 @@ exit 0
         let pid: u64 = std.num.parse_u64((std.sys.Fs.read_text(pidfile) ?? "").trim()) ?? 0u64
         sh_kill_gone(pid)
         return (o.incomplete, o.truncated, o.timed_out, o.cancelled)
-    }
-    if kind == "stop" {
-        let cmd: std.sys.Command = std.sys.command("/bin/sh")
-        let args: Vec<str> = ["-c", "sleep 30"]
-        for a in args { std.sys.arg(mut cmd, a) }
-        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
-        let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
-        let pid: i32 = std.sys.IoChild.pid(child).to_i32()
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        let err: std.bytes.Bytes = std.bytes.Bytes.new()
-        let out_open: bool = true
-        let err_open: bool = true
-        let cap: ShutdownCapture = shutdown_and_capture(
-            move child, pid, move out, move err,
-            1024u64, 1024u64, false, mut out_open, mut err_open,
-            SHUTDOWN_IDLE_NS, 0u64,
-            || -> bool { true },
-            "stop-case",
-        )
-        return (cap.incomplete, cap.truncated, false, cap.cancelled)
     }
     // "scope_cancel": cancel the task while the child is still running.
     let bits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
@@ -159,10 +114,8 @@ test "drain exit table: every non-EOF way out sets a flag" {
             ("eof", false, false, false, false),
             ("cap", false, true, false, false),
             ("timeout", false, false, true, false),
-            ("cancel", false, false, false, true),
             ("deadline", true, false, false, false),
             ("backstop", true, false, false, false),
-            ("stop", false, false, false, true),
             ("scope_cancel", true, false, false, true),
         ]
         for i in 0..cases.len() {
