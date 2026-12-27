@@ -284,32 +284,9 @@ pub fn import_sources(state: DebugUrlState, channels: mediatext.MediaChannels, s
     out
 }
 
-fn hex_upper(b: u8) -> u8 {
-    if b < 10u8 { 48u8 + b } else { 65u8 + (b - 10u8) }
-}
-
-pub fn form_url_encode(text: str) -> str {
-    let out: str = ""
-    for i in 0..text.len() {
-        let b: u8 = text.byte(i)
-        let safe: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-            || b == '*' || b == '-' || b == '.' || b == '_'
-        if safe {
-            out.push_byte(b & 127u8)
-        } else if b == ' ' {
-            out.push_byte(43u8)
-        } else {
-            out.push_byte(37u8)
-            out.push_byte(hex_upper((b >> 4u8) & 15u8) & 127u8)
-            out.push_byte(hex_upper(b & 15u8) & 127u8)
-        }
-    }
-    out
-}
-
 pub fn retry_url(source_url: str) -> str {
     let out: str = "/recipes/new?url="
-    out.push(form_url_encode(source_url))
+    std.url.encode_form(mut out, source_url)
     out
 }
 
