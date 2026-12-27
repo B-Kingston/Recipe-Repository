@@ -30,19 +30,19 @@ priv fn answer_tool() -> llm.Tool {
         ("title", string_schema("The page's title.")),
         ("url", string_schema("The page's URL, exactly as a web search returned it.")),
     ], ["title", "url"])
-    let sources_schema: std.json.Value = jobj([
-        ("type", jstr("array")),
+    let sources_schema: std.json.Value = aiwire.json_obj([
+        ("type", aiwire.j_str("array")),
         ("items", source_schema),
-        ("description", jstr("The web pages from search_web that your answer relied on; empty or left out when you did not search.")),
+        ("description", aiwire.j_str("The web pages from search_web that your answer relied on; empty or left out when you did not search.")),
     ])
     llm.Tool {
         name: "answer",
         description: "Give the cook your reply. Call it once, last, when you are done (after any lookups and edits).",
         schema: object_schema([
-            ("reply", jobj([
-                ("type", jstr("string")),
-                ("minLength", juint(1u64)),
-                ("description", jstr("Your answer to the cook, in plain text.")),
+            ("reply", aiwire.json_obj([
+                ("type", aiwire.j_str("string")),
+                ("minLength", aiwire.j_u64(1u64)),
+                ("description", aiwire.j_str("Your answer to the cook, in plain text.")),
             ])),
             ("label", string_schema("A one- or two-word name for the edits you made, or empty without edits.")),
             ("offer", string_schema("A change you offer to make, worded as the cook's request in at most eight words; the app shows it as a button. Empty when you made edits or offer nothing.")),
@@ -56,10 +56,10 @@ priv fn web_search_tool() -> llm.Tool {
         name: "search_web",
         description: "Search the web. Returns what the pages say, with their URLs. Search only when it matters, at most a few times per answer.",
         schema: object_schema([
-            ("query", jobj([
-                ("type", jstr("string")),
-                ("minLength", juint(1u64)),
-                ("description", jstr("What to search for.")),
+            ("query", aiwire.json_obj([
+                ("type", aiwire.j_str("string")),
+                ("minLength", aiwire.j_u64(1u64)),
+                ("description", aiwire.j_str("What to search for.")),
             ])),
         ], ["query"]),
     }
@@ -86,10 +86,6 @@ priv struct ChatLibrary {
     pub current_version: Option<i64> = Option.None
 }
 
-priv fn finite_int(v: Option<std.json.Value>) -> Option<i64> {
-    json_integer(v)
-}
-
 priv fn trimmed(value: Option<std.json.Value>) -> str {
     match value {
         .Some(.Str { value: text }) => mediatext.uni_trim(text),
@@ -101,25 +97,25 @@ priv fn trimmed(value: Option<std.json.Value>) -> str {
 priv fn chat_library(value: std.json.Value) -> ChatLibrary {
     let fields: std.json.Value = match value {
         .Object { .. } => value,
-        _ => jobj([]),
+        _ => aiwire.json_obj([]),
     }
     let notes: Vec<ChatNote> = []
-    match field(fields, "notes") {
+    match aiwire.json_field(fields, "notes") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let note: std.json.Value = items.get(i).clone()
                 match note {
                     .Object { .. } => {
-                        let photo: Option<str> = match field(note, "photo") {
+                        let photo: Option<str> = match aiwire.json_field(note, "photo") {
                             .Some(.Str { value: text }) => if text.is_empty() { Option.None } else { Option.Some(text) },
                             _ => Option.None,
                         };
-                        let has_photo: bool = match field(note, "hasPhoto") { .Some(.Bool { value: b }) => b, _ => false }
+                        let has_photo: bool = match aiwire.json_field(note, "hasPhoto") { .Some(.Bool { value: b }) => b, _ => false }
                             || photo is .Some
                         notes.push(ChatNote {
-                            version: finite_int(field(note, "version")),
-                            created_at: trimmed(field(note, "createdAt")),
-                            text: match field(note, "text") { .Some(.Str { value: text }) => text, _ => "" },
+                            version: json_integer(aiwire.json_field(note, "version")),
+                            created_at: trimmed(aiwire.json_field(note, "createdAt")),
+                            text: match aiwire.json_field(note, "text") { .Some(.Str { value: text }) => text, _ => "" },
                             has_photo,
                             photo,
                         })
@@ -131,22 +127,22 @@ priv fn chat_library(value: std.json.Value) -> ChatLibrary {
         _ => (),
     }
     let versions: Vec<ChatVersion> = []
-    match field(fields, "versions") {
+    match aiwire.json_field(fields, "versions") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let entry: std.json.Value = items.get(i).clone()
                 match entry {
                     .Object { .. } => {
-                        match finite_int(field(entry, "version")) {
+                        match json_integer(aiwire.json_field(entry, "version")) {
                             .Some(version) => {
-                                let recipe: std.json.Value = match field(entry, "recipe") {
+                                let recipe: std.json.Value = match aiwire.json_field(entry, "recipe") {
                                     .Some(x) => match x { .Null => .Null, _ => x },
                                     .None => .Null,
                                 }
                                 versions.push(ChatVersion {
                                     version,
-                                    label: trimmed(field(entry, "label")),
-                                    created_at: trimmed(field(entry, "createdAt")),
+                                    label: trimmed(aiwire.json_field(entry, "label")),
+                                    created_at: trimmed(aiwire.json_field(entry, "createdAt")),
                                     recipe,
                                 })
                             },
@@ -162,7 +158,7 @@ priv fn chat_library(value: std.json.Value) -> ChatLibrary {
     ChatLibrary {
         notes,
         versions,
-        current_version: finite_int(field(fields, "currentVersion")),
+        current_version: json_integer(aiwire.json_field(fields, "currentVersion")),
     }
 }
 
@@ -223,7 +219,7 @@ priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can
         return ToolOutput.ok(format_chat_notes(library))
     }
     if name == "note_photo" {
-        let number: Option<i64> = whole(field(args, "note"))
+        let number: Option<i64> = whole(aiwire.json_field(args, "note"))
         let found: Option<ChatNote> = Option.None
         match number {
             .Some(n) => if n >= 1i64 {
@@ -237,7 +233,7 @@ priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can
         let note: ChatNote = match found {
             .Some(x) => x,
             .None => {
-                let bad: str = js_string(field(args, "note"))
+                let bad: str = js_string(aiwire.json_field(args, "note"))
                 return ToolOutput.err("There is no note $bad. Call recipe_notes for the list.")
             },
         }
@@ -254,7 +250,7 @@ priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can
         }
     }
     if name == "recipe_version" {
-        let version: Option<i64> = whole(field(args, "version"))
+        let version: Option<i64> = whole(aiwire.json_field(args, "version"))
         let saved: Option<ChatVersion> = Option.None
         match version {
             .Some(v) => {
@@ -270,11 +266,11 @@ priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can
         match saved {
             .Some(s) => {
                 let current: bool = match library.current_version { .Some(c) => c == s.version, .None => false }
-                let value: std.json.Value = jobj([
-                    ("version", jint(s.version)),
-                    ("label", jstr(s.label)),
-                    ("savedAt", jstr(s.created_at)),
-                    ("current", jbool(current)),
+                let value: std.json.Value = aiwire.json_obj([
+                    ("version", aiwire.j_i64(s.version)),
+                    ("label", aiwire.j_str(s.label)),
+                    ("savedAt", aiwire.j_str(s.created_at)),
+                    ("current", aiwire.j_bool(current)),
                     ("recipe", s.recipe),
                 ])
                 ToolOutput.ok(std.json.encode(value))
@@ -287,7 +283,7 @@ priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can
                     known.push(s)
                 }
                 let list: str = if known.len() == 0u64 { "none" } else { std.text.join(known, ", ") }
-                let bad: str = js_string(field(args, "version"))
+                let bad: str = js_string(aiwire.json_field(args, "version"))
                 ToolOutput.err("Version $bad is not available. Saved versions: $list.")
             },
         }
@@ -296,12 +292,7 @@ priv fn run_chat_tool(library: ChatLibrary, name: str, args: std.json.Value, can
     }
 }
 
-/// Converts a local tool result to the shared content block.
-priv fn tool_result_block(call_id: str, out: ToolOutput) -> llm.Content {
-    tool_result_block_with(call_id, out, "")
-}
-
-priv fn tool_result_block_with(call_id: str, out: ToolOutput, extra: str) -> llm.Content {
+priv fn tool_result_block(call_id: str, out: ToolOutput, extra: str) -> llm.Content {
     let parts: Vec<llm.Content> = [llm.Content.text(out.text)]
     match out.photo {
         .Some(data) => parts.push(llm.Content.image("image/jpeg", data)),

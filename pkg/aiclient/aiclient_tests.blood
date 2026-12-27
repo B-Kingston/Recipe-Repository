@@ -97,7 +97,7 @@ test "details change only what the call names" {
 // pi/recipe-edits.test.ts: bad numbers and empty text are errors that leave the copy alone
 test "bad numbers and empty text are errors that leave the copy alone" {
     let draft: recipe.Proposal = snapshot()
-    let before: str = aiwire.canonical_json(aiwire.proposal_to_value(draft))
+    let before: recipe.Proposal = copy_draft(draft)
     let missing: ToolOutput = run_edit_tool(mut draft, "change_ingredient", j("{\"ingredient\":9,\"quantity\":\"1\"}"))
     assert missing.is_error
     assert missing.text.starts_with("There is no ingredient 9. Ingredients now:\n1. 200 g butter")
@@ -113,11 +113,11 @@ test "bad numbers and empty text are errors that leave the copy alone" {
     ]
     for b in bads {
         let v: std.json.Value = j(b)
-        let name: str = match field(v, "name") { .Some(.Str { value }) => value, _ => "" }
-        let args: std.json.Value = field_or_null(v, "args")
+        let name: str = match aiwire.json_field(v, "name") { .Some(.Str { value }) => value, _ => "" }
+        let args: std.json.Value = aiwire.json_field_or_null(v, "args")
         assert run_edit_tool(mut draft, name, args).is_error
     }
-    assert aiwire.canonical_json(aiwire.proposal_to_value(draft)) == before
+    assert draft == before
 }
 
 // pi/recipe-edits.test.ts: draftChanged ignores where items came from and sees what the cook would
@@ -209,28 +209,33 @@ test "numbers sent as numeric strings still find the item" {
 test "show_recipe reads the working copy without changing it" {
     let draft: recipe.Proposal = snapshot()
     let _ = run_edit_tool(mut draft, "change_details", j("{\"servings\":24}"))
-    let before: str = aiwire.canonical_json(aiwire.proposal_to_value(draft))
+    let before: recipe.Proposal = copy_draft(draft)
     let shown: ToolOutput = run_edit_tool(mut draft, "show_recipe", j("{}"))
     assert !shown.is_error
     assert shown.text.starts_with("Title: Shortbread\nDescription: Buttery.\nServings: 24 · Prep: 15 min · Cook: not set\n\nIngredients now:\n1. 200 g butter")
     assert shown.text.contains("Method now:\n1. Cream the butter and sugar.")
-    assert aiwire.canonical_json(aiwire.proposal_to_value(draft)) == before
+    assert draft == before
     let empty: ToolOutput = run_edit_tool(mut draft, "change_details", j("{}"))
     assert empty.text.contains("call show_recipe.\nTitle: Shortbread")
 }
 
-// pi/web-search.test.ts: webSearchConfig keeps a known provider with a key and drops the rest
-test "webSearchConfig keeps a known provider with a key and drops the rest" {
-    let a: Option<WebSearchConfig> = web_search_config(j("{\"provider\":\" exa \",\"apiKey\":\" k \"}"))
-    match a {
-        .Some(c) => {
-            assert c.provider == "exa" && c.api_key == "k"
-        },
+// The chat searches only when enabled, and only with a known provider and a key.
+test "the chat searches only when enabled and keeps a usable key" {
+    let exa: WebSearchConfig = WebSearchConfig { provider: " exa ", api_key: " k " }
+    let (off, none) = chat_web_search(false, Option.Some(exa.clone()))
+    assert off is .Off
+    assert none is .None
+    let (bare_mode, bare) = chat_web_search(true, Option.None)
+    assert bare_mode is .GapFill
+    assert bare is .None
+    let (mode, config) = chat_web_search(true, Option.Some(exa))
+    assert mode is .GapFill
+    match config {
+        .Some(c) => assert c.provider == "exa" && c.api_key == "k",
         .None => assert false,
     }
-    assert web_search_config(j("{\"provider\":\"bing\",\"apiKey\":\"k\"}")) is .None
-    assert web_search_config(j("{\"provider\":\"brave\",\"apiKey\":\"\"}")) is .None
-    assert web_search_config(.Null) is .None
+    assert chat_web_search(true, Option.Some(WebSearchConfig { provider: "bing", api_key: "k" })).1 is .None
+    assert chat_web_search(true, Option.Some(WebSearchConfig { provider: "brave", api_key: "" })).1 is .None
 }
 
 // pi/web-search.test.ts: Brave searches with its token header and joins the extra snippets
@@ -265,8 +270,8 @@ test "Exa posts the query with its key header and reads the highlights" {
         assert seen[0].method is .Post
         assert header_of(seen[0], "x-api-key") == .Some("exa-key")
         let body: std.json.Value = aiwire.parse_json(body_text(seen[0])) ?? .Null
-        assert field(body, "query") == .Some(.Str { value: "pressing paneer" })
-        assert field_or_null(body, "contents") is .Object { .. }
+        assert aiwire.json_field(body, "query") == .Some(.Str { value: "pressing paneer" })
+        assert aiwire.json_field_or_null(body, "contents") is .Object { .. }
         assert results.len() == 2u64
         assert results[0].title == "Paneer" && results[0].snippet == "Press for 20 minutes. … Salt the whey."
         assert results[1].title == "https://example.com/text-only" && results[1].snippet == "Full text."
@@ -285,7 +290,7 @@ test "Tavily posts the query with a bearer key and reads the content" {
         assert seen[0].url == "https://api.tavily.com/search"
         assert header_of(seen[0], "Authorization") == .Some("Bearer tvly-key")
         let body: std.json.Value = aiwire.parse_json(body_text(seen[0])) ?? .Null
-        assert field(body, "query") == .Some(.Str { value: "ghee smoke point" })
+        assert aiwire.json_field(body, "query") == .Some(.Str { value: "ghee smoke point" })
         assert std.text.char_count(results[0].snippet) == 701u64
         assert results[0].snippet.ends_with("…")
     }
@@ -540,10 +545,10 @@ test "recipe_version returns a saved version, and unknown versions and tools are
     let old: ToolOutput = run_chat_tool(lib, "recipe_version", j("{\"version\":1}"), true)
     assert !old.is_error
     let parsed: std.json.Value = aiwire.parse_json(old.text) ?? .Null
-    assert field(parsed, "version") == .Some(.Number { value: std.json.Number { text: "1" } })
-    assert field(parsed, "label") == .Some(.Str { value: "Original recipe" })
-    assert field(parsed, "savedAt") == .Some(.Str { value: "19 Oct 2026, 10:00" })
-    assert field(parsed, "current") == .Some(.Bool { value: false })
+    assert aiwire.json_field(parsed, "version") == .Some(.Number { value: std.json.Number { text: "1" } })
+    assert aiwire.json_field(parsed, "label") == .Some(.Str { value: "Original recipe" })
+    assert aiwire.json_field(parsed, "savedAt") == .Some(.Str { value: "19 Oct 2026, 10:00" })
+    assert aiwire.json_field(parsed, "current") == .Some(.Bool { value: false })
     let missing: ToolOutput = run_chat_tool(lib, "recipe_version", j("{\"version\":5}"), true)
     assert missing.is_error && missing.text.contains("Saved versions: 2, 1")
     assert run_chat_tool(lib, "delete_recipe", j("{}"), true).is_error
@@ -562,7 +567,7 @@ test "the chat tools read numbers sent as numeric strings, as the edit tools do"
     let version: ToolOutput = run_chat_tool(lib, "recipe_version", j("{\"version\":\" 1 \"}"), true)
     assert !version.is_error
     let parsed: std.json.Value = aiwire.parse_json(version.text) ?? .Null
-    assert field(parsed, "version") == .Some(.Number { value: std.json.Number { text: "1" } })
+    assert aiwire.json_field(parsed, "version") == .Some(.Number { value: std.json.Number { text: "1" } })
 }
 
 // pi/recipe-worker.test.ts: searchResultPages reads the URLs of a listed and of a prose search result
@@ -965,7 +970,7 @@ test "hostedSearchAnswer makes one search request and reads its text" {
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([
         .R(llm.Reply { content: [llm.Content.text("Rest it <cite index=\"1-2\">5 minutes</cite>.\nhttps://example.com/rest")], stop: .EndTurn }),
     ]) } {
-        let text: str = hosted_search_answer("m", "shakshuka resting time")?
+        let text: str = hosted_search_answer("m", "shakshuka resting time", llm.DEFAULT_DEADLINE_MS, Option.None)?
         assert text == "Web search for \"shakshuka resting time\":\nRest it 5 minutes.\nhttps://example.com/rest"
         let seen: Vec<SeenRequest> = ModelCtrl.seen()
         assert seen.len() == 1u64
@@ -979,15 +984,15 @@ test "hostedSearchAnswer makes one search request and reads its text" {
 // pi/recipe-worker.test.ts: hostedSearchAnswer refuses an empty, paused, or failed search
 test "hostedSearchAnswer refuses an empty, paused, or failed search" {
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.R(llm.Reply { content: [], stop: .ToolUse })]) } {
-        let r: Result<str, SearchError> = hosted_search_answer("m", "q")
+        let r: Result<str, SearchError> = hosted_search_answer("m", "q", llm.DEFAULT_DEADLINE_MS, Option.None)
         match r { .Err(e) => assert e.message == "The web search came back empty.", .Ok(_) => assert false }
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.R(llm.Reply { content: [llm.Content.text("Let me look.")], stop: .Pause, raw_stop: "pause_turn" })]) } {
-        let r: Result<str, SearchError> = hosted_search_answer("m", "q")
+        let r: Result<str, SearchError> = hosted_search_answer("m", "q", llm.DEFAULT_DEADLINE_MS, Option.None)
         match r { .Err(e) => assert e.message == "The web search took too long and was paused.", .Ok(_) => assert false }
     }
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.E(llm.Error.new(llm.ErrorKind.Server, "400 tool not supported", false))]) } {
-        let r: Result<str, SearchError> = hosted_search_answer("m", "q")
+        let r: Result<str, SearchError> = hosted_search_answer("m", "q", llm.DEFAULT_DEADLINE_MS, Option.None)
         match r { .Err(e) => assert e.message == "The web search failed (400 tool not supported).", .Ok(_) => assert false }
     }
 }
@@ -995,7 +1000,7 @@ test "hostedSearchAnswer refuses an empty, paused, or failed search" {
 // pi/recipe-worker.test.ts: hostedSearchAnswer keeps an answer cut off at the output limit and says so
 test "hostedSearchAnswer keeps an answer cut off at the output limit and says so" {
     provide { std.Log.Null, std.sys.Clock.Live, https.Https.Stub(https.StubConfig.empty()), ScriptedModel([.R(llm.Reply { content: [llm.Content.text("Rest it 5")], stop: .MaxTokens })]) } {
-        let text: str = hosted_search_answer("m", "q")?
+        let text: str = hosted_search_answer("m", "q", llm.DEFAULT_DEADLINE_MS, Option.None)?
         assert text == "Web search for \"q\":\nRest it 5\n(The search answer was cut off here.)"
     }
 }
@@ -1236,7 +1241,7 @@ test "answer tool schema includes offer and edit schema keeps minLength on add_i
     let props: std.json.Value = aiwire.json_field_or_null(schema, "properties")
     let name: std.json.Value = aiwire.json_field_or_null(props, "name")
     assert aiwire.json_string(aiwire.json_field_or_null(name, "type")) == .Some("string")
-    assert aiwire.json_i64(aiwire.json_field_or_null(name, "minLength")) == .Some(1i64)
+    assert json_integer(aiwire.json_field(name, "minLength")) == .Some(1i64)
 }
 
 test "chat preserves offer without edits and clears it with a proposal" {

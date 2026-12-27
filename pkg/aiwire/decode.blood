@@ -44,7 +44,6 @@ pub fn dedupe_sources(sources: Vec<recipe.Source>) -> Vec<recipe.Source> {
 /// Why a generated recipe was refused, with only metadata safe to log.
 pub enum ParseFailure {
     RecipeSchema { message: str }
-    SourcesSchema { message: str }
     Grounding
     Validation { error: recipe.GeneratedError }
 }
@@ -55,9 +54,10 @@ priv fn bad_message(e: std.json.Bad) -> str {
     }
 }
 
-/// Decodes and normalizes a generate reply, keeping the refusal reason for its log line.
-pub fn parse_pi_response_detailed(value: std.json.Value, require_grounding: bool) -> Result<GeneratedReply, ParseFailure> {
-    let recipe_value: std.json.Value = json_field_or_null(value, "recipe")
+/// Decodes and normalizes a generate reply, keeping the refusal reason for its log line:
+/// `recipe_value` against GeneratedRecipe, then dedupe_sources, grounding check and
+/// normalize_generated.
+pub fn parse_pi_response_detailed(recipe_value: std.json.Value, sources: Vec<recipe.Source>, require_grounding: bool) -> Result<GeneratedReply, ParseFailure> {
     let recipe_raw: str = canonical_json(recipe_value)
     let decoded: Result<recipe.GeneratedRecipe, std.json.Bad> = try {
         std.json.decode<recipe.GeneratedRecipe>(recipe_raw)?
@@ -65,22 +65,6 @@ pub fn parse_pi_response_detailed(value: std.json.Value, require_grounding: bool
     let recipe_out: recipe.GeneratedRecipe = match decoded {
         .Ok(r) => r,
         .Err(e) => return .Err(ParseFailure.RecipeSchema { message: bad_message(e) }),
-    }
-    let sources_value: std.json.Value = json_field_or_null(value, "sources")
-    let items: buf<std.json.Value> = match sources_value {
-        .List { items } => items,
-        _ => return .Err(ParseFailure.SourcesSchema { message: "invalid sources" }),
-    }
-    let sources: Vec<recipe.Source> = Vec.with_capacity(items.len())
-    for i in 0..items.len() {
-        let raw: str = canonical_json(items.get(i).clone())
-        let decoded_source: Result<recipe.Source, std.json.Bad> = try {
-            std.json.decode<recipe.Source>(raw)?
-        }
-        match decoded_source {
-            .Ok(s) => sources.push(s),
-            .Err(e) => return .Err(ParseFailure.SourcesSchema { message: bad_message(e) }),
-        }
     }
     let deduped: Vec<recipe.Source> = dedupe_sources(sources)
     if require_grounding && deduped.is_empty() {
@@ -92,15 +76,6 @@ pub fn parse_pi_response_detailed(value: std.json.Value, require_grounding: bool
         .Err(error) => return .Err(ParseFailure.Validation { error }),
     }
     .Ok(GeneratedReply { recipe: recipe_out, sources: deduped })
-}
-
-/// Decodes and normalizes a generate reply: value["recipe"] against GeneratedRecipe,
-/// value["sources"] against Vec<Source>, dedupe_sources, grounding check, normalize_generated.
-pub fn parse_pi_response(value: std.json.Value, require_grounding: bool) -> Result<GeneratedReply, AiError> {
-    match parse_pi_response_detailed(value, require_grounding) {
-        .Ok(reply) => .Ok(reply),
-        .Err(_) => .Err(AiError.Ai),
-    }
 }
 
 /// The recipe chat's reply line.

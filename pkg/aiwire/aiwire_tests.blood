@@ -10,14 +10,6 @@ priv fn bytes(text: str) -> Vec<u8> {
     std.bytes.of_str(text)
 }
 
-priv fn sub_backend(spec: str) -> RecipeBackend {
-    .Subscription { user_id: "u1", pi_provider: spec.clone() }
-}
-
-priv fn ep_backend(spec: str, base_url: str, key: str) -> RecipeBackend {
-    .Endpoint(EndpointInfo { id: "e1", name: "E", spec: spec.clone(), base_url: base_url.clone(), api_key: key.clone(), model: "" })
-}
-
 // src/tests/settings.rs: only_the_native_apis_keep_grounded_search
 test "only_the_native_apis_keep_grounded_search" {
     let openai: str = "https://api.openai.com/v1"
@@ -30,13 +22,12 @@ test "only_the_native_apis_keep_grounded_search" {
     assert endpoint_search_mode("openai", openai, prompts.SearchMode.GapFill) is .GapFill
     assert endpoint_search_mode("anthropic", "https://api.example.com/anthropic", prompts.SearchMode.Grounded) is .Off
     assert endpoint_search_mode("openai", "https://proxy.example.com/v1", prompts.SearchMode.Grounded) is .Off
-    assert RecipeBackend.has_web_search(sub_backend("openai-codex"))
-    assert !RecipeBackend.has_web_search(ep_backend("groq", "", "k"))
+    assert !has_native_web_search("groq", "")
 }
 
 // src/tests/ai.rs: generation_schema_requires_block_shape
 test "generation_schema_requires_block_shape" {
-    let schema: std.json.Value = recipe_schema_value()
+    let schema: std.json.Value = j(RECIPE_SCHEMA)
     let required: Vec<str> = []
     match json_field(schema, "required") {
         .Some(.List { items }) => {
@@ -50,21 +41,35 @@ test "generation_schema_requires_block_shape" {
     let serving: std.json.Value = json_field(schema, "properties") ?? .Null
     let sc: std.json.Value = json_field(serving, "servingChoices") ?? .Null
     let items: std.json.Value = json_field(sc, "items") ?? .Null
-    assert json_i64(json_field(items, "minimum") ?? .Null) == .Some(1)
+    assert canonical_json(json_field(items, "minimum") ?? .Null) == "1"
     let ing: std.json.Value = json_field(serving, "ingredients") ?? .Null
     let ing_items: std.json.Value = json_field(ing, "items") ?? .Null
     let props: std.json.Value = json_field(ing_items, "properties") ?? .Null
     let optional: std.json.Value = json_field(props, "optional") ?? .Null
     assert json_string(json_field(optional, "type") ?? .Null) == .Some("boolean")
     // The serialized schema is the canonical sorted-key JSON.
-    assert recipe_schema().len() == 1295u64
-    assert canonical_json(recipe_schema_value()) == recipe_schema()
+    assert RECIPE_SCHEMA.len() == 1295u64
+    assert canonical_json(schema) == RECIPE_SCHEMA
 }
 
+/// parse_pi_response_detailed over a reply object, as generate calls it.
+priv fn parse(value: std.json.Value, require_grounding: bool) -> Result<GeneratedReply, ParseFailure> {
+    let sources: Vec<recipe.Source> = []
+    if json_field_or_null(value, "sources") is .List { items } {
+        for i in 0..items.len() {
+            let raw: std.json.Value = items.get(i).clone()
+            sources.push(recipe.Source {
+                title: json_string(json_field_or_null(raw, "title")) ?? "",
+                url: json_string(json_field_or_null(raw, "url")) ?? "",
+            })
+        }
+    }
+    parse_pi_response_detailed(json_field_or_null(value, "recipe"), sources, require_grounding)
+}
 // src/tests/ai.rs: pi_response_extracts_recipe_and_search_sources
 test "pi_response_extracts_recipe_and_search_sources" {
     let response: std.json.Value = j("{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"Toast\",\"url\":\"https://example.com/toast\"}]}")
-    let parsed: GeneratedReply = parse_pi_response(response, true)?
+    let parsed: GeneratedReply = match parse(response, true) { .Ok(v) => v, .Err(_) => { assert false; return } }
     assert parsed.recipe.title == "Toast"
     assert parsed.sources.len() == 1u64
 }
@@ -72,9 +77,9 @@ test "pi_response_extracts_recipe_and_search_sources" {
 // src/tests/ai.rs: grounding_decides_whether_empty_sources_are_accepted
 test "grounding_decides_whether_empty_sources_are_accepted" {
     let empty: str = "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[]}"
-    let r: Result<GeneratedReply, AiError> = parse_pi_response(j(empty), true)
-    assert r is .Err(.Ai)
-    let ok: Result<GeneratedReply, AiError> = parse_pi_response(j(empty), false)
+    let r: Result<GeneratedReply, ParseFailure> = parse(j(empty), true)
+    assert r is .Err(_)
+    let ok: Result<GeneratedReply, ParseFailure> = parse(j(empty), false)
     match ok {
         .Ok(parsed) => assert parsed.sources.is_empty(),
         .Err(_) => assert false,
@@ -100,8 +105,8 @@ test "duplicate_citation_urls_are_removed" {
 test "output_without_chart_labels_is_refused_so_the_retry_runs" {
     let text: str = SAMPLE_RECIPE.replace("\"chartLabel\":\"heat pan\"", "\"chartLabel\":\"\"")
     let response: std.json.Value = j("{\"recipe\":$text,\"sources\":[]}")
-    let r: Result<GeneratedReply, AiError> = parse_pi_response(response, false)
-    assert r is .Err(.Ai)
+    let r: Result<GeneratedReply, ParseFailure> = parse(response, false)
+    assert r is .Err(_)
 }
 
 // src/tests/ai.rs: chart_flow_accepts_branch_and_merge_and_rejects_bad_references
@@ -109,36 +114,18 @@ test "chart_flow_accepts_branch_and_merge_and_rejects_bad_references" {
     let good: str = SAMPLE_RECIPE.replace("{\"ingredient\":0,\"amount\":\"1 slice\"}]", "{\"ingredient\":0,\"amount\":\"1 slice\"},{\"ingredient\":0,\"amount\":\"half\"}]")
     // Duplicate ingredient use in one step is refused.
     let dup: std.json.Value = j("{\"recipe\":$good,\"sources\":[]}")
-    assert (parse_pi_response(dup, false)) is .Err(.Ai)
+    assert (parse(dup, false)) is .Err(_)
 }
 
-// src/tests/settings.rs: the_chat_searches_only_when_enabled_and_sends_the_key_it_has
-test "the_chat_searches_only_when_enabled_and_sends_the_key_it_has" {
-    let key: SearchKey = SearchKey { provider: "exa", api_key: "exa-key" }
-    let (mode, sent) = chat_web_search(false, Option.Some(key.clone()))
-    assert mode is .Off
-    assert sent is .Null
-    let (mode2, sent2) = chat_web_search(true, Option.None)
-    assert mode2 is .GapFill
-    assert sent2 is .Null
-    let (mode3, sent3) = chat_web_search(true, Option.Some(key))
-    assert mode3 is .GapFill
-    assert canonical_json(sent3) == "{\"apiKey\":\"exa-key\",\"provider\":\"exa\"}"
-}
-
-// main.rs model_tests: fresh_catalogue_supersedes_fallback
-// main.rs model_tests: current_selection_survives_a_catalogue_that_dropped_it
 test "parse_pi_response hostile replies fail safely" {
     let bads: Vec<str> = [
         "null", "[]", "\"x\"", "{}", "{\"recipe\":null,\"sources\":[]}",
         "{\"recipe\":{},\"sources\":[]}",
         "{\"recipe\":{bad},\"sources\":[]}",
-        "{\"recipe\":${SAMPLE_RECIPE},\"sources\":{}}",
-        "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"a\"}]}",
         "{\"recipe\":${SAMPLE_RECIPE},\"sources\":[{\"title\":\"a\",\"url\":\"ftp://x\"}]}",
     ]
     for bad in bads {
-        let result: Result<GeneratedReply, AiError> = parse_pi_response(j(bad), false)
+        let result: Result<GeneratedReply, ParseFailure> = parse(j(bad), false)
         // Non-http sources are dropped; the rest fail parse_pi_response.
         if bad.contains("ftp://x") {
             match result {
@@ -146,11 +133,11 @@ test "parse_pi_response hostile replies fail safely" {
                 .Err(_) => assert false,
             }
         } else {
-            assert result is .Err(.Ai)
+            assert result is .Err(_)
         }
     }
     // A reply whose recipe is valid but has duplicate keys last-wins like serde_json Value.
     let duplicate: str = "{\"recipe\":{\"title\":\"First\",\"title\":\"Toast\"},\"sources\":[]}"
     // missing fields still fail after duplicate collapse.
-    assert (parse_pi_response(j(duplicate), false)) is .Err(.Ai)
+    assert (parse(j(duplicate), false)) is .Err(_)
 }

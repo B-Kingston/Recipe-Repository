@@ -1,26 +1,12 @@
-/// Small JSON helpers for the recipe layer (canonical values via aiwire).
+/// JSON values as the Node worker read them, and the tool schema builders.
 namespace aiclient;
 
-priv fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
-priv fn jbool(b: bool) -> std.json.Value { .Bool { value: b } }
-priv fn jint(n: i64) -> std.json.Value { aiwire.j_i64(n) }
-priv fn juint(n: u64) -> std.json.Value { aiwire.j_u64(n) }
-priv fn jobj(entries: Vec<(str, std.json.Value)>) -> std.json.Value { aiwire.json_obj(entries) }
 priv fn jarr(move items: Vec<std.json.Value>) -> std.json.Value {
     let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..items.len() { b.push(items[i].clone()) }
     .List { items: b }
 }
 
-priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    aiwire.json_field(v, key)
-}
-priv fn field_or_null(v: std.json.Value, key: str) -> std.json.Value {
-    aiwire.json_field_or_null(v, key)
-}
-priv fn as_str(v: std.json.Value) -> Option<str> {
-    match v { .Str { value } => Option.Some(value.clone()), _ => Option.None }
-}
 priv fn as_bool(v: std.json.Value) -> Option<bool> {
     match v { .Bool { value } => Option.Some(value), _ => Option.None }
 }
@@ -168,45 +154,45 @@ priv fn object_schema(properties: Vec<(str, std.json.Value)>, required: Vec<str>
     let ob: std.json.ObjectBuilder = std.json.object()
     for i in 0..prop_keys.len() { ob.push(prop_keys[i].clone(), prop_vals[i].clone()) }
     let req: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for r in required { req.push(jstr(r)) }
-    let entries: Vec<(str, std.json.Value)> = [("type", jstr("object"))]
+    for r in required { req.push(aiwire.j_str(r)) }
+    let entries: Vec<(str, std.json.Value)> = [("type", aiwire.j_str("object"))]
     entries.push(("properties", ob.finish()))
     // Required only present when non-empty (TypeBox omits it for {}).
     if req.len() > 0u64 {
         entries.push(("required", .List { items: req }))
     }
-    jobj(entries)
+    aiwire.json_obj(entries)
 }
 
 priv fn string_schema(description: str) -> std.json.Value {
     if description.is_empty() {
-        jobj([("type", jstr("string"))])
+        aiwire.json_obj([("type", aiwire.j_str("string"))])
     } else {
-        jobj([("type", jstr("string")), ("description", jstr(description))])
+        aiwire.json_obj([("type", aiwire.j_str("string")), ("description", aiwire.j_str(description))])
     }
 }
 
 priv fn integer_schema(minimum: u64, description: str) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = [
-        ("type", jstr("integer")),
-        ("minimum", juint(minimum)),
+        ("type", aiwire.j_str("integer")),
+        ("minimum", aiwire.j_u64(minimum)),
     ]
-    if !description.is_empty() { entries.push(("description", jstr(description))) }
-    jobj(entries)
+    if !description.is_empty() { entries.push(("description", aiwire.j_str(description))) }
+    aiwire.json_obj(entries)
 }
 
 priv fn bool_schema() -> std.json.Value {
-    jobj([("type", jstr("boolean"))])
+    aiwire.json_obj([("type", aiwire.j_str("boolean"))])
 }
 
 priv fn string_array_schema(description: str) -> std.json.Value {
     if description.is_empty() {
-        jobj([("type", jstr("array")), ("items", jobj([("type", jstr("string"))]))])
+        aiwire.json_obj([("type", aiwire.j_str("array")), ("items", aiwire.json_obj([("type", aiwire.j_str("string"))]))])
     } else {
-        jobj([
-            ("type", jstr("array")),
-            ("items", jobj([("type", jstr("string"))])),
-            ("description", jstr(description)),
+        aiwire.json_obj([
+            ("type", aiwire.j_str("array")),
+            ("items", aiwire.json_obj([("type", aiwire.j_str("string"))])),
+            ("description", aiwire.j_str(description)),
         ])
     }
 }

@@ -19,17 +19,6 @@ priv struct CallInfo {
     pub job: str
 }
 
-priv fn endpoint_info(ep: settings.Endpoint) -> aiwire.EndpointInfo {
-    aiwire.EndpointInfo {
-        id: ep.id.clone(),
-        name: ep.name.clone(),
-        spec: ep.spec.clone(),
-        base_url: ep.base_url.clone(),
-        api_key: ep.api_key.clone(),
-        model: ep.model.clone(),
-    }
-}
-
 priv fn endpoint_label(ep: settings.Endpoint) -> str {
     if ep.spec == "anthropic" { "Anthropic" } else { "OpenAI" }
 }
@@ -94,7 +83,7 @@ priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePr
     let units: Option<str> = settings.measurement_rule(system)
     let requested: prompts.SearchMode = prompts.generation_search_mode(base.Settings.config().search_grounding, input.evidence)
     let search_mode: prompts.SearchMode = aiwire.endpoint_search_mode(ep.spec, ep.base_url, requested)
-    let system_prompt: str = prompts.generation_system_prompt(input.evidence, search_mode, units, aiwire.recipe_schema())
+    let system_prompt: str = prompts.generation_system_prompt(input.evidence, search_mode, units, aiwire.RECIPE_SCHEMA)
     let guidance: str = prompts.retry_guidance(input.evidence, search_mode)
     let info: CallInfo = CallInfo {
         endpoint: ep.clone(),
@@ -120,23 +109,18 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
     let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
     let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
     let stored_key: Option<settings.WebSearchKey> = try { settings.web_search_key(ai_user)? } catch { e => fail db_web("reading the search key", e) }
-    let search_key: Option<aiwire.SearchKey> = match stored_key.clone() {
-        .Some(k) => Option.Some(aiwire.SearchKey { provider: k.provider.clone(), api_key: k.api_key.clone() }),
-        .None => Option.None,
-    }
     let search_key_provider: str = match stored_key.clone() {
         .Some(k) => k.provider.clone(),
         .None => "none",
     }
-    let (search_mode, web_search_value): (prompts.SearchMode, std.json.Value) = aiwire.chat_web_search(base.Settings.config().search_grounding, search_key)
-    let web_search: Option<aiclient.WebSearchConfig> = match aiclient.web_search_config(web_search_value) {
-        .Some(c) => Option.Some { value: aiclient.WebSearchConfig {
-            provider: c.provider,
-            api_key: c.api_key,
-        } },
-        .None => Option.None,
-    }
-    let hosted_search: bool = aiwire.RecipeBackend.has_web_search(aiwire.RecipeBackend.Endpoint(endpoint_info(ep)))
+    let (search_mode, web_search): (prompts.SearchMode, Option<aiclient.WebSearchConfig>) = aiclient.chat_web_search(
+        base.Settings.config().search_grounding,
+        match stored_key {
+            .Some(k) => Option.Some(aiclient.WebSearchConfig { provider: k.provider, api_key: k.api_key }),
+            .None => Option.None,
+        },
+    )
+    let hosted_search: bool = aiwire.has_native_web_search(ep.spec, ep.base_url)
     let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail db_web("reading the measurement system", e) }
     let system_prompt: str = aiwire.chat_system_prompt(settings.measurement_rule(system))
     let can_see_photos: bool = ep.spec != settings.OPENAI_COMPATIBLE_SPEC
@@ -604,7 +588,7 @@ priv fn claude_options(ep: settings.Endpoint) -> claude.ApiOptions {
 }
 
 priv fn openai_options(ep: settings.Endpoint) -> openai.Options needs { base.Settings } {
-    let options: openai.Options = aiclient.openai_options(endpoint_info(ep))
+    let options: openai.Options = stored_openai_options(ep)
     options.retry = llm.RetryPolicy { max_attempts: 1u64, base_delay_ms: options.retry.base_delay_ms, max_delay_ms: options.retry.max_delay_ms }
     options
 }
@@ -618,36 +602,33 @@ priv fn openai_minimal_options(ep: settings.Endpoint) -> openai.Options needs { 
 }
 
 priv fn execute_generate(prep: GeneratePrepared) -> GenerateReply needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
-    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint)
-    if info.spec == "anthropic" {
+    if prep.info.endpoint.spec == "anthropic" {
         return provide { claude.Api(claude_options(prep.info.endpoint)) } { generate_with_model(prep)? }
     }
     let options: openai.Options = openai_minimal_options(prep.info.endpoint)
-    if aiclient.openai_uses_responses(info) {
+    if openai_uses_responses(prep.info.endpoint) {
         return provide { openai.Responses(options) } { generate_with_model(prep)? }
     }
     provide { openai.Chat(options) } { generate_with_model(prep)? }
 }
 
 priv fn execute_chat(prep: ChatPrepared) -> aiwire.ChatReply needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
-    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint)
-    if info.spec == "anthropic" {
+    if prep.info.endpoint.spec == "anthropic" {
         return provide { claude.Api(claude_options(prep.info.endpoint)) } { chat_with_model(prep)? }
     }
     let options: openai.Options = openai_options(prep.info.endpoint)
-    if aiclient.openai_uses_responses(info) {
+    if openai_uses_responses(prep.info.endpoint) {
         return provide { openai.Responses(options) } { chat_with_model(prep)? }
     }
     provide { openai.Chat(options) } { chat_with_model(prep)? }
 }
 
 priv fn execute_clean(prep: CleanPrepared) -> str needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
-    let info: aiwire.EndpointInfo = endpoint_info(prep.info.endpoint)
-    if info.spec == "anthropic" {
+    if prep.info.endpoint.spec == "anthropic" {
         return provide { claude.Api(claude_options(prep.info.endpoint)) } { clean_with_model(prep)? }
     }
     let options: openai.Options = openai_minimal_options(prep.info.endpoint)
-    if aiclient.openai_uses_responses(info) {
+    if openai_uses_responses(prep.info.endpoint) {
         return provide { openai.Responses(options) } { clean_with_model(prep)? }
     }
     provide { openai.Chat(options) } { clean_with_model(prep)? }
@@ -659,12 +640,11 @@ priv fn list_models_once() -> Result<Vec<str>, llm.Error> needs { llm.Model } {
 }
 
 priv fn list_endpoint_models(ep: settings.Endpoint) -> Result<Vec<str>, llm.Error> needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
-    let info: aiwire.EndpointInfo = endpoint_info(ep)
-    if info.spec == "anthropic" {
+    if ep.spec == "anthropic" {
         return provide { claude.Api(claude_options(ep)) } { list_models_once() }
     }
     let options: openai.Options = openai_options(ep)
-    if aiclient.openai_uses_responses(info) {
+    if openai_uses_responses(ep) {
         return provide { openai.Responses(options) } { list_models_once() }
     }
     provide { openai.Chat(options) } { list_models_once() }

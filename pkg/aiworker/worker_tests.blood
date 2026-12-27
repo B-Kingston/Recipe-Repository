@@ -142,10 +142,7 @@ test "every PROVIDER_PRESETS entry is configured and generates through a stub" {
                 test_anthropic_messages_url(stored.base_url)
             } else {
                 let resolved: str = openai.resolve_base_url(p.spec, stored.base_url)
-                if aiclient.openai_uses_responses(aiwire.EndpointInfo {
-                    id: stored.id.clone(), name: stored.name.clone(), spec: stored.spec.clone(),
-                    base_url: stored.base_url.clone(), api_key: stored.api_key.clone(), model: stored.model.clone(),
-                }) { "${resolved}/responses" } else { "${resolved}/chat/completions" }
+                if openai_uses_responses(stored) { "${resolved}/responses" } else { "${resolved}/chat/completions" }
             }
             let reply: https.StubReply = if p.spec == settings.ANTHROPIC_SPEC {
                 claude_reply(GOOD_REPLY)

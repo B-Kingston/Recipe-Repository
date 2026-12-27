@@ -1,4 +1,4 @@
-/// The chat library shapes, web search settings and the chat system prompt.
+/// The chat library shapes and the chat system prompt.
 namespace aiwire;
 
 @derive(Eq)
@@ -27,10 +27,6 @@ pub struct ChatLibrary {
 
 priv fn opt_i64_json(v: Option<i64>) -> std.json.Value {
     match v { .Some(n) => j_i64(n), .None => .Null }
-}
-
-priv fn opt_u64_json(v: Option<u64>) -> std.json.Value {
-    match v { .Some(n) => j_u64(n), .None => .Null }
 }
 
 priv fn opt_str_json(v: Option<str>) -> std.json.Value {
@@ -75,38 +71,6 @@ pub fn snapshot_to_value(s: recipe.Snapshot) -> std.json.Value {
     canonical_value(json_obj(entries))
 }
 
-pub fn proposal_to_value(p: recipe.Proposal) -> std.json.Value {
-    let ings: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for ing in p.ingredients {
-        ings.push(json_obj([
-            ("from", opt_u64_json(ing.from)),
-            ("name", j_str(ing.name)),
-            ("quantity", j_str(ing.quantity)),
-            ("unit", j_str(ing.unit)),
-            ("optional", j_bool(ing.optional)),
-        ]))
-    }
-    let steps: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for step in p.steps {
-        let lines: buf<std.json.Value> = std.buf.new<std.json.Value>()
-        for line in step.ingredients { lines.push(j_str(line)) }
-        steps.push(json_obj([
-            ("from", opt_u64_json(step.from)),
-            ("text", j_str(step.text)),
-            ("ingredients", .List { items: move lines }),
-        ]))
-    }
-    canonical_value(json_obj([
-        ("title", j_str(p.title)),
-        ("description", j_str(p.description)),
-        ("servings", opt_i64_json(p.servings)),
-        ("prepMinutes", opt_i64_json(p.prep_minutes)),
-        ("cookMinutes", opt_i64_json(p.cook_minutes)),
-        ("ingredients", .List { items: move ings }),
-        ("steps", .List { items: move steps }),
-    ]))
-}
-
 pub fn chat_library_to_value(lib: ChatLibrary) -> std.json.Value {
     let notes: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for n in lib.notes {
@@ -132,23 +96,6 @@ pub fn chat_library_to_value(lib: ChatLibrary) -> std.json.Value {
         ("versions", .List { items: move versions }),
         ("currentVersion", opt_i64_json(lib.current_version)),
     ]))
-}
-
-/// The chat's search posture and webSearch field: GapFill when enabled, Off + Null otherwise.
-pub fn chat_web_search(enabled: bool, key: Option<SearchKey>) -> (prompts.SearchMode, std.json.Value) {
-    if !enabled {
-        return (prompts.SearchMode.Off, .Null)
-    }
-    match key {
-        .None => (prompts.SearchMode.GapFill, .Null),
-        .Some(k) => {
-            let v: std.json.Value = canonical_value(json_obj([
-                ("provider", j_str(k.provider)),
-                ("apiKey", j_str(k.api_key)),
-            ]))
-            (prompts.SearchMode.GapFill, v)
-        }
-    }
 }
 
 /// The chat library as the log shows it: note text and whether a photo was sent, never bytes.
@@ -188,7 +135,7 @@ pub fn chat_library_log(library: std.json.Value) -> std.json.Value {
     ]))
 }
 
-/// The chat system prompt with the cook's measurement rule appended, as Rust builds it.
+/// The chat system prompt with the cook's measurement rule appended.
 pub fn chat_system_prompt(rule: Option<str>) -> str {
     match rule {
         .Some(r) => {

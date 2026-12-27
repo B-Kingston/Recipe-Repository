@@ -4,10 +4,6 @@ namespace aiclient;
 
 priv const STEP_PREVIEW_CHARS: u64 = 90u64;
 
-priv fn pos_schema(description: str) -> std.json.Value {
-    integer_schema(1u64, description)
-}
-
 priv fn ingredient_lines_schema() -> std.json.Value {
     string_array_schema("The ingredient lines this step lists, each as quantity, unit, and name, e.g. \"200 g butter\".")
 }
@@ -26,8 +22,8 @@ priv fn edit_tools() -> Vec<llm.Tool> {
             name: "change_details",
             description: "Only when the cook asked for a change: change the recipe's title, description, servings, or prep and cook times. Leave out what stays the same.",
             schema: object_schema([
-                ("title", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
-                ("description", jobj([("type", jstr("string"))])),
+                ("title", aiwire.json_obj([("type", aiwire.j_str("string")), ("minLength", aiwire.j_u64(1u64))])),
+                ("description", aiwire.json_obj([("type", aiwire.j_str("string"))])),
                 ("servings", integer_schema(1u64, "")),
                 ("prepMinutes", integer_schema(0u64, "")),
                 ("cookMinutes", integer_schema(0u64, "")),
@@ -37,66 +33,66 @@ priv fn edit_tools() -> Vec<llm.Tool> {
             name: "add_ingredient",
             description: "Only when the cook asked for a change: add an ingredient to the ingredient list.",
             schema: object_schema([
-                ("name", jobj([("type", jstr("string")), ("minLength", juint(1u64)), ("description", jstr("The ingredient, e.g. \"unsalted butter, softened\"."))])),
+                ("name", aiwire.json_obj([("type", aiwire.j_str("string")), ("minLength", aiwire.j_u64(1u64)), ("description", aiwire.j_str("The ingredient, e.g. \"unsalted butter, softened\"."))])),
                 ("quantity", string_schema("e.g. \"200\" or \"1/2\"; empty for \"to taste\".")),
                 ("unit", string_schema("e.g. \"g\", \"tbsp\"; empty when the quantity is a count.")),
                 ("optional", bool_schema()),
-                ("position", pos_schema("Where it goes in the list, counting from 1; the end when left out.")),
+                ("position", integer_schema(1u64, "Where it goes in the list, counting from 1; the end when left out.")),
             ], ["name"]),
         },
         llm.Tool {
             name: "change_ingredient",
             description: "Only when the cook asked for a change: change one ingredient's name, quantity, unit, or whether it is optional. Leave out what stays the same. Update the steps that list it too.",
             schema: object_schema([
-                ("ingredient", pos_schema(position)),
-                ("name", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
-                ("quantity", jobj([("type", jstr("string"))])),
-                ("unit", jobj([("type", jstr("string"))])),
+                ("ingredient", integer_schema(1u64, position)),
+                ("name", aiwire.json_obj([("type", aiwire.j_str("string")), ("minLength", aiwire.j_u64(1u64))])),
+                ("quantity", aiwire.json_obj([("type", aiwire.j_str("string"))])),
+                ("unit", aiwire.json_obj([("type", aiwire.j_str("string"))])),
                 ("optional", bool_schema()),
             ], ["ingredient"]),
         },
         llm.Tool {
             name: "remove_ingredient",
             description: "Only when the cook asked for a change: remove one ingredient from the list. Update the steps that list it too.",
-            schema: object_schema([("ingredient", pos_schema(position))], ["ingredient"]),
+            schema: object_schema([("ingredient", integer_schema(1u64, position))], ["ingredient"]),
         },
         llm.Tool {
             name: "move_ingredient",
             description: "Only when the cook asked for a change: move one ingredient to another place in the list.",
             schema: object_schema([
-                ("ingredient", pos_schema(position)),
-                ("to", pos_schema("Its new number.")),
+                ("ingredient", integer_schema(1u64, position)),
+                ("to", integer_schema(1u64, "Its new number.")),
             ], ["ingredient", "to"]),
         },
         llm.Tool {
             name: "add_step",
             description: "Only when the cook asked for a change: add a step to the method.",
             schema: object_schema([
-                ("text", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
+                ("text", aiwire.json_obj([("type", aiwire.j_str("string")), ("minLength", aiwire.j_u64(1u64))])),
                 ("ingredients", ingredient_lines_schema()),
-                ("position", pos_schema("Its step number; the end when left out.")),
+                ("position", integer_schema(1u64, "Its step number; the end when left out.")),
             ], ["text"]),
         },
         llm.Tool {
             name: "change_step",
             description: "Only when the cook asked for a change: rewrite one step, or replace the ingredient lines it lists. Leave out what stays the same.",
             schema: object_schema([
-                ("step", pos_schema(step_position)),
-                ("text", jobj([("type", jstr("string")), ("minLength", juint(1u64))])),
+                ("step", integer_schema(1u64, step_position)),
+                ("text", aiwire.json_obj([("type", aiwire.j_str("string")), ("minLength", aiwire.j_u64(1u64))])),
                 ("ingredients", ingredient_lines_schema()),
             ], ["step"]),
         },
         llm.Tool {
             name: "remove_step",
             description: "Only when the cook asked for a change: remove one step from the method.",
-            schema: object_schema([("step", pos_schema(step_position))], ["step"]),
+            schema: object_schema([("step", integer_schema(1u64, step_position))], ["step"]),
         },
         llm.Tool {
             name: "move_step",
             description: "Only when the cook asked for a change: move one step to another place in the method.",
             schema: object_schema([
-                ("step", pos_schema(step_position)),
-                ("to", pos_schema("Its new number.")),
+                ("step", integer_schema(1u64, step_position)),
+                ("to", integer_schema(1u64, "Its new number.")),
             ], ["step", "to"]),
         },
     ]
@@ -168,42 +164,42 @@ priv fn recipe_draft(value: std.json.Value) -> Option<recipe.Proposal> {
         .Object { .. } => (),
         _ => return Option.None,
     }
-    let title: str = mediatext.uni_trim(json_text(field(value, "title")))
+    let title: str = mediatext.uni_trim(json_text(aiwire.json_field(value, "title")))
     if title.is_empty() { return Option.None }
     let ingredients: Vec<recipe.ProposedIngredient> = []
-    match field(value, "ingredients") {
+    match aiwire.json_field(value, "ingredients") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let entry: std.json.Value = match items.get(i) {
                     .Object { .. } => items.get(i).clone(),
-                    _ => jobj([]),
+                    _ => aiwire.json_obj([]),
                 }
                 ingredients.push(recipe.ProposedIngredient {
                     from: Option.Some(i),
-                    name: json_text(field(entry, "name")),
-                    quantity: json_text(field(entry, "quantity")),
-                    unit: json_text(field(entry, "unit")),
-                    optional: as_bool(field_or_null(entry, "optional")) ?? false,
+                    name: json_text(aiwire.json_field(entry, "name")),
+                    quantity: json_text(aiwire.json_field(entry, "quantity")),
+                    unit: json_text(aiwire.json_field(entry, "unit")),
+                    optional: as_bool(aiwire.json_field_or_null(entry, "optional")) ?? false,
                 })
             }
         },
         _ => (),
     }
     let steps: Vec<recipe.ProposedStep> = []
-    match field(value, "steps") {
+    match aiwire.json_field(value, "steps") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
                 let entry: std.json.Value = match items.get(i) {
                     .Object { .. } => items.get(i).clone(),
-                    _ => jobj([]),
+                    _ => aiwire.json_obj([]),
                 }
-                let uses: Vec<str> = match lines(field(entry, "ingredients")) {
+                let uses: Vec<str> = match lines(aiwire.json_field(entry, "ingredients")) {
                     .Some(v) => v,
                     .None => [],
                 }
                 steps.push(recipe.ProposedStep {
                     from: Option.Some(i),
-                    text: json_text(field(entry, "text")),
+                    text: json_text(aiwire.json_field(entry, "text")),
                     ingredients: uses,
                 })
             }
@@ -212,10 +208,10 @@ priv fn recipe_draft(value: std.json.Value) -> Option<recipe.Proposal> {
     }
     Option.Some(recipe.Proposal {
         title,
-        description: json_text(field(value, "description")),
-        servings: count_of(field(value, "servings")),
-        prep_minutes: count_of(field(value, "prepMinutes")),
-        cook_minutes: count_of(field(value, "cookMinutes")),
+        description: json_text(aiwire.json_field(value, "description")),
+        servings: count_of(aiwire.json_field(value, "servings")),
+        prep_minutes: count_of(aiwire.json_field(value, "prepMinutes")),
+        cook_minutes: count_of(aiwire.json_field(value, "cookMinutes")),
         ingredients,
         steps,
     })
@@ -261,26 +257,26 @@ priv fn visible_json(d: recipe.Proposal) -> str {
     let ings: Vec<std.json.Value> = []
     for i in 0..d.ingredients.len() {
         let g: recipe.ProposedIngredient = d.ingredients[i]
-        ings.push(jobj([
-            ("name", jstr(g.name)),
-            ("quantity", jstr(g.quantity)),
-            ("unit", jstr(g.unit)),
-            ("optional", jbool(g.optional)),
+        ings.push(aiwire.json_obj([
+            ("name", aiwire.j_str(g.name)),
+            ("quantity", aiwire.j_str(g.quantity)),
+            ("unit", aiwire.j_str(g.unit)),
+            ("optional", aiwire.j_bool(g.optional)),
         ]))
     }
     let steps: Vec<std.json.Value> = []
     for i in 0..d.steps.len() {
         let s: recipe.ProposedStep = d.steps[i]
         let linesj: Vec<std.json.Value> = []
-        for j in 0..s.ingredients.len() { linesj.push(jstr(s.ingredients[j])) }
-        steps.push(jobj([
-            ("text", jstr(s.text)),
+        for j in 0..s.ingredients.len() { linesj.push(aiwire.j_str(s.ingredients[j])) }
+        steps.push(aiwire.json_obj([
+            ("text", aiwire.j_str(s.text)),
             ("ingredients", jarr(linesj)),
         ]))
     }
-    let value: std.json.Value = jobj([
-        ("title", jstr(d.title)),
-        ("description", jstr(d.description)),
+    let value: std.json.Value = aiwire.json_obj([
+        ("title", aiwire.j_str(d.title)),
+        ("description", aiwire.j_str(d.description)),
         ("servings", opt_i64(d.servings)),
         ("prepMinutes", opt_i64(d.prep_minutes)),
         ("cookMinutes", opt_i64(d.cook_minutes)),
@@ -291,7 +287,7 @@ priv fn visible_json(d: recipe.Proposal) -> str {
 }
 
 priv fn opt_i64(v: Option<i64>) -> std.json.Value {
-    match v { .Some(n) => jint(n), .None => .Null }
+    match v { .Some(n) => aiwire.j_i64(n), .None => .Null }
 }
 
 /// Whether the edits changed anything the cook would see.
@@ -459,7 +455,7 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("${details_line(draft)}\n\n${ingredient_list(draft)}\n\n${step_list(draft)}")
     }
     if name == "change_details" {
-        let title: Option<str> = optional_text(field(args, "title"))
+        let title: Option<str> = optional_text(aiwire.json_field(args, "title"))
         match title {
             .Some(t) => if t.is_empty() { return ToolOutput.err("The title cannot be empty.") },
             .None => (),
@@ -472,14 +468,14 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
             },
             .None => (),
         }
-        match optional_text(field(args, "description")) {
+        match optional_text(aiwire.json_field(args, "description")) {
             .Some(d) => {
                 draft.description = d
                 changes.push("description")
             },
             .None => (),
         }
-        let sv: Option<i64> = count_of(field(args, "servings"))
+        let sv: Option<i64> = count_of(aiwire.json_field(args, "servings"))
         match sv {
             .Some(v) => if v != 0i64 {
                 draft.servings = Option.Some(v)
@@ -487,14 +483,14 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
             },
             .None => (),
         }
-        match count_of(field(args, "prepMinutes")) {
+        match count_of(aiwire.json_field(args, "prepMinutes")) {
             .Some(v) => {
                 draft.prep_minutes = Option.Some(v)
                 changes.push("prepMinutes")
             },
             .None => (),
         }
-        match count_of(field(args, "cookMinutes")) {
+        match count_of(aiwire.json_field(args, "cookMinutes")) {
             .Some(v) => {
                 draft.cook_minutes = Option.Some(v)
                 changes.push("cookMinutes")
@@ -507,36 +503,36 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Changed ${std.text.join(changes, ", ")}.")
     }
     if name == "add_ingredient" {
-        let iname: str = mediatext.uni_trim(json_text(field(args, "name")))
+        let iname: str = mediatext.uni_trim(json_text(aiwire.json_field(args, "name")))
         if iname.is_empty() { return ToolOutput.err("The ingredient needs a name.") }
-        let at: u64 = insert_at(field(args, "position"), draft.ingredients.len())
+        let at: u64 = insert_at(aiwire.json_field(args, "position"), draft.ingredients.len())
         let item: recipe.ProposedIngredient = recipe.ProposedIngredient {
             from: Option.None,
             name: iname,
-            quantity: mediatext.uni_trim(json_text(field(args, "quantity"))),
-            unit: mediatext.uni_trim(json_text(field(args, "unit"))),
-            optional: as_bool(field_or_null(args, "optional")) ?? false,
+            quantity: mediatext.uni_trim(json_text(aiwire.json_field(args, "quantity"))),
+            unit: mediatext.uni_trim(json_text(aiwire.json_field(args, "unit"))),
+            optional: as_bool(aiwire.json_field_or_null(args, "optional")) ?? false,
         }
         let _ = draft.ingredients.insert(at, item) ?? ()
         return ToolOutput.ok("Added as ingredient ${at + 1u64}. ${ingredient_list(draft)}")
     }
     if name == "change_ingredient" {
-        let at: Option<u64> = index_of(field(args, "ingredient"), draft.ingredients.len())
+        let at: Option<u64> = index_of(aiwire.json_field(args, "ingredient"), draft.ingredients.len())
         let idx: u64 = match at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "ingredient"))
+                let bad: str = js_string(aiwire.json_field(args, "ingredient"))
                 return ToolOutput.err("There is no ingredient $bad. ${ingredient_list(draft)}")
             },
         }
-        let iname: Option<str> = optional_text(field(args, "name"))
+        let iname: Option<str> = optional_text(aiwire.json_field(args, "name"))
         match iname.clone() {
             .Some(t) => if t.is_empty() { return ToolOutput.err("The ingredient name cannot be empty.") },
             .None => (),
         }
-        let quantity: Option<str> = optional_text(field(args, "quantity"))
-        let unit: Option<str> = optional_text(field(args, "unit"))
-        let optional: Option<bool> = as_bool(field_or_null(args, "optional"))
+        let quantity: Option<str> = optional_text(aiwire.json_field(args, "quantity"))
+        let unit: Option<str> = optional_text(aiwire.json_field(args, "unit"))
+        let optional: Option<bool> = as_bool(aiwire.json_field_or_null(args, "optional"))
         if iname is .None && quantity is .None && unit is .None && optional is .None {
             return ToolOutput.err("Nothing to change: give the name, quantity, unit, or whether it is optional.")
         }
@@ -559,11 +555,11 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Ingredient ${idx + 1u64} is now: ${ingredient_line(draft.ingredients[idx])}.")
     }
     if name == "remove_ingredient" {
-        let at: Option<u64> = index_of(field(args, "ingredient"), draft.ingredients.len())
+        let at: Option<u64> = index_of(aiwire.json_field(args, "ingredient"), draft.ingredients.len())
         let idx: u64 = match at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "ingredient"))
+                let bad: str = js_string(aiwire.json_field(args, "ingredient"))
                 return ToolOutput.err("There is no ingredient $bad. ${ingredient_list(draft)}")
             },
         }
@@ -571,19 +567,19 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Removed ${ingredient_line(removed)}. ${ingredient_list(draft)}")
     }
     if name == "move_ingredient" {
-        let at: Option<u64> = index_of(field(args, "ingredient"), draft.ingredients.len())
+        let at: Option<u64> = index_of(aiwire.json_field(args, "ingredient"), draft.ingredients.len())
         let from: u64 = match at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "ingredient"))
+                let bad: str = js_string(aiwire.json_field(args, "ingredient"))
                 return ToolOutput.err("There is no ingredient $bad. ${ingredient_list(draft)}")
             },
         }
-        let to_at: Option<u64> = index_of(field(args, "to"), draft.ingredients.len())
+        let to_at: Option<u64> = index_of(aiwire.json_field(args, "to"), draft.ingredients.len())
         let to: u64 = match to_at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "to"))
+                let bad: str = js_string(aiwire.json_field(args, "to"))
                 return ToolOutput.err("There is no place $bad: the list has ${draft.ingredients.len()}.")
             },
         }
@@ -591,10 +587,10 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Moved. ${ingredient_list(draft)}")
     }
     if name == "add_step" {
-        let body: str = mediatext.uni_trim(json_text(field(args, "text")))
+        let body: str = mediatext.uni_trim(json_text(aiwire.json_field(args, "text")))
         if body.is_empty() { return ToolOutput.err("The step needs text.") }
-        let at: u64 = insert_at(field(args, "position"), draft.steps.len())
-        let uses: Vec<str> = match lines(field(args, "ingredients")) {
+        let at: u64 = insert_at(aiwire.json_field(args, "position"), draft.steps.len())
+        let uses: Vec<str> = match lines(aiwire.json_field(args, "ingredients")) {
             .Some(v) => v,
             .None => [],
         }
@@ -603,20 +599,20 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Added as step ${at + 1u64}. ${step_list(draft)}")
     }
     if name == "change_step" {
-        let at: Option<u64> = index_of(field(args, "step"), draft.steps.len())
+        let at: Option<u64> = index_of(aiwire.json_field(args, "step"), draft.steps.len())
         let idx: u64 = match at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "step"))
+                let bad: str = js_string(aiwire.json_field(args, "step"))
                 return ToolOutput.err("There is no step $bad. ${step_list(draft)}")
             },
         }
-        let body: Option<str> = optional_text(field(args, "text"))
+        let body: Option<str> = optional_text(aiwire.json_field(args, "text"))
         match body.clone() {
             .Some(t) => if t.is_empty() { return ToolOutput.err("The step text cannot be empty.") },
             .None => (),
         }
-        let uses: Option<Vec<str>> = lines(field(args, "ingredients"))
+        let uses: Option<Vec<str>> = lines(aiwire.json_field(args, "ingredients"))
         if body is .None && uses is .None {
             return ToolOutput.err("Nothing to change: give the text or the ingredient lines.")
         }
@@ -631,11 +627,11 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Step ${idx + 1u64} is now: ${step_preview(draft.steps[idx])}")
     }
     if name == "remove_step" {
-        let at: Option<u64> = index_of(field(args, "step"), draft.steps.len())
+        let at: Option<u64> = index_of(aiwire.json_field(args, "step"), draft.steps.len())
         let idx: u64 = match at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "step"))
+                let bad: str = js_string(aiwire.json_field(args, "step"))
                 return ToolOutput.err("There is no step $bad. ${step_list(draft)}")
             },
         }
@@ -643,19 +639,19 @@ priv fn run_edit_tool(mut draft: recipe.Proposal, name: str, args: std.json.Valu
         return ToolOutput.ok("Removed step ${idx + 1u64}. ${step_list(draft)}")
     }
     if name == "move_step" {
-        let at: Option<u64> = index_of(field(args, "step"), draft.steps.len())
+        let at: Option<u64> = index_of(aiwire.json_field(args, "step"), draft.steps.len())
         let from: u64 = match at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "step"))
+                let bad: str = js_string(aiwire.json_field(args, "step"))
                 return ToolOutput.err("There is no step $bad. ${step_list(draft)}")
             },
         }
-        let to_at: Option<u64> = index_of(field(args, "to"), draft.steps.len())
+        let to_at: Option<u64> = index_of(aiwire.json_field(args, "to"), draft.steps.len())
         let to: u64 = match to_at {
             .Some(i) => i,
             .None => {
-                let bad: str = js_string(field(args, "to"))
+                let bad: str = js_string(aiwire.json_field(args, "to"))
                 return ToolOutput.err("There is no step $bad: the method has ${draft.steps.len()}.")
             },
         }

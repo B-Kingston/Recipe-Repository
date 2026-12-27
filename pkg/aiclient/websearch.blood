@@ -6,16 +6,23 @@ priv const SEARCH_RESULT_COUNT: u64 = 6u64;
 priv const SNIPPET_CHARS: u64 = 700u64;
 priv const SEARCH_TIMEOUT_MS: u64 = 20_000u64;
 
-pub fn web_search_config(value: std.json.Value) -> Option<WebSearchConfig> {
-    match value {
-        .Object { .. } => (),
-        _ => return Option.None,
+/// The chat's search posture and search key: GapFill when search is enabled, with the key
+/// only when it names a known provider and is not blank.
+pub fn chat_web_search(enabled: bool, key: Option<WebSearchConfig>) -> (prompts.SearchMode, Option<WebSearchConfig>) {
+    if !enabled { return (prompts.SearchMode.Off, Option.None) }
+    let usable: Option<WebSearchConfig> = match key {
+        .Some(k) => {
+            let provider: str = mediatext.uni_trim(k.provider)
+            let api_key: str = mediatext.uni_trim(k.api_key)
+            if (provider != "brave" && provider != "exa" && provider != "tavily") || api_key.is_empty() {
+                Option.None
+            } else {
+                Option.Some(WebSearchConfig { provider, api_key })
+            }
+        },
+        .None => Option.None,
     }
-    let provider: str = mediatext.uni_trim(text_of(field(value, "provider")))
-    let api_key: str = mediatext.uni_trim(text_of(field(value, "apiKey")))
-    if provider != "brave" && provider != "exa" && provider != "tavily" { return Option.None }
-    if api_key.is_empty() { return Option.None }
-    Option.Some(WebSearchConfig { provider, api_key })
+    (prompts.SearchMode.GapFill, usable)
 }
 
 priv fn text_of(v: Option<std.json.Value>) -> str {
@@ -26,7 +33,7 @@ priv fn text_of(v: Option<std.json.Value>) -> str {
 }
 
 priv fn record(v: std.json.Value) -> std.json.Value {
-    match v { .Object { .. } => v, _ => jobj([]) }
+    match v { .Object { .. } => v, _ => aiwire.json_obj([]) }
 }
 
 priv fn list_of(v: std.json.Value) -> buf<std.json.Value> {
@@ -102,10 +109,6 @@ priv fn starts_at(s: str, at: u64, prefix: str) -> bool {
 }
 
 
-priv fn redact_search(text: str, key: str) -> str {
-    llm.redact(text, key)
-}
-
 priv fn join_snippets(parts: Vec<str>) -> str {
     let kept: Vec<str> = []
     for p in parts {
@@ -136,7 +139,7 @@ pub fn web_search(config: WebSearchConfig, query: str) -> Vec<SearchResult> need
     let resp: https.Response = match sent {
         .Ok(r) => r,
         .Err(e) => {
-            let reason: str = redact_search(std.text.show(e), config.api_key)
+            let reason: str = llm.redact(std.text.show(e), config.api_key)
             fail SearchError.new("$label could not be reached ($reason).", false)
         },
     }
@@ -190,12 +193,12 @@ priv fn search_request(config: WebSearchConfig, query: str) -> https.Request {
         }
     }
     if provider == "exa" {
-        let body: std.json.Value = jobj([
-            ("query", jstr(query)),
-            ("numResults", juint(SEARCH_RESULT_COUNT)),
-            ("type", jstr("auto")),
-            ("contents", jobj([
-                ("highlights", jobj([("maxCharacters", juint(SNIPPET_CHARS))])),
+        let body: std.json.Value = aiwire.json_obj([
+            ("query", aiwire.j_str(query)),
+            ("numResults", aiwire.j_u64(SEARCH_RESULT_COUNT)),
+            ("type", aiwire.j_str("auto")),
+            ("contents", aiwire.json_obj([
+                ("highlights", aiwire.json_obj([("maxCharacters", aiwire.j_u64(SNIPPET_CHARS))])),
             ])),
         ])
         return https.Request {
@@ -212,10 +215,10 @@ priv fn search_request(config: WebSearchConfig, query: str) -> https.Request {
             total_timeout_ms: SEARCH_TIMEOUT_MS,
         }
     }
-    let body: std.json.Value = jobj([
-        ("query", jstr(query)),
-        ("max_results", juint(SEARCH_RESULT_COUNT)),
-        ("search_depth", jstr("basic")),
+    let body: std.json.Value = aiwire.json_obj([
+        ("query", aiwire.j_str(query)),
+        ("max_results", aiwire.j_u64(SEARCH_RESULT_COUNT)),
+        ("search_depth", aiwire.j_str("basic")),
     ])
     https.Request {
         method: https.Method.Post,
@@ -235,48 +238,48 @@ priv fn search_request(config: WebSearchConfig, query: str) -> https.Request {
 priv fn parse_results(provider: str, body: std.json.Value) -> Vec<SearchResult> {
     let out: Vec<SearchResult> = []
     if provider == "brave" {
-        let web: std.json.Value = record(field_or_null(body, "web"))
-        let results: buf<std.json.Value> = list_of(field_or_null(web, "results"))
+        let web: std.json.Value = record(aiwire.json_field_or_null(body, "web"))
+        let results: buf<std.json.Value> = list_of(aiwire.json_field_or_null(web, "results"))
         for i in 0..results.len() {
             let r: std.json.Value = record(results.get(i).clone())
             let snippets: Vec<str> = []
-            let desc: str = text_of(field(r, "description"))
+            let desc: str = text_of(aiwire.json_field(r, "description"))
             if !desc.is_empty() { snippets.push(desc) }
-            let extra: buf<std.json.Value> = list_of(field_or_null(r, "extra_snippets"))
+            let extra: buf<std.json.Value> = list_of(aiwire.json_field_or_null(r, "extra_snippets"))
             for j in 0..extra.len() {
                 let s: str = text_of(Option.Some(extra.get(j).clone()))
                 if !s.is_empty() { snippets.push(s) }
             }
             out.push(SearchResult {
-                title: text_of(field(r, "title")),
-                url: text_of(field(r, "url")),
+                title: text_of(aiwire.json_field(r, "title")),
+                url: text_of(aiwire.json_field(r, "url")),
                 snippet: join_snippets(snippets),
             })
         }
         return out
     }
-    let results: buf<std.json.Value> = list_of(field_or_null(body, "results"))
+    let results: buf<std.json.Value> = list_of(aiwire.json_field_or_null(body, "results"))
     for i in 0..results.len() {
         let r: std.json.Value = record(results.get(i).clone())
         if provider == "exa" {
             let highlights: Vec<str> = []
-            let hs: buf<std.json.Value> = list_of(field_or_null(r, "highlights"))
+            let hs: buf<std.json.Value> = list_of(aiwire.json_field_or_null(r, "highlights"))
             for j in 0..hs.len() {
                 let s: str = text_of(Option.Some(hs.get(j).clone()))
                 if !s.is_empty() { highlights.push(s) }
             }
             let snippet: str = join_snippets(highlights)
-            if snippet.is_empty() { snippet = text_of(field(r, "text")) }
+            if snippet.is_empty() { snippet = text_of(aiwire.json_field(r, "text")) }
             out.push(SearchResult {
-                title: text_of(field(r, "title")),
-                url: text_of(field(r, "url")),
+                title: text_of(aiwire.json_field(r, "title")),
+                url: text_of(aiwire.json_field(r, "url")),
                 snippet,
             })
         } else {
             out.push(SearchResult {
-                title: text_of(field(r, "title")),
-                url: text_of(field(r, "url")),
-                snippet: text_of(field(r, "content")),
+                title: text_of(aiwire.json_field(r, "title")),
+                url: text_of(aiwire.json_field(r, "url")),
+                snippet: text_of(aiwire.json_field(r, "content")),
             })
         }
     }
@@ -432,12 +435,12 @@ priv fn chat_sources(claimed: std.json.Value, seen: Vec<llm.Citation>) -> Vec<re
                     .Object { .. } => (),
                     _ => continue,
                 }
-                let url_raw: str = text_of(field(entry, "url"))
+                let url_raw: str = text_of(aiwire.json_field(entry, "url"))
                 let norm: Option<str> = llm.normalize_source_url(url_raw)
                 let url: str = match norm { .Some(u) => u, .None => continue }
                 if !has_page(seen, url) { continue }
                 if has_page(picked, url) { continue }
-                let title: str = mediatext.uni_trim(text_of(field(entry, "title")))
+                let title: str = mediatext.uni_trim(text_of(aiwire.json_field(entry, "title")))
                 picked.push(llm.Citation { url, title })
             }
         },
@@ -448,7 +451,7 @@ priv fn chat_sources(claimed: std.json.Value, seen: Vec<llm.Citation>) -> Vec<re
         for i in 0..seen.len() { out.push(llm.Citation { url: seen[i].url.clone(), title: "" }) }
         out
     } else { picked }
-    let limit: u64 = if chosen.len() > 8u64 { 8u64 } else { chosen.len() }
+    let limit: u64 = if chosen.len() > CHAT_SOURCES_MAX { CHAT_SOURCES_MAX } else { chosen.len() }
     let out: Vec<recipe.Source> = []
     for i in 0..limit {
         let url: str = chosen[i].url.clone()

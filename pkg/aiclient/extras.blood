@@ -171,7 +171,7 @@ priv fn verified_sources(claimed: std.json.Value, citations: Vec<llm.Citation>, 
             for i in 0..items.len() {
                 let entry: std.json.Value = items.get(i).clone()
                 let url_raw: str = match entry {
-                    .Object { .. } => match field(entry, "url") { .Some(.Str { value }) => value.clone(), _ => "" },
+                    .Object { .. } => match aiwire.json_field(entry, "url") { .Some(.Str { value }) => value.clone(), _ => "" },
                     _ => "",
                 }
                 let norm: Option<str> = llm.normalize_source_url(url_raw)
@@ -179,7 +179,7 @@ priv fn verified_sources(claimed: std.json.Value, citations: Vec<llm.Citation>, 
                 if seen.contains(url.clone()) { continue }
                 seen.push(url.clone())
                 let title: str = match entry {
-                    .Object { .. } => match field(entry, "title") { .Some(.Str { value }) => mediatext.uni_trim(value), _ => "" },
+                    .Object { .. } => match aiwire.json_field(entry, "title") { .Some(.Str { value }) => mediatext.uni_trim(value), _ => "" },
                     _ => "",
                 }
                 claims.push(recipe.Source { url, title })
@@ -190,7 +190,7 @@ priv fn verified_sources(claimed: std.json.Value, citations: Vec<llm.Citation>, 
     let verified: Vec<recipe.Source> = []
     for i in 0..claims.len() {
         let c: recipe.Source = claims[i]
-        match citation_title(citations, c.url) {
+        match find_page(citations, c.url) {
             .Some(ct) => {
                 let title: str = if !c.title.is_empty() { c.title } else if !ct.is_empty() { ct } else { c.url.clone() }
                 verified.push(recipe.Source { url: c.url, title })
@@ -210,13 +210,6 @@ priv fn verified_sources(claimed: std.json.Value, citations: Vec<llm.Citation>, 
     out
 }
 
-priv fn citation_title(citations: Vec<llm.Citation>, url: str) -> Option<str> {
-    for i in 0..citations.len() {
-        if citations[i].url == url { return Option.Some(citations[i].title.clone()) }
-    }
-    Option.None
-}
-
 /// The model's chat reply: JSON gives answer and label; prose is the answer.
 priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
     let parsed: Option<std.json.Value> = match extract_json(text) { .Ok(v) => Option.Some(v), .Err(_) => Option.None }
@@ -225,8 +218,8 @@ priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
         _ => false,
     }
     let reply: str = if is_obj {
-        let obj: std.json.Value = parsed ?? jobj([])
-        match field(obj, "reply") {
+        let obj: std.json.Value = parsed ?? aiwire.json_obj([])
+        match aiwire.json_field(obj, "reply") {
             .Some(.List { items }) => {
                 let lines: Vec<str> = []
                 for i in 0..items.len() {
@@ -249,15 +242,15 @@ priv fn chat_reply(text: str) -> Result<ChatAnswer, llm.Error> {
     let plain: str = without_cite_tags(reply)
     if plain.is_empty() { return .Err(llm.Error.output("The model returned an empty chat answer.")) }
     let label: str = if is_obj {
-        let obj: std.json.Value = parsed ?? jobj([])
-        match field(obj, "label") {
+        let obj: std.json.Value = parsed ?? aiwire.json_obj([])
+        match aiwire.json_field(obj, "label") {
             .Some(.Str { value }) => mediatext.uni_trim(value),
             _ => "",
         }
     } else { "" }
     let offer: str = if is_obj {
-        let obj: std.json.Value = parsed ?? jobj([])
-        match field(obj, "offer") {
+        let obj: std.json.Value = parsed ?? aiwire.json_obj([])
+        match aiwire.json_field(obj, "offer") {
             .Some(.Str { value }) => mediatext.uni_trim(value),
             _ => "",
         }
@@ -293,7 +286,7 @@ priv fn js_truthy(v: std.json.Value) -> bool {
 }
 
 priv fn nullish_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    match field(v, key) {
+    match aiwire.json_field(v, key) {
         .Some(.Null) | .None => Option.None,
         .Some(x) => Option.Some(x),
     }
@@ -376,8 +369,8 @@ priv fn cleaner_list(value: std.json.Value) -> Vec<str> {
 /// block. Unknown fields and prose are discarded.
 priv fn format_recipe_evidence(value: std.json.Value) -> Result<str, llm.Error> {
     let root: std.json.Value = match value {
-        .Object { .. } => match field(value, "recipeEvidence") {
-            .Some(.Object { .. }) | .Some(.List { .. }) => field_or_null(value, "recipeEvidence"),
+        .Object { .. } => match aiwire.json_field(value, "recipeEvidence") {
+            .Some(.Object { .. }) | .Some(.List { .. }) => aiwire.json_field_or_null(value, "recipeEvidence"),
             _ => value.clone(),
         },
         _ => value.clone(),
@@ -386,14 +379,14 @@ priv fn format_recipe_evidence(value: std.json.Value) -> Result<str, llm.Error> 
         .Object { .. } => (),
         _ => return .Err(llm.Error.output("The video cleaner returned an invalid object.")),
     }
-    let title: str = scalar_of_opt(field(root, "title"))
-    let servings: str = scalar_of_opt(field(root, "servings"))
-    let ingredients: Vec<str> = cleaner_list(field_or_null(root, "ingredients"))
-    let steps: Vec<str> = cleaner_list(field_or_null(root, "steps"))
-    let timings: Vec<str> = cleaner_list(field_or_null(root, "timings"))
+    let title: str = scalar_of_opt(aiwire.json_field(root, "title"))
+    let servings: str = scalar_of_opt(aiwire.json_field(root, "servings"))
+    let ingredients: Vec<str> = cleaner_list(aiwire.json_field_or_null(root, "ingredients"))
+    let steps: Vec<str> = cleaner_list(aiwire.json_field_or_null(root, "steps"))
+    let timings: Vec<str> = cleaner_list(aiwire.json_field_or_null(root, "timings"))
     let notes_value: std.json.Value = match nullish_field(root, "relevant_notes") {
         .Some(v) => v,
-        .None => field_or_null(root, "relevantNotes"),
+        .None => aiwire.json_field_or_null(root, "relevantNotes"),
     }
     let notes: Vec<str> = cleaner_list(notes_value)
     if ingredients.len() == 0u64 && steps.len() == 0u64 {
