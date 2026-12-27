@@ -39,7 +39,7 @@ Every layer below has `ready() == true`; the default/missing/test layers return
 | `setup.DevicesPanel` (`setup/service.blood`) | Settings → Devices data and pairing form | `syncapi.DevicesPanel` | `syncapi/devices.blood` |
 | `search.SearchRuntime` (`search/runtime.blood`) | Search, sorting and folder/cuisine prototypes over `embed` + index store | `search.Library.Live` | `search/runtime.blood` |
 | `photos.PhotoJobs` (`photos/jobs.blood`) | Start recipe thumbnail/moment jobs and advertise capabilities | `MediaPhotoJobs` | `app/media_hooks.blood` + `mediapages` |
-| `recipes.RecipeHooks` (`recipes/hooks.blood`) | Recipe-page data seam: notes/filing/moments/thumbnail state and refresh; chat is built only by `chat.panel_for` | `MediaRecipeHooks` → `recipes.RecipeHooks.Library` | `mediapages/work.blood` wrapping `recipes/hooks.blood` |
+| `recipes.RecipeHooks` (`recipes/hooks.blood`) | Recipe-page data seam: notes/filing/moments/thumbnail state and refresh; chat is built only by `chat.load_panel` | `MediaRecipeHooks` → `recipes.RecipeHooks.Library` | `mediapages/work.blood` wrapping `recipes/hooks.blood` |
 
 ## Other production seams (feature interfaces, not readiness-checked)
 
@@ -62,9 +62,8 @@ have no `ready()` requirement and are checked by tests instead:
   `MediaDraftCreator`, `MediaVideoImport`, `MediaMomentMatcher`,
   `MediaRecipeRefresh`, `MediaPhotoJobs`, `LogObserver`.
 - **Storage/settings:** `sql.Db` (opened in `main`), `pages.Pages.Pool(8)` +
-  `pages.Pages.ErrorPage` (`TemplateCache` API; upstream `Sealed` cannot be
-  shared across workers, so it seals the page template per request, never a
-  `Renderer.new`), `base.Settings.Fixed`, `accounts.Passwords.Secure`,
+  `pages.Pages.ErrorPage` (`Sealed` cannot be shared across workers, so each
+  render worker builds its own `views.Renderer`), `base.Settings.Fixed`, `accounts.Passwords.Secure`,
   `secure.Crypto.Live`, `https.Https.StrictLive`, `proc.KeyedLimiters.Live`,
   `embed.Embeddings.Https`, `search.IndexStore.Library`,
   `search.IndexSlots.Memory`, `search.SearchBackground.Jobs`,
