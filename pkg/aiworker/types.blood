@@ -11,7 +11,7 @@ pub const MEDIA_CLEANER_WORKER_TIMEOUT_NS: u64 = 240_000_000_000u64;
 pub const MODEL_CATALOGUE_TTL_NS: u64 = 900_000_000_000u64;
 
 /// Timeouts and host retry backoff (Rust's constants by default).
-@derive(Eq)
+@derive(Eq, Copy)
 pub struct Timeouts {
     pub pi_ns: u64 = PI_WORKER_TIMEOUT_NS
     pub model_ns: u64 = MODEL_LIST_TIMEOUT_NS

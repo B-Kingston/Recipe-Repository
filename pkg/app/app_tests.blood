@@ -429,14 +429,14 @@ priv layer TestRanker: media.Ranker {
 }
 
 test "MediaRanker reads the embedding url and converts media inputs" {
-    let cfg_on: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9".clone() } }
+    let cfg_on: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9" } }
     provide {
         std.tasks.PoolTasks,
         base.Settings.Fixed(cfg_on), std.sys.Clock.Fixed, embed.Embeddings.Test, MediaRanker,
     } {
         assert media.Ranker.configured()
         let inputs: Vec<media.EmbedInput> = [
-            media.EmbedInput.Text("task: search result | query: soup".clone()),
+            media.EmbedInput.Text("task: search result | query: soup"),
             media.EmbedInput.Image([0xFFu8, 0xD8u8, 0xFFu8]),
         ]
         match media.Ranker.embed(inputs) {
@@ -450,7 +450,7 @@ test "MediaRanker reads the embedding url and converts media inputs" {
         base.Settings.Fixed(cfg_off), std.sys.Clock.Fixed, embed.Embeddings.Test, MediaRanker,
     } {
         assert !media.Ranker.configured()
-        let inputs: Vec<media.EmbedInput> = [media.EmbedInput.Text("x".clone())]
+        let inputs: Vec<media.EmbedInput> = [media.EmbedInput.Text("x")]
         match media.Ranker.embed(inputs) {
             std.Result.Ok { value: _ } => assert false,
             std.Result.Err { error } => assert error.contains("not configured"),
@@ -468,7 +468,7 @@ priv layer MarkerWork: web.JobWork needs { web.JobWork } {
 // R2 regression: with the embedding service unreachable and both background schedules
 // waiting, an Upkeep job (where photo recompute runs) still starts and finishes promptly.
 test "background schedules do not hold Upkeep runners when embeddings are down" {
-    let cfg: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9".clone() } }
+    let cfg: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9" } }
     provide {
         std.tasks.PoolTasks, std.sys.Clock.Live, std.Log.Null,
         sqlite.Memory, base.Settings.Fixed(cfg),
@@ -498,7 +498,7 @@ test "background schedules do not hold Upkeep runners when embeddings are down" 
 
 // R1 regression: an embedding call in active media work ends promptly on cancel and deadline.
 test "media embedding calls end promptly on work cancel and deadline" {
-    let cfg_on: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9".clone() } }
+    let cfg_on: base.Config = base.Config { embedding_url: Option.Some { value: "http://127.0.0.1:9" } }
     provide {
         std.tasks.PoolTasks, std.sys.Clock.Live, proc.Observer.Silent,
         base.Settings.Fixed(cfg_on), embed.Embeddings.Test, MediaRanker,
@@ -512,7 +512,7 @@ test "media embedding calls end promptly on work cancel and deadline" {
                 proc.Observer.work_cancel("job-cancel")
             }
             let started: u64 = std.sys.Clock.now()
-            let outcomes: Vec<media.EmbedInput> = [media.EmbedInput.Text("slow".clone())]
+            let outcomes: Vec<media.EmbedInput> = [media.EmbedInput.Text("slow")]
             let result: std.Result<Vec<Vec<f32>>, str> = media.embed_cancellable(outcomes, 0u64)
             let _ = canceller.join_ok()
             let elapsed: u64 = std.sys.Clock.now() - started
@@ -527,7 +527,7 @@ test "media embedding calls end promptly on work cancel and deadline" {
         proc.Observer.work_begin("job-deadline")
         let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 200_000_000u64)
         let started2: u64 = std.sys.Clock.now()
-        let inputs: Vec<media.EmbedInput> = [media.EmbedInput.Text("slow".clone())]
+        let inputs: Vec<media.EmbedInput> = [media.EmbedInput.Text("slow")]
         let result2: std.Result<Vec<Vec<f32>>, str> = media.embed_cancellable(inputs, deadline)
         let elapsed2: u64 = std.sys.Clock.now() - started2
         proc.Observer.work_finish("job-deadline")
@@ -547,8 +547,8 @@ test "MediaPhotoJobs starts the photo jobs and maps the canonical source" {
         assert photos.PhotoJobs.thumbs_enabled()
         assert !photos.PhotoJobs.embedder_available()
         let sources: Vec<recipe.Source> = [
-            recipe.Source { title: "Other", url: "https://example.com/x".clone() },
-            recipe.Source { title: "Reel", url: "https://www.instagram.com/p/ABC123/".clone() },
+            recipe.Source { title: "Other", url: "https://example.com/x" },
+            recipe.Source { title: "Reel", url: "https://www.instagram.com/p/ABC123/" },
         ]
         match photos.PhotoJobs.social_source(sources) {
             Option.Some { value: u } => assert u == "https://www.instagram.com/p/ABC123/",
@@ -567,7 +567,7 @@ test "MediaPhotoJobs starts the photo jobs and maps the canonical source" {
 test "MediaRecipeHooks exposes media state and spawns refresh jobs" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory, TestRanker,
-        base.Settings.Fixed(base.Config { embedding_url: Option.Some { value: "http://sidecar:8080".clone() } }),
+        base.Settings.Fixed(base.Config { embedding_url: Option.Some { value: "http://sidecar:8080" } }),
         home.Search.None, recipes.RecipeHooks.Library, web.Jobs.Memory, web.JobHooks.None,
         mediapages.RunStore.Memory, mediapages.MediaRecipeHooks,
     } {
@@ -642,13 +642,13 @@ test "account cleanup chains media runs and AI model catalogues" {
         mediapages.RunStore.Memory, AccountCleanup.Live, MediaAccountCleanup,
         setup.ModelStore.Memory, ForgotKeys.Memory, ForgettingWorker, AiAccountCleanup,
     } {
-        let urls: Vec<str> = ["https://www.instagram.com/p/A/".clone()]
+        let urls: Vec<str> = ["https://www.instagram.com/p/A/"]
         let meta: mediapages.RunMeta = mediapages.RunMeta {
-            id: "550e8400-e29b-41d4-a716-446655440020".clone(), owner: "u1".clone(), purpose: "debug".clone(),
-            urls, dir: "/tmp/kr-cleanup-chain-missing".clone(), channels: mediatext.MediaChannels.default(),
-            notes: "".clone(), created_ns: std.sys.Clock.now(),
+            id: "550e8400-e29b-41d4-a716-446655440020", owner: "u1", purpose: "debug",
+            urls, dir: "/tmp/kr-cleanup-chain-missing", channels: mediatext.MediaChannels.default(),
+            notes: "", created_ns: std.sys.Clock.now(),
         }
-        match mediapages.RunStore.add("550e8400-e29b-41d4-a716-446655440020".clone(), meta, std.sys.Clock.now()) {
+        match mediapages.RunStore.add("550e8400-e29b-41d4-a716-446655440020", meta, std.sys.Clock.now()) {
             mediapages.AddOutcome.Added { evicted: _ } => (),
             _ => assert false,
         }
@@ -657,7 +657,7 @@ test "account cleanup chains media runs and AI model catalogues" {
         assert mediapages.RunStore.count() == 0u64
         setup.ModelStore.store_at("endpoint-1", ["cached-model"], 1u64)
         assert setup.ModelStore.cached("endpoint-1") == ["cached-model"]
-        accounts.AccountCleanup.forget_recipes(["endpoint-1".clone()], ["recipe-1".clone()])
+        accounts.AccountCleanup.forget_recipes(["endpoint-1"], ["recipe-1"])
         let keys: Vec<str> = ForgotKeys.keys()
         assert keys.len() == 1u64 && keys[0] == "endpoint-1"
         assert setup.ModelStore.cached("endpoint-1").len() == 0u64

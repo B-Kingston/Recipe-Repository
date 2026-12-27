@@ -5,6 +5,7 @@ namespace aiworker;
 
 priv fn db_web(what: str, e: sql.Error) -> web.Error { base.db_error(what, e) }
 
+@derive(Copy)
 priv enum NotConfiguredKind {
     Ai
     Cleaner
@@ -244,7 +245,7 @@ priv fn log_response(info: CallInfo, attempt: u64, elapsed_ms: u64, response: st
 priv fn failure_code(e: llm.Error) -> str {
     match e.kind {
         .Auth => aiwire.CODE_AUTH.clone(),
-        .PrivateAddress => "address".clone(),
+        .PrivateAddress => "address",
         .Config => aiwire.CODE_CONFIGURATION.clone(),
         .Input => aiwire.CODE_INPUT.clone(),
         .Output => if e.retryable { aiwire.CODE_OUTPUT.clone() } else { aiwire.CODE_WORKER.clone() },

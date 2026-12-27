@@ -204,10 +204,10 @@ printf '%s\n' "$line" >> "$log"
 id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '{"id":%s,"ok":true,"result":{"text":"chop the onions","segments":[{"start":0.5,"end":1.5,"text":" chop the onions "},{"start":-1,"text":"bad"}]}}\n' "$id"
 "#
-    let spec: WorkerSpec = WorkerSpec { label: "transcription", program: "/bin/sh", args: ["-c", script.clone(), "sh", std.path.join(root.clone(), "req.log")], max_response_bytes: 4096u64 }
+    let spec: WorkerSpec = WorkerSpec { label: "transcription", program: "/bin/sh", args: ["-c", script, "sh", std.path.join(root.clone(), "req.log")], max_response_bytes: 4096u64 }
     let env: MediaEnvValues = MediaEnvValues {
-        temp_dir: root.clone(), cookies_file: Option.None, whisper_model: "tiny".clone(),
-        whisper_task: "translate".clone(), thumbnails_enabled: true, ytdlp: "yt-dlp".clone(),
+        temp_dir: root.clone(), cookies_file: Option.None, whisper_model: "tiny",
+        whisper_task: "translate", thumbnails_enabled: true, ytdlp: "yt-dlp",
     }
     provide {
         std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
@@ -219,7 +219,7 @@ printf '{"id":%s,"ok":true,"result":{"text":"chop the onions","segments":[{"star
         defer { let _ = try { std.sys.Fs.remove_tree(root.clone())? } catch { std.sys.IoError { .. } => () } }
         let warnings: Vec<str> = Vec.new()
         let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), 20_000_000_000u64)
-        let transcript: Transcript = transcribe_audio("/tmp/audio.wav".clone(), mut warnings, deadline)
+        let transcript: Transcript = transcribe_audio("/tmp/audio.wav", mut warnings, deadline)
         assert transcript.text == "chop the onions"
         assert transcript.segments.len() == 1u64
         assert transcript.segments[0].start_seconds == 0.5f64
@@ -247,7 +247,7 @@ IFS= read -r line
 id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
 printf '{"id":%s,"ok":true,"result":{"frames":[{"text":"cup flour"}]}}\n' "$id"
 "#
-    let spec: WorkerSpec = WorkerSpec { label: "OCR", program: "/bin/sh", args: ["-c", script.clone()], max_response_bytes: 4096u64 }
+    let spec: WorkerSpec = WorkerSpec { label: "OCR", program: "/bin/sh", args: ["-c", script], max_response_bytes: 4096u64 }
     provide {
         std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, proc.Observer.Silent,
         web.Jobs.Memory, web.JobHooks.None, MediaEnv.Default, Workers.TestSpec(spec.clone(), spec),

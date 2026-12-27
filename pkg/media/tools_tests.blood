@@ -279,9 +279,9 @@ test "the_frame_budget_counts_only_the_frames" {
 // A configured but missing cookie file warns with the exact text and adds no flag.
 test "missing media cookies file adds the exact warning and no flag" {
     let env: MediaEnvValues = MediaEnvValues {
-        temp_dir: "/tmp".clone(), cookies_file: Option.Some { value: "/tmp/kr-no-such-cookies-file".clone() },
-        whisper_model: "base".clone(), whisper_task: "transcribe".clone(),
-        thumbnails_enabled: true, ytdlp: "yt-dlp".clone(),
+        temp_dir: "/tmp", cookies_file: Option.Some { value: "/tmp/kr-no-such-cookies-file" },
+        whisper_model: "base", whisper_task: "transcribe",
+        thumbnails_enabled: true, ytdlp: "yt-dlp",
     }
     provide { std.sys.Host, MediaEnv.Fixed(env) } {
         let args: Vec<str> = Vec.new()

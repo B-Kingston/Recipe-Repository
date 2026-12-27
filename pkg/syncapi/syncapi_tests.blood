@@ -235,7 +235,7 @@ test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_dev
         assert name == "Phone"
         assert stored_hash == web.token_hash(token.clone()) && stored_hash != token
         assert web.LiveTokens.has(.Device, stored_hash.clone())
-        assert web.LiveTokens.owner(.Device, stored_hash.clone()) == .Some("u1".clone())
+        assert web.LiveTokens.owner(.Device, stored_hash.clone()) == .Some("u1")
 
         let again: http.TestRes = http.call_exchange(pair_request(code.clone(), ""))
         assert again.status == 401u16 && jv_str(json_of(again), "code") == "bad_code"
@@ -1067,7 +1067,7 @@ test "over-limit push returns upstream's plain 413 text and login adds a live de
         let token: str = jv_str(json_of(login), "token")
         let hash: str = web.token_hash(token.clone())
         assert web.LiveTokens.has(.Device, hash.clone())
-        assert web.LiveTokens.owner(.Device, hash.clone()) == .Some("u1".clone())
+        assert web.LiveTokens.owner(.Device, hash.clone()) == .Some("u1")
         let big: str = "{\"docs\":[]}"
         big.push(std.text.repeat(" ", 70_000u64))
         let upl: http.TestRes = http.call_exchange(post_raw("/v1/push", .None, .Some(token.clone()), .Some("application/json"), big))

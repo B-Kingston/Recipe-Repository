@@ -205,10 +205,10 @@ priv fn check_endpoint_impl(endpoint: settings.Endpoint) -> aiwire.LoginCheck ne
                 std.log.Field.Str("status", "auth".clone()),
             ])
             try { settings.mark_login_refused(settings.Login.Endpoint { id: endpoint.id.clone() }, true)? } catch { e => fail db_web("recording a refused login", e) }
-            .Refused { code: aiwire.CODE_AUTH.clone(), message: "The provider refused that API key.".clone() }
+            .Refused { code: aiwire.CODE_AUTH.clone(), message: "The provider refused that API key." }
         },
-        .Unverified => .Failed { code: "worker".clone(), message: "The server answered; the key itself could not be checked.".clone() },
-        .Failed => .Failed { code: "worker".clone(), message: "The API key could not be checked right now.".clone() },
+        .Unverified => .Failed { code: "worker", message: "The server answered; the key itself could not be checked." },
+        .Failed => .Failed { code: "worker", message: "The API key could not be checked right now." },
     }
 }
 

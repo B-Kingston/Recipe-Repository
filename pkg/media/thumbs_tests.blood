@@ -354,7 +354,7 @@ test "a nan sample time is never spaced" {
 // R4 mutation regression: production crop arguments use the candidate's timestamp.
 test "thumbnail crop arguments seek to the sample timestamp" {
     let sample = scored(2.5f64, 1.0f32, 10u8)
-    let args: Vec<str> = thumbnail_crop_args(sample, "video.mp4".clone(), "out.jpg".clone(), 600u32, 10u32, 20u32)
+    let args: Vec<str> = thumbnail_crop_args(sample, "video.mp4", "out.jpg", 600u32, 10u32, 20u32)
     assert args.len() == 11u64
     assert args[0u64] == "-ss"
     assert args[1u64] == "2.500"

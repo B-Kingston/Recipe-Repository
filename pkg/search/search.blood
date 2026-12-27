@@ -40,7 +40,7 @@ pub struct Error {
 pub fn Error.text(e: Error) -> str { e.message.clone() }
 
 /// How many recipes `refresh_index` embedded and how many stale ones it left.
-@derive(Eq)
+@derive(Eq, Copy)
 pub struct RefreshOutcome {
     pub refreshed: u64,
     pub remaining: u64,

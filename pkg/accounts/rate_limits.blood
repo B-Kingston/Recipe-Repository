@@ -274,7 +274,7 @@ pub layer RateLimits.Memory: RateLimits needs { std.sys.Clock, std.sys.Random } 
     fn record_and_count(key: LimitKey) -> u64 {
         std.sync.Mutex.with<std.SecureMap<LimitKey, Vec<u64>>, u64>(hits, |mut m: std.SecureMap<LimitKey, Vec<u64>>| -> u64 {
             hit(mut m, key.clone(), std.sys.Clock.now())
-            match m.get_cloned(key) { .Some(times) => times.len(), .None => 0u64 }
+            match m.get_view(key) { .Some(times) => times.len(), .None => 0u64 }
         })
     }
 
