@@ -75,7 +75,7 @@ pub fn record_version(user_id: str, recipe_id: str, label: str) -> () needs { sq
 }
 
 /// Deletes a recipe and its frame candidates; NotFound for another owner's recipe.
-pub fn delete_recipe(user_id: str, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn delete_recipe(user_id: str, id: str) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             if !owner_has_recipe(user_id, id)? { fail sql.Error.NotFound }
@@ -153,7 +153,7 @@ pub fn update_block(
     changed
 }
 
-priv fn find_block(user_id: str, recipe_id: str, id: str) -> recipe.Block needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn find_block(user_id: str, recipe_id: str, id: str) -> recipe.Block needs { sql.Db } fails { sql.Error } {
     if !owner_has_recipe(user_id, recipe_id)? { fail sql.Error.NotFound }
     let row = sql.query_one<BlockRow>(
         "SELECT id,section,position,text,quantity,unit,optional FROM recipe_blocks WHERE id=? AND recipe_id=?",
@@ -181,7 +181,7 @@ priv fn save_block_edit(user_id: str, recipe_id: str, block: recipe.Block, text:
     ()
 }
 
-priv fn block_edit_differs(recipe_id: str, block: recipe.Block, text: str, form: BlockEdit) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn block_edit_differs(recipe_id: str, block: recipe.Block, text: str, form: BlockEdit) -> bool needs { sql.Db } fails { sql.Error } {
     if text != block.text || form.optional != block.optional() {
         return true
     }
@@ -262,7 +262,7 @@ pub fn delete_block(user_id: str, recipe_id: str, block_id: str) -> () needs { s
 }
 
 /// Inserts a recipe's ingredients and steps with their ingredient lines; returns step ids.
-pub fn insert_blocks(recipe_id: str, ingredients: [recipe.SnapshotIngredient], steps: [recipe.SnapshotStep]) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn insert_blocks(recipe_id: str, ingredients: [recipe.SnapshotIngredient], steps: [recipe.SnapshotStep]) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let ids = sql.tx_write(|mut tx: sql.Tx| -> Vec<str> {
         provide { sql.InTx(tx.id()) } {
             insert_blocks_body(recipe_id, ingredients, steps)?
@@ -271,7 +271,7 @@ pub fn insert_blocks(recipe_id: str, ingredients: [recipe.SnapshotIngredient], s
     ids
 }
 
-priv fn insert_blocks_body(recipe_id: str, ingredients: [recipe.SnapshotIngredient], steps: [recipe.SnapshotStep]) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn insert_blocks_body(recipe_id: str, ingredients: [recipe.SnapshotIngredient], steps: [recipe.SnapshotStep]) -> Vec<str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let pos: i64 = 0i64
     for ingredient in ingredients {
         insert_ingredient(recipe_id, pos, ingredient)?
@@ -288,7 +288,7 @@ priv fn insert_blocks_body(recipe_id: str, ingredients: [recipe.SnapshotIngredie
     step_ids
 }
 
-priv fn insert_ingredient(recipe_id: str, position: i64, ingredient: recipe.SnapshotIngredient) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn insert_ingredient(recipe_id: str, position: i64, ingredient: recipe.SnapshotIngredient) -> () needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let id: str = fresh_id()?
     let _ = sql.exec(
         "INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional)VALUES(?,?,'ingredient',?,?,?,?,?)",
@@ -297,7 +297,7 @@ priv fn insert_ingredient(recipe_id: str, position: i64, ingredient: recipe.Snap
     ()
 }
 
-priv fn insert_step(recipe_id: str, position: i64, text: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn insert_step(recipe_id: str, position: i64, text: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let step_id: str = fresh_id()?
     let _ = sql.exec(
         "INSERT INTO recipe_blocks(id,recipe_id,section,position,text)VALUES(?,?,'step',?,?)",
@@ -315,7 +315,7 @@ priv fn insert_sources(recipe_id: str, sources: [recipe.Source]) -> () needs { s
     }
 }
 
-priv fn replace_step_ingredients(step_id: str, value: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn replace_step_ingredients(step_id: str, value: str) -> () needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
             let _ = sql.exec("DELETE FROM recipe_step_ingredients WHERE step_id=?", [sql.text(step_id)])?
@@ -337,12 +337,12 @@ priv fn replace_step_ingredients(step_id: str, value: str) -> () needs { sql.Db,
     ()
 }
 
-priv fn invalidate_chart(recipe_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn invalidate_chart(recipe_id: str) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("UPDATE recipes SET chart_json='' WHERE id=?", [sql.text(recipe_id)])?
     ()
 }
 
-priv fn touch_recipe(recipe_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn touch_recipe(recipe_id: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: str = stamp_now()
     let _ = sql.exec("UPDATE recipes SET updated_at=? WHERE id=?", [sql.text(now), sql.text(recipe_id)])?
     ()
@@ -388,7 +388,7 @@ pub fn write_snapshot(user_id: str, recipe_id: str, snapshot: recipe.Snapshot) -
 }
 
 /// Deletes one saved version; the newest is refused.
-pub fn delete_version(user_id: str, recipe_id: str, version: i64) -> VersionDeleteOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn delete_version(user_id: str, recipe_id: str, version: i64) -> VersionDeleteOutcome needs { sql.Db } fails { sql.Error } {
     let outcome = sql.tx_write(|mut tx: sql.Tx| -> VersionDeleteOutcome {
         provide { sql.InTx(tx.id()) } {
             if !owner_has_recipe(user_id, recipe_id)? { return VersionDeleteOutcome.NotFound }
@@ -409,14 +409,14 @@ pub fn delete_version(user_id: str, recipe_id: str, version: i64) -> VersionDele
 }
 
 /// Shares or unshares a recipe; leaves updated_at and history alone.
-pub fn set_recipe_shared(user_id: str, id: str, shared: bool) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn set_recipe_shared(user_id: str, id: str, shared: bool) -> () needs { sql.Db } fails { sql.Error } {
     let done: i64 = sql.exec("UPDATE recipes SET shared=? WHERE user_id=? AND id=?", [sql.bool(shared), sql.text(user_id), sql.text(id)])?
     if done == 0i64 { fail sql.Error.NotFound }
     ()
 }
 
 /// Pins a recipe to a folder and cuisine; leaves updated_at and history alone.
-pub fn set_recipe_pin(user_id: str, id: str, folder: str, cuisine: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn set_recipe_pin(user_id: str, id: str, folder: str, cuisine: str) -> () needs { sql.Db } fails { sql.Error } {
     let done: i64 = sql.exec("UPDATE recipes SET folder=?,cuisine=? WHERE user_id=? AND id=?", [sql.text(folder), sql.text(cuisine), sql.text(user_id), sql.text(id)])?
     if done == 0i64 { fail sql.Error.NotFound }
     ()

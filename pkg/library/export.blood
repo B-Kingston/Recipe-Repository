@@ -269,7 +269,7 @@ priv fn insert_recipe(user_id: str, recipe: RecipeData) -> str needs { sql.Db, s
 }
 
 /// Inserts an imported recipe's chat rows and notes, remapping note chat links.
-priv fn insert_conversation(user_id: str, recipe_id: str, recipe: RecipeData) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn insert_conversation(user_id: str, recipe_id: str, recipe: RecipeData) -> () needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let chat_ids: Vec<str> = []
     let chats = recipe.chat.clone()
     for message in move chats {

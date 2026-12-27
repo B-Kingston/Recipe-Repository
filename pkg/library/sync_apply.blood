@@ -8,7 +8,7 @@ priv struct ExistingVersionRow { priv recipe_id: str, priv user_id: str }
 priv struct ExistingNoteRow { priv user_id: str, priv recipe_id: str }
 
 /// Writes a recipe document; Invalid carries the /v1 refusal message.
-pub fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn apply_synced_recipe(tx: sql.Tx, user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Random } fails { sql.Error } {
     provide { sql.InTx(tx.id()) } {
         apply_synced_recipe_body(user_id, synced)?
     }
@@ -23,7 +23,7 @@ priv fn claimed_elsewhere(ids: [str], recipe_id: str) -> bool needs { sql.Db } f
     false
 }
 
-priv fn apply_synced_recipe_body(user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+priv fn apply_synced_recipe_body(user_id: str, synced: SyncedRecipe) -> SyncApplyOutcome needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let owner: Option<OwnerOnlyRow> = sql.query_opt<OwnerOnlyRow>("SELECT user_id FROM recipes WHERE id=?", [sql.text(synced.id)])?
     if owner is .Some(row) && row.user_id != user_id {
         return SyncApplyOutcome.Invalid("That recipe belongs to another account.")
