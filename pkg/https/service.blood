@@ -27,11 +27,6 @@ pub fn send(req: Request) -> Response needs { Https } fails { Error } {
     Https.send(req, Option<std.tasks.CancelToken>.None)?
 }
 
-/// One single-hop request with an explicit cross-thread cancellation token.
-pub fn send_with_cancel(req: Request, cancel: std.tasks.CancelToken) -> Response needs { Https } fails { Error } {
-    Https.send(req, Option.Some(cancel))?
-}
-
 /// Follows up to `max_redirects` redirects (`301`/`302`/`303`/`307`/`308`). Redirects to any
 /// scheme other than http/https, or from https down to http, fail. Sensitive headers are stripped
 /// on cross-origin hops; 303 and 301/302 POST become GET without body. One deadline covers every

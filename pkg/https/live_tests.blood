@@ -209,7 +209,7 @@ test "live strict public host TLS pool redirects limits and timeouts" {
                     assert pr.text()? == "POST|hdr|payload"
                     assert pr.header("x-echo-method") == .Some("POST")
 
-                    let hr: Response = send(Request.head("$base/head"))?
+                    let hr: Response = send(Request { method: Method.Head, url: "$base/head" })?
                     assert hr.status == 200u16
                     assert hr.body.len() == 0u64
                     assert hr.header("x-head") == .Some("yes")
@@ -355,7 +355,7 @@ test "live local allow_private path enforces cap and handles cancellation from a
                 std.tasks.CancelSource.cancel(peer)
             }
             let res: Result<Response, Error> = try {
-                let r: Response = send_with_cancel(Request.get(slow).allow_private(), tok)?
+                let r: Response = Https.send(Request.get(slow).allow_private(), Option.Some(tok))?
                 Result.Ok(r)
             } catch {
                 err => Result.Err(err)
@@ -659,7 +659,7 @@ test "live cancellation path refuses private addresses enforces cap and cancels 
         let src1: std.tasks.CancelSource = std.tasks.CancelSource.new()
         let tok1: std.tasks.CancelToken = src1.token()
         let refused: bool = try {
-            let _ = send_with_cancel(Request.get("$plain/ok"), tok1)?; false
+            let _ = Https.send(Request.get("$plain/ok"), Option.Some(tok1))?; false
         } catch {
             Error.PrivateAddress => true,
             e => { assert false; let _ = e; false },
@@ -671,7 +671,7 @@ test "live cancellation path refuses private addresses enforces cap and cancels 
         let tok2: std.tasks.CancelToken = src2.token()
         let cap_start: u64 = std.sys.Clock.now()
         let capped: bool = try {
-            let _ = send_with_cancel(Request.get("$plain/huge-stream").allow_private().with_max_response_bytes(2048u64), tok2)?; false
+            let _ = Https.send(Request.get("$plain/huge-stream").allow_private().with_max_response_bytes(2048u64), Option.Some(tok2))?; false
         } catch {
             Error.BodyTooLarge { seen, max } => seen > 2048u64 && max == 2048u64,
             e => { assert false; let _ = e; false },
@@ -696,7 +696,7 @@ test "live cancellation path refuses private addresses enforces cap and cancels 
                 std.tasks.CancelSource.cancel(peer3)
             }
             let res: Result<Response, Error> = try {
-                let r: Response = send_with_cancel(Request.get("$plain/slow-body").allow_private(), tok3)?
+                let r: Response = Https.send(Request.get("$plain/slow-body").allow_private(), Option.Some(tok3))?
                 Result.Ok(r)
             } catch {
                 err => Result.Err(err)

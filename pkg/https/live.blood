@@ -1,45 +1,5 @@
 namespace https;
 
-/// Live `Https` layer over `pkg/http`.
-///
-/// Wire it at a root with `std.sys.Host`, `std.tasks.PoolTasks`, `http.DnsLookup`, `http.tls.Live`,
-/// a pooled `http.Client` (`http.Client.Reactor(https.strict_client_config())`), and this layer:
-///
-///     provide {
-///         std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live,
-///         http.Client.Reactor(https.strict_client_config()), Https.Live,
-///     } { ... }
-///
-/// Requests that do not set `allow_private_ips` are refused by `pkg/http` after DNS resolution
-/// when any resolved address is non-global; there is no second lookup here, so slow DNS is
-/// charged once and the dialled address is always the one checked. Normal requests use the
-/// configured `http.Client` (strict configuration disables idle reuse so a server-closed
-/// connection can never swallow a POST/PUT/DELETE). Requests with `allow_private_ips` use a
-/// one-shot `http.ClientFetch` with private access enabled. Requests with an explicit
-/// cancellation token use `HttpStream` with that token (one-shot exchange, cancelled promptly
-/// from another thread). Certificate verification is never configurable and is always on.
-/// Prefer `Https.StrictLive` unless tests supply a custom client deliberately.
-pub layer Https.Live: Https
-    needs {
-        http.Client,
-        std.sys.Net,
-        std.sys.Clock,
-        std.sys.Poll,
-        std.sys.Random,
-        std.sys.TlsRoots,
-        http.HostLookup,
-        std.tasks.Tasks,
-    } {
-    let roots_state: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-
-    fn send(req: Request, cancel: Option<std.tasks.CancelToken>) -> Response fails { Error } {
-        let cur: Request = req
-        cur.url = canonical_url(cur.url)?
-        ensure_tls_roots(cur.url, roots_state)?
-        dispatch_live(cur, cancel)?
-    }
-}
-
 /// One self-contained safe layer: owns the strict `http.Client.Reactor` (no caller-supplied
 /// `http.Client` can weaken private-address checks or accidentally reuse stale connections).
 /// Wiring needs only host/network/poll/random/roots, `http.HostLookup`, and tasks:

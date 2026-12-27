@@ -51,25 +51,9 @@ pub struct Request {
 
 pub fn Request.get(move url: str) -> Request { Request { url } }
 pub fn Request.post(move url: str, move body: Vec<u8>) -> Request { Request { method: Method.Post, url, body } }
-pub fn Request.put(move url: str, move body: Vec<u8>) -> Request { Request { method: Method.Put, url, body } }
-pub fn Request.delete(move url: str) -> Request { Request { method: Method.Delete, url } }
-pub fn Request.patch(move url: str, move body: Vec<u8>) -> Request { Request { method: Method.Patch, url, body } }
-pub fn Request.head(move url: str) -> Request { Request { method: Method.Head, url } }
-pub fn Request.options(move url: str) -> Request { Request { method: Method.Options, url } }
 
 pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
     r.headers.push(Header.text(name, value))
-    r
-}
-
-pub fn Request.with_body(move r: Request, move body: Vec<u8>) -> Request {
-    r.body = move body
-    r
-}
-
-pub fn Request.with_text_body(move r: Request, text: str) -> Request {
-    r.body = []
-    r.body.push_str(text)
     r
 }
 
@@ -110,32 +94,6 @@ pub fn Response.header(r: Response, name: str) -> Option<str> {
         }
     }
     Option.None
-}
-
-/// Raw bytes of the first matching header value.
-pub fn Response.header_bytes(r: Response, name: str) -> Option<[u8]> from { r } {
-    for i in 0..r.headers.len() {
-        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
-            return Option.Some(r.headers[i].value.view_of())
-        }
-    }
-    Option.None
-}
-
-/// All matching header values in order, decoded as UTF-8 (non-UTF-8 values are skipped).
-pub fn Response.header_all(r: Response, name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..r.headers.len() {
-        if std.text.eq_ignore_ascii_case(r.headers[i].name, name) {
-            let value: Option<str> = try {
-                Option.Some(std.text.from_utf8_slice(r.headers[i].value.view_of())?)
-            } catch {
-                std.Malformed { .. } => Option.None,
-            }
-            if value is .Some(v) { out.push(v) }
-        }
-    }
-    out
 }
 
 /// Decoded body text (validates UTF-8).

@@ -52,7 +52,7 @@ test "stub layer returns status headers body and records method URL headers" {
         let seen: Vec<Request> = StubCtrl.requests()
         assert seen[0u64].method is Method.Get
         assert header_value(seen[0u64], "x-send") == .Some("yes")
-        assert resp.header_bytes("x-one") is .Some { .. }
+        assert resp.header("x-one") is .Some(_)
     }
 }
 
@@ -115,7 +115,7 @@ test "stub redirects follow callback can stop and 303 turns POST into GET" {
             matcher: StubMatch.Exact { url: "https://example.test/put-kept" },
             reply: test_reply(200u16, [], "kept"),
         })
-        let put_req: Request = Request.put("https://example.test/put", [])
+        let put_req: Request = Request { method: Method.Put, url: "https://example.test/put" }
             .with_header("Content-Type", "application/json")
             .with_text_body("payload")
         let put_resp: Response = send_following(put_req, 5u32)?

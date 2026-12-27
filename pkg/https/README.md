@@ -7,13 +7,11 @@ Outgoing HTTP(S) client service over `pkg/http` (`http.Client`, `http.ClientFetc
 
 - `https.Https` — `send(req, cancel: Option<CancelToken>) -> Response fails { Error }`, one hop.
 - `https.send(req)` — no redirect following; a 3xx is returned as the response.
-- `https.send_with_cancel(req, token)` — explicit cross-thread cancellation.
 - `https.send_following(req, max_redirects)` — follows 301/302/303/307/308 with strict defaults.
 - `https.send_approved(req, max, approve: RedirectHop -> bool)` — invokes the callback per hop;
   false stops and returns the current 3xx response. `send_approved_cancel` adds cancellation.
   `RedirectHop.previous` is 1 on the first redirect (like reqwest `attempt.previous().len()`).
 - `https.Https.Stub(config)` + `https.StubCtrl` — deterministic in-memory test layer.
-- `https.Https.Live` — live layer over a caller-supplied `http.Client`.
 - `https.Https.StrictLive` — self-contained live layer; owns its strict `http.Client.Reactor`
   so a caller cannot wire an allow-private or stale-pool client by mistake.
 - `https.strict_client_config()` — strict `http.ClientReactorConfig`: cleartext permitted,
@@ -44,8 +42,7 @@ RFC 3986 request-target check additionally percent-encodes a few WHATWG-literal 
 Default `User-Agent` is the neutral `DEFAULT_USER_AGENT` (`Recipe Repository/1.0`) unless the
 caller sets a `User-Agent` header. The Rust app sets
 `Recipe Repository/1.0 (recipe video importer)` only for the media page-metadata client, so that
-client must pass `https.MEDIA_USER_AGENT` explicitly (other callers pass their own, e.g.
-`resend-rs/0.19.0` for mail). `pkg/http` always emits a `User-Agent` header (it cannot omit it)
+client must pass `https.MEDIA_USER_AGENT` explicitly (other callers pass their own). `pkg/http` always emits a `User-Agent` header (it cannot omit it)
 and defaults a body to `application/octet-stream` if no `Content-Type` is given.
 
 ## Wiring
@@ -58,15 +55,10 @@ provide {
 } { ... }
 ```
 
-`Https.Live` remains available for tests/mocks; it needs `http.Client`,
-`std.sys.Net`, `Clock`, `Poll`, `Random`, `TlsRoots`, `http.HostLookup`, and
-`std.tasks.Tasks`, and should be given `http.Client.Reactor(https.strict_client_config())`
-and the same ambient layers. `Https.Live` remembers only successful TLS-root reads per layer (a failed/missing
-CA read is retried on the next HTTPS request), and start-up may also call
-`https.check_tls_roots()`. Default requests (`allow_private_ips: false`) rely on
+Start-up may also call `https.check_tls_roots()`. Default requests (`allow_private_ips: false`) rely on
 `pkg/http`'s post-DNS private-address check for the address actually dialled; `allow_private_ips:
 true` uses a one-shot `http.ClientFetch` with private access enabled; cancellation tokens use
-`HttpStream` with the token. `TestNet`/`TestLookup`/`SlowTestLookup` in `live_support_tests.blood`
+`HttpStream` with the token. `Https.Live`, over a caller-supplied `http.Client`, is test-only. `TestNet`/`TestLookup`/`SlowTestLookup` in `live_support_tests.blood`
 exercise the strict paths against loopback.
 
 ## Resolver and limits
