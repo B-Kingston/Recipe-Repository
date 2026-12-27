@@ -6,10 +6,6 @@ priv fn j(text: str) -> std.json.Value {
     parse_json(text) ?? .Null
 }
 
-priv fn bytes(text: str) -> Vec<u8> {
-    std.bytes.of_str(text)
-}
-
 // src/tests/settings.rs: only_the_native_apis_keep_grounded_search
 test "only_the_native_apis_keep_grounded_search" {
     let openai: str = "https://api.openai.com/v1"

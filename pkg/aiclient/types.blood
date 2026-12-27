@@ -26,7 +26,7 @@ pub fn SearchError.new(message: str, auth: bool) -> SearchError {
 
 /// One recipe-generation call: the host already built system_prompt with the
 /// schema and units; this layer adds the recipePrompt tail, calls the model and
-/// validates/normalizes the reply like the Node worker.
+/// validates/normalizes the reply.
 pub struct GenerateInput {
     pub model: str
     pub prompt: str
@@ -58,7 +58,7 @@ pub struct ChatAnswer {
     pub offer: str = ""
 }
 
-/// The chat turn's full result (Node ChatResponse fields).
+/// The chat turn's full result.
 pub struct ChatOutcome {
     pub reply: str
     pub label: str

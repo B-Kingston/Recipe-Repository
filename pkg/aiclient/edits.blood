@@ -1,5 +1,5 @@
 /// The recipe chat's edit tools: working-copy edits that never touch the saved
-/// recipe. Port of pi/recipe-edits.ts, keeping each item's `from` origin.
+/// recipe. Each item keeps its `from` origin.
 namespace aiclient;
 
 priv const STEP_PREVIEW_CHARS: u64 = 90u64;
@@ -8,7 +8,7 @@ priv fn ingredient_lines_schema() -> std.json.Value {
     string_array_schema("The ingredient lines this step lists, each as quantity, unit, and name, e.g. \"200 g butter\".")
 }
 
-/// Schema definitions for the edit tools, in pi/recipe-edits.ts order.
+/// Schema definitions for the edit tools.
 priv fn edit_tools() -> Vec<llm.Tool> {
     let position: str = "The ingredient's number in the current list."
     let step_position: str = "The step's number in the current method."

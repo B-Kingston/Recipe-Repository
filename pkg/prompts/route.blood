@@ -38,37 +38,6 @@ pub fn prompt_link(word: str) -> Option<view str> {
     }
 }
 
-priv fn join_words(words: Vec<str>) -> str {
-    let out: str = ""
-    let i: u64 = 0
-    while i < words.len() {
-        if i > 0 { out.push(" ") }
-        out.push(words[i].clone())
-        i += 1
-    }
-    out
-}
-
-priv fn join_lines(lines: Vec<str>) -> str {
-    let out: str = ""
-    let i: u64 = 0
-    while i < lines.len() {
-        if i > 0 { out.push("\n") }
-        out.push(lines[i].clone())
-        i += 1
-    }
-    out
-}
-
-priv fn vec_str_contains(v: Vec<str>, wanted: str) -> bool {
-    let i: u64 = 0
-    while i < v.len() {
-        if v[i] == wanted { return true }
-        i += 1
-    }
-    false
-}
-
 /// Sorts the links in a prompt as the Add recipe card's slips do: a link
 /// `canonical_social_url` accepts is a video, any other is a page for the recipe model.
 /// The video link can sit anywhere in the text; the same video pasted twice counts once.
@@ -96,20 +65,20 @@ pub fn route_prompt(prompt: str) -> PromptRoute {
             }
             match video_opt {
                 .Some(video) => {
-                    if !vec_str_contains(videos, video) { videos.push(video) }
+                    if !videos.contains(video.clone()) { videos.push(video) }
                 },
                 .None => kept.push(word),
             }
             wi += 1
         }
-        if !kept.is_empty() { lines.push(join_words(kept)) }
+        if !kept.is_empty() { lines.push(std.text.join(kept, " ")) }
         li += 1
     }
     let count: u64 = videos.len()
     if count == 0 {
         PromptRoute.Research
     } else if count == 1 {
-        PromptRoute.Video { url: videos[0].clone(), notes: join_lines(lines) }
+        PromptRoute.Video { url: videos[0].clone(), notes: std.text.join(lines, "\n") }
     } else {
         PromptRoute.TooManyVideos(count)
     }

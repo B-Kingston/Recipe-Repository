@@ -46,11 +46,10 @@ priv fn js_number_string(v: std.json.Value) -> Option<str> {
     std.text.push_f64_shortest_compact(mut raw, mag)
     let start: u64 = 0u64
     let e_pos: u64 = raw.len()
-    let has_e: bool = false
-    for i in start..raw.len() {
+    let has_e: bool = for i in start..raw.len() {
         let b: u8 = raw.byte(i)
-        if b == 'e' || b == 'E' { e_pos = i; has_e = true; break }
-    }
+        if b == 'e' || b == 'E' { e_pos = i; break true }
+    } else { false }
     let exp_part: i64 = 0i64
     if has_e {
         let ep: u64 = e_pos + 1u64

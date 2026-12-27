@@ -116,18 +116,7 @@ priv fn timed_transcript(segments: Vec<mediatext.TranscriptSegment>) -> Option<s
         }
         i += 1
     }
-    if lines.is_empty() {
-        Option.None
-    } else {
-        let out: str = ""
-        let j: u64 = 0
-        while j < lines.len() {
-            if j > 0 { out.push("\n") }
-            out.push(lines[j].clone())
-            j += 1
-        }
-        Option.Some(out)
-    }
+    if lines.is_empty() { Option.None } else { Option.Some(std.text.join(lines, "\n")) }
 }
 
 /// Builds the user message for the recipe-only cleaner.

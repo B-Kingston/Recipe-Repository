@@ -1,4 +1,4 @@
-/// Error codes, login checks, and decoding generation and chat results.
+/// Error codes, and decoding generation and chat results.
 namespace aiwire;
 
 pub const CODE_AUTH: str = "auth";
@@ -6,19 +6,6 @@ pub const CODE_CONFIGURATION: str = "configuration";
 pub const CODE_INPUT: str = "input";
 pub const CODE_OUTPUT: str = "output";
 pub const CODE_WORKER: str = "worker";
-/// What a Settings login check found.
-@derive(Eq)
-pub enum LoginCheck {
-    Works
-    Refused {
-        code: str
-        message: str
-    }
-    Failed {
-        code: str
-        message: str
-    }
-}
 
 /// The parsed recipe-generation reply after normalization.
 pub struct GeneratedReply {

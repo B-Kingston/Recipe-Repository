@@ -597,7 +597,7 @@ priv fn openai_minimal_options(ep: settings.Endpoint) -> openai.Options {
     options
 }
 
-priv fn execute_generate(prep: GeneratePrepared) -> GenerateReply needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
+priv fn execute_generate(prep: GeneratePrepared) -> GenerateReply needs { https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
     if prep.info.endpoint.spec == "anthropic" {
         return provide { claude.Api(claude_options(prep.info.endpoint)) } { generate_with_model(prep)? }
     }
@@ -608,7 +608,7 @@ priv fn execute_generate(prep: GeneratePrepared) -> GenerateReply needs { base.S
     provide { openai.Chat(options) } { generate_with_model(prep)? }
 }
 
-priv fn execute_chat(prep: ChatPrepared) -> aiwire.ChatReply needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
+priv fn execute_chat(prep: ChatPrepared) -> aiwire.ChatReply needs { https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
     if prep.info.endpoint.spec == "anthropic" {
         return provide { claude.Api(claude_options(prep.info.endpoint)) } { chat_with_model(prep)? }
     }
@@ -619,7 +619,7 @@ priv fn execute_chat(prep: ChatPrepared) -> aiwire.ChatReply needs { base.Settin
     provide { openai.Chat(options) } { chat_with_model(prep)? }
 }
 
-priv fn execute_clean(prep: CleanPrepared) -> str needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
+priv fn execute_clean(prep: CleanPrepared) -> str needs { https.Https, std.sys.Clock, std.tasks.Tasks, sql.Db, std.Log, web.Jobs } fails { web.Error } {
     if prep.info.endpoint.spec == "anthropic" {
         return provide { claude.Api(claude_options(prep.info.endpoint)) } { clean_with_model(prep)? }
     }
@@ -635,7 +635,7 @@ priv fn list_models_once() -> Result<Vec<str>, llm.Error> needs { llm.Model } {
     got
 }
 
-priv fn list_endpoint_models(ep: settings.Endpoint) -> Result<Vec<str>, llm.Error> needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
+priv fn list_endpoint_models(ep: settings.Endpoint) -> Result<Vec<str>, llm.Error> needs { https.Https, std.sys.Clock, std.tasks.Tasks } {
     if ep.spec == "anthropic" {
         return provide { claude.Api(claude_options(ep)) } { list_models_once() }
     }
@@ -676,7 +676,7 @@ priv fn check_openrouter_key(endpoint: settings.Endpoint) -> setup.LoginCheck ne
 /// key, so use its authenticated /api/v1/key call; the other built-in
 /// providers' documented model lists require the key; custom servers are
 /// reported Unverified when their public listing answers.
-priv fn check_endpoint_key(endpoint: settings.Endpoint) -> setup.LoginCheck needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
+priv fn check_endpoint_key(endpoint: settings.Endpoint) -> setup.LoginCheck needs { https.Https, std.sys.Clock, std.tasks.Tasks } {
     if setup.is_openrouter_endpoint(endpoint) {
         return check_openrouter_key(endpoint)
     }
@@ -688,7 +688,7 @@ priv fn check_endpoint_key(endpoint: settings.Endpoint) -> setup.LoginCheck need
 }
 
 /// The Settings/onboarding endpoint model probe (`setup.EndpointModels`).
-pub layer EndpointModels.Live: setup.EndpointModels needs { base.Settings, https.Https, std.sys.Clock, std.tasks.Tasks } {
+pub layer EndpointModels.Live: setup.EndpointModels needs { https.Https, std.sys.Clock, std.tasks.Tasks } {
     fn ready() -> bool { true }
     fn list_models(endpoint: settings.Endpoint) -> Result<Vec<str>, setup.ModelProbeError> {
         match list_endpoint_models(endpoint) {

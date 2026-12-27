@@ -33,9 +33,9 @@ Every layer below has `ready() == true`; the default/missing/test layers return
 | `accounts.GroupInfo` (`accounts/hooks.blood`) | List group members who borrow the account's AI logins (delete warning) | `groups.GroupInfoHook` | `groups/hooks.blood` |
 | `accounts.OnboardingCheck` (`accounts/hooks.blood`) | Decide whether sign-in lands on `/onboarding` | `setup.OnboardingCheck.ApiKey` | `setup/onboarding.blood` |
 | `accounts.DeviceSessions` (`accounts/hooks.blood`) | Revoke device tokens and pairing codes on password/account changes | `accounts.DeviceSessions.Database` | `accounts/hooks.blood` |
-| `accounts.AccountCleanup` (`accounts/hooks.blood`) | Drop deleted-account state from in-memory services; chains in provide order | `AiAccountCleanup` → `MediaAccountCleanup` → `AccountCleanup.Live` | `app/media_hooks.blood` + `web.Jobs.forget_owner`, `mediapages.forget_account_runs`, `setup.ModelStore.forget`, `aiworker.Worker.forget_models` |
+| `accounts.AccountCleanup` (`accounts/hooks.blood`) | Drop deleted-account state from in-memory services; chains in provide order | `AiAccountCleanup` → `MediaAccountCleanup` → `AccountCleanup.Live` | `app/media_hooks.blood` + `web.Jobs.forget_owner`, `mediapages.forget_account_runs`, `setup.ModelStore.forget` |
 | `groups.SettingsPage` (`groups/feature.blood`) | Render the Settings page with the group block and extras | `setup.SettingsPageHandler` | `setup/settings.blood` |
-| `setup.EndpointModels` (`setup/service.blood`) | List models from a configured endpoint/provider and forget a removed endpoint's catalogue | `aiworker.EndpointModels.Live` | `aiworker/live.blood` |
+| `setup.EndpointModels` (`setup/service.blood`) | List the models of a configured endpoint and check its key | `aiworker.EndpointModels.Live` | `aiworker/live.blood` |
 | `setup.DevicesPanel` (`setup/service.blood`) | Settings → Devices data and pairing form | `syncapi.DevicesPanel` | `syncapi/devices.blood` |
 | `search.SearchRuntime` (`search/runtime.blood`) | Search, sorting and folder/cuisine prototypes over `embed` + index store | `search.Library.Live` | `search/runtime.blood` |
 | `photos.PhotoJobs` (`photos/jobs.blood`) | Start recipe thumbnail/moment jobs and advertise capabilities | `MediaPhotoJobs` | `app/media_hooks.blood` + `mediapages` |

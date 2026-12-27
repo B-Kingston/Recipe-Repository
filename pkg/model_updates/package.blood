@@ -1,14 +1,12 @@
 /// `model_updates`: the daily models.dev check for a newer model of each
 /// account's active API endpoint, the library-page notice and its dismiss
-/// route (feature 26), ported from `src/model_updates.rs`. The Pi/npm update
-/// check and subscription models are deliberately left out.
+/// route (feature 26).
 Package {
     name: "model_updates"
     src: "."
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "base", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "scale", source: .Path { path: "../scale" }, caps: [] }
         Dep { name: "settings", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "https", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

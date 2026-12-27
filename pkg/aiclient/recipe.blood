@@ -1,6 +1,5 @@
 /// The recipe work over `llm.Model`: generation, video-evidence cleaning and
-/// the recipe chat with its lookup, search and edit tools. Same prompts, reply
-/// types and validation as pi/recipe-worker.ts.
+/// the recipe chat with its lookup, search and edit tools.
 namespace aiclient;
 
 priv const CHAT_TOOL_ROUNDS: u64 = 8u64;
@@ -9,7 +8,7 @@ priv const CHAT_ROUNDS_OUT_REPLY: str = "I ran out of steps before I could finis
 priv const CHAT_LAST_LOOKUP_NOTE: str = "That was the last lookup or edit. Call answer now with your reply.";
 priv const HOSTED_SEARCH_MAX_USES: u64 = 4u64;
 
-/// The stopped-short checks for generation/cleaning, matching Node's errors.
+/// The stopped-short checks for generation/cleaning.
 priv fn check_generation_stop(reply: llm.Reply, label: str) -> Result<(), llm.Error> {
     match reply.stop {
         .EndTurn | .ToolUse | .StopSequence | .Other { .. } => .Ok(()),

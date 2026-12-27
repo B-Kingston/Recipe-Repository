@@ -1,5 +1,4 @@
-/// Recipe-layer pure parsing and text helpers ported from pi/recipe-worker.ts:
-/// JSON extraction, source verification, chat replies, cleaner evidence and
+/// Recipe-layer pure parsing and text helpers: JSON extraction, source verification, chat replies, cleaner evidence and
 /// the hosted-search prompt.
 namespace aiclient;
 
@@ -341,7 +340,7 @@ priv fn cleaner_list(value: std.json.Value) -> Vec<str> {
                 match direct {
                     .Some(d) => {
                         if js_truthy(d) {
-                            match d { .Str { value } => expanded.push(value.clone()), _ => expanded.push("") }
+                            match d { .Str { value: direct_text } => expanded.push(direct_text.clone()), _ => expanded.push("") }
                         } else {
                             let joined: str = joined_named_parts(item)
                             if !joined.is_empty() { expanded.push(joined) }
