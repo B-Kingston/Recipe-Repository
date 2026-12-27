@@ -1,11 +1,11 @@
-/// Ported `src/tests/sync.rs` route tests, plus hostile input, recorded Android
-/// wire sessions, live streams and pairing guess bounds.
+/// Route tests: pairing, sign-in, sync, blobs, hostile input, recorded Android wire sessions,
+/// live streams and pairing guess bounds.
 namespace syncapi
 
 priv const NOW: str = "2026-01-01T00:00:00+00:00"
 
-priv layer TestQr: syncstore.Qr {
-    fn svg(text: str) -> (u64, str) fails { syncstore.QrError } {
+priv layer TestQr: Qr {
+    fn svg(text: str) -> (u64, str) fails { QrError } {
         (text.len() + 8u64, "M4 4h1v1h-1z")
     }
 }
@@ -23,7 +23,7 @@ priv layer TestPasswords: accounts.Passwords {
     fn verify(password: str, stored: str) -> bool { stored == "test:${password}" }
     fn verify_or_dummy(stored: Option<str>, password: str) -> bool fails { secure.CryptoError } {
         match stored {
-            .Some(stored) => stored == "test:${password}",
+            .Some(kept) => kept == "test:${password}",
             .None => false,
         }
     }
@@ -193,14 +193,7 @@ priv fn wrong_code_not(live: Vec<str>) -> str {
     "9999"
 }
 
-// A compact provider list for route tests.
-// Tests below provide the same layer set inline, as Blood needs `provide` at the test.
-
-// ---------------------------------------------------------------------------
-// Ported src/tests/sync.rs route tests
-// ---------------------------------------------------------------------------
-
-test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_devices" {
+test "pairing_code_is_single_use_and_settings_shows_qr_and_devices" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
@@ -224,6 +217,7 @@ test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_dev
             assert b >= '0' && b <= '9'
         }
         assert html.contains("rrhub:1:http://recipes.local:8080#${code}")
+        assert html.contains("M4 4h1v1h-1z")
 
         let paired: http.TestRes = http.call_exchange(pair_request(code, ""))
         assert paired.status == 200u16
@@ -275,28 +269,7 @@ test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_dev
     }
 }
 
-test "src/tests/sync.rs pairing_codes_are_four_uniform_digits_and_regenerate_on_a_clash" {
-    provide { std.sys.Random.Fixed } {
-        for _ in 0..500u64 {
-            let code: str = syncstore.new_pair_code()?
-            assert code.len() == 4u64 && syncstore.is_pair_code(code)
-        }
-        let taken: Set<str> = Set.new<str>()
-        let _ = taken.insert(web.token_hash("1234"))
-        assert !syncstore.pair_code_available(taken, "1234")
-        assert syncstore.pair_code_available(taken, "0007")
-        let cands: [str; 4] = ["1234", "0007", "1234", "9876"]
-        let idx: u64 = 0u64
-        let chosen: str = syncstore.choose_pair_code(taken, || -> str {
-            let c: str = cands[idx].clone()
-            idx += 1u64
-            c
-        })
-        assert chosen == "0007"
-    }
-}
-
-test "src/tests/sync.rs a_new_pairing_code_replaces_the_accounts_old_code" {
+test "a_new_pairing_code_replaces_the_accounts_old_code" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
@@ -324,7 +297,7 @@ test "src/tests/sync.rs a_new_pairing_code_replaces_the_accounts_old_code" {
     }
 }
 
-test "src/tests/sync.rs wrong_pairing_codes_are_limited_to_five_per_address_in_ten_minutes" {
+test "wrong_pairing_codes_are_limited_to_five_per_address_in_ten_minutes" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
@@ -354,7 +327,7 @@ test "src/tests/sync.rs wrong_pairing_codes_are_limited_to_five_per_address_in_t
     }
 }
 
-test "src/tests/sync.rs twenty_wrong_codes_server_wide_invalidate_every_live_code_and_show_the_notice" {
+test "twenty_wrong_codes_server_wide_invalidate_every_live_code_and_show_the_notice" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
@@ -401,7 +374,7 @@ test "src/tests/sync.rs twenty_wrong_codes_server_wide_invalidate_every_live_cod
     }
 }
 
-test "src/tests/sync.rs login_uses_signin_rate_limits_and_issues_a_device_token" {
+test "login_uses_signin_rate_limits_and_issues_a_device_token" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
@@ -439,7 +412,7 @@ test "src/tests/sync.rs login_uses_signin_rate_limits_and_issues_a_device_token"
     }
 }
 
-test "src/tests/sync.rs device_tokens_are_revoked_by_endpoints_password_change_and_logout_all" {
+test "device_tokens_are_revoked_by_endpoints_password_change_and_logout_all" {
     provide {
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
         accounts.RateLimits.Memory, accounts.GroupLeave.None, accounts.GroupInfo.None, accounts.OnboardingCheck.None,
@@ -526,7 +499,7 @@ priv fn tombstone_json(id: str, kind: str, base_rev: i64) -> str {
     "{\"id\":${std.json.encode<str>(id)},\"kind\":${std.json.encode<str>(kind)},\"baseRev\":$base_rev,\"deleted\":true,\"blobs\":[],\"body\":null}"
 }
 
-test "src/tests/sync.rs pruning_old_tombstones_sets_the_horizon_and_reset_flag" {
+test "pruning_old_tombstones_sets_the_horizon_and_reset_flag" {
     provide {
         web.JobHooks.None, web.Jobs.Memory,
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
@@ -567,7 +540,7 @@ test "src/tests/sync.rs pruning_old_tombstones_sets_the_horizon_and_reset_flag" 
     }
 }
 
-test "src/tests/sync.rs deleting_an_account_empties_all_sync_tables" {
+test "deleting_an_account_empties_all_sync_tables" {
     provide {
         std.sys.Clock.Fixed, SeqRandom, std.Log.Null, sqlite.Memory, TestPasswords,
         accounts.RateLimits.Memory, accounts.GroupLeave.None, accounts.GroupInfo.None, accounts.OnboardingCheck.None,
@@ -918,7 +891,7 @@ test "load_live_tokens loads every device token hash at startup" {
 
 test "production QR layer follows fast_qr geometry with a quiet zone" {
     provide { Qr.Svg } {
-        let (size, path): (u64, str) = syncstore.qr_svg_path("rrhub:1:http://recipes.local:8080#1234")?
+        let (size, path): (u64, str) = Qr.svg("rrhub:1:http://recipes.local:8080#1234")?
         assert size >= 29u64 && (size - 29u64) % 4u64 == 0u64
         assert path.starts_with("M4 4h1v1h-1z")
         assert path.len() > 100u64

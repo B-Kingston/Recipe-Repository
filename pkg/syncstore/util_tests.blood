@@ -1,7 +1,7 @@
-/// Tests for chronological parsing and formatting against the Rust chrono oracle cases.
+/// Timestamp and `Debug` text cases, and helpers the other tests share.
 namespace syncstore
 
-test "timestamp follows chrono rfc3339 parsing and UTC formatting" {
+test "document timestamps parse and format as chrono rfc3339" {
     let cases: [(str, Option<str>); 46] = [
         ("2026-01-01T00:00:00+00:00", .Some("2026-01-01T00:00:00+00:00")),
         ("2026-01-01T00:00:00Z", .Some("2026-01-01T00:00:00+00:00")),
@@ -52,19 +52,12 @@ test "timestamp follows chrono rfc3339 parsing and UTC formatting" {
     ]
     for i in 0..cases.len() {
         let (input, want): (str, Option<str>) = cases[i]
-        let got: Option<str> = timestamp(input)
+        let got: Option<str> = match scale.parse_rfc3339(scale.trim_unicode(input)) {
+            .Some(t) => .Some(t.format_rfc3339()),
+            .None => .None,
+        }
         assert got == want
     }
-}
-
-test "timestamp subtract follows chrono leap-second normalization" {
-    let a: Option<UtcStamp> = parse_utc("2026-01-01T00:00:60Z")
-    let s: UtcStamp = a ?? UtcStamp { days: 0, secs: 0, frac: 0 }
-    let d: UtcStamp = subtract_seconds(s, 86400i64)
-    assert format_rfc3339(d) == "2025-12-31T00:01:00+00:00"
-    let b: Option<UtcStamp> = parse_utc("2026-07-01T00:00:60.123456789Z")
-    let t: UtcStamp = b ?? UtcStamp { days: 0, secs: 0, frac: 0 }
-    assert format_seconds_utc(subtract_seconds(t, 180i64 * 86400i64)) == "2026-01-02T00:01:00+00:00"
 }
 
 test "debug_str matches Rust Debug for str" {
@@ -84,4 +77,9 @@ priv fn debug_ok<T>(move result: Result<T, web.Error>) -> T fails { web.Error } 
             fail e
         },
     }
+}
+
+/// A push that no device sent.
+priv fn push(user_id: str, docs: Vec<syncmerge.PushDoc>) -> PushOutcome needs { sql.Db, Library, std.sys.Clock } fails { web.Error } {
+    push_for_device("", user_id, docs)?
 }

@@ -1,15 +1,23 @@
-/// The production QR provider: `bqr` core (fast_qr 0.15 compatible) modules
-/// drawn as the same plain SVG path `sync::qr_svg_path` builds with a
-/// four-module quiet zone.
+/// The pairing QR code: the service, and `bqr` core (fast_qr 0.15 compatible) modules
+/// drawn as a plain SVG path with a four-module quiet zone.
 namespace syncapi
 
-pub layer Qr.Svg: syncstore.Qr {
-    fn svg(text: str) -> (u64, str) fails { syncstore.QrError } {
+pub struct QrError {
+    pub message: str
+}
+
+/// `(viewBox size, SVG path)` for `text`, including the quiet zone.
+pub shareable service Qr {
+    fn svg(text: str) -> (u64, str) fails { QrError };
+}
+
+pub layer Qr.Svg: Qr {
+    fn svg(text: str) -> (u64, str) fails { QrError } {
         let input: Vec<u8> = std.bytes.of_str(text)
         let encoded_res: Result<bqr.QrCode, bqr.Error> = try { bqr.encode(input.view_of(), bqr.Options.default())? }
         let encoded: bqr.QrCode = match encoded_res {
             .Ok(v) => v,
-            .Err(e) => fail syncstore.QrError { message: bqr.Error.message(e) },
+            .Err(e) => fail QrError { message: bqr.Error.message(e) },
         }
         let quiet: u64 = 4u64
         let n: u64 = encoded.size()

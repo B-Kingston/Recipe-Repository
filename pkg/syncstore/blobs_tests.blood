@@ -1,4 +1,4 @@
-/// Ported blob round-trip and replica tests from `src/tests/sync.rs`.
+/// Blob round trips, and a replica filled from them.
 namespace syncstore
 
 @derive(sql.Row)
@@ -52,7 +52,7 @@ priv fn body_str(body: syncmerge.Value, key: str) -> str {
     }
 }
 
-test "src/tests/sync.rs blobs_round_trip_between_documented_tables_and_a_fresh_replica" {
+test "blobs_round_trip_between_documented_tables_and_a_fresh_replica" {
     let dish: Vec<u8> = jpeg_bytes(1u8)
     let note_photo: Vec<u8> = jpeg_bytes(2u8)
     let dish_id: str = jpeg_blob_id(dish.view_of())
@@ -67,7 +67,7 @@ test "src/tests/sync.rs blobs_round_trip_between_documented_tables_and_a_fresh_r
     let updated: str = "2026-01-02T00:00:00+00:00"
     let docs: Vec<syncmerge.Envelope> = []
 
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -170,7 +170,7 @@ test "src/tests/sync.rs blobs_round_trip_between_documented_tables_and_a_fresh_r
         docs = pulled.docs.clone()
     }
 
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let recipe_doc = find_env(docs.view_of(), recipe_id) ?? fail web.Error.Internal("no recipe doc")
@@ -301,7 +301,7 @@ test "src/tests/sync.rs blobs_round_trip_between_documented_tables_and_a_fresh_r
 }
 
 test "phone sync accepts trailing data and refuses non-image blobs" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 1u8, 2u8, 3u8]

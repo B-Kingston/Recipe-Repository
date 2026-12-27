@@ -1,5 +1,5 @@
-/// Review fixes: cross-account ownership, snapshot decode forms, stored chat
-/// sources, validation edges, store/device edges, and the real library adapter.
+/// Cross-account ownership, snapshot decode forms, stored chat sources, validation edges,
+/// store and device edges, and the library writes.
 namespace syncstore
 
 priv fn rf_parse(raw: str) -> syncmerge.Value {
@@ -76,7 +76,7 @@ priv fn rf_chat_doc(
     recipe_id: str,
     role: str,
     change_label: str,
-    sources: Vec<syncmerge.TransferSource>,
+    sources: Vec<recipe.Source>,
 ) -> syncmerge.PushDoc {
     syncmerge.PushDoc {
         id: id.clone(),
@@ -154,7 +154,7 @@ priv fn rf_sources_len(env: syncmerge.Envelope) -> u64 {
 /// Test library that creates the cross-account `sync_docs` conflict after preflight, inside
 /// the apply transaction, so the upsert's own user guard is exercised directly.
 priv layer RacedLibrary: Library needs { sqlite.Db } {
-    fn apply_synced_recipe(tx: sql.Tx, _user_id: str, synced: SyncedRecipe) fails { web.Error } {
+    fn apply_synced_recipe(tx: sql.Tx, _user_id: str, synced: library.SyncedRecipe) fails { web.Error } {
         provide { sqlite.SqlDb } {
         provide { sql.InTx(tx.id()) } {
             let _ = q_exec(sql"UPDATE sync_docs SET doc_id = ${synced.id} WHERE doc_id = 'raced-other'")?
@@ -164,13 +164,13 @@ priv layer RacedLibrary: Library needs { sqlite.Db } {
     fn delete_synced_recipe(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
     fn apply_synced_version(_tx: sql.Tx, _user_id: str, _id: str, _recipe_id: str, _number: i64, _label: str, _snapshot_json: str, _created_at: str) fails { web.Error } { provide { sqlite.SqlDb } { }}
     fn delete_synced_version(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
-    fn apply_synced_note(_tx: sql.Tx, _user_id: str, _synced: SyncedNote) fails { web.Error } { provide { sqlite.SqlDb } { }}
+    fn apply_synced_note(_tx: sql.Tx, _user_id: str, _synced: library.SyncedNote) fails { web.Error } { provide { sqlite.SqlDb } { }}
     fn delete_synced_note(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
-    fn apply_synced_chat(_tx: sql.Tx, _user_id: str, _synced: SyncedChat) fails { web.Error } { provide { sqlite.SqlDb } { }}
+    fn apply_synced_chat(_tx: sql.Tx, _user_id: str, _synced: library.SyncedChat) fails { web.Error } { provide { sqlite.SqlDb } { }}
     fn delete_synced_chat(_tx: sql.Tx, _user_id: str, _id: str) -> bool fails { web.Error } { provide { sqlite.SqlDb } { false  }}
 }
 
-test "review: the sync_docs upsert refuses a cross-account row even when preflight was raced" {
+test "the sync_docs upsert refuses a cross-account row even when preflight was raced" {
     provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, RacedLibrary } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
@@ -186,8 +186,8 @@ test "review: the sync_docs upsert refuses a cross-account row even when preflig
     }
 }
 
-test "review: cross-account ids are skipped with revs 0, listed as ignored and logged as a count" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "cross-account ids are skipped with revs 0, listed as ignored and logged as a count" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -204,7 +204,7 @@ test "review: cross-account ids are skipped with revs 0, listed as ignored and l
         let _ = push("u1", [
             rf_version_doc(v1, r1, 1i64, "One", snap, "2026-01-02T00:00:00+00:00"),
             rf_note_doc(n1, r1, "note", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
-            rf_chat_doc(c1, r1, "user", "", Vec.new<syncmerge.TransferSource>()),
+            rf_chat_doc(c1, r1, "user", "", Vec.new<recipe.Source>()),
         ])?
         let _ = push("u1", [recipe_doc(r4, 0i64, "Hidden", "2026-01-02T00:00:00+00:00")])?
         let _ = sql.exec("DELETE FROM sync_docs WHERE doc_id=?", [sql.text(r4)])?
@@ -221,7 +221,7 @@ test "review: cross-account ids are skipped with revs 0, listed as ignored and l
             recipe_doc(r1, 0i64, "Bob Steal", "2026-01-03T00:00:00+00:00"),
             rf_version_doc(v1, r2, 1i64, "Steal", snap, "2026-01-03T00:00:00+00:00"),
             rf_note_doc(n1, r2, "steal", "2026-01-03T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
-            rf_chat_doc(c1, r2, "user", "", Vec.new<syncmerge.TransferSource>()),
+            rf_chat_doc(c1, r2, "user", "", Vec.new<recipe.Source>()),
             recipe_doc(r4, 0i64, "Steal Hidden", "2026-01-03T00:00:00+00:00"),
         ])?
         assert mixed.revs.get(r1.clone())? == 0i64
@@ -276,8 +276,8 @@ test "review: cross-account ids are skipped with revs 0, listed as ignored and l
     }
 }
 
-test "review: snapshots map decode errors to Rust's fixed text and accept the 9-element array" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "snapshots map decode errors to a fixed text and accept the 9-element array" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let r1: str = "11111111-1111-4111-8111-111111111111"
@@ -347,8 +347,8 @@ test "review: snapshots map decode errors to Rust's fixed text and accept the 9-
     }
 }
 
-test "review: stored chat sources default missing fields and reject bad arrays whole" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+test "stored chat sources default missing fields and reject bad arrays whole" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let r1: str = "11111111-1111-4111-8111-111111111111"
@@ -384,8 +384,8 @@ test "review: stored chat sources default missing fields and reject bad arrays w
     }
 }
 
-test "review: recipe, note, chat validation and source trimming cover the prepared breaks" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "recipe, note, chat validation and source trimming cover the prepared breaks" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -409,7 +409,7 @@ test "review: recipe, note, chat validation and source trimming cover the prepar
         let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
         assert rf_error(e) == "Document bad-step: Recipe 1: step 1 has no text."
         let body = recipe_body_for("bad-src", "T", "2026-01-02T00:00:00+00:00")
-        body.sources = [syncmerge.TransferSource { title: "x", url: "ftp://example.com" }]
+        body.sources = [recipe.Source { title: "x", url: "ftp://example.com" }]
         let doc = syncmerge.PushDoc { id: "bad-src", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
         let e: Result<PushOutcome, web.Error> = try { push("u1", [doc])? }
         assert rf_error(e) == "Document bad-src: Recipe 1: source 1 is not a web link."
@@ -417,8 +417,8 @@ test "review: recipe, note, chat validation and source trimming cover the prepar
         let body = recipe_body_for("rule-src", "T", "2026-01-02T00:00:00+00:00")
         body.folder = "not-a-folder"
         body.sources = [
-            syncmerge.TransferSource { title: "  First  ", url: "https://example.com/a" },
-            syncmerge.TransferSource { title: "Second", url: "https://example.com/a" },
+            recipe.Source { title: "  First  ", url: "https://example.com/a" },
+            recipe.Source { title: "Second", url: "https://example.com/a" },
         ]
         let doc = syncmerge.PushDoc { id: "rule-src", kind: "recipe", base_rev: 0i64, deleted: false, blobs: Vec.new<str>(), body: .Some(syncmerge.RecipeBody.to_value(body)) }
         let _ = push("u1", [doc])?
@@ -443,17 +443,17 @@ test "review: recipe, note, chat validation and source trimming cover the prepar
 
         // Chat checks: role, source web, label trim, sources kept.
         let e: Result<PushOutcome, web.Error> = try {
-            push("u1", [rf_chat_doc("bad-role", r1, "tool", "", Vec.new<syncmerge.TransferSource>())])?
+            push("u1", [rf_chat_doc("bad-role", r1, "tool", "", Vec.new<recipe.Source>())])?
         }
         assert rf_error(e) == "Document bad-role: Recipe 1: chat message 1 has an unknown role."
         let e: Result<PushOutcome, web.Error> = try {
             push("u1", [rf_chat_doc("bad-csrc", r1, "user", "", [
-                syncmerge.TransferSource { title: "W", url: "file://x" },
+                recipe.Source { title: "W", url: "file://x" },
             ])])?
         }
         assert rf_error(e) == "Document bad-csrc: Recipe 1: chat message 1 has a source that is not a web link."
         let _ = push("u1", [rf_chat_doc("chat-src", r1, "user", "  Spicy  ", [
-            syncmerge.TransferSource { title: "  Web  ", url: "https://example.com/chat" },
+            recipe.Source { title: "  Web  ", url: "https://example.com/chat" },
         ])])?
         assert sql.scalar<str>("SELECT change_label FROM recipe_chat_messages WHERE id='chat-src'", [])? == "Spicy"
         let saved_sources: str = sql.scalar<str>("SELECT sources_json FROM recipe_chat_messages WHERE id='chat-src'", [])?
@@ -463,9 +463,9 @@ test "review: recipe, note, chat validation and source trimming cover the prepar
         assert rf_sources_len(chat_env) == 1u64
         // Duplicate chat source URLs collapse to one kept source.
         let _ = push("u1", [rf_chat_doc("chat-dup", r1, "user", "", [
-            syncmerge.TransferSource { title: "First", url: "https://example.com/same" },
-            syncmerge.TransferSource { title: "Second", url: "https://example.com/same" },
-            syncmerge.TransferSource { title: "Other", url: "https://example.com/other" },
+            recipe.Source { title: "First", url: "https://example.com/same" },
+            recipe.Source { title: "Second", url: "https://example.com/same" },
+            recipe.Source { title: "Other", url: "https://example.com/other" },
         ])])?
         let dup_json: str = sql.scalar<str>("SELECT sources_json FROM recipe_chat_messages WHERE id='chat-dup'", [])?
         assert dup_json.contains("First") && !dup_json.contains("Second")
@@ -495,7 +495,7 @@ test "review: recipe, note, chat validation and source trimming cover the prepar
         let e: Result<PushOutcome, web.Error> = try { push("u2", [doc])? }
         assert rf_error(e) == "A block id belongs to another recipe."
 
-        // Library.Test tombstone deletes must respect the owner.
+        // Tombstone deletes must respect the owner.
         let r = tx_write_web<bool, web.Error>(|mut tx: sql.Tx| -> bool {
             Library.delete_synced_version(tx, "u2", "vtrim")?
         })?
@@ -509,8 +509,8 @@ test "review: recipe, note, chat validation and source trimming cover the prepar
     }
 }
 
-test "review: changes edges, revival, photo index and blob limits" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "changes edges, revival, photo index and blob limits" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let r1: str = "11111111-1111-4111-8111-111111111111"
@@ -584,8 +584,8 @@ test "review: changes edges, revival, photo index and blob limits" {
     }
 }
 
-test "review: prune boundaries, upload age and horizon max" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+test "prune boundaries, upload age and horizon max" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let cutoff: str = "2025-12-03T12:00:00+00:00"
@@ -618,7 +618,7 @@ test "review: prune boundaries, upload age and horizon max" {
     }
 }
 
-test "review: device name controls and char count" {
+test "device name controls and char count" {
     let tab: Result<(), web.Error> = try { let _ = device_name("a\tb")?; () }
     assert device_err_text(tab) == "The device name must be on one line."
     let c1: Result<(), web.Error> = try { let _ = device_name("a\u{85}b")?; () }
@@ -627,7 +627,7 @@ test "review: device name controls and char count" {
     assert device_name(emoji)? == emoji
 }
 
-test "review: real library adapter applies and deletes every synchronised document kind" {
+test "real library adapter applies and deletes every synchronised document kind" {
     provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
@@ -641,7 +641,7 @@ test "review: real library adapter applies and deletes every synchronised docume
         let p2: Result<PushOutcome, web.Error> = try { push("u1", [
             rf_version_doc(v1, r1, 1i64, "V", snap, "2026-01-02T00:00:00+00:00"),
             rf_note_doc(n1, r1, "N", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
-            rf_chat_doc(c1, r1, "user", "L", [syncmerge.TransferSource { title: "W", url: "https://example.com" }]),
+            rf_chat_doc(c1, r1, "user", "L", [recipe.Source { title: "W", url: "https://example.com" }]),
         ])? }
         assert rf_result_err(p2) == ""
         assert sql.scalar<i64>("SELECT count(*) FROM recipes WHERE id=?", [sql.text(r1)])? == 1i64
@@ -671,8 +671,8 @@ test "review: real library adapter applies and deletes every synchronised docume
     }
 }
 
-test "review: sync-prefixed ids are refused for documents, tombstones and references" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+test "sync-prefixed ids are refused for documents, tombstones and references" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let counter_before: i64 = sql.scalar<i64>("SELECT seq FROM sync_counter WHERE id=1", [])?
@@ -702,7 +702,7 @@ test "review: sync-prefixed ids are refused for documents, tombstones and refere
         let ndoc: syncmerge.PushDoc = rf_note_doc("n-ok", "sync:recipe", "note", "2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00")
         let e: Result<PushOutcome, web.Error> = try { push("u1", [ndoc])? }
         assert rf_error(e) == "Document n-ok: a recipeId cannot start with sync:."
-        let cdoc: syncmerge.PushDoc = rf_chat_doc("c-ok", "sync:recipe", "user", "", Vec.new<syncmerge.TransferSource>())
+        let cdoc: syncmerge.PushDoc = rf_chat_doc("c-ok", "sync:recipe", "user", "", Vec.new<recipe.Source>())
         let e: Result<PushOutcome, web.Error> = try { push("u1", [cdoc])? }
         assert rf_error(e) == "Document c-ok: a recipeId cannot start with sync:."
         let link_doc: syncmerge.PushDoc = syncmerge.PushDoc {
@@ -729,8 +729,8 @@ test "review: sync-prefixed ids are refused for documents, tombstones and refere
     }
 }
 
-test "review: a foreign tombstone is not foreign and a live push takes over its row" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "a foreign tombstone is not foreign and a live push takes over its row" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -752,8 +752,8 @@ test "review: a foreign tombstone is not foreign and a live push takes over its 
     }
 }
 
-test "review: ignoring follows a foreign recipe through 20 batches of edits, notes, chat and deletes" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "ignoring follows a foreign recipe through 20 batches of edits, notes, chat and deletes" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -776,7 +776,7 @@ test "review: ignoring follows a foreign recipe through 20 batches of edits, not
                 edit,
                 rf_version_doc(vid, r, 1i64, "Edit", snap, "2026-01-03T00:00:00+00:00"),
                 rf_note_doc(nid, r, "note", "2026-01-03T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
-                rf_chat_doc(cid, r, "user", "", Vec.new<syncmerge.TransferSource>()),
+                rf_chat_doc(cid, r, "user", "", Vec.new<recipe.Source>()),
             ])?
             assert out.revs.get(mine.clone())? > 0i64
             assert out.ignored_recipe_count == 1u64
@@ -792,8 +792,8 @@ test "review: ignoring follows a foreign recipe through 20 batches of edits, not
     }
 }
 
-test "review: a device keeps the highest ignored recipe count since it was linked" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "a device keeps the highest ignored recipe count since it was linked" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -823,8 +823,6 @@ test "review: a device keeps the highest ignored recipe count since it was linke
         ])?
         assert more.ignored_recipe_count == 2u64
         assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-bob'", [])? == 2i64
-        set_device_ignored_recipes("d-bob", 1u64)?
-        assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-bob'", [])? == 2i64
         assert sql.scalar<i64>("SELECT ignored_recipes FROM sync_devices WHERE id='d-new'", [])? == 0i64
     }
 }
@@ -843,7 +841,7 @@ priv fn rf_table_doc(kind: str, doc_id: str, parent: str, base_rev: i64, live: b
         d.base_rev = base_rev
         return d
     }
-    let d: syncmerge.PushDoc = rf_chat_doc(doc_id, parent, "user", "", Vec.new<syncmerge.TransferSource>())
+    let d: syncmerge.PushDoc = rf_chat_doc(doc_id, parent, "user", "", Vec.new<recipe.Source>())
     d.base_rev = base_rev
     d
 }
@@ -861,8 +859,8 @@ priv fn rf_row_count(kind: str, doc_id: str) -> i64 needs { sql.Db } fails { web
     q_scalar<i64>(sql"SELECT count(*) FROM recipe_chat_messages WHERE id=${doc_id}")?
 }
 
-test "review: every existing and pushed document combination matches Rust except foreign live recipes" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "every existing and pushed document combination has its fixed outcome, foreign live recipes aside" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -1005,8 +1003,8 @@ priv fn rf_photo_ref(name: str, p_id: str, q_id: str) -> str {
     if name == "P" { p_id.clone() } else if name == "Q" { q_id.clone() } else { "" }
 }
 
-test "review: photo moves, swaps, copies, replacements and deletions match Rust in a table" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "photo moves, swaps, copies, replacements and deletions follow a table" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let initial_x: [str; 6] = ["P", "P", "P", "P", "P", "P"]
@@ -1103,8 +1101,8 @@ test "review: photo moves, swaps, copies, replacements and deletions match Rust 
     }
 }
 
-test "review: materialized moved photo blobs are deleted after apply" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "materialized moved photo blobs are deleted after apply" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let p_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 7u8, 1u8]
@@ -1128,8 +1126,8 @@ test "review: materialized moved photo blobs are deleted after apply" {
     }
 }
 
-test "review: clocks more than a day ahead are stored as now" {
-    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Test } {
+test "clocks more than a day ahead are stored as now" {
+    provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let r: str = "11111111-1111-4111-8111-111111111111"
@@ -1152,7 +1150,7 @@ priv fn rf_hold_write_lock(ready: std.sync.WaitFlag, release: std.sync.WaitFlag)
     }
 }
 
-test "review: a pull reads from WAL readers without waiting on an open write transaction" {
+test "a pull reads from WAL readers without waiting on an open write transaction" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, SeqRandom, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("syncstore-pull-reader")?
         defer std.r#test.TempDir.close_quiet(move dir)

@@ -61,7 +61,7 @@ have no `ready()` requirement and are checked by tests instead:
   `media.MediaEnv.Fixed`, `media.Workers.Live`, `MediaCleaner`, `MediaRanker`,
   `MediaDraftCreator`, `MediaVideoImport`, `MediaMomentMatcher`,
   `MediaRecipeRefresh`, `MediaPhotoJobs`, `LogObserver`.
-- **Storage/settings:** `sql.Db` (opened in `main`), `pages.Pages.Pool(8)` +
+- **Storage/settings:** `sql.Db` (opened in `main`), `pages.Pages.Pool` +
   `pages.Pages.ErrorPage` (`Sealed` cannot be shared across workers, so each
   render worker builds its own `views.Renderer`), `base.Settings.Fixed`, `accounts.Passwords.Secure`,
   `secure.Crypto.Live`, `https.Https.StrictLive`,

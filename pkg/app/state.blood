@@ -93,7 +93,7 @@ pub fn sync_live_loop() needs { Stop, sql.Db, web.Live, std.sys.Clock, std.Log }
     let initialized: bool = false
     let last_counter: i64 = -1i64
     while !Stop.requested() {
-        let counter: i64 = match (try { syncapi.watch_counter()? }) {
+        let counter: i64 = match (try { syncstore.live_counter()? }) {
             .Ok(c) => c,
             .Err(e) => {
                 std.Log.warn("Sync live revision check failed", [std.log.Field.Str("error", std.text.show(e))])

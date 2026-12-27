@@ -1,0 +1,43 @@
+/// The wire JSON value: serde_json's parsing, ordering and number rules.
+namespace syncmerge
+
+priv fn nested(depth: u64) -> str {
+    let s: str = ""
+    for _i in 0..depth { s.push("[") }
+    for _i in 0..depth { s.push("]") }
+    s
+}
+
+test "json value parsing matches serde_json details" {
+    let v: Value = parse_json("{\"b\":1,\"a\":1,\"a\":2}")?
+    assert v.encode() == "{\"a\":2,\"b\":1}"
+    assert parse_json("\"hi\"")?.encode() == "\"hi\""
+    assert (try { let _ = parse_json("{\"a\":\"\\ud800\"}")?; false } catch { JsonError { .. } => true })
+    let nums: Value = parse_json("[-0, 0, -0.0, 0.0, 1e2, 18446744073709551615, -9223372036854775808]")?
+    assert nums.encode() == "[-0.0,0,-0.0,0.0,100.0,18446744073709551615,-9223372036854775808]"
+    assert (try { let _ = parse_json("1e400")?; false } catch { JsonError { .. } => true })
+    assert (try { let _ = parse_json("1e999999999999999999999")?; false } catch { JsonError { .. } => true })
+    let z: Value = parse_json("1e-999999999999999999999")?
+    assert z.encode() == "0.0"
+    let nz: Value = parse_json("-1e-999999999999999999999")?
+    assert nz.encode() == "-0.0"
+    assert (try { let _ = parse_json("{\"a\":1} trailing")?; false } catch { JsonError { .. } => true })
+}
+
+test "JSON depth, zeros and numbers past 19 digits" {
+    assert (try { let _ = parse_json(nested(127))?; true } catch { JsonError { .. } => false })
+    assert (try { let _ = parse_json(nested(128))?; false } catch { JsonError { .. } => true })
+    assert parse_json("[0.184467440737095516159,0.99999999999999999999]")?.encode() == "[0.1844674407370955,1.0]"
+    assert !(parse_json("0")? == parse_json("0.0")?)
+    assert parse_json("[184467440737095516159,9.55479215e-219]")?.encode() == "[1.844674407370955e+20,9.554792149999999e-219]"
+}
+
+test "i64 min and max survive parsing and encoding" {
+    assert Value.from_i64(std.i64.MAX).encode() == "9223372036854775807"
+    assert Value.from_i64(std.i64.MIN).encode() == "-9223372036854775808"
+    let parsed: Value = parse_json("[9223372036854775807,-9223372036854775808]")?
+    let list: Vec<Value> = parsed.as_array() ?? Vec.new<Value>()
+    assert list.len() == 2u64
+    assert list[0].as_i64() == .Some(std.i64.MAX)
+    assert list[1].as_i64() == .Some(std.i64.MIN)
+}

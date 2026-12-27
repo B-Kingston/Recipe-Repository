@@ -1,0 +1,45 @@
+/// The package's queries: `sql.Error` becomes `web.Error`, against the current database or
+/// `sql.InTx` transaction.
+namespace syncstore
+
+priv fn db<T>(move result: Result<T, sql.Error>) -> T fails { web.Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail web.Error.Internal("sync database: $e"),
+    }
+}
+
+priv fn q_exec(q: sql.Query) -> i64 needs { sql.Db } fails { web.Error } { db(try { q.exec()? })? }
+
+priv fn q_all<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { web.Error } { db(try { q.query_as<T>()? })? }
+
+priv fn q_all_raw<T: sql.Row>(query: str, params: Vec<sql.Val>) -> Vec<T> needs { sql.Db } fails { web.Error } {
+    db(try { sql.query_as<T>(query, params.view_of())? })?
+}
+
+priv fn q_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { web.Error } { db(try { q.query_opt<T>()? })? }
+
+priv fn q_returning_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { web.Error } {
+    db(try { q.returning_opt<T>()? })?
+}
+
+priv fn q_scalar<T: sql.FromVal>(q: sql.Query) -> T needs { sql.Db } fails { web.Error } { db(try { q.scalar<T>()? })? }
+
+priv fn q_scalar_opt<T: sql.FromVal>(q: sql.Query) -> Option<T> needs { sql.Db } fails { web.Error } {
+    db(try { q.scalar_opt<T>()? })?
+}
+
+/// Runs a `BEGIN IMMEDIATE` transaction whose body fails `web.Error`, mapping SQL
+/// transaction failures to `web.Error.Internal` and rolling back on any failure.
+priv fn tx_write_web<T, E>(
+    body: |mut sql.Tx| -> T from { body } fails E
+) -> T needs { sql.Db } fails { web.Error, E } {
+    try { sql.tx_write(body)? } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout
+            | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint
+            | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode
+            | sql.Error.Transaction | sql.Error.MigrationMismatch { .. }
+            | sql.Error.Usage | sql.Error.Internal => fail web.Error.Internal("sync database transaction failed"),
+        _ => ?,
+    }
+}

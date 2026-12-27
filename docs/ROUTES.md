@@ -1,12 +1,11 @@
 # Routes
 
-Mail and cloud sync are not built: `/forgot`, `/reset/{token}`,
-`/email/verify/{token}` and `/settings/email` answer 404 or "expired", and a
-non-blank `RESEND_API_KEY` stops the server from starting (see `ENV.md`). There
-are no `/settings/cloud/*` routes. AI providers take API keys only: there are
+Mail and cloud sync are not built: there are no password recovery or
+`/settings/cloud/*` routes, and a non-blank `RESEND_API_KEY` stops the server
+from starting (see `ENV.md`). AI providers take API keys only: there are
 no subscription sign-in routes.
 
-## Wired routes (130 registrations)
+## Wired routes (122 registrations)
 
 ### `accounts`
 

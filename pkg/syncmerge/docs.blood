@@ -1,8 +1,7 @@
-/// Pure wire document types from src/sync.rs and src/transfer.rs, with serde_json-compatible
-/// JSON encoding and decoding.
+/// Wire documents of the `/v1` sync hub (`sync/SCHEMA.md`) and their JSON form. Decoding
+/// follows serde: absent fields take their default, unknown ones are ignored.
 namespace syncmerge
 
-/// src/sync.rs Envelope: wire document envelope (Serialize only in Rust).
 pub struct Envelope {
     pub id: str
     pub kind: str
@@ -12,15 +11,6 @@ pub struct Envelope {
     pub body: Value
 }
 
-/// src/sync.rs SyncDocRow.
-pub struct SyncDocRow {
-    pub doc_id: str
-    pub kind: str
-    pub seq: i64
-    pub deleted: i64
-}
-
-/// src/sync.rs PushDoc (Deserialize with defaults).
 pub struct PushDoc {
     pub id: str = ""
     pub kind: str = ""
@@ -30,18 +20,6 @@ pub struct PushDoc {
     pub body: Option<Value> = .None
 }
 
-/// src/sync.rs PushRequest: a whole `/v1/push` request body.
-pub struct PushRequest {
-    pub docs: Vec<PushDoc> = []
-}
-
-/// src/transfer.rs TransferSource.
-pub struct TransferSource {
-    pub title: str = ""
-    pub url: str = ""
-}
-
-/// src/sync.rs RecipeIngredient.
 pub struct RecipeIngredient {
     pub id: str = ""
     pub name: str = ""
@@ -50,14 +28,12 @@ pub struct RecipeIngredient {
     pub optional: bool = false
 }
 
-/// src/sync.rs RecipeStep.
 pub struct RecipeStep {
     pub id: str = ""
     pub text: str = ""
     pub ingredients: Vec<str> = []
 }
 
-/// src/sync.rs RecipeBody.
 pub struct RecipeBody {
     pub title: str = ""
     pub plate_name: str = ""
@@ -70,14 +46,13 @@ pub struct RecipeBody {
     pub cuisine: str = ""
     pub ingredients: Vec<RecipeIngredient> = []
     pub steps: Vec<RecipeStep> = []
-    pub sources: Vec<TransferSource> = []
+    pub sources: Vec<recipe.Source> = []
     pub chart_json: str = ""
     pub photo: Option<str> = .None
     pub created_at: str = ""
     pub updated_at: str = ""
 }
 
-/// src/sync.rs VersionBody.
 pub struct VersionBody {
     pub recipe_id: str = ""
     pub number: i64 = 0
@@ -86,7 +61,6 @@ pub struct VersionBody {
     pub created_at: str = ""
 }
 
-/// src/sync.rs NoteBody.
 pub struct NoteBody {
     pub recipe_id: str = ""
     pub version: Option<i64> = .None
@@ -97,7 +71,6 @@ pub struct NoteBody {
     pub updated_at: str = ""
 }
 
-/// src/sync.rs ChatBody.
 pub struct ChatBody {
     pub recipe_id: str = ""
     pub role: str = ""
@@ -107,365 +80,309 @@ pub struct ChatBody {
     pub change_state: str = ""
     pub proposal: Option<Value> = .None
     pub proposal_base: str = ""
-    pub sources: Vec<TransferSource> = []
+    pub sources: Vec<recipe.Source> = []
     pub created_at: str = ""
 }
 
 // ---------------------------------------------------------------------------
-// Value helpers for typed fields
+// Decoding
 // ---------------------------------------------------------------------------
 
-priv fn str_list_value(items: Vec<str>) -> Value {
-    let out: Vec<Value> = Vec.new<Value>()
-    for i in 0..items.len() {
-        out.push(.Str { value: items[i].clone() })
+priv fn wrong(message: str) -> JsonError { JsonError { at: 0u64, message: message.clone() } }
+
+/// A nested struct: an object, or serde's array of the fields in order.
+priv fn record(v: Value, names: [str]) -> Value fails { JsonError } {
+    match Value.record(v, names) {
+        .Some(object) => object,
+        .None => fail wrong("expected an object or array"),
     }
-    .List { items: out }
 }
 
-priv fn i64_list_value(items: Vec<i64>) -> Value {
-    let out: Vec<Value> = Vec.new<Value>()
-    for i in 0..items.len() {
-        out.push(Value.from_i64(items[i]))
+priv fn require_object(v: Value) fails { JsonError } {
+    if !(v is .Object { .. }) { fail wrong("expected an object") }
+}
+
+priv fn string(v: Value) -> str fails { JsonError } {
+    Value.as_str(v) ?? fail wrong("expected a string")
+}
+
+priv fn integer(v: Value) -> i64 fails { JsonError } {
+    Value.as_i64(v) ?? fail wrong("expected an integer")
+}
+
+priv fn str_field(v: Value, key: str) -> str fails { JsonError } {
+    match Value.get_view(v, key) { .Some(f) => string(f)?, .None => "" }
+}
+
+priv fn bool_field(v: Value, key: str) -> bool fails { JsonError } {
+    match Value.get_view(v, key) {
+        .Some(f) => Value.as_bool(f) ?? fail wrong("expected a boolean"),
+        .None => false,
     }
+}
+
+priv fn opt_str_field(v: Value, key: str) -> Option<str> fails { JsonError } {
+    match Value.get_view(v, key) {
+        .None | .Some(.Null) => .None,
+        .Some(f) => .Some(string(f)?),
+    }
+}
+
+priv fn opt_i64_field(v: Value, key: str) -> Option<i64> fails { JsonError } {
+    match Value.get_view(v, key) {
+        .None | .Some(.Null) => .None,
+        .Some(f) => .Some(integer(f)?),
+    }
+}
+
+priv fn opt_value_field(v: Value, key: str) -> Option<Value> {
+    match Value.get_view(v, key) {
+        .None | .Some(.Null) => .None,
+        .Some(f) => .Some(f),
+    }
+}
+
+priv fn items(v: Value) -> Vec<Value> fails { JsonError } {
+    Value.as_array(v) ?? fail wrong("expected an array")
+}
+
+priv fn list_field(v: Value, key: str) -> Vec<Value> fails { JsonError } {
+    match Value.get_view(v, key) { .Some(f) => items(f)?, .None => Vec.new<Value>() }
+}
+
+priv fn strings(values: Vec<Value>) -> Vec<str> fails { JsonError } {
+    let out: Vec<str> = []
+    for value in values { out.push(string(value)?) }
+    out
+}
+
+priv fn ingredient_of(v: Value) -> RecipeIngredient fails { JsonError } {
+    let o: Value = record(v, ["id", "name", "quantity", "unit", "optional"])?
+    RecipeIngredient {
+        id: str_field(o, "id")?,
+        name: str_field(o, "name")?,
+        quantity: str_field(o, "quantity")?,
+        unit: str_field(o, "unit")?,
+        optional: bool_field(o, "optional")?,
+    }
+}
+
+priv fn step_of(v: Value) -> RecipeStep fails { JsonError } {
+    let o: Value = record(v, ["id", "text", "ingredients"])?
+    RecipeStep {
+        id: str_field(o, "id")?,
+        text: str_field(o, "text")?,
+        ingredients: strings(list_field(o, "ingredients")?)?,
+    }
+}
+
+priv fn sources_of(values: Vec<Value>) -> Vec<recipe.Source> fails { JsonError } {
+    let out: Vec<recipe.Source> = []
+    for value in values {
+        let o: Value = record(value, ["title", "url"])?
+        out.push(recipe.Source { title: str_field(o, "title")?, url: str_field(o, "url")? })
+    }
+    out
+}
+
+/// A JSON array of source links.
+pub fn sources_from_value(v: Value) -> Vec<recipe.Source> fails { JsonError } {
+    sources_of(items(v)?)?
+}
+
+pub fn RecipeBody.from_value(v: Value) -> RecipeBody fails { JsonError } {
+    require_object(v)?
+    let serving_choices: Vec<i64> = []
+    for value in list_field(v, "servingChoices")? { serving_choices.push(integer(value)?) }
+    let ingredients: Vec<RecipeIngredient> = []
+    for value in list_field(v, "ingredients")? { ingredients.push(ingredient_of(value)?) }
+    let steps: Vec<RecipeStep> = []
+    for value in list_field(v, "steps")? { steps.push(step_of(value)?) }
+    RecipeBody {
+        title: str_field(v, "title")?,
+        plate_name: str_field(v, "plateName")?,
+        description: str_field(v, "description")?,
+        servings: opt_i64_field(v, "servings")?,
+        serving_choices,
+        prep_minutes: opt_i64_field(v, "prepMinutes")?,
+        cook_minutes: opt_i64_field(v, "cookMinutes")?,
+        folder: str_field(v, "folder")?,
+        cuisine: str_field(v, "cuisine")?,
+        ingredients,
+        steps,
+        sources: sources_of(list_field(v, "sources")?)?,
+        chart_json: str_field(v, "chartJson")?,
+        photo: opt_str_field(v, "photo")?,
+        created_at: str_field(v, "createdAt")?,
+        updated_at: str_field(v, "updatedAt")?,
+    }
+}
+
+pub fn VersionBody.from_value(v: Value) -> VersionBody fails { JsonError } {
+    require_object(v)?
+    VersionBody {
+        recipe_id: str_field(v, "recipeId")?,
+        number: match Value.get_view(v, "number") { .Some(f) => integer(f)?, .None => 0i64 },
+        label: str_field(v, "label")?,
+        snapshot: Value.get_view(v, "snapshot") ?? .Null,
+        created_at: str_field(v, "createdAt")?,
+    }
+}
+
+pub fn NoteBody.from_value(v: Value) -> NoteBody fails { JsonError } {
+    require_object(v)?
+    NoteBody {
+        recipe_id: str_field(v, "recipeId")?,
+        version: opt_i64_field(v, "version")?,
+        body: str_field(v, "body")?,
+        photo: opt_str_field(v, "photo")?,
+        chat_message_id: opt_str_field(v, "chatMessageId")?,
+        created_at: str_field(v, "createdAt")?,
+        updated_at: str_field(v, "updatedAt")?,
+    }
+}
+
+pub fn ChatBody.from_value(v: Value) -> ChatBody fails { JsonError } {
+    require_object(v)?
+    ChatBody {
+        recipe_id: str_field(v, "recipeId")?,
+        role: str_field(v, "role")?,
+        content: str_field(v, "content")?,
+        status: str_field(v, "status")?,
+        change_label: str_field(v, "changeLabel")?,
+        change_state: str_field(v, "changeState")?,
+        proposal: opt_value_field(v, "proposal"),
+        proposal_base: str_field(v, "proposalBase")?,
+        sources: sources_of(list_field(v, "sources")?)?,
+        created_at: str_field(v, "createdAt")?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+priv fn str_list_value(values: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for value in values { out.push(Value.from_str(value)) }
     .List { items: out }
 }
 
 priv fn str_option_value(item: Option<str>) -> Value {
-    match item {
-        .None => .Null,
-        .Some(s) => .Str { value: s.clone() },
-    }
+    match item { .Some(s) => Value.from_str(s), .None => .Null }
 }
 
 priv fn i64_option_value(item: Option<i64>) -> Value {
-    match item {
-        .None => .Null,
-        .Some(n) => Value.from_i64(n),
+    match item { .Some(n) => Value.from_i64(n), .None => .Null }
+}
+
+priv fn sources_value(sources: Vec<recipe.Source>) -> Value {
+    let out: Vec<Value> = []
+    for source in sources {
+        out.push(Value.object([("title", Value.from_str(source.title)), ("url", Value.from_str(source.url))]))
     }
-}
-
-priv fn value_option_value(item: Option<Value>) -> Value {
-    match item {
-        .None => .Null,
-        .Some(v) => v.clone(),
-    }
-}
-
-priv fn encode_ordered_pairs(pairs: Vec<(str, Value)>) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    for i in 0..pairs.len() {
-        if i > 0u64 { out.push_byte(',') }
-        push_key(mut out, pairs[i].0)
-        push_json(mut out, pairs[i].1)
-    }
-    out.push_byte('}')
-    out.to_str() ?? "null"
-}
-
-// ---------------------------------------------------------------------------
-// Encoding (declaration field order, as serde_json serializer emits structs)
-// ---------------------------------------------------------------------------
-
-priv fn ingredient_pairs(x: RecipeIngredient) -> Vec<(str, Value)> {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("id", .Str { value: x.id.clone() }))
-    pairs.push(("name", .Str { value: x.name.clone() }))
-    pairs.push(("quantity", .Str { value: x.quantity.clone() }))
-    pairs.push(("unit", .Str { value: x.unit.clone() }))
-    pairs.push(("optional", .Bool { value: x.optional }))
-    pairs
-}
-
-pub fn RecipeIngredient.to_value(x: RecipeIngredient) -> Value {
-    Value.object(ingredient_pairs(x))
-}
-
-pub fn RecipeIngredient.to_json(x: RecipeIngredient) -> str {
-    encode_ordered_pairs(ingredient_pairs(x))
-}
-
-priv fn step_pairs(x: RecipeStep) -> Vec<(str, Value)> {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("id", .Str { value: x.id.clone() }))
-    pairs.push(("text", .Str { value: x.text.clone() }))
-    pairs.push(("ingredients", str_list_value(x.ingredients)))
-    pairs
-}
-
-pub fn RecipeStep.to_value(x: RecipeStep) -> Value {
-    Value.object(step_pairs(x))
-}
-
-pub fn RecipeStep.to_json(x: RecipeStep) -> str {
-    encode_ordered_pairs(step_pairs(x))
-}
-
-priv fn source_pairs(x: TransferSource) -> Vec<(str, Value)> {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("title", .Str { value: x.title.clone() }))
-    pairs.push(("url", .Str { value: x.url.clone() }))
-    pairs
-}
-
-pub fn TransferSource.to_value(x: TransferSource) -> Value {
-    Value.object(source_pairs(x))
-}
-
-pub fn TransferSource.to_json(x: TransferSource) -> str {
-    encode_ordered_pairs(source_pairs(x))
+    .List { items: out }
 }
 
 pub fn RecipeBody.to_value(x: RecipeBody) -> Value {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("title", .Str { value: x.title.clone() }))
-    pairs.push(("plateName", .Str { value: x.plate_name.clone() }))
-    pairs.push(("description", .Str { value: x.description.clone() }))
-    pairs.push(("servings", i64_option_value(x.servings)))
-    pairs.push(("servingChoices", i64_list_value(x.serving_choices)))
-    pairs.push(("prepMinutes", i64_option_value(x.prep_minutes)))
-    pairs.push(("cookMinutes", i64_option_value(x.cook_minutes)))
-    pairs.push(("folder", .Str { value: x.folder.clone() }))
-    pairs.push(("cuisine", .Str { value: x.cuisine.clone() }))
-    let ings: Vec<Value> = Vec.new<Value>()
-    for i in 0..x.ingredients.len() {
-        ings.push(RecipeIngredient.to_value(x.ingredients[i].clone()))
+    let serving_choices: Vec<Value> = []
+    for n in x.serving_choices { serving_choices.push(Value.from_i64(n)) }
+    let ingredients: Vec<Value> = []
+    for i in x.ingredients {
+        ingredients.push(Value.object([
+            ("id", Value.from_str(i.id)),
+            ("name", Value.from_str(i.name)),
+            ("quantity", Value.from_str(i.quantity)),
+            ("unit", Value.from_str(i.unit)),
+            ("optional", .Bool { value: i.optional }),
+        ]))
     }
-    pairs.push(("ingredients", .List { items: ings }))
-    let stps: Vec<Value> = Vec.new<Value>()
-    for i in 0..x.steps.len() {
-        stps.push(RecipeStep.to_value(x.steps[i].clone()))
+    let steps: Vec<Value> = []
+    for s in x.steps {
+        steps.push(Value.object([
+            ("id", Value.from_str(s.id)),
+            ("text", Value.from_str(s.text)),
+            ("ingredients", str_list_value(s.ingredients)),
+        ]))
     }
-    pairs.push(("steps", .List { items: stps }))
-    let srcs: Vec<Value> = Vec.new<Value>()
-    for i in 0..x.sources.len() {
-        srcs.push(TransferSource.to_value(x.sources[i].clone()))
-    }
-    pairs.push(("sources", .List { items: srcs }))
-    pairs.push(("chartJson", .Str { value: x.chart_json.clone() }))
-    pairs.push(("photo", str_option_value(x.photo)))
-    pairs.push(("createdAt", .Str { value: x.created_at.clone() }))
-    pairs.push(("updatedAt", .Str { value: x.updated_at.clone() }))
-    Value.object(pairs)
+    Value.object([
+        ("title", Value.from_str(x.title)),
+        ("plateName", Value.from_str(x.plate_name)),
+        ("description", Value.from_str(x.description)),
+        ("servings", i64_option_value(x.servings)),
+        ("servingChoices", .List { items: serving_choices }),
+        ("prepMinutes", i64_option_value(x.prep_minutes)),
+        ("cookMinutes", i64_option_value(x.cook_minutes)),
+        ("folder", Value.from_str(x.folder)),
+        ("cuisine", Value.from_str(x.cuisine)),
+        ("ingredients", .List { items: ingredients }),
+        ("steps", .List { items: steps }),
+        ("sources", sources_value(x.sources)),
+        ("chartJson", Value.from_str(x.chart_json)),
+        ("photo", str_option_value(x.photo)),
+        ("createdAt", Value.from_str(x.created_at)),
+        ("updatedAt", Value.from_str(x.updated_at)),
+    ])
 }
 
-pub fn RecipeBody.to_json(x: RecipeBody) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    push_key(mut out, "title")
-    std.json.push_str(mut out, x.title)
-    out.push_byte(',')
-    push_key(mut out, "plateName")
-    std.json.push_str(mut out, x.plate_name)
-    out.push_byte(',')
-    push_key(mut out, "description")
-    std.json.push_str(mut out, x.description)
-    out.push_byte(',')
-    push_key(mut out, "servings")
-    push_option_i64(mut out, x.servings)
-    out.push_byte(',')
-    push_key(mut out, "servingChoices")
-    push_i64_list(mut out, x.serving_choices)
-    out.push_byte(',')
-    push_key(mut out, "prepMinutes")
-    push_option_i64(mut out, x.prep_minutes)
-    out.push_byte(',')
-    push_key(mut out, "cookMinutes")
-    push_option_i64(mut out, x.cook_minutes)
-    out.push_byte(',')
-    push_key(mut out, "folder")
-    std.json.push_str(mut out, x.folder)
-    out.push_byte(',')
-    push_key(mut out, "cuisine")
-    std.json.push_str(mut out, x.cuisine)
-    out.push_byte(',')
-    push_key(mut out, "ingredients")
-    out.push_byte('[')
-    for i in 0..x.ingredients.len() {
-        if i > 0u64 { out.push_byte(',') }
-        let encoded: str = RecipeIngredient.to_json(x.ingredients[i].clone())
-        out.push_str(encoded)
-    }
-    out.push_byte(']')
-    out.push_byte(',')
-    push_key(mut out, "steps")
-    out.push_byte('[')
-    for i in 0..x.steps.len() {
-        if i > 0u64 { out.push_byte(',') }
-        let encoded: str = RecipeStep.to_json(x.steps[i].clone())
-        out.push_str(encoded)
-    }
-    out.push_byte(']')
-    out.push_byte(',')
-    push_key(mut out, "sources")
-    out.push_byte('[')
-    for i in 0..x.sources.len() {
-        if i > 0u64 { out.push_byte(',') }
-        let encoded: str = TransferSource.to_json(x.sources[i].clone())
-        out.push_str(encoded)
-    }
-    out.push_byte(']')
-    out.push_byte(',')
-    push_key(mut out, "chartJson")
-    std.json.push_str(mut out, x.chart_json)
-    out.push_byte(',')
-    push_key(mut out, "photo")
-    push_option_str(mut out, x.photo)
-    out.push_byte(',')
-    push_key(mut out, "createdAt")
-    std.json.push_str(mut out, x.created_at)
-    out.push_byte(',')
-    push_key(mut out, "updatedAt")
-    std.json.push_str(mut out, x.updated_at)
-    out.push_byte('}')
-    out.to_str() ?? "null"
-}
 pub fn VersionBody.to_value(x: VersionBody) -> Value {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("recipeId", .Str { value: x.recipe_id.clone() }))
-    pairs.push(("number", Value.from_i64(x.number)))
-    pairs.push(("label", .Str { value: x.label.clone() }))
-    pairs.push(("snapshot", x.snapshot.clone()))
-    pairs.push(("createdAt", .Str { value: x.created_at.clone() }))
-    Value.object(pairs)
-}
-
-pub fn VersionBody.to_json(x: VersionBody) -> str {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("recipeId", .Str { value: x.recipe_id.clone() }))
-    pairs.push(("number", Value.from_i64(x.number)))
-    pairs.push(("label", .Str { value: x.label.clone() }))
-    pairs.push(("snapshot", x.snapshot.clone()))
-    pairs.push(("createdAt", .Str { value: x.created_at.clone() }))
-    encode_ordered_pairs(pairs)
+    Value.object([
+        ("recipeId", Value.from_str(x.recipe_id)),
+        ("number", Value.from_i64(x.number)),
+        ("label", Value.from_str(x.label)),
+        ("snapshot", x.snapshot.clone()),
+        ("createdAt", Value.from_str(x.created_at)),
+    ])
 }
 
 pub fn NoteBody.to_value(x: NoteBody) -> Value {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("recipeId", .Str { value: x.recipe_id.clone() }))
-    pairs.push(("version", i64_option_value(x.version)))
-    pairs.push(("body", .Str { value: x.body.clone() }))
-    pairs.push(("photo", str_option_value(x.photo)))
-    pairs.push(("chatMessageId", str_option_value(x.chat_message_id)))
-    pairs.push(("createdAt", .Str { value: x.created_at.clone() }))
-    pairs.push(("updatedAt", .Str { value: x.updated_at.clone() }))
-    Value.object(pairs)
-}
-
-pub fn NoteBody.to_json(x: NoteBody) -> str {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("recipeId", .Str { value: x.recipe_id.clone() }))
-    pairs.push(("version", i64_option_value(x.version)))
-    pairs.push(("body", .Str { value: x.body.clone() }))
-    pairs.push(("photo", str_option_value(x.photo)))
-    pairs.push(("chatMessageId", str_option_value(x.chat_message_id)))
-    pairs.push(("createdAt", .Str { value: x.created_at.clone() }))
-    pairs.push(("updatedAt", .Str { value: x.updated_at.clone() }))
-    encode_ordered_pairs(pairs)
+    Value.object([
+        ("recipeId", Value.from_str(x.recipe_id)),
+        ("version", i64_option_value(x.version)),
+        ("body", Value.from_str(x.body)),
+        ("photo", str_option_value(x.photo)),
+        ("chatMessageId", str_option_value(x.chat_message_id)),
+        ("createdAt", Value.from_str(x.created_at)),
+        ("updatedAt", Value.from_str(x.updated_at)),
+    ])
 }
 
 pub fn ChatBody.to_value(x: ChatBody) -> Value {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("recipeId", .Str { value: x.recipe_id.clone() }))
-    pairs.push(("role", .Str { value: x.role.clone() }))
-    pairs.push(("content", .Str { value: x.content.clone() }))
-    pairs.push(("status", .Str { value: x.status.clone() }))
-    pairs.push(("changeLabel", .Str { value: x.change_label.clone() }))
-    pairs.push(("changeState", .Str { value: x.change_state.clone() }))
-    pairs.push(("proposal", value_option_value(x.proposal)))
-    pairs.push(("proposalBase", .Str { value: x.proposal_base.clone() }))
-    let srcs: Vec<Value> = Vec.new<Value>()
-    for i in 0..x.sources.len() {
-        srcs.push(TransferSource.to_value(x.sources[i].clone()))
-    }
-    pairs.push(("sources", .List { items: srcs }))
-    pairs.push(("createdAt", .Str { value: x.created_at.clone() }))
-    Value.object(pairs)
+    Value.object([
+        ("recipeId", Value.from_str(x.recipe_id)),
+        ("role", Value.from_str(x.role)),
+        ("content", Value.from_str(x.content)),
+        ("status", Value.from_str(x.status)),
+        ("changeLabel", Value.from_str(x.change_label)),
+        ("changeState", Value.from_str(x.change_state)),
+        ("proposal", x.proposal.clone() ?? .Null),
+        ("proposalBase", Value.from_str(x.proposal_base)),
+        ("sources", sources_value(x.sources)),
+        ("createdAt", Value.from_str(x.created_at)),
+    ])
 }
 
-pub fn ChatBody.to_json(x: ChatBody) -> str {
+/// The envelopes as a compact JSON array, keys sorted. Each envelope's six fields are
+/// written directly, without building a map for them.
+pub fn envelopes_json(docs: [Envelope]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    push_key(mut out, "recipeId")
-    std.json.push_str(mut out, x.recipe_id)
-    out.push_byte(',')
-    push_key(mut out, "role")
-    std.json.push_str(mut out, x.role)
-    out.push_byte(',')
-    push_key(mut out, "content")
-    std.json.push_str(mut out, x.content)
-    out.push_byte(',')
-    push_key(mut out, "status")
-    std.json.push_str(mut out, x.status)
-    out.push_byte(',')
-    push_key(mut out, "changeLabel")
-    std.json.push_str(mut out, x.change_label)
-    out.push_byte(',')
-    push_key(mut out, "changeState")
-    std.json.push_str(mut out, x.change_state)
-    out.push_byte(',')
-    push_key(mut out, "proposal")
-    match x.proposal {
-        .None => out.push_str("null"),
-        .Some(v) => push_json(mut out, v),
-    }
-    out.push_byte(',')
-    push_key(mut out, "proposalBase")
-    std.json.push_str(mut out, x.proposal_base)
-    out.push_byte(',')
-    push_key(mut out, "sources")
     out.push_byte('[')
-    for i in 0..x.sources.len() {
+    for i in 0..docs.len {
         if i > 0u64 { out.push_byte(',') }
-        let encoded: str = TransferSource.to_json(x.sources[i].clone())
-        out.push_str(encoded)
+        out.push_str("{\"blobs\":")
+        push_json(mut out, str_list_value(docs[i].blobs))
+        out.push_str(",\"body\":")
+        push_json(mut out, docs[i].body)
+        out.push_str(",\"deleted\":")
+        out.push_str(if docs[i].deleted { "true" } else { "false" })
+        out.push_str(",\"id\":")
+        std.json.push_str(mut out, docs[i].id)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, docs[i].kind)
+        out.push_str(",\"rev\":")
+        out.push_i64(docs[i].rev)
+        out.push_byte('}')
     }
     out.push_byte(']')
-    out.push_byte(',')
-    push_key(mut out, "createdAt")
-    std.json.push_str(mut out, x.created_at)
-    out.push_byte('}')
-    out.to_str() ?? "null"
-}
-pub fn Envelope.to_value(x: Envelope) -> Value {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("id", .Str { value: x.id.clone() }))
-    pairs.push(("kind", .Str { value: x.kind.clone() }))
-    pairs.push(("rev", Value.from_i64(x.rev)))
-    pairs.push(("deleted", .Bool { value: x.deleted }))
-    pairs.push(("blobs", str_list_value(x.blobs)))
-    pairs.push(("body", x.body.clone()))
-    Value.object(pairs)
-}
-
-pub fn Envelope.to_json(x: Envelope) -> str {
-    let pairs: Vec<(str, Value)> = Vec.new<(str, Value)>()
-    pairs.push(("id", .Str { value: x.id.clone() }))
-    pairs.push(("kind", .Str { value: x.kind.clone() }))
-    pairs.push(("rev", Value.from_i64(x.rev)))
-    pairs.push(("deleted", .Bool { value: x.deleted }))
-    pairs.push(("blobs", str_list_value(x.blobs)))
-    pairs.push(("body", x.body.clone()))
-    encode_ordered_pairs(pairs)
-}
-
-/// Same bytes as `Value.object(Envelope.to_value(x)).encode()` (sorted keys), without building
-/// the intermediate map for the envelope's six fixed fields.
-pub fn Envelope.to_json_sorted(x: Envelope) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("{\"blobs\":")
-    push_json(mut out, str_list_value(x.blobs))
-    out.push_str(",\"body\":")
-    push_json(mut out, x.body)
-    out.push_str(",\"deleted\":")
-    out.push_str(if x.deleted { "true" } else { "false" })
-    out.push_str(",\"id\":")
-    push_json(mut out, .Str { value: x.id.clone() })
-    out.push_str(",\"kind\":")
-    push_json(mut out, .Str { value: x.kind.clone() })
-    out.push_str(",\"rev\":")
-    push_json(mut out, Value.from_i64(x.rev))
-    out.push_byte('}')
     out.to_str() ?? "null"
 }

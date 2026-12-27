@@ -1,11 +1,5 @@
-/// Ported pairing/device/prune/delete tests from `src/tests/sync.rs`.
+/// Pairing codes, devices and tokens, pruning and account deletion.
 namespace syncstore
-
-priv layer DeviceQr: Qr {
-    fn svg(text: str) -> (u64, str) fails { QrError } {
-        (text.len() + 8u64, "M4 4h1v1h-1z")
-    }
-}
 
 /// Deterministic varying random stream for tests that need different codes.
 priv layer SeqRandom: std.sys.Random {
@@ -26,8 +20,8 @@ priv fn device_err_text(r: Result<(), web.Error>) -> str {
     }
 }
 
-test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_devices" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, DeviceQr, sqlite.Memory } {
+test "pairing_code_is_single_use_and_devices_are_listed_and_removed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_user("u2", "bob")?
@@ -35,11 +29,6 @@ test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_dev
         let code: str = created.code.clone()
         assert created.taken_empty
         assert code.len() == 4u64 && is_pair_code(code)
-        let view: PairingView = pairing_view("http://recipes.local:8080", code)?
-        assert view.url == "rrhub:1:http://recipes.local:8080#${code}"
-        assert view.base_url == "http://recipes.local:8080"
-        assert view.svg_path == "M4 4h1v1h-1z"
-        assert view.svg_size == view.url.len() + 8u64
 
         let paired: Option<DeviceToken> = pair_with_code(code, "Phone")?
         let device: DeviceToken = paired ?? fail web.Error.Internal("not paired")
@@ -47,13 +36,13 @@ test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_dev
         let name: str = sql.scalar<str>("SELECT name FROM sync_devices WHERE user_id='u1'", [])?
         let stored_hash: str = sql.scalar<str>("SELECT token_hash FROM sync_devices WHERE user_id='u1'", [])?
         assert name == "Phone"
-        assert stored_hash == token_hash(device.token)
+        assert stored_hash == web.token_hash(device.token)
         assert stored_hash != device.token
         assert pair_with_code(code, "Phone")? is .None
 
         // Expired code is refused.
         let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES(?,?,?)", [
-            sql.text(token_hash("0000")), sql.text("u1"), sql.text("1970-01-01T00:00:00+00:00"),
+            sql.text(web.token_hash("0000")), sql.text("u1"), sql.text("1970-01-01T00:00:00+00:00"),
         ])?
         assert pair_with_code("0000", "Phone")? is .None
 
@@ -73,42 +62,39 @@ test "src/tests/sync.rs pairing_code_is_single_use_and_settings_shows_qr_and_dev
         assert lookup_device("bob-token")? is .Some
         assert remove_device("u1", device.id)?
         assert lookup_device(device.token)? is .None
-
-        // Sign out everywhere / password change revokes devices, codes and notices.
-        add_device_row("u1", "d-extra", "Tablet", "tablet-token")?
-        let _ = sql.exec("INSERT INTO sync_pair_codes(code_hash,user_id,expires_at) VALUES('p1','u1','2099-01-01T00:00:00+00:00')", [])?
-        let _ = sql.exec("INSERT INTO sync_pair_invalidations(user_id,invalidated_at) VALUES('u1','2026-01-01T00:00:00+00:00')", [])?
-        revoke_devices("u1")?
-        assert count_devices("u1")? == 0i64
-        let codes: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes WHERE user_id='u1'", [])?
-        assert codes == 0i64
-        assert !has_pair_invalidation("u1")?
-        assert lookup_device("bob-token")? is .Some
     }
 }
 
-test "src/tests/sync.rs pairing_codes_are_four_uniform_digits_and_regenerate_on_a_clash" {
+/// Yields the code 1234, then 0007.
+priv layer ClashRandom: std.sys.Random {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if calls.fetch_add(1u64, std.sync.Ordering.AcqRel) == 0u64 { [0xd2u8, 0x04u8, 0u8, 0u8] } else { [7u8, 0u8, 0u8, 0u8] }
+    }
+}
+
+test "pairing_codes_are_four_uniform_digits_and_regenerate_on_a_clash" {
     provide { std.sys.Random.Fixed } {
         for _ in 0..500u64 {
             let code: str = new_pair_code()?
             assert code.len() == 4u64 && is_pair_code(code)
         }
+    }
+    provide { ClashRandom } {
         let taken: Set<str> = Set.new<str>()
-        let _ = taken.insert(token_hash("1234"))
-        assert !pair_code_available(taken, "1234")
-        assert pair_code_available(taken, "0007")
-        let cands: [str; 4] = ["1234", "0007", "1234", "9876"]
-        let idx: u64 = 0u64
-        let chosen: str = choose_pair_code(taken, || -> str {
-            let c: str = cands[idx].clone()
-            idx += 1u64
-            c
-        })
-        assert chosen == "0007"
+        let _ = taken.insert(web.token_hash("1234"))
+        assert choose_new_pair_code(taken)? == "0007"
     }
 }
 
-test "src/tests/sync.rs a_new_pairing_code_replaces_the_accounts_old_code" {
+/// The account of the device that pairing with `code` creates.
+priv fn paired_user(code: str) -> Option<str> needs { sql.Db, std.sys.Random, std.sys.Clock } fails { web.Error } {
+    let .Some(device) = pair_with_code(code, "Phone")? else { return .None }
+    let .Some(found) = lookup_device(device.token)? else { return .None }
+    .Some(found.user_id.clone())
+}
+
+test "a_new_pairing_code_replaces_the_accounts_old_code" {
     provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
@@ -132,14 +118,13 @@ test "src/tests/sync.rs a_new_pairing_code_replaces_the_accounts_old_code" {
         assert c3 != first
         let rows: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])?
         assert rows == 2i64
-        let now: str = "1970-01-01T00:00:00+00:00"
-        assert pair_code_user_at(first, now)? is .None
-        assert pair_code_user_at(c3, now)? == .Some("u1")
-        assert pair_code_user_at(bob_code, now)? == .Some("u2")
+        assert pair_with_code(first, "Phone")? is .None
+        assert paired_user(c3)? == .Some("u1")
+        assert paired_user(bob_code)? == .Some("u2")
     }
 }
 
-test "src/tests/sync.rs twenty_wrong_codes_server_wide_invalidate_every_live_code" {
+test "twenty_wrong_codes_server_wide_invalidate_every_live_code" {
     provide { std.sys.Clock.Fixed, SeqRandom, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
@@ -148,25 +133,22 @@ test "src/tests/sync.rs twenty_wrong_codes_server_wide_invalidate_every_live_cod
         let bob_code: str = create_pair_code("u2")?.code
         let now: str = "1970-01-01T00:00:00+00:00"
         assert has_live_pair_codes(now)?
-        assert pair_code_user_at(alice_code, now)? == .Some("u1")
-        let live_users: Vec<str> = live_pair_code_users(now)?
-        assert live_users.contains("u1") && live_users.contains("u2")
         let marked: Vec<str> = invalidate_live_pair_codes(now)?
-        assert marked.len() == 2u64
+        assert marked.len() == 2u64 && marked.contains("u1") && marked.contains("u2")
         let live: i64 = sql.scalar<i64>("SELECT count(*) FROM sync_pair_codes", [])?
         assert live == 0i64
         assert !has_live_pair_codes(now)?
         assert has_pair_invalidation("u1")? && has_pair_invalidation("u2")?
-        assert pair_code_user_at(alice_code, now)? is .None
-        assert pair_code_user_at(bob_code, now)? is .None
+        assert pair_with_code(alice_code, "Phone")? is .None
+        assert pair_with_code(bob_code, "Phone")? is .None
         let fresh: str = create_pair_code("u1")?.code
         assert !has_pair_invalidation("u1")?
         assert has_pair_invalidation("u2")?
-        assert pair_code_user_at(fresh, now)? == .Some("u1")
+        assert paired_user(fresh)? == .Some("u1")
     }
 }
 
-test "device names are validated with Rust's exact texts" {
+test "device names are validated with fixed error texts" {
     assert device_name("  Phone  ")? == "Phone"
     let empty: Result<(), web.Error> = try { let _ = device_name("   ")?; () }
     assert device_err_text(empty) == "Enter a name for this device."
@@ -178,8 +160,8 @@ test "device names are validated with Rust's exact texts" {
     assert device_name(std.text.repeat("x", 80u64))? == std.text.repeat("x", 80u64)
 }
 
-test "src/tests/sync.rs pruning_old_tombstones_sets_the_horizon_and_reset_flag" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+test "pruning_old_tombstones_sets_the_horizon_and_reset_flag" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         let id: str = "11111111-1111-4111-8111-111111111111"
@@ -226,8 +208,8 @@ priv struct UploadIdRow {
     priv id: str,
 }
 
-test "src/tests/sync.rs deleting_an_account_empties_all_sync_tables" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+test "deleting_an_account_empties_all_sync_tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         add_user("u1", "alice")?
         add_device_row("u1", "d1", "Phone", "tok")?

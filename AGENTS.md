@@ -21,7 +21,7 @@ Not built: sending mail, password recovery by mail, cloud sync from the server, 
 | `pkg/aiworker`, `aiclient`, `aiwire`, `llm`, `openai`, `claude`, `prompts`, `model_updates` | Generation, chat and cleaner calls, provider formats, prompts, newer-model notices. |
 | `pkg/media`, `mediapages`, `mediatext`, `search`, `embed` | Video import, the media debugger, search and folders, the embedding sidecar client. |
 | `pkg/syncapi`, `syncstore`, `syncmerge` | The `/v1` sync hub for the Android app (`SYNC.md`, `sync/SCHEMA.md`, fixtures in `sync/fixtures/merge/`). |
-| `pkg/views`, `pages` | Page templates (`views/templates/`, more in `setup/templates/`), their typed view models and the render pool. |
+| `pkg/views`, `pages` | Page templates (`views/templates/`), their typed view models and the render pool. |
 | `web/src/` | Browser TypeScript compiled to one ES5 `static/app.js` (order: `files` in `web/tsconfig.json`, `main.ts` last). |
 | `static/` | `app.css` (Enamelware look), `eink.css` (e-ink overrides), SVGs, self-hosted fonts. `app.js` and `htmx.js` are build outputs (gitignored). |
 | `migrations/` | SQL migrations, `NNNN_name.sql`, embedded into the binary by `pkg/sqlite/gen.py`. |
@@ -29,7 +29,7 @@ Not built: sending mail, password recovery by mail, cloud sync from the server, 
 | `android/`, `cloud/`, `sync/` | The Android app, the cloud hub (Cloudflare Worker with its own `package.json`), the shared sync schema. |
 | `bench/ocr/`, `e2e/ask/` | OCR benchmark; a manual end-to-end run of the recipe chat against a deployment. |
 
-Every page is rendered from the templates in `pkg/views/templates/` and `pkg/setup/templates/` (`html_template` syntax). After editing one, run that package's `gen_templates.py` to embed it again.
+Every page is rendered from the templates in `pkg/views/templates/` (`html_template` syntax). After editing one, run `pkg/views/gen_templates.py` to embed it again.
 
 ## Server code (load-bearing)
 
@@ -107,5 +107,5 @@ The binary also accepts `--healthcheck` (compose healthcheck), `--clean-ocr` (re
 ## Testing
 
 - Tests sit beside the code as `*_tests.blood` in each package.
-- Pages are tested through the routes that serve them: a feature package's tests request the page and assert on what it must show. A new page or template branch gets such a test. `templates_tests.blood` in `views` and `setup` fails when an edited template was not embedded again.
+- Pages are tested through the routes that serve them: a feature package's tests request the page and assert on what it must show. A new page or template branch gets such a test. `templates_tests.blood` in `views` fails when an edited template was not embedded again.
 - Touching `web/src` or htmx attributes in templates: typecheck, build, and check the pages in a browser. Touching validation or SQL: run the tests.

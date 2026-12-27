@@ -1,4 +1,4 @@
-/// Database smoke test for push, changes, blobs and the test Library layer.
+/// Database smoke test for push, changes and blobs.
 namespace syncstore
 
 priv fn make_recipe_id() -> str { "11111111-1111-4111-8111-111111111111" }
@@ -43,7 +43,7 @@ priv fn smoke_recipe_doc(id: str, title: str, updated: str) -> syncmerge.PushDoc
 }
 
 test "smoke: push a recipe, pull it, update it and delete it" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x','2026-01-01T00:00:00+00:00')", [])?
         let id: str = make_recipe_id()
@@ -82,7 +82,7 @@ test "smoke: push a recipe, pull it, update it and delete it" {
 }
 
 test "smoke empty push uses the transaction" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Test } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sqlite.Memory, Library.Real } {
         let _ = sqlite.migrate_embedded()?
         let _ = sql.exec("INSERT INTO users(id,username,password_hash,created_at) VALUES('u1','alice','x','2026-01-01T00:00:00+00:00')", [])?
         let o: PushOutcome = push("u1", Vec.new<syncmerge.PushDoc>())?
