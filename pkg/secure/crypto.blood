@@ -145,7 +145,11 @@ priv fn verify_or_dummy_core(password: str) -> bool {
             PASSWORD_PARALLELISM,
             PASSWORD_TAG_BYTES,
         )?
-    } catch { _ => return false }
+    } catch {
+        CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc
+            | CryptoError.UnsupportedPhc | CryptoError.InputTooLong | CryptoError.InvalidBase64
+            | CryptoError.RandomFailed | CryptoError.Busy => return false,
+    }
     defer std.crypto.Wipe.wipe_in_place(mut computed)
     false
 }

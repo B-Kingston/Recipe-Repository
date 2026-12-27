@@ -97,10 +97,9 @@ pub fn embeddings_configured() -> bool needs { base.Settings } {
 /// Model options for a select: `values` with the saved model kept first when it is
 /// missing. An empty saved model adds nothing (the select's own first option is used).
 pub fn select_options(mut values: Vec<str>, current: str) -> Vec<views.SelectOption> {
-    let present: bool = false
-    for v in values {
-        if v == current { present = true; break }
-    }
+    let present: bool = for v in values {
+        if v == current { break true }
+    } else { false }
     if current != "" && !present {
         let _ = values.insert(0u64, current.clone()) ?? ()
     }

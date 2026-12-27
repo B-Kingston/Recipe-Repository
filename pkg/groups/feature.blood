@@ -127,7 +127,7 @@ priv fn send_invite(call: web.Call) -> server.Reply needs { sql.Db, base.Setting
     let hash: str = email_hash(address)
     let token: str = accounts.new_token()?
     let now_text: str = base.stamp_of(now)
-    let expires_text: str = base.stamp_of(std.time.Timestamp { ns: now.ns.saturating_add(604_800_000_000_000i64) })
+    let expires_text: str = base.stamp_of(std.time.Timestamp { ns: accounts.add_days_ns(now.ns, INVITE_DAYS) })
     let invite_id: str = base.new_id()?
     let send_id: str = base.new_id()?
     let tx_result: Result<(), sql.Error> = try {
@@ -220,10 +220,9 @@ priv fn update_ai_grants(call: web.Call) -> server.Reply needs { sql.Db, std.sys
         grantees.push(value)
     }
     let existing: Vec<str> = db_ok("loading grants", try { settings.ai_grantees(user_id)? })?
-    let adds: bool = false
-    for id in grantees.clone() {
-        if !existing.contains(id) { adds = true; break }
-    }
+    let adds: bool = for id in grantees.clone() {
+        if !existing.contains(id) { break true }
+    } else { false }
     if adds {
         let own: bool = db_ok("loading AI setup", try { settings.own_ai_configured(user_id)? })?
         if !own { fail web.Error.BadRequest("Connect an AI provider of your own before sharing it.") }
@@ -241,10 +240,9 @@ priv fn update_ai_source(call: web.Call) -> server.Reply needs { sql.Db, std.sys
     let granter: str = form.get("granter") ?? ""
     let user_id: str = call.session.user_id.clone()
     let granted: Vec<(str, str)> = db_ok("loading grants", try { settings.ai_grants_received(user_id)? })?
-    let found: bool = false
-    for pair in granted {
-        if pair.0 == granter { found = true; break }
-    }
+    let found: bool = for pair in granted {
+        if pair.0 == granter { break true }
+    } else { false }
     if !found {
         fail web.Error.BadRequest("Choose a member who shares their AI logins with you.")
     }

@@ -222,7 +222,7 @@ fn delete_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     server.flash_redirect("/settings#settings-ai", "provider_removed")
 }
 
-fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, web.Jobs, std.Log } fails { web.Error } {
+fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, web.Jobs } fails { web.Error } {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, id)? })?

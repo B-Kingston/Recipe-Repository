@@ -279,7 +279,7 @@ priv fn add_account(db_username: str, password: str) -> str needs { Passwords, s
     id
 }
 
-priv fn setup_alice() -> str needs { http.Exchange, sql.Db, std.sys.Clock } fails { web.Error } {
+priv fn setup_alice() -> str needs { http.Exchange } fails { web.Error } {
     let res: http.TestRes = http.call_exchange(post_form("/setup", .None, "username=alice&password=secret-pass&confirm_password=secret-pass"))
     if res.status != 303u16 { fail web.Error.Internal("setup did not redirect: ${res.status} ${text_of(res)}") }
     match set_cookie(res) { .Some(c) => c, .None => fail web.Error.Internal("setup set no session cookie") }

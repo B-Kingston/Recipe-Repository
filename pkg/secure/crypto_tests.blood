@@ -77,7 +77,7 @@ priv fn hash_one(i: u64) -> bool needs { Crypto } {
     try {
         let phc: str = Crypto.hash_password("batch-$i")?
         Crypto.verify_password_checked("batch-$i", phc)?
-    } catch { _ => false }
+    } catch { CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.RandomFailed | CryptoError.Busy => false }
 }
 
 test "default sign-in Argon2 concurrency limit is two" {
@@ -107,7 +107,7 @@ priv fn busy_probe(i: u64) -> str needs { Crypto } {
         "ok"
     } catch {
         CryptoError.Busy => "busy",
-        _ => "other",
+        CryptoError.Argon2Parameters | CryptoError.Argon2Failed | CryptoError.MalformedPhc | CryptoError.UnsupportedPhc | CryptoError.InputTooLong | CryptoError.InvalidBase64 | CryptoError.RandomFailed => "other",
     }
 }
 

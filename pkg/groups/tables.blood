@@ -243,8 +243,7 @@ pub fn panel(user_id: str, flash: str, extras: views.GroupExtras) -> views.Group
     let grants: Vec<views.GrantChoice> = Vec.with_capacity(group_members.len())
     for member in group_members {
         if member.id != user_id {
-            let check: bool = false
-            for g in granted { if g == member.id { check = true; break } }
+            let check: bool = for g in granted { if g == member.id { break true } } else { false }
             grants.push(views.GrantChoice { id: member.id.clone(), username: member.username.clone(), checked: check })
         }
     }

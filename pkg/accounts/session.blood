@@ -11,13 +11,13 @@ pub const SESSION_COOKIE_MAX_AGE: i64 = 2_592_000i64
 pub fn token_hash(token: str) -> str { web.token_hash(token) }
 
 /// `str` as Rust's `str::trim` does (Unicode whitespace).
-pub fn mail_recovery_enabled(cfg: base.Config) -> bool {
-    let key_on: bool = match cfg.resend_api_key {
+pub fn mail_recovery_enabled(config: base.Config) -> bool {
+    let key_on: bool = match config.resend_api_key {
         .Some(k) => trim(k) != "",
         .None => false,
     }
     if !key_on { return false }
-    match cfg.public_base_url {
+    match config.public_base_url {
         .Some(url) => valid_public_base_url(trim(url).clone()),
         .None => false,
     }
@@ -131,10 +131,9 @@ pub fn browser_sessions(ctx: server.Ctx) -> Vec<BrowserSession> needs { sql.Db, 
         let got: Option<SessionRow> = db_ok("loading session", try { live_session(hash, now)? })?
         match got {
             .Some(row) => {
-                let seen: bool = false
-                for s in out {
-                    if s.user_id == row.user_id { seen = true; break }
-                }
+                let seen: bool = for s in out {
+                    if s.user_id == row.user_id { break true }
+                } else { false }
                 if !seen {
                     out.push(BrowserSession { token: token.clone(), user_id: row.user_id.clone(), expires_at: row.expires_at.clone() })
                 }
