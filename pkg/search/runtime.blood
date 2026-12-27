@@ -152,7 +152,7 @@ priv fn load_prototypes(cache: std.sync.Shared<std.sync.Mutex<Option<home.Protot
         },
     }
     SidecarHealth.note_ok()
-    if cache_put(cache, built.clone()) {
+    if cache_put(cache, built) {
         std.Log.info("Library folders are ready", [])
     }
     built
@@ -231,7 +231,7 @@ priv fn bm25_result(user_id: str, query: str) -> home.SearchResult needs { Index
 priv fn find_in_slot(embedder: embed.Embedder, user_id: str, query: str) -> home.SearchResult needs { IndexStore, embed.Embeddings, IndexSlots, SearchBackground, SidecarHealth, std.Log } {
     let bounded: embed.Embedder = embed.Embedder.with_timeout(embedder, SEARCH_TIMEOUT_NS)
     try {
-        let found: home.SearchResult = search_attempt(bounded, embedder.clone(), user_id, query)?
+        let found: home.SearchResult = search_attempt(bounded, embedder, user_id, query)?
         SidecarHealth.note_ok()
         found
     } catch {
@@ -259,7 +259,7 @@ priv fn sort_in_slot(embedder: embed.Embedder, user_id: str) -> home.SortResult 
 }
 
 priv fn find_live(user_id: str, query: str) -> home.SearchResult needs {
-    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, web.Jobs, std.Log,
+    base.Settings, IndexStore, IndexSlots, SearchBackground, embed.Embeddings, SidecarHealth, web.Jobs, std.Log,
 } {
     let embedder: embed.Embedder = match configured_embedder() {
         .Some(e) => e,
@@ -273,7 +273,7 @@ priv fn find_live(user_id: str, query: str) -> home.SearchResult needs {
 }
 
 priv fn vectors_live(user_id: str) -> Map<str, Vec<f32>> needs {
-    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, embed.Embeddings, SidecarHealth, std.Log,
+    base.Settings, IndexStore, IndexSlots, SearchBackground, PrototypeCache, SidecarHealth, std.Log,
 } {
     let out: Map<str, Vec<f32>> = Map.new<str, Vec<f32>>()
     let embedder: embed.Embedder = match configured_embedder() {
@@ -371,7 +371,7 @@ priv fn job_refresh(job: web.Job) -> web.JobState needs { web.Jobs, IndexStore, 
     }
 }
 
-priv fn job_folder_warm(job: web.Job) -> web.JobState needs { web.Jobs, PrototypeCache, embed.Embeddings, std.Log } {
+priv fn job_folder_warm(job: web.Job) -> web.JobState needs { web.Jobs, PrototypeCache } {
     let payload: EmbedderPayload = try {
         std.json.decode<EmbedderPayload>(job.payload.clone())?
     } catch {
