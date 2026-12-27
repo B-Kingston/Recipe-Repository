@@ -1,38 +1,13 @@
 namespace library
 
-@derive(sql.Row)
-priv struct NoteRow {
-    priv id: str,
-    priv version: Option<i64>,
-    priv body: str,
-    priv has_photo: bool,
-    priv chat_message_id: Option<str>,
-    priv created_at: str,
-}
-
-priv fn to_note(move row: NoteRow) -> RecipeNote {
-    RecipeNote {
-        id: row.id,
-        version: row.version,
-        body: row.body,
-        has_photo: row.has_photo,
-        chat_message_id: row.chat_message_id,
-        created_at: row.created_at,
-    }
-}
-
 /// The user's notes on a recipe, newest first.
 pub fn recipe_notes(user_id: str, recipe_id: str) -> Vec<RecipeNote> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id,version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id,created_at FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY created_at DESC, rowid DESC".query_as<NoteRow>()?
-    let out: Vec<RecipeNote> = []
-    for row in move rows { out.push(to_note(move row)) }
-    out
+    sql"SELECT id,version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id,created_at FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY created_at DESC, rowid DESC".query_as<RecipeNote>()?
 }
 
 /// One note of the user on a recipe; NotFound otherwise.
 pub fn find_note(user_id: str, recipe_id: str, note_id: str) -> RecipeNote needs { sql.Db } fails { sql.Error } {
-    let row = sql"SELECT id,version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id,created_at FROM recipe_notes WHERE id=$note_id AND user_id=$user_id AND recipe_id=$recipe_id".query_one<NoteRow>()?
-    to_note(move row)
+    sql"SELECT id,version,body,photo_jpeg IS NOT NULL AS has_photo,chat_message_id,created_at FROM recipe_notes WHERE id=$note_id AND user_id=$user_id AND recipe_id=$recipe_id".query_one<RecipeNote>()?
 }
 
 /// Stores a note; a chat answer is kept as a note only once.
@@ -83,22 +58,9 @@ pub fn note_photo_jpeg(user_id: str, recipe_id: str, note_id: str) -> Option<Vec
     sql"SELECT photo_jpeg FROM recipe_notes WHERE id=$note_id AND user_id=$user_id AND recipe_id=$recipe_id AND photo_jpeg IS NOT NULL".scalar_opt<Vec<u8>>()?
 }
 
-@derive(sql.Row)
-priv struct ChatNoteDbRow {
-    priv version: Option<i64>,
-    priv body: str,
-    priv photo_jpeg: Option<Vec<u8>>,
-    priv created_at: str,
-}
-
 /// The newest `limit` notes on a recipe, photo bytes included.
 pub fn chat_notes(user_id: str, recipe_id: str, limit: i64) -> Vec<ChatNoteRow> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT version,body,photo_jpeg,created_at FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY created_at DESC, rowid DESC LIMIT $limit".query_as<ChatNoteDbRow>()?
-    let out: Vec<ChatNoteRow> = []
-    for row in move rows {
-        out.push(ChatNoteRow { version: row.version, body: row.body, photo_jpeg: row.photo_jpeg, created_at: row.created_at })
-    }
-    out
+    sql"SELECT version,body,photo_jpeg,created_at FROM recipe_notes WHERE user_id=$user_id AND recipe_id=$recipe_id ORDER BY created_at DESC, rowid DESC LIMIT $limit".query_as<ChatNoteRow>()?
 }
 
 @derive(sql.Row)

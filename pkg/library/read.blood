@@ -35,23 +35,33 @@ priv fn to_recipe(move row: RecipeRow) -> recipe.Recipe {
 
 const RECIPE_COLS: str = "id,title,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,updated_at,plate_name,thumbnail_jpeg IS NOT NULL AS has_photo,shared<>0 AS shared"
 
+priv fn own_recipe(user_id: str, id: str) -> Option<recipe.Recipe> needs { sql.Db } fails { sql.Error } {
+    let query: str = "SELECT $RECIPE_COLS FROM recipes WHERE user_id=?1 AND id=?2"
+    match sql.query_opt<RecipeRow>(query, [sql.text(user_id), sql.text(id)])? {
+        .Some(row) => .Some(to_recipe(move row)),
+        .None => .None,
+    }
+}
+
 /// One of the user's recipes; `sql.Error.NotFound` for anyone else's or a missing id.
 pub fn find_recipe(user_id: str, id: str) -> recipe.Recipe needs { sql.Db } fails { sql.Error } {
-    let row = sql"SELECT id,title,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,updated_at,plate_name,thumbnail_jpeg IS NOT NULL AS has_photo,shared<>0 AS shared FROM recipes WHERE user_id=$user_id AND id=$id".query_one<RecipeRow>()?
-    to_recipe(move row)
+    match own_recipe(user_id, id)? {
+        .Some(found) => found,
+        .None => fail sql.Error.NotFound,
+    }
 }
 
 const READABLE_BY_VIEWER: str = "(r.user_id = ?1 OR (r.shared <> 0 AND r.user_id IN (SELECT theirs.user_id FROM group_members mine JOIN group_members theirs ON theirs.group_id = mine.group_id WHERE mine.user_id = ?1)))"
 
 /// Own recipe (owner None) or another group member's shared recipe (owner Some).
 pub fn find_readable_recipe(viewer_id: str, id: str) -> (recipe.Recipe, Option<SharedOwner>) needs { sql.Db } fails { sql.Error } {
-    let own: Option<RecipeRow> = sql"SELECT id,title,description,servings,serving_choices_json,prep_minutes,cook_minutes,chart_json,updated_at,plate_name,thumbnail_jpeg IS NOT NULL AS has_photo,shared<>0 AS shared FROM recipes WHERE user_id=$viewer_id AND id=$id".query_opt<RecipeRow>()?
-    if own is .Some(row) {
-        return (to_recipe(move row), .None)
+    if own_recipe(viewer_id, id)? is .Some(found) {
+        return (found, .None)
     }
-    let shared = sql"SELECT r.id,r.title,r.description,r.servings,r.serving_choices_json,r.prep_minutes,r.cook_minutes,r.chart_json,r.updated_at,r.plate_name,r.thumbnail_jpeg IS NOT NULL AS has_photo,r.shared<>0 AS shared FROM recipes r WHERE r.id = $id AND r.user_id <> $viewer_id AND (r.user_id = $viewer_id OR (r.shared <> 0 AND r.user_id IN (SELECT theirs.user_id FROM group_members mine JOIN group_members theirs ON theirs.group_id = mine.group_id WHERE mine.user_id = $viewer_id)))".query_one<RecipeRow>()?
+    let query: str = "SELECT $RECIPE_COLS FROM recipes r WHERE r.id=?2 AND $READABLE_BY_VIEWER"
+    let shared = sql.query_one<RecipeRow>(query, [sql.text(viewer_id), sql.text(id)])?
     let owner = sql"SELECT u.id AS id, u.username AS username FROM recipes r JOIN users u ON u.id = r.user_id WHERE r.id = $id".query_one<OwnerRow>()?
-    (to_recipe(shared), .Some(SharedOwner { id: owner.id, username: owner.username }))
+    (to_recipe(move shared), .Some(SharedOwner { id: owner.id, username: owner.username }))
 }
 
 @derive(sql.Row)
@@ -101,17 +111,7 @@ priv struct StepIngredientRow {
 pub fn step_ingredients_by_step(recipe_id: str) -> Map<str, Vec<str>> needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT s.step_id AS step_id,s.text AS text FROM recipe_step_ingredients s JOIN recipe_blocks b ON b.id=s.step_id WHERE b.recipe_id=$recipe_id ORDER BY s.step_id,s.position".query_as<StepIngredientRow>()?
     let by_step: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
-    for row in move rows {
-        if by_step.contains(row.step_id) {
-            let list: Vec<str> = by_step.get(row.step_id) ?? []
-            list.push(move row.text)
-            by_step.insert(move row.step_id, move list)
-        } else {
-            let list: Vec<str> = []
-            list.push(move row.text)
-            by_step.insert(move row.step_id, move list)
-        }
-    }
+    for row in move rows { push_vec<str>(mut by_step, row.step_id, row.text) }
     by_step
 }
 
@@ -164,38 +164,26 @@ priv struct StoredVersionRow {
 
 /// One stored version with its snapshot JSON decoded, keeping the failure detail.
 pub fn find_version_detail(user_id: str, recipe_id: str, version: i64) -> VersionDetail needs { sql.Db } fails { VersionError } {
-    let owned: bool = match (try { owner_has_recipe(user_id, recipe_id)? }) {
-        .Ok(v) => v,
-        .Err(e) => fail VersionError.Db(e),
+    let row: StoredVersionRow = try {
+        if !owner_has_recipe(user_id, recipe_id)? { fail sql.Error.NotFound }
+        sql"SELECT version,label,created_at,snapshot FROM recipe_versions WHERE recipe_id=$recipe_id AND version=$version".query_one<StoredVersionRow>()?
+    } catch {
+        e => fail VersionError.Db(e)
     }
-    if !owned { fail VersionError.Db(sql.Error.NotFound) }
-    let found: Option<StoredVersionRow> = match (try {
-        sql"SELECT version,label,created_at,snapshot FROM recipe_versions WHERE recipe_id=$recipe_id AND version=$version".query_opt<StoredVersionRow>()?
-    }) {
-        .Ok(row) => row,
-        .Err(e) => fail VersionError.Db(e),
-    }
-    let .Some(row) = found else { fail VersionError.Db(sql.Error.NotFound) }
-    let raw: str = row.snapshot.clone()
-    let snapshot: recipe.Snapshot = match (try {
+    let snapshot: recipe.Snapshot = try {
         std.json.decode<recipe.Snapshot>(row.snapshot)?
-    }) {
-        .Ok(value) => value,
-        .Err(e) => fail VersionError.InvalidJson(std.json.Bad.format(e)),
+    } catch {
+        e => fail VersionError.InvalidJson(std.json.Bad.format(e))
     }
     if snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION {
         fail VersionError.UnsupportedSchema(snapshot.schema_version.to_i64())
     }
-    let _ = raw
     VersionDetail { version: row.version, label: row.label, created_at: row.created_at, snapshot }
 }
 
 /// One stored version with its snapshot JSON decoded.
 pub fn find_version(user_id: str, recipe_id: str, version: i64) -> VersionDetail needs { sql.Db } fails { sql.Error } {
-    match (try { find_version_detail(user_id, recipe_id, version)? }) {
-        .Ok(detail) => detail,
-        .Err(e) => fail VersionError.as_sql(e),
-    }
+    try { find_version_detail(user_id, recipe_id, version)? } catch { e => fail VersionError.as_sql(e) }
 }
 
 /// Content snapshot of a recipe; the caller checks ownership as Rust's `find_recipe` does.
@@ -278,8 +266,23 @@ pub fn group_cards(viewer_id: str) -> Vec<LibraryCard> needs { sql.Db } fails { 
     out
 }
 
+/// Loads ingredient lines for the cards in one query, readable (own or shared) scope.
+pub fn attach_ingredients(user_id: str, mut cards: Vec<LibraryCard>) needs { sql.Db } fails { sql.Error } {
+    if cards.is_empty() { return }
+    let ids: Vec<str> = Vec.with_capacity(cards.len())
+    for card in cards { ids.push(card.id.clone()) }
+    let jids: str = std.json.encode(ids)
+    let rows = sql"SELECT b.recipe_id AS recipe_id,b.id AS id,b.section AS section,b.position AS position,b.text AS text,b.quantity AS quantity,b.unit AS unit,b.optional AS optional FROM json_each($jids) ids JOIN recipe_blocks b ON b.recipe_id=ids.value JOIN recipes r ON r.id=ids.value WHERE b.section='ingredient' AND (r.user_id = $user_id OR (r.shared <> 0 AND r.user_id IN (SELECT theirs.user_id FROM group_members mine JOIN group_members theirs ON theirs.group_id = mine.group_id WHERE mine.user_id = $user_id)))".query_as<KeyedBlockRow>()?
+    let by_recipe = group_blocks(move rows)
+    for card in mut cards {
+        let list: Vec<recipe.Block> = by_recipe.remove(card.id) ?? []
+        list.sort_by { a, b => std.Ord.cmp(a.position, b.position) }
+        card.ingredients = move list
+    }
+}
+
 @derive(sql.Row)
-priv struct CardBlockRow {
+priv struct KeyedBlockRow {
     priv recipe_id: str,
     priv id: str,
     priv section: str,
@@ -290,52 +293,29 @@ priv struct CardBlockRow {
     priv optional: i64,
 }
 
-/// Loads ingredient lines for the cards in one query, readable (own or shared) scope.
-pub fn attach_ingredients(user_id: str, mut cards: Vec<LibraryCard>) needs { sql.Db } fails { sql.Error } {
-    if cards.is_empty() { return }
-    let ids: Vec<str> = Vec.with_capacity(cards.len())
-    for card in cards { ids.push(card.id.clone()) }
-    let jids: str = std.json.encode(ids)
-    let rows = sql"SELECT b.recipe_id AS recipe_id,b.id AS id,b.section AS section,b.position AS position,b.text AS text,b.quantity AS quantity,b.unit AS unit,b.optional AS optional FROM json_each($jids) ids JOIN recipe_blocks b ON b.recipe_id=ids.value JOIN recipes r ON r.id=ids.value WHERE b.section='ingredient' AND (r.user_id = $user_id OR (r.shared <> 0 AND r.user_id IN (SELECT theirs.user_id FROM group_members mine JOIN group_members theirs ON theirs.group_id = mine.group_id WHERE mine.user_id = $user_id)))".query_as<CardBlockRow>()?
+/// Block rows of several recipes, grouped by recipe in row order.
+priv fn group_blocks(move rows: Vec<KeyedBlockRow>) -> Map<str, Vec<recipe.Block>> {
     let by_recipe: Map<str, Vec<recipe.Block>> = Map.new<str, Vec<recipe.Block>>()
     for row in move rows {
-        let blk = recipe.Block { id: row.id, section: row.section, position: row.position, text: row.text, quantity: row.quantity, unit: row.unit, optional: row.optional }
-        if by_recipe.contains(row.recipe_id) {
-            let list: Vec<recipe.Block> = by_recipe.get(row.recipe_id) ?? []
-            list.push(blk)
-            by_recipe.insert(move row.recipe_id, move list)
-        } else {
-            let list: Vec<recipe.Block> = []
-            list.push(blk)
-            by_recipe.insert(move row.recipe_id, move list)
-        }
+        push_vec<recipe.Block>(mut by_recipe, row.recipe_id, recipe.Block { id: row.id, section: row.section, position: row.position, text: row.text, quantity: row.quantity, unit: row.unit, optional: row.optional })
     }
-    for card in mut cards {
-        let list: Vec<recipe.Block> = match by_recipe.remove(card.id) { .Some(v) => v, .None => [] }
-        list.sort_by { a, b => std.Ord.cmp(a.position, b.position) }
-        card.ingredients = move list
-    }
+    by_recipe
+}
+
+priv fn push_vec<T>(mut lists: Map<str, Vec<T>>, move key: str, move value: T) {
+    let list: Vec<T> = lists.remove(key) ?? []
+    list.push(move value)
+    lists.insert(move key, move list)
 }
 
 /// Pins of every recipe of the user.
 pub fn recipe_pins(user_id: str) -> Vec<RecipePin> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id,folder,cuisine FROM recipes WHERE user_id=$user_id".query_as<PinRow>()?
-    let out: Vec<RecipePin> = []
-    for row in move rows { out.push(RecipePin { id: move row.id, folder: move row.folder, cuisine: move row.cuisine }) }
-    out
-}
-
-@derive(sql.Row)
-priv struct PinRow {
-    priv id: str,
-    priv folder: str,
-    priv cuisine: str,
+    sql"SELECT id,folder,cuisine FROM recipes WHERE user_id=$user_id".query_as<RecipePin>()?
 }
 
 /// One recipe's pins; NotFound when the user has no such recipe.
 pub fn recipe_pin(user_id: str, id: str) -> RecipePin needs { sql.Db } fails { sql.Error } {
-    let row = sql"SELECT id,folder,cuisine FROM recipes WHERE user_id=$user_id AND id=$id".query_one<PinRow>()?
-    RecipePin { id: row.id, folder: row.folder, cuisine: row.cuisine }
+    sql"SELECT id,folder,cuisine FROM recipes WHERE user_id=$user_id AND id=$id".query_one<RecipePin>()?
 }
 
 /// A recipe's stored search vector, if it has a valid one.

@@ -73,14 +73,14 @@ pub enum VersionDeleteOutcome {
 }
 
 /// What one stored draft carries.
-@derive(Eq)
+@derive(Eq, sql.Row)
 pub struct Draft {
     pub recipe_json: str
     pub sources_json: str
     pub evidence_json: str
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sql.Row)
 pub struct ThumbRow {
     pub idx: i64
     pub seconds: i64
@@ -93,7 +93,7 @@ pub struct ThumbCandidate {
     pub jpeg: Vec<u8>
 }
 
-@derive(Eq)
+@derive(Eq, sql.Row)
 pub struct RecipeNote {
     pub id: str
     pub version: Option<i64>
@@ -103,7 +103,7 @@ pub struct RecipeNote {
     pub created_at: str
 }
 
-@derive(Eq)
+@derive(Eq, sql.Row)
 pub struct ChatNoteRow {
     pub version: Option<i64>
     pub body: str
@@ -111,7 +111,7 @@ pub struct ChatNoteRow {
     pub created_at: str
 }
 
-@derive(Eq)
+@derive(Eq, sql.Row)
 pub struct ChatMessage {
     pub id: str
     pub role: str
@@ -150,7 +150,7 @@ pub enum AcceptOutcome {
     Gone,
 }
 
-@derive(Eq)
+@derive(Eq, sql.Row)
 pub struct RecipePin {
     pub id: str
     pub folder: str
@@ -350,7 +350,7 @@ pub struct StepMomentEntry {
     pub moment: StepMoment,
 }
 
-@derive(Eq)
+@derive(Eq, sql.Row)
 pub struct StepText {
     pub id: str,
     pub text: str,

@@ -166,9 +166,9 @@ test "src/tests/recipes.rs restoring_a_version_makes_it_current_and_keeps_the_hi
         let _ = sql.exec("INSERT INTO recipe_step_ingredients(id,step_id,position,text) VALUES('u1','s1',0,'Flour')", [])?
         let _ = update_recipe("u1", "r", details_servings("Edited", "", "", .Some(4i64)))?
         delete_block("u1", "r", "s1")?
-        assert (try { restore_version("u2", "r", 1i64)?; false } catch { sql.Error.NotFound => true, e => fail e })
+        assert (try { restore_version_checked("u2", "r", 1i64)?; false } catch { VersionError.Db(sql.Error.NotFound) => true, e => fail e })
         let original = find_version("u1", "r", 1i64)?.snapshot
-        let changed = restore_version("u1", "r", 1i64)?
+        let changed = restore_version_checked("u1", "r", 1i64)?
         assert changed
         let restored = find_version("u1", "r", 4i64)?
         assert restored.label == "Restored version 1"
@@ -176,7 +176,7 @@ test "src/tests/recipes.rs restoring_a_version_makes_it_current_and_keeps_the_hi
         assert restored.snapshot.title == "Test"
         assert restored.snapshot.steps[0u64].ingredients == ["Flour"]
         assert find_version("u1", "r", 3i64)?.snapshot.steps.is_empty()
-        let again = restore_version("u1", "r", 1i64)?
+        let again = restore_version_checked("u1", "r", 1i64)?
         assert !again
         assert recipe_versions("u1", "r")?.len() == 4u64
     }
@@ -205,7 +205,7 @@ test "src/tests/recipes.rs every_block_edit_drops_the_chart_and_stamps_the_recip
             } else if edit == "delete" {
                 delete_block("u1", "r", "b")?
             } else {
-                let _ = restore_version("u1", "r", 1i64)?
+                let _ = restore_version_checked("u1", "r", 1i64)?
             }
             let chart: str = sql.scalar<str>("SELECT chart_json FROM recipes WHERE id='r'", [])?
             let updated: str = sql.scalar<str>("SELECT updated_at FROM recipes WHERE id='r'", [])?
@@ -257,14 +257,14 @@ test "src/tests/recipes.rs versions_keep_and_restore_the_plate_name" {
         let _ = update_recipe("u1", "r", details("Test", "Roti"))?
         assert find_version("u1", "r", 1i64)?.snapshot.plate_name == .Some("")
         assert find_version("u1", "r", 2i64)?.snapshot.plate_name == .Some("Roti")
-        let _ = restore_version("u1", "r", 1i64)?
+        let _ = restore_version_checked("u1", "r", 1i64)?
         assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == ""
-        let _ = restore_version("u1", "r", 2i64)?
+        let _ = restore_version_checked("u1", "r", 2i64)?
         assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == "Roti"
         for (title, expected) in [("Test", "Roti"), ("Older", "")] {
             let _ = sql.exec("UPDATE recipe_versions SET snapshot=json_remove(json_set(snapshot,'$.title',?),'$.plateName') WHERE recipe_id='r' AND version=1", [sql.text(title)])?
             let _ = sql.exec("UPDATE recipes SET title='Test',plate_name='Roti',description='Changed' WHERE id='r'", [])?
-            let _ = restore_version("u1", "r", 1i64)?
+            let _ = restore_version_checked("u1", "r", 1i64)?
             assert sql.scalar<str>("SELECT plate_name FROM recipes WHERE id='r'", [])? == expected
         }
     }

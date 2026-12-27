@@ -1,12 +1,5 @@
 namespace library
 
-@derive(sql.Row)
-priv struct RecipeVectorRow {
-    priv kind: str,
-    priv seconds: f64,
-    priv vector: Vec<u8>,
-}
-
 /// Moment vectors of a recipe, ordered by seconds.
 pub fn recipe_moment_vectors(recipe_id: str) -> Vec<MomentVector> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<MomentVectorRow>(
@@ -48,16 +41,10 @@ pub fn store_recipe_moment_pool(recipe_id: str, pool: MomentPool) -> () needs { 
 }
 
 /// Replaces the matched moments of every step of a recipe.
-@derive(sql.Row)
-priv struct BlockIdOnlyRow { priv id: str }
-
 pub fn replace_recipe_step_moments(recipe_id: str, moments: Vec<StepMomentEntry>) -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
-            let step_ids = sql.query_as<BlockIdOnlyRow>("SELECT id FROM recipe_blocks WHERE recipe_id=?", [sql.text(recipe_id.clone())])?
-            for row in move step_ids {
-                let _ = sql.exec("DELETE FROM recipe_step_moments WHERE step_id=?", [sql.text(row.id)])?
-            }
+            let _ = sql.exec("DELETE FROM recipe_step_moments WHERE step_id IN (SELECT id FROM recipe_blocks WHERE recipe_id=?)", [sql.text(recipe_id)])?
             for entry in moments {
                 let _ = sql.exec(
                     "INSERT INTO recipe_step_moments(step_id,seconds,source)VALUES(?,?,?)",
@@ -95,21 +82,12 @@ pub fn recipe_step_moments(recipe_id: str) -> Map<str, StepMoment> needs { sql.D
     out
 }
 
-@derive(sql.Row)
-priv struct RecipeStepTextRow {
-    priv id: str,
-    priv text: str,
-}
-
 /// The recipe's step blocks in order: (block id, text).
 pub fn recipe_step_texts(recipe_id: str) -> Vec<StepText> needs { sql.Db } fails { sql.Error } {
-    let rows = sql.query_as<RecipeStepTextRow>(
+    sql.query_as<StepText>(
         "SELECT id,text FROM recipe_blocks WHERE recipe_id=? AND section='step' ORDER BY position",
         [sql.text(recipe_id)],
     )?
-    let out: Vec<StepText> = []
-    for row in move rows { out.push(StepText { id: row.id, text: row.text }) }
-    out
 }
 
 /// Seconds of the stills a recipe can show.
@@ -118,9 +96,7 @@ pub fn recipe_still_seconds(recipe_id: str) -> Vec<u64> needs { sql.Db } fails {
         "SELECT seconds FROM recipe_moment_stills WHERE recipe_id=? ORDER BY seconds",
         [sql.text(recipe_id)],
     )?
-    let out: Vec<u64> = []
-    for row in move rows { out.push(if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }) }
-    out
+    seconds_of(move rows)
 }
 
 /// One still of a recipe's moment pool, readable by owner or shared group member.

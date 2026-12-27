@@ -1,20 +1,12 @@
 namespace library
 
-@derive(sql.Row)
-priv struct DraftRow {
-    priv recipe_json: str,
-    priv sources_json: str,
-    priv evidence_json: str,
-}
-
 /// One live draft of the user; NotFound when missing, expired, or another owner's.
 pub fn find_draft(user_id: str, id: str) -> Draft needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: str = stamp_now()
-    let row = sql.query_one<DraftRow>(
+    sql.query_one<Draft>(
         "SELECT recipe_json,sources_json,evidence_json FROM ai_drafts WHERE id=? AND user_id=? AND expires_at >= ?",
         [sql.text(id), sql.text(user_id), sql.text(now)],
     )?
-    Draft { recipe_json: row.recipe_json, sources_json: row.sources_json, evidence_json: row.evidence_json }
 }
 
 /// Stores (or replaces) a recipe's frame candidates.
@@ -39,17 +31,8 @@ pub fn store_recipe_thumbnails(recipe_id: str, candidates: Vec<ThumbCandidate>) 
 }
 
 /// Pending frame candidate rows of a recipe, owner-scoped.
-@derive(sql.Row, Copy)
-priv struct ThumbDbRow {
-    priv idx: i64,
-    priv seconds: i64,
-}
-
 pub fn find_recipe_thumbnails(user_id: str, recipe_id: str) -> Vec<ThumbRow> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT c.idx AS idx,c.seconds AS seconds FROM recipe_thumbnail_candidates c JOIN recipes r ON r.id=c.recipe_id WHERE r.id=$recipe_id AND r.user_id=$user_id ORDER BY c.idx".query_as<ThumbDbRow>()?
-    let out: Vec<ThumbRow> = []
-    for row in move rows { out.push(ThumbRow { idx: row.idx, seconds: row.seconds }) }
-    out
+    sql"SELECT c.idx AS idx,c.seconds AS seconds FROM recipe_thumbnail_candidates c JOIN recipes r ON r.id=c.recipe_id WHERE r.id=$recipe_id AND r.user_id=$user_id ORDER BY c.idx".query_as<ThumbRow>()?
 }
 
 /// One pending candidate JPEG of a recipe, owner-scoped.
@@ -149,16 +132,10 @@ pub fn delete_draft_thumbnails(draft_id: str) -> () needs { sql.Db } fails { sql
 }
 
 /// Deletes every draft that expired before `now` and returns how many went.
-@derive(sql.Row)
-priv struct DraftIdOnlyRow { priv id: str }
-
 pub fn delete_expired_drafts(now: str) -> u64 needs { sql.Db } fails { sql.Error } {
     let removed = sql.tx_write(|mut tx: sql.Tx| -> u64 {
         provide { sql.InTx(tx.id()) } {
-            let ids = sql.query_as<DraftIdOnlyRow>("SELECT id FROM ai_drafts WHERE expires_at < ?", [sql.text(now.clone())])?
-            for row in move ids {
-                let _ = sql.exec("DELETE FROM draft_thumbnails WHERE draft_id=?", [sql.text(row.id)])?
-            }
+            let _ = sql.exec("DELETE FROM draft_thumbnails WHERE draft_id IN (SELECT id FROM ai_drafts WHERE expires_at < ?)", [sql.text(now)])?
             let n: i64 = sql.exec("DELETE FROM ai_drafts WHERE expires_at < ?", [sql.text(now)])?
             n.to_u64()
         }
@@ -169,13 +146,10 @@ pub fn delete_expired_drafts(now: str) -> u64 needs { sql.Db } fails { sql.Error
 /// Draft frame candidate rows for a live draft of the user.
 pub fn find_draft_thumbnails(user_id: str, draft_id: str) -> Vec<ThumbRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now: str = stamp_now()
-    let rows = sql.query_as<ThumbDbRow>(
+    sql.query_as<ThumbRow>(
         "SELECT t.idx AS idx,t.seconds AS seconds FROM draft_thumbnails t JOIN ai_drafts d ON d.id=t.draft_id WHERE d.id=? AND d.user_id=? AND d.expires_at >= ? ORDER BY t.idx",
         [sql.text(draft_id), sql.text(user_id), sql.text(now)],
     )?
-    let out: Vec<ThumbRow> = []
-    for row in move rows { out.push(ThumbRow { idx: row.idx, seconds: row.seconds }) }
-    out
 }
 
 /// One candidate JPEG of a live draft of the user.
@@ -304,15 +278,19 @@ priv struct SecondsRow {
     priv seconds: i64,
 }
 
+priv fn seconds_of(move rows: Vec<SecondsRow>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in move rows { out.push(if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }) }
+    out
+}
+
 /// Seconds of the stills a draft can show.
 pub fn draft_still_seconds(draft_id: str) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<SecondsRow>(
         "SELECT seconds FROM draft_moment_stills WHERE draft_id=? ORDER BY seconds",
         [sql.text(draft_id)],
     )?
-    let out: Vec<u64> = []
-    for row in move rows { out.push(if row.seconds < 0i64 { 0u64 } else { row.seconds.to_u64() }) }
-    out
+    seconds_of(move rows)
 }
 
 /// One still from the moment pool of a live draft of this user.
@@ -482,15 +460,7 @@ pub fn apply_draft(
                     sql.text(now),
                 ])?
                 let step_ids: Vec<str> = insert_blocks(recipe_id, ingredients.clone(), steps.clone())?
-                let source_pos: i64 = 0i64
-                for source in sources {
-                    let sid: str = fresh_id()?
-                    let _ = sql.exec(
-                        "INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)",
-                        [sql.text(sid), sql.text(recipe_id), sql.int(source_pos), sql.text(source.title), sql.text(source.url)],
-                    )?
-                    source_pos += 1i64
-                }
+                insert_sources(recipe_id, sources)?
                 record_version(user_id, recipe_id, "Recipe created with AI")?
                 apply_draft_moments(draft_id, recipe_id, step_ids)?
                 delete_draft_thumbnails(draft_id)?

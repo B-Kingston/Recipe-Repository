@@ -240,7 +240,7 @@ test "src/tests/chat.rs every hand edit makes a proposal stale" {
             } else if edit == "delete" {
                 delete_block("u1", "r", "i-onion")?
             } else {
-                let _ = restore_version("u1", "r", 1i64)?
+                let _ = restore_version_checked("u1", "r", 1i64)?
             }
             let edited = recipe_snapshot("u1", "r")?
             assert edited != proposed_over

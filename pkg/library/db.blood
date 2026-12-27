@@ -7,11 +7,11 @@ pub fn stamp_of(t: std.time.Timestamp) -> str {
     let dt = std.time.utc(t)
     let out: str = std.time.format_date(dt.date)
     out.push("T")
-    push_two(mut out, dt.time.hour.to_u64())
+    push_padded(mut out, dt.time.hour.to_u64(), 2u64)
     out.push(":")
-    push_two(mut out, dt.time.minute.to_u64())
+    push_padded(mut out, dt.time.minute.to_u64(), 2u64)
     out.push(":")
-    push_two(mut out, dt.time.second.to_u64())
+    push_padded(mut out, dt.time.second.to_u64(), 2u64)
     let nano: u64 = dt.time.nano.to_u64()
     if nano > 0u64 {
         out.push(".")
@@ -26,8 +26,6 @@ pub fn stamp_of(t: std.time.Timestamp) -> str {
     out.push("+00:00")
     out
 }
-
-priv fn push_two(mut out: str, n: u64) { push_padded(mut out, n, 2u64) }
 
 priv fn push_padded(mut out: str, n: u64, width: u64) {
     let digits: str = "$n"

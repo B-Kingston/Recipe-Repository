@@ -78,13 +78,9 @@ pub fn record_version(user_id: str, recipe_id: str, label: str) -> () needs { sq
 pub fn delete_recipe(user_id: str, id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
-            let rowid: Option<i64> = sql.scalar_opt<i64>("SELECT rowid FROM recipes WHERE id=? AND user_id=?", [sql.text(id.clone()), sql.text(user_id)])?
-            let rid: i64 = match rowid {
-                .Some(v) => v,
-                .None => fail sql.Error.NotFound,
-            }
+            if !owner_has_recipe(user_id, id)? { fail sql.Error.NotFound }
             let _ = sql.exec("DELETE FROM recipe_thumbnail_candidates WHERE recipe_id=?", [sql.text(id)])?
-            let _ = sql.exec("DELETE FROM recipes WHERE rowid=?", [sql.int(rid)])?
+            let _ = sql.exec("DELETE FROM recipes WHERE id=?", [sql.text(id)])?
             ()
         }
     })?
@@ -310,6 +306,15 @@ priv fn insert_step(recipe_id: str, position: i64, text: str) -> str needs { sql
     step_id
 }
 
+priv fn insert_sources(recipe_id: str, sources: [recipe.Source]) -> () needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let position: i64 = 0i64
+    for source in sources {
+        let id: str = fresh_id()?
+        let _ = sql.exec("INSERT INTO recipe_sources(id,recipe_id,position,title,url)VALUES(?,?,?,?,?)", [sql.text(id), sql.text(recipe_id), sql.int(position), sql.text(source.title), sql.text(source.url)])?
+        position += 1i64
+    }
+}
+
 priv fn replace_step_ingredients(step_id: str, value: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
         provide { sql.InTx(tx.id()) } {
@@ -333,10 +338,7 @@ priv fn replace_step_ingredients(step_id: str, value: str) -> () needs { sql.Db,
 }
 
 priv fn invalidate_chart(recipe_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    let rowid: Option<i64> = sql.scalar_opt<i64>("SELECT rowid FROM recipes WHERE id=?", [sql.text(recipe_id)])?
-    if rowid is .Some(rid) {
-        let _ = sql.exec("UPDATE recipes SET chart_json='' WHERE rowid=?", [sql.int(rid)])?
-    }
+    let _ = sql.exec("UPDATE recipes SET chart_json='' WHERE id=?", [sql.text(recipe_id)])?
     ()
 }
 
@@ -350,7 +352,7 @@ priv fn touch_recipe(recipe_id: str) -> () needs { sql.Db, std.sys.Clock, std.sy
 pub fn restore_version_checked(user_id: str, recipe_id: str, version: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { VersionError } {
     let detail = find_version_detail(user_id, recipe_id, version)?
     let snapshot = detail.snapshot
-    let ran: Result<bool, sql.Error> = try {
+    try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
             provide { sql.InTx(tx.id()) } {
                 let current = recipe_snapshot(user_id, recipe_id)?
@@ -365,18 +367,8 @@ pub fn restore_version_checked(user_id: str, recipe_id: str, version: i64) -> bo
                 true
             }
         })?
-    }
-    match ran {
-        .Ok(changed) => changed,
-        .Err(e) => fail VersionError.Db(e),
-    }
-}
-
-/// Makes a saved version current; returns whether it changed anything.
-pub fn restore_version(user_id: str, recipe_id: str, version: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
-    match (try { restore_version_checked(user_id, recipe_id, version)? }) {
-        .Ok(changed) => changed,
-        .Err(e) => fail VersionError.as_sql(e),
+    } catch {
+        e => fail VersionError.Db(e)
     }
 }
 
@@ -450,7 +442,7 @@ pub fn copy_recipe(user_id: str, id: str) -> str needs { sql.Db, std.sys.Clock, 
                     "INSERT INTO recipe_blocks(id,recipe_id,section,position,text,quantity,unit,optional) VALUES(?,?,?,?,?,?,?,?)",
                     [sql.text(block_id), sql.text(new_id), sql.text(block.section), sql.int(block.position), sql.text(block.text), sql.text(block.quantity), sql.text(block.unit), sql.int(block.optional)],
                 )?
-                let lines: Vec<str> = match uses.lookup(block.id) { .Some(v) => v.clone(), .None => [] }
+                let lines: Vec<str> = uses.remove(block.id) ?? []
                 let pos: i64 = 0i64
                 for line in lines {
                     let use_id: str = fresh_id()?
