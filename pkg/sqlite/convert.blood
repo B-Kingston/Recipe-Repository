@@ -204,12 +204,6 @@ priv fn stmt_query_rows(mut db: bsqlite.Database, query: str, params: [sql.Val])
     rows
 }
 
-/// Prepare, bind, and drain a single statement, returning `Database.changes()`.
-priv fn stmt_exec(mut db: bsqlite.Database, query: str, params: [sql.Val]) -> i64 needs { std.sys.Fs } fails { sql.Error } {
-    let (_, changes) = run_stmt(mut db, query, params, .Exec)?
-    changes
-}
-
 priv fn run_exec_script(mut db: bsqlite.Database, script: str) needs { std.sys.Fs } fails { sql.Error } {
     try {
         let _ = db.exec(script)?
@@ -233,88 +227,4 @@ priv fn ascii_eq_lower(s: str, lower: str) -> bool {
         if std.text.ascii_lower(s.byte(i)) != lower.byte(i) { return false }
     }
     true
-}
-
-priv fn is_ascii_space(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
-}
-
-priv fn is_pragma_ident_start(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
-}
-
-/// Validate a `PRAGMA` body passed to `Sqlite.pragma_exec` (no leading `PRAGMA`, no `;`, no NUL).
-priv fn validate_pragma_expr(expr: str) fails { sql.Error } {
-    let n = expr.len()
-    let start = 0u64
-    while start < n && is_ascii_space(expr.byte(start)) {
-        start += 1u64
-    }
-    if start >= n || !is_pragma_ident_start(expr.byte(start)) {
-        fail sql.Error.Usage
-    }
-    for i in start..n {
-        let b = expr.byte(i)
-        if b == 0u8 || b == 59u8 { fail sql.Error.Usage }
-    }
-    if n - start >= 7u64 && is_ascii_space(expr.byte(start + 6u64)) {
-        let p0 = std.text.ascii_lower(expr.byte(start))
-        let p1 = std.text.ascii_lower(expr.byte(start + 1u64))
-        let p2 = std.text.ascii_lower(expr.byte(start + 2u64))
-        let p3 = std.text.ascii_lower(expr.byte(start + 3u64))
-        let p4 = std.text.ascii_lower(expr.byte(start + 4u64))
-        let p5 = std.text.ascii_lower(expr.byte(start + 5u64))
-        if p0 == 112u8 && p1 == 114u8 && p2 == 97u8 && p3 == 103u8 && p4 == 109u8 && p5 == 97u8 {
-            fail sql.Error.Usage
-        }
-    }
-}
-
-priv fn checkpoint_mode_sql(mode: CheckpointMode) -> str {
-    match mode {
-        .Passive => "PRAGMA wal_checkpoint(PASSIVE)",
-        .Full => "PRAGMA wal_checkpoint(FULL)",
-        .Restart => "PRAGMA wal_checkpoint(RESTART)",
-        .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
-    }
-}
-
-priv fn decode_scalar_i64_rows(rows: sql.Rows) -> i64 fails { sql.Error } {
-    if rows.items.len() == 0u64 { fail sql.Error.NotFound }
-    if rows.items.len() != 1u64 || rows.items[0u64].vals.len() != 1u64 { fail sql.Error.Decode }
-    match rows.items[0u64].vals[0u64] {
-        sql.Val.Int(n) => n,
-        _ => fail sql.Error.Decode,
-    }
-}
-
-priv fn decode_scalar_str_rows(move rows: sql.Rows) -> str fails { sql.Error } {
-    if rows.items.len() == 0u64 { fail sql.Error.NotFound }
-    if rows.items.len() != 1u64 || rows.items[0u64].vals.len() != 1u64 { fail sql.Error.Decode }
-    let sql.Rows { items, .. } = move rows
-    let rec = try { items.pop()? } catch { std.NotFound => fail sql.Error.NotFound }
-    let sql.Record { vals } = move rec
-    let val = try { vals.pop()? } catch { std.NotFound => fail sql.Error.Decode }
-    match move val {
-        sql.Val.Text(s) => move s,
-        _ => fail sql.Error.Decode,
-    }
-}
-
-priv fn decode_checkpoint_rows(rows: sql.Rows) -> CheckpointStatus fails { sql.Error } {
-    if rows.items.len() != 1u64 || rows.items[0u64].vals.len() != 3u64 { fail sql.Error.Decode }
-    let vals = rows.items[0u64].vals.view_of()
-    let busy = match vals[0u64] {
-        sql.Val.Int(n) => n,
-        _ => fail sql.Error.Decode,
-    }
-    let log = match vals[1u64] {
-        sql.Val.Int(n) => n,
-        _ => fail sql.Error.Decode,
-    }
-    let checkpointed = match vals[2u64] {
-        sql.Val.Int(n) => n,
-        _ => fail sql.Error.Decode,
-    }
-    CheckpointStatus { busy, log, checkpointed }
 }
