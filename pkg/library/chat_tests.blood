@@ -51,31 +51,6 @@ test "src/tests/chat.rs interrupted answers fail at startup" {
 @derive(sql.Row)
 priv struct ChatStatusRow { priv id: str, priv status: str, priv change_state: str }
 
-// src/tests/chat.rs: model_labels_are_tidied_or_dropped
-test "src/tests/chat.rs model labels are tidied or dropped" {
-    assert model_label(" made vegan. ") == "Made vegan"
-    assert model_label("Serves 6") == "Serves 6"
-    assert model_label("Eggs → tofu") == "Eggs → tofu"
-    assert model_label("Swapped the eggs for tofu") == ""
-    assert model_label("Extraordinarilylongsingleword") == ""
-    assert model_label("   ") == ""
-}
-
-// src/tests/chat.rs: change_summaries_name_what_differs
-test "src/tests/chat.rs change summaries name what differs" {
-    let before = chat_snapshot()
-    let after = chat_snapshot()
-    assert change_summary(before, after) == "Recipe saved"
-    after.servings = .Some(6i64)
-    assert change_summary(before, after) == "Servings changed"
-    after.ingredients[0u64].quantity = "9"
-    assert change_summary(before, after) == "Servings and ingredients changed"
-    after.steps[0u64].text = "Crack in 9 eggs."
-    assert change_summary(before, after) == "Recipe changed"
-    assert divider_label("Serves 6", before, after) == "Serves 6"
-    assert divider_label("", before, after) == "Recipe changed"
-}
-
 // src/tests/chat.rs: an_answer_keeps_only_web_sources_once_each (pure part)
 test "src/tests/chat.rs sources json keeps only web links once each" {
     assert sources_json([]) == ""

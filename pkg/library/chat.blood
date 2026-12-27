@@ -1,13 +1,5 @@
 namespace library
 
-/// `text` cut to at most `max` characters; a cut text ends in "…".
-pub fn clip_text(text: str, max: u64) -> str {
-    if std.text.char_count(text) <= max { return text.clone() }
-    let at: u64 = 0u64
-    for _ in 1u64..max { at += std.text.decode_char(text, at).len }
-    "${text[0u64..at]}…"
-}
-
 /// The sources an answer stores, as JSON ("" for none): web links only, once each, bounded.
 pub fn sources_json(sources: [recipe.Source]) -> str {
     let kept: Vec<recipe.Source> = []
@@ -20,68 +12,12 @@ pub fn sources_json(sources: [recipe.Source]) -> str {
             if old.url == url { seen = true }
         }
         if seen { continue }
-        let title_part: str = clip_text(scale.trim_unicode(source.title), MAX_SOURCE_TITLE_CHARS)
+        let title_part: str = textdiff.clip(scale.trim_unicode(source.title), MAX_SOURCE_TITLE_CHARS)
         let title: str = if title_part.is_empty() { url.clone() } else { title_part }
         kept.push(recipe.Source { title, url })
         if kept.len() == MAX_SOURCES { break }
     }
     if kept.is_empty() { "" } else { std.json.encode(kept) }
-}
-
-priv fn sentence_case(text: str) -> str {
-    if text.is_empty() { return "" }
-    let d: std.text.Decoded = std.text.decode_char(text, 0u64)
-    let first: str = scale.upper_unicode_char(d.c)
-    let rest: str = text[d.len..].clone()
-    "$first$rest"
-}
-
-/// The model's name for a change, tidied: one to three words, sentence case, no full stop.
-pub fn model_label(raw: str) -> str {
-    let cleaned: str = trim_punct(scale.trim_unicode(raw))
-    let words: Vec<str> = scale.split_whitespace(cleaned)
-    let label: str = std.text.join(words, " ")
-    if words.len() == 0u64 || words.len() > MAX_LABEL_WORDS || std.text.char_count(label) > MAX_LABEL_CHARS {
-        return ""
-    }
-    sentence_case(label)
-}
-
-priv fn trim_punct(s: str) -> str {
-    let bytes: [u8] = s
-    let end: u64 = bytes.len
-    while end > 0u64 && (bytes[end - 1u64] == '.' || bytes[end - 1u64] == '!') { end -= 1u64 }
-    s[0u64..end].clone()
-}
-
-/// A short name for what differs between two versions of a recipe.
-pub fn change_summary(before: recipe.Snapshot, after: recipe.Snapshot) -> str {
-    let parts: Vec<str> = []
-    if before.title != after.title {
-        parts.push("title")
-    } else if before.description != after.description {
-        parts.push("description")
-    }
-    if before.servings != after.servings { parts.push("servings") }
-    if before.prep_minutes != after.prep_minutes || before.cook_minutes != after.cook_minutes { parts.push("timing") }
-    if before.ingredients != after.ingredients { parts.push("ingredients") }
-    if before.steps != after.steps { parts.push("method") }
-    let summary: str = if parts.len() == 0u64 {
-        return "Recipe saved"
-    } else if parts.len() == 1u64 {
-        "${parts[0u64]} changed"
-    } else if parts.len() == 2u64 {
-        "${parts[0u64]} and ${parts[1u64]} changed"
-    } else {
-        "recipe changed"
-    }
-    sentence_case(summary)
-}
-
-/// The divider's label: the model's own name when usable, else what differs.
-pub fn divider_label(model_label_text: str, before: recipe.Snapshot, after: recipe.Snapshot) -> str {
-    let label: str = model_label(model_label_text)
-    if label.is_empty() { change_summary(before, after) } else { label }
 }
 
 /// The user's conversation about one recipe, oldest first.
@@ -313,7 +249,7 @@ pub fn accept_chat_proposal(user_id: str, recipe_id: str, answer_id: str) -> Acc
             }
             let saved: recipe.Snapshot = recipe_snapshot(user_id, recipe_id)?
             let saved_json: str = std.json.encode(saved.clone())
-            let label: str = divider_label(row.change_label, before, saved)
+            let label: str = textdiff.divider_label(row.change_label, before, saved)
             let divider_id: str = fresh_id()?
             let stamp: str = stamp_now()
             let _ = sql.exec(
@@ -363,7 +299,7 @@ pub fn undo_offered_change(user_id: str, recipe_id: str, offer_id: str) -> Accep
             if current == before { return AcceptOutcome.Gone }
             if current != saved { return AcceptOutcome.Stale }
             write_snapshot(user_id, recipe_id, before)?
-            let label: str = "Undone: ${divider_label(row.change_label, before, saved)}"
+            let label: str = "Undone: ${textdiff.divider_label(row.change_label, before, saved)}"
             let divider_id: str = fresh_id()?
             let stamp: str = stamp_now()
             let _ = sql.exec(
