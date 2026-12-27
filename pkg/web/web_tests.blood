@@ -2,6 +2,24 @@
 /// and uploads. One server answers every check.
 namespace web
 
+/// [[serve]] until `http.ServerHandle.shutdown`.
+priv fn serve_until_shutdown(move srv: http.BoundServer, pool: http.WorkerPool, runners: Runners = Runners {}) -> str needs { http.Exchange, http.WorkerHandler, http.WorkerLane, http.Ticker, http.PipeLane, http.SseHub, Jobs, JobWork, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    scope {
+        let workers = fork { pool.run() }
+        let jobs = fork { run_jobs(runners) }
+        let fault: str = try { srv.run()?; "" } catch {
+            std.sys.IoError { kind, .. } => "io: $kind",
+            http.RouteConflict.InvalidPattern { path, reason, .. } => "route $path: $reason",
+            e => "routes: $e",
+        }
+        Jobs.stop()
+        pool.close()
+        jobs.join_ok()
+        workers.join_ok()
+        fault
+    }
+}
+
 priv const T_ACCOUNTS: u32 = 1
 priv const T_THINGS: u32 = 2
 priv const T_SYNC: u32 = 3
@@ -645,8 +663,8 @@ test "a token counts from any of the browser's seven other accounts, and never o
             rx.push_str(head)
             let wire: http.WireRequest = http.WireRequest { head: http.parse_head(rx.view_of(), head.len())?, body: std.bytes.Span { off: 0u32, len: 0u32 } }
             let req: http.Request = http.Request.from_wire(wire, move rx)
-            assert presents_token(req, .Session) == c.1
-            assert !presents_token(req, .Public) && !presents_token(req, .Raw)
+            assert live_owner(req, .Session).is_some() == c.1
+            assert live_owner(req, .Public) is .None && live_owner(req, .Raw) is .None
         }
     }
 }

@@ -2,7 +2,7 @@
 /// work share. Everything is in memory, as in Rust: what must survive a restart is in the database.
 ///
 /// Rust ran each job as a loose task, limited by three semaphores. Here each [[Lane]] has its own
-/// queue and runner threads, so a video import never holds up a chat answer, and [[with_slot]]
+/// queue and runner threads, so a video import never holds up a chat answer, and [[Jobs.enter]]
 /// keeps the limits of `run_worker` (2 AI workers) and `run_subscription_worker` (one run per
 /// login).
 namespace web
@@ -110,7 +110,7 @@ pub struct Job {
 @derive(std.Eq, std.Show)
 pub struct JobEvents { pub events: Vec<str>, pub next: u64, pub done: bool }
 
-/// What a piece of work must hold while it runs ([[with_slot]]).
+/// What a piece of work must hold while it runs ([[Jobs.enter]]).
 @derive(std.Eq, std.Show)
 pub enum Slot {
     /// One of the [[AI_SLOTS]]. Runs with the same credential (`"<user>/<provider>"`) take turns;
@@ -152,7 +152,7 @@ pub shareable service Jobs {
     /// Releases a permit taken by [[Jobs.enter_slow]].
     fn leave_slow(kind: SlowWork);
     /// Waits for a slot; false when the job was cancelled or the server stops. `job` may be `""`
-    /// for work outside a job. Use [[with_slot]].
+    /// for work outside a job. Release with [[Jobs.leave]].
     fn enter(job: str, slot: Slot) -> bool;
     fn leave(job: str, slot: Slot);
     /// Refuses new jobs, cancels all, and lets every runner return.
@@ -207,13 +207,6 @@ priv fn run_many(lane: Lane, n: u64) needs { Jobs, JobWork, std.tasks.Tasks } {
 
 priv fn run_lane(lane: Lane) needs { Jobs, JobWork } {
     while Jobs.take(lane) is .Some(job) { Jobs.finish(job.id, JobWork.run(job)) }
-}
-
-/// Runs `work` holding `slot`; `None` when the job was cancelled while it waited.
-pub fn with_slot<T>(job: str, slot: Slot, work: || -> T) -> Option<T> needs { Jobs } {
-    if !Jobs.enter(job, slot) { return .None }
-    defer Jobs.leave(job, slot)
-    .Some(work())
 }
 
 priv struct Row {

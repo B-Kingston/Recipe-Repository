@@ -380,8 +380,6 @@ priv fn validate_fields(fields: server.Fields, what: str, status: u16, known: [s
 
 /// A field the Rust struct marks `#[serde(default)]` or `Option`: the caller picks the default.
 pub fn Form.get(f: Form, name: str) -> Option<str> { f.fields.get(name) }
-/// Every value of a repeated field.
-pub fn Form.all(f: Form, name: str) -> Vec<str> { f.fields.all(name) }
 /// A field the Rust struct requires; a missing or repeated one is refused as axum's `Form` does.
 pub fn Form.need(f: Form, name: str) -> str fails { Error } {
     let all: Vec<str> = f.fields.all(name)
