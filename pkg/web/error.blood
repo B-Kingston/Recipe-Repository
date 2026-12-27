@@ -1,4 +1,4 @@
-/// The failures a handler may raise and what the reader sees, from the Rust `AppError`.
+/// The failures a handler may raise and what the reader sees.
 namespace web
 
 /// One failure. `Internal` and `Template` details go to the log only.
@@ -28,7 +28,7 @@ pub enum Error {
     SyncMissingBlob(Vec<str>),
     SyncTooLarge(str),
     SyncNotFound(str),
-    /// A request axum itself would refuse, answered as plain text: status and message.
+    /// A malformed request (content type, form, size), answered as plain text: status and message.
     Rejected { status: u16, message: str },
 }
 

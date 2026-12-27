@@ -1,4 +1,4 @@
-/// The pieces of the Rust web middleware, used by `web.answer` in the Rust order: [[htmx_capture]]
+/// The pieces of the web middleware, used by `web.answer` in this order: [[htmx_capture]]
 /// and [[htmx_apply]] outermost, then [[same_origin_allows]], then [[not_modified]].
 namespace server
 
@@ -18,12 +18,7 @@ pub fn htmx_capture(req: http.Request) -> HtmxState {
     HtmxState { htmx, had_flash, get }
 }
 
-/// The state used when the htmx layer is disabled.
-pub fn HtmxState.off() -> HtmxState {
-    HtmxState { htmx: false, had_flash: false, get: false }
-}
-
-/// Applies the Rust `htmx_layer` response rules to `r`:
+/// Applies the htmx response rules to `r`:
 ///
 /// - the first successful HTML response after a flash clears the flash cookie (unless it sets a
 ///   new one);

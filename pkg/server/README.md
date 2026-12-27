@@ -12,7 +12,6 @@ against `pkg/web`; its README is the guide. This package never decides who may d
 | `middleware.blood` | The htmx response rules and the same-origin rule. `web.answer` applies them in order. |
 | `peers.blood` | Client addresses, which `pkg/http` does not pass on, the per-peer connection cap, the claim on shared body memory and the body-arrival rate budget. |
 | `static.blood` | Files under `/static`. |
-| `events.blood` | `publish_event`: publishing alone does not wake the server. |
 
 Facts worth knowing:
 

@@ -1,4 +1,4 @@
-/// Response values and helpers matching the Rust app's headers, cookies, flashes, ETag/304 and
+/// Response values and helpers: headers, cookies, flashes, ETag/304 and
 /// JPEG responses.
 namespace server
 
@@ -18,11 +18,6 @@ pub enum Reply {
     },
 }
 
-/// Wraps a complete `http.Response`.
-pub fn Reply.of(move res: http.Response) -> Reply {
-    Reply.Response(move res)
-}
-
 /// `text/plain` response with `status` and `text`.
 pub fn Reply.text(status: u16, move text: str) -> Reply {
     Reply.Response(http.Response.text(status, move text).with_content_type("text/plain; charset=utf-8"))
@@ -31,16 +26,6 @@ pub fn Reply.text(status: u16, move text: str) -> Reply {
 /// `text/html` response with `status` and `html`.
 pub fn Reply.html(status: u16, move html: str) -> Reply {
     Reply.Response(http.Response.text(status, move html).with_content_type("text/html; charset=utf-8"))
-}
-
-/// `application/json` response with `status` and a `std.Json` value.
-pub fn Reply.json<T: std.Json>(status: u16, value: T) -> Reply {
-    Reply.Response(http.Response.json<T>(status, value))
-}
-
-/// `application/octet-stream` response with `status` and owned `bytes`.
-pub fn Reply.bytes(status: u16, move bytes: Vec<u8>) -> Reply {
-    Reply.Response(http.Response.bytes(status, move bytes))
 }
 
 /// Empty response with `status` (for example `204` or `304`).
@@ -54,18 +39,13 @@ pub fn Reply.redirect(move location: str) -> Reply {
     Reply.Response(http.Response.empty(303u16).with_header("Location", location))
 }
 
-/// `307 Temporary Redirect` preserving method and body; `308` for permanent.
-pub fn Reply.redirect_status(status: u16, move location: str) -> Reply {
-    Reply.Response(http.Response.empty(status).with_header("Location", location))
-}
-
 /// A live event stream on `topic` (`text/event-stream`, `Cache-Control: no-cache`), beginning with
 /// the event `first` when given.
 pub fn Reply.sse(topic: str, first: Option<str> = Option.None, config: http.SseConfig = http.SseConfig {}) -> Reply {
     Reply.Sse { head: http.ResponseHead.sse(), config, topic: topic.clone(), first: first.clone() }
 }
 
-/// `Set-Cookie` value matching the Rust app's `htmx::set_cookie`:
+/// `Set-Cookie` value:
 /// `name=value; Path=/; Max-Age=max_age; HttpOnly; SameSite=Lax` (no `Secure`, plain HTTP LAN).
 /// A value that could add an attribute or a header line is dropped, leaving an empty cookie.
 pub fn set_cookie(name: str, value: str, max_age: i64) -> str {
@@ -84,17 +64,17 @@ priv fn cookie_safe(value: str) -> bool {
     true
 }
 
-/// Cookie carrying one flash key (`recipe_flash`), matching `htmx::flash_cookie`.
+/// Cookie carrying one flash key (`recipe_flash`).
 pub fn flash_cookie(key: str) -> str {
     set_cookie("recipe_flash", key, 60i64)
 }
 
-/// Clears the flash cookie (`Max-Age=0`), matching `htmx::clear_flash_cookie`.
+/// Clears the flash cookie (`Max-Age=0`).
 pub fn clear_flash_cookie() -> str {
     set_cookie("recipe_flash", "", 0i64)
 }
 
-/// Whether `valid` is a short lowercase flash key (`[a-z_]{1,40}`), matching `htmx::valid_key`.
+/// Whether `key` is a short lowercase flash key (`[a-z_]{1,40}`).
 pub fn valid_flash_key(key: str) -> bool {
     if key.len() == 0u64 || key.len() > 40u64 { return false }
     for b in std.bytes.of_str(key) {
@@ -121,7 +101,7 @@ pub fn flash_redirect(to: str, key: str) -> Reply {
 }
 
 /// A redirect htmx can follow to a page with another shell (sign-in, setup): 303, or for an htmx
-/// request 200 with `HX-Redirect`, matching `htmx::full_page_redirect`.
+/// request 200 with `HX-Redirect`.
 pub fn full_page_redirect(ctx: Ctx, to: str) -> Reply {
     if ctx.is_htmx() { Reply.Response(http.Response.empty(200u16).with_header("hx-redirect", to)) } else { Reply.redirect(to.clone()) }
 }
@@ -132,14 +112,6 @@ pub fn full_page_flash_redirect(ctx: Ctx, to: str, key: str) -> Reply {
     let res: http.Response = http.Response.empty(200u16).with_header("hx-redirect", to)
     if valid_flash_key(key) { res = res.with_added_header("Set-Cookie", flash_cookie(key)) }
     Reply.Response(move res)
-}
-
-/// Ends a step that may run inside the Settings sign-in popup, matching `htmx::finish_popup`.
-pub fn finish_popup(ctx: Ctx, to: str, key: str) -> Reply {
-    if !ctx.is_htmx() { return flash_redirect(to, key) }
-    let res: http.Response = http.Response.empty(204u16)
-    if valid_flash_key(key) { res = res.with_added_header("Set-Cookie", flash_cookie(key)) }
-    Reply.Response(res.with_header("hx-trigger", "popup-finished"))
 }
 
 /// Every value of response header `name` in wire order, including repeated lines such as
@@ -187,7 +159,7 @@ pub fn sets_cookie(r: http.Response, name: str) -> bool {
     false
 }
 
-/// Appends `Set-Cookie` to a response unless it already sets `name` (the Rust auth middleware
+/// Appends `Set-Cookie` to a response unless it already sets `name` (the sign-in layer
 /// only adds its session/account cookies when the handler did not).
 pub fn append_cookie_unless_set(move res: http.Response, name: str, cookie: str) -> http.Response {
     if sets_cookie(res, name) { res } else { res.with_added_header("Set-Cookie", cookie) }
@@ -205,7 +177,7 @@ pub fn etag_matches(wanted: str, etag: str) -> bool {
 }
 
 priv fn strip_weak(tag: str) -> str {
-    // Rust strips it as often as it is there.
+    // Strips it as often as it is there.
     let from: u64 = 0u64
     while tag[from..tag.len()].starts_with("W/") { from += 2u64 }
     tag[from..tag.len()]
@@ -231,7 +203,7 @@ pub fn not_modified(if_none_match: Option<str>, move res: http.Response) -> http
 
 /// JPEG response matching `main.rs::image_response`: `image/jpeg`, `Cache-Control: private,
 /// no-cache` and `ETag: "\"<etag_hex>\""`. `etag_hex` is the first 16 SHA-256 bytes as 32 hex
-/// characters, computed by the caller's crypto layer (S3) so this package stays free of crypto.
+/// characters, computed by the caller so this package stays free of crypto.
 pub fn image_response(etag_hex: str, move jpeg: Vec<u8>) -> http.Response {
     let quoted: str = ""
     quoted.push("\"")

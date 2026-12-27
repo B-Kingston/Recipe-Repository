@@ -8,7 +8,7 @@ priv fn db_ok<T: ?Discard>(what: str, move result: Result<T, sql.Error>) -> T fa
     }
 }
 
-/// Rust `str::trim` (Unicode whitespace).
+/// `text` without surrounding Unicode whitespace.
 pub fn trim_text(text: str) -> str { scale.trim_unicode(text).clone() }
 
 pub fn str_in(values: [str], want: str) -> bool {
@@ -21,21 +21,6 @@ pub fn is_subscription_provider(provider: str) -> bool {
     provider == settings.PROVIDER_CODEX || provider == settings.PROVIDER_CLAUDE
 }
 
-/// Whether a provider value can run with an API key (one definition in `pkg/settings`).
-pub fn provider_configured_key(user_id: str, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
-    settings.provider_configured(user_id, provider)?
-}
-
-/// Whether the account has its own API-key setup.
-pub fn own_api_configured(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    settings.own_ai_configured(user_id)?
-}
-
-/// The account whose API-key setup serves `user_id`.
-pub fn api_account(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
-    settings.ai_account(user_id)?
-}
-
 /// Whether an account's API-key setup is ready to generate.
 pub fn api_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
     match (try { settings.ai_ready(user_id)? }) {
@@ -45,11 +30,6 @@ pub fn api_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
             false
         },
     }
-}
-
-/// Whether an account should be sent to the guided AI setup.
-pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    settings.needs_ai_onboarding(user_id)?
 }
 
 /// The `ai_provider` value's summary as Settings/onboarding show it: label and model.
@@ -117,10 +97,9 @@ pub fn embeddings_configured() -> bool needs { base.Settings } {
 /// Model options for a select: `values` with the saved model kept first when it is
 /// missing. An empty saved model adds nothing (the select's own first option is used).
 pub fn select_options(mut values: Vec<str>, current: str) -> Vec<views.SelectOption> {
-    let present: bool = false
-    for v in values {
-        if v == current { present = true; break }
-    }
+    let present: bool = for v in values {
+        if v == current { break true }
+    } else { false }
     if current != "" && !present {
         let _ = values.insert(0u64, current.clone()) ?? ()
     }
@@ -153,7 +132,7 @@ pub fn effort_options(current: str) -> Vec<views.SelectOption> {
 }
 
 /// Provider presets the onboarding form offers: OpenRouter among the first, chosen
-/// by default, then every other preset in Rust's order.
+/// by default, then every other preset in [[settings.PROVIDER_PRESETS]] order.
 pub fn onboarding_presets() -> Vec<settings.ProviderPreset> {
     let out: Vec<settings.ProviderPreset> = Vec.with_capacity(settings.PROVIDER_PRESETS.len())
     match settings.preset_for_key("openrouter") {
@@ -188,7 +167,7 @@ pub fn web_search_providers() -> Vec<views.ProviderPair> {
 }
 
 /// Flags an endpoint login after a model listing: a success clears the flag, a refusal
-/// sets it, any other failure leaves it alone (as Rust's `track_login` does).
+/// sets it, any other failure leaves it alone.
 pub fn mark_endpoint_login(id: str, refused: bool) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
     match (try { settings.mark_login_refused(settings.Login.Endpoint { id: id.clone() }, refused)? }) {
         .Ok(_) => (),
@@ -267,7 +246,7 @@ pub fn probe_endpoint_models(endpoint: settings.Endpoint) -> ProbeOutcome needs 
 }
 
 /// Lists an endpoint's models for Settings/models or a check, reusing a fresh cached
-/// catalogue and keeping the last one when discovery fails (Rust's `rediscover_models`).
+/// catalogue and keeping the last one when discovery fails.
 pub fn discover_endpoint_models(endpoint: settings.Endpoint) -> Vec<str> needs { sql.Db, std.sys.Clock, EndpointModels, ModelStore, std.Log } fails { web.Error } {
     let key: str = endpoint.id.clone()
     match ModelStore.fresh(key) {
@@ -293,7 +272,7 @@ pub fn discover_endpoint_models(endpoint: settings.Endpoint) -> Vec<str> needs {
     }
 }
 
-/// Rust `normalise_url`: a required http(s) URL with a host, canonicalised and
+/// A required http(s) URL with a host, canonicalised and
 /// without trailing slashes. Uses the shared URL canonicaliser from `groups`.
 pub fn normalise_url(raw: str, name: str) -> str fails { web.Error } {
     let _trimmed: str = base.required(raw, name)?
@@ -362,7 +341,7 @@ pub fn create_endpoint(user_id: str, form_provider: str, form_base_url: str, for
     id.clone()
 }
 
-/// Rust's `save_switch`: a checkbox any present value means "on".
+/// Saves a checkbox: any present value means "on".
 pub fn save_switch(user_id: str, key: str, present: bool) -> () needs { sql.Db, std.sys.Clock } fails { web.Error } {
     let value: str = if present { "on" } else { "off" }
     let _ = db_ok("saving a switch", try { settings.set_app_setting(user_id, key, value)? })?

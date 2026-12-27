@@ -178,7 +178,7 @@ priv fn search_backfill_scheduler() needs { Stop, base.Settings, embed.Embedding
 
 /// Binds a non-blocking IPv4 or IPv6 TCP listener (the same options as `http.BoundServer.bind`,
 /// including an ephemeral port when `port == 0`). `http.ServerConfig` only carries IPv4; binding
-/// the socket here lets `[::]` keep the kernel's dual-stack default like Rust's listener.
+/// the socket here lets `[::]` keep the kernel's dual-stack default.
 priv fn bind_http(host: server.Ip, port: u16, move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
     let addr: std.sys.SocketAddr = socket_addr_of(host, port)
     let fd: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -242,7 +242,7 @@ pub enum WiredOutcome {
 /// The one `provide` chain where each feature adds a line, built from `cfg`. `main` serves;
 /// tests probe the same wiring in memory, so trust-proxy and token-load wiring are covered.
 pub fn run_wired(
-    cfg: base.Config,
+    config: base.Config,
     pool: http.WorkerPool,
     move srv: http.BoundServer,
     handle: http.ServerHandle,
@@ -251,15 +251,15 @@ pub fn run_wired(
     move mode: WiredMode,
 ) -> WiredOutcome needs {
     sql.Db, sqlite.Db, std.Log, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
-    proc.Runner, proc.Observer, BackupState, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals,
+    proc.Runner, proc.Observer,  site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
     std.sys.Process, std.sys.ProcSys,
 } {
     let media_env: media.MediaEnvValues = media.MediaEnvValues.from_process()
     provide {
         server.PeerNet,
         server.PeerPoll,
-        server.Peers.Memory(web.MAX_BUFFERED, if cfg.trust_proxy { 0u64 } else { server.MAX_CONNECTIONS_PER_PEER }),
+        server.Peers.Memory(web.MAX_BUFFERED, if config.trust_proxy { 0u64 } else { server.MAX_CONNECTIONS_PER_PEER }),
         http.SseHub.MemoryWithKey(hub_key, web.hub_config()),
         web.Live.Hub(handle),
         web.LiveTokens.Hub(handle),
@@ -273,9 +273,9 @@ pub fn run_wired(
         mediapages.MediaWork,
         pages.Pages.Pool(8u64),
         pages.Pages.ErrorPage,
-        base.Settings.Fixed(cfg.clone()),
+        base.Settings.Fixed(config.clone()),
         accounts.RateLimits.Memory,
-        // Passwords: pkg/secure's Argon2id service (Rust argon2 defaults).
+        // Passwords: pkg/secure's Argon2id service.
         secure.Crypto.Live,
         accounts.Passwords.Secure,
         groups.GroupLeaveHook,
@@ -342,8 +342,8 @@ pub fn run_wired(
         GroupsPrune,
         AccountsPrune,
         PruneDrafts,
-        web.Web.Exchange(cfg.trust_proxy),
-        web.Web.Worker(cfg.trust_proxy),
+        web.Web.Exchange(config.trust_proxy),
+        web.Web.Worker(config.trust_proxy),
         http.WorkerLane.FromPool(pool),
         http.Ticker.None,
         http.PipeLane.None,
@@ -426,7 +426,7 @@ pub fn run_wired(
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, MallocTuning } {
         run()
     }
@@ -483,7 +483,7 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
         }
         let level: std.log.Level = log_level_from(std.sys.Env.var("RUST_LOG") ?? "kindle_recipes=info")
         let db_path: str = database_path(cfg.database_url)
-        // Rust does not create a missing database directory.
+        // A missing database directory is not created.
         let slash: u64 = db_path.len()
         for i in 0u64..db_path.len() { if db_path.byte(i) == '/' { slash = i } }
         let db_dir: str = if slash < db_path.len() { if slash == 0u64 { "/" } else { db_path[0u64..slash].clone() } } else { "." }
@@ -573,7 +573,7 @@ priv fn run_inner() -> u8 needs { std.sys.Host, std.sys.Stdio, std.os.Libc, std.
                         return 1u8
                     },
                 }
-                // Rust's startup takes a write lock (migrations), so a database held exclusively by
+                // Startup takes a write lock (migrations), so a database held exclusively by
                 // another process fails to start rather than serving reads until later.
                 let writable: Result<(), sql.Error> = try { sql.tx_write(|mut _tx: sql.Tx| -> () {})? }
                 match writable {

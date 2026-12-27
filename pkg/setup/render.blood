@@ -32,27 +32,19 @@ pub fn setup_renderer_new() -> SetupRenderer fails { web.Error } {
 pub fn render_settings(mut r: SetupRenderer, call: web.Call, move view: views.SettingsView, status: u16) -> server.Reply fails { web.Error } {
     let page: views.SettingsView = view
     page.account_menu = pages.menu_of(call.session.menu)
-    let data: html_template.Value = page.to_value()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let scratch: html_template.RenderScratch = html_template.RenderScratch.new()
-    r.settings.render_into_with("main", data, r.opts, mut scratch, mut out) catch {
-        e => fail web.Error.Internal("template error: ${e.message}"),
-    }
-    let html: str = match (try { out.to_str()? }) {
-        .Ok(s) => s,
-        .Err(_) => fail web.Error.Internal("template output was not UTF-8"),
-    }
-    views.reset_output_buffer(mut out)
-    server.Reply.html(status, move html)
+    render_page(mut r.settings, r.opts, page.to_value(), status)?
 }
 
 pub fn render_onboarding(mut r: SetupRenderer, call: web.Call, move view: views.OnboardingView, status: u16) -> server.Reply fails { web.Error } {
     let page: views.OnboardingView = view
     page.account_menu = pages.menu_of(call.session.menu)
-    let data: html_template.Value = page.to_value()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    render_page(mut r.onboarding, r.opts, page.to_value(), status)?
+}
+
+priv fn render_page(mut template: html_template.Sealed, opts: html_template.RenderOptions, data: html_template.Value, status: u16) -> server.Reply fails { web.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
     let scratch: html_template.RenderScratch = html_template.RenderScratch.new()
-    r.onboarding.render_into_with("main", data, r.opts, mut scratch, mut out) catch {
+    template.render_into_with("main", data, opts, mut scratch, mut out) catch {
         e => fail web.Error.Internal("template error: ${e.message}"),
     }
     let html: str = match (try { out.to_str()? }) {

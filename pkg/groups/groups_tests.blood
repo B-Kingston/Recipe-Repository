@@ -293,7 +293,6 @@ priv struct SqlRowText { priv value: Option<str> }
 // Tests
 // ---------------------------------------------------------------------------
 
-// src/tests/groups.rs: without_mail_an_invite_shows_its_link_and_stores_only_hashes
 test "without_mail_an_invite_shows_its_link_and_stores_only_hashes" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -341,7 +340,6 @@ test "without_mail_an_invite_shows_its_link_and_stores_only_hashes" {
     }
 }
 
-// src/tests/groups.rs: bad_addresses_and_too_many_invites_are_refused
 test "bad_addresses_and_too_many_invites_are_refused" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -380,7 +378,6 @@ test "bad_addresses_and_too_many_invites_are_refused" {
     }
 }
 
-// src/tests/groups.rs: accepting_an_invite_makes_a_group_and_uses_the_invite_up
 test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -442,7 +439,6 @@ test "accepting_an_invite_makes_a_group_and_uses_the_invite_up" {
     }
 }
 
-// src/tests/groups.rs: declining_cancelling_and_expiry_end_an_invite
 test "declining_cancelling_and_expiry_end_an_invite" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -493,7 +489,6 @@ test "declining_cancelling_and_expiry_end_an_invite" {
     }
 }
 
-// src/tests/groups.rs: a_signed_out_visitor_can_create_an_account_through_an_invite
 test "a_signed_out_visitor_can_create_an_account_through_an_invite" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -534,7 +529,6 @@ test "a_signed_out_visitor_can_create_an_account_through_an_invite" {
     }
 }
 
-// src/tests/groups.rs: an_account_in_another_group_must_leave_it_first
 test "an_account_in_another_group_must_leave_it_first" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -568,7 +562,6 @@ test "an_account_in_another_group_must_leave_it_first" {
     }
 }
 
-// src/tests/groups.rs: leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group
 test "leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -614,7 +607,6 @@ test "leaving_ends_grants_and_sharing_and_the_last_two_dissolve_the_group" {
     }
 }
 
-// src/tests/groups.rs: leaving deletes grants both ways (service used by account deletion)
 test "leaving deletes grants both ways and unshares the leaver's recipes" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -651,7 +643,6 @@ test "leaving deletes grants both ways and unshares the leaver's recipes" {
     }
 }
 
-// src/tests/groups.rs: only_the_owner_in_a_group_toggles_sharing_and_it_is_not_an_edit
 test "only_the_owner_in_a_group_toggles_sharing_and_it_is_not_an_edit" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -683,7 +674,6 @@ test "only_the_owner_in_a_group_toggles_sharing_and_it_is_not_an_edit" {
     }
 }
 
-// src/tests/groups.rs: ai_resolution_prefers_own_then_the_chosen_or_earliest_grant
 test "ai_resolution_prefers_own_then_the_chosen_or_earliest_grant" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -730,7 +720,6 @@ test "ai_resolution_prefers_own_then_the_chosen_or_earliest_grant" {
     }
 }
 
-// src/tests/groups.rs: members_choose_who_may_use_their_ai_logins
 test "members_choose_who_may_use_their_ai_logins" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, std.sys.SystemFs, sqlite.Memory,
@@ -799,7 +788,6 @@ priv layer CaptureLog: std.Log, Captured {
     fn text() -> str { std.sync.Mutex.with<str, str>(lines, |mut text: str| text.clone()) }
 }
 
-// src/tests/groups.rs: the_api_key_and_full_addresses_never_reach_logs_or_pages
 test "the_api_key_and_full_addresses_never_reach_logs_or_pages" {
     provide {
         std.sys.Clock.Live, std.sys.Random.Live, CaptureLog, std.sys.SystemFs, sqlite.Memory,
@@ -913,7 +901,7 @@ test "shown_link_uses_public_base_url_when_set_and_host_otherwise" {
 // Missed-break regression tests and review findings
 // ---------------------------------------------------------------------------
 
-// Missed break 16: prune_invites must delete only expired invites and old sends.
+// prune_invites must delete only expired invites and old sends.
 test "prune_invites_keeps_live_invites_and_recent_sends" {
     provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
@@ -945,7 +933,7 @@ test "prune_invites_keeps_live_invites_and_recent_sends" {
     }
 }
 
-// Missed break 17: members(group_id) must not list another group's members.
+// members(group_id) must not list another group's members.
 test "members_lists_only_the_requested_group" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
@@ -969,7 +957,7 @@ test "members_lists_only_the_requested_group" {
     }
 }
 
-// Missed break 19: leaving must remove grants the leaver gave and received.
+// Leaving must remove grants the leaver gave and received.
 test "leave_deletes_grants_in_both_directions" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
@@ -999,7 +987,7 @@ test "leave_deletes_grants_in_both_directions" {
     }
 }
 
-// Missed break 15: pending_invites must show only that inviter's rows.
+// pending_invites must show only that inviter's rows.
 test "pending_invites_lists_only_the_inviters_rows" {
     provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
@@ -1022,7 +1010,7 @@ test "pending_invites_lists_only_the_inviters_rows" {
     }
 }
 
-// Missed break 18: ai_dependents must exclude the account itself and other groups.
+// ai_dependents must exclude the account itself and other groups.
 test "ai_dependents_excludes_self_and_other_groups" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
@@ -1043,7 +1031,7 @@ test "ai_dependents_excludes_self_and_other_groups" {
     }
 }
 
-// F3: mixed literal carets and pre-encoded carets must match Rust's url crate.
+// Mixed literal carets and pre-encoded carets must match Rust's url crate.
 test "public_base_url_preserves_mixed_caret_encodings" {
     assert public_base_url("http://example.com/%5e/a^b") == Option.Some("http://example.com/%5e/a^b")
     assert public_base_url("http://example.com/%5E/a^b") == Option.Some("http://example.com/%5E/a^b")
@@ -1054,7 +1042,7 @@ test "public_base_url_preserves_mixed_caret_encodings" {
     assert public_base_url("https://example.com/a%5E^b") == Option.Some("https://example.com/a%5E^b")
 }
 
-// F4: expired email_tokens are pruned, live ones remain.
+// Expired email_tokens are pruned, live ones remain.
 test "prune_email_tokens_removes_only_expired_rows" {
     provide { std.sys.Clock.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?
@@ -1075,7 +1063,7 @@ test "prune_email_tokens_removes_only_expired_rows" {
     }
 }
 
-// Missed break 29: a shared group member only reads the chosen dish photo while shared.
+// A shared group member only reads the chosen dish photo while shared.
 test "find_recipe_thumbnail_needs_the_recipe_to_be_shared" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.Log.Null, sqlite.Memory } {
         let _ = sqlite.migrate_embedded()?

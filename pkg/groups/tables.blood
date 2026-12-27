@@ -7,8 +7,8 @@ pub const INVITE_DAYS: i64 = 7i64
 /// Most invites one account may send in 24 hours.
 pub const MAX_INVITES_PER_DAY: i64 = 20i64
 
-/// An invite's stored `email_hash`: the SHA-256 of the address with Rust
-/// `str::to_lowercase` (full Unicode lowercase), letter case ignored.
+/// An invite's stored `email_hash`: the SHA-256 of the address in full Unicode
+/// lowercase, so letter case is ignored.
 pub fn email_hash(address: str) -> str { accounts.token_hash(scale.lower_unicode(address)) }
 
 /// The group `user_id` belongs to, if any.
@@ -243,8 +243,7 @@ pub fn panel(user_id: str, flash: str, extras: views.GroupExtras) -> views.Group
     let grants: Vec<views.GrantChoice> = Vec.with_capacity(group_members.len())
     for member in group_members {
         if member.id != user_id {
-            let check: bool = false
-            for g in granted { if g == member.id { check = true; break } }
+            let check: bool = for g in granted { if g == member.id { break true } } else { false }
             grants.push(views.GrantChoice { id: member.id.clone(), username: member.username.clone(), checked: check })
         }
     }

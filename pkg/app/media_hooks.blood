@@ -9,6 +9,14 @@ priv fn active_job() -> str needs { proc.Observer } {
     proc.Observer.work_job()
 }
 
+/// The video cleaner's own provider of `ai_user`, else its active one.
+priv fn cleaner_provider(ai_user: str) -> str needs { sql.Db } fails { sql.Error } {
+    match settings.media_cleaner_setting(ai_user)? {
+        .Some(p) => p,
+        .None => settings.ai_provider(ai_user)?,
+    }
+}
+
 /// Live video cleaner over the Node recipe worker.
 pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.Observer, std.Log } {
     fn cleaner_configured(user_id: str) -> bool {
@@ -19,12 +27,7 @@ pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.O
                 return false
             },
         }
-        let provider: str = try {
-            match settings.media_cleaner_setting(ai_user)? {
-                .Some(p) => p,
-                .None => settings.ai_provider(ai_user)?,
-            }
-        } catch {
+        let provider: str = try { cleaner_provider(ai_user)? } catch {
             e => {
                 std.Log.warn("Could not read the AI setup", [std.log.Field.Str("error", std.text.show(e))])
                 return false
@@ -50,12 +53,7 @@ pub layer MediaCleaner: media.Cleaner needs { sqlite.Db, aiworker.Worker, proc.O
         let ai_user: str = try { settings.ai_account(user_id)? } catch {
             e => fail base.db_error("resolving the AI account", e),
         }
-        let provider: str = try {
-            match settings.media_cleaner_setting(ai_user)? {
-                .Some(p) => p,
-                .None => settings.ai_provider(ai_user)?,
-            }
-        } catch {
+        let provider: str = try { cleaner_provider(ai_user)? } catch {
             e => fail base.db_error("reading the cleaner provider", e),
         }
         let ok: bool = try { settings.provider_configured(ai_user, provider)? } catch {
@@ -102,53 +100,45 @@ pub layer MediaRanker: media.Ranker needs { base.Settings, embed.Embeddings, std
     }
 
     fn embed(move inputs: Vec<media.EmbedInput>) -> std.Result<Vec<Vec<f32>>, str> {
-        let url: str = match base.Settings.config().embedding_url {
-            Option.Some { value: u } => u,
-            Option.None => return std.Result.Err { error: "embedding service is not configured" },
+        let embedder: embed.Embedder = match embedder() {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: e } => return std.Result.Err { error: e },
         }
-        let converted: Vec<embed.Input> = Vec.with_capacity(inputs.len())
-        for i in 0..inputs.len() {
-            match inputs[i].clone() {
-                media.EmbedInput.Text(t) => converted.push(embed.Input.Text(t)),
-                media.EmbedInput.Image(b) => converted.push(embed.Input.Image(b)),
-                media.EmbedInput.Audio(b) => converted.push(embed.Input.Audio(b)),
-            }
-        }
-        let embedder: embed.Embedder = embed.Embedder.new(url)
-        let res: std.Result<Vec<Vec<f32>>, embed.Error> = try {
-            std.Result.Ok { value: embedder.embed(converted)? }
-        } catch {
-            e => std.Result.Err { error: e },
-        }
-        match res {
-            std.Result.Ok { value: v } => std.Result.Ok { value: v },
-            std.Result.Err { error: e } => std.Result.Err { error: embed.Error.text(e) },
-        }
+        embedded(try { std.Result.Ok { value: embedder.embed(embed_inputs(inputs))? } } catch { e => std.Result.Err { error: e } })
     }
 
     fn embed_cancelled(move inputs: Vec<media.EmbedInput>, cancel: std.tasks.CancelToken, deadline_ns: u64) -> std.Result<Vec<Vec<f32>>, str> {
-        let url: str = match base.Settings.config().embedding_url {
-            Option.Some { value: u } => u,
-            Option.None => return std.Result.Err { error: "embedding service is not configured" },
+        let embedder: embed.Embedder = match embedder() {
+            std.Result.Ok { value: v } => v,
+            std.Result.Err { error: e } => return std.Result.Err { error: e },
         }
-        let converted: Vec<embed.Input> = Vec.with_capacity(inputs.len())
-        for i in 0..inputs.len() {
-            match inputs[i].clone() {
-                media.EmbedInput.Text(t) => converted.push(embed.Input.Text(t)),
-                media.EmbedInput.Image(b) => converted.push(embed.Input.Image(b)),
-                media.EmbedInput.Audio(b) => converted.push(embed.Input.Audio(b)),
-            }
+        embedded(try { std.Result.Ok { value: embedder.embed_cancelled(embed_inputs(inputs), cancel, deadline_ns)? } } catch { e => std.Result.Err { error: e } })
+    }
+}
+
+priv fn embedder() -> std.Result<embed.Embedder, str> needs { base.Settings } {
+    match base.Settings.config().embedding_url {
+        Option.Some { value: url } => std.Result.Ok { value: embed.Embedder.new(url) },
+        Option.None => std.Result.Err { error: "embedding service is not configured" },
+    }
+}
+
+priv fn embed_inputs(inputs: Vec<media.EmbedInput>) -> Vec<embed.Input> {
+    let converted: Vec<embed.Input> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        match inputs[i].clone() {
+            media.EmbedInput.Text(t) => converted.push(embed.Input.Text(t)),
+            media.EmbedInput.Image(b) => converted.push(embed.Input.Image(b)),
+            media.EmbedInput.Audio(b) => converted.push(embed.Input.Audio(b)),
         }
-        let embedder: embed.Embedder = embed.Embedder.new(url)
-        let res: std.Result<Vec<Vec<f32>>, embed.Error> = try {
-            std.Result.Ok { value: embedder.embed_cancelled(converted, cancel, deadline_ns)? }
-        } catch {
-            e => std.Result.Err { error: e },
-        }
-        match res {
-            std.Result.Ok { value: v } => std.Result.Ok { value: v },
-            std.Result.Err { error: e } => std.Result.Err { error: embed.Error.text(e) },
-        }
+    }
+    converted
+}
+
+priv fn embedded(move result: std.Result<Vec<Vec<f32>>, embed.Error>) -> std.Result<Vec<Vec<f32>>, str> {
+    match move result {
+        std.Result.Ok { value: v } => std.Result.Ok { value: move v },
+        std.Result.Err { error: e } => std.Result.Err { error: embed.Error.text(e) },
     }
 }
 
@@ -265,6 +255,17 @@ pub layer AiAccountCleanup: accounts.AccountCleanup needs {
     ..
 }
 
+priv fn field_summary(fields: Vec<(str, str)>) -> str {
+    let summary: str = ""
+    for i in 0..fields.len() {
+        if i > 0u64 { summary.push(" ") }
+        summary.push(fields[i].0.clone())
+        summary.push("=")
+        summary.push(fields[i].1.clone())
+    }
+    summary
+}
+
 /// Logs process diagnostics through the normal logger instead of dropping them.
 pub layer LogObserver: proc.Observer needs { proc.Observer, std.Log } {
     fn stderr_line(label: str, line: str, warn: bool) {
@@ -281,24 +282,10 @@ pub layer LogObserver: proc.Observer needs { proc.Observer, std.Log } {
         ])
     }
     fn log_info(message: str, fields: Vec<(str, str)>) {
-        let summary: str = ""
-        for i in 0..fields.len() {
-            if i > 0u64 { summary.push(" ") }
-            summary.push(fields[i].0.clone())
-            summary.push("=")
-            summary.push(fields[i].1.clone())
-        }
-        std.Log.info(message, [std.log.Field.Str("fields", summary.clone())])
+        std.Log.info(message, [std.log.Field.Str("fields", field_summary(fields))])
     }
     fn log_warn(message: str, fields: Vec<(str, str)>) {
-        let summary: str = ""
-        for i in 0..fields.len() {
-            if i > 0u64 { summary.push(" ") }
-            summary.push(fields[i].0.clone())
-            summary.push("=")
-            summary.push(fields[i].1.clone())
-        }
-        std.Log.warn(message, [std.log.Field.Str("fields", summary.clone())])
+        std.Log.warn(message, [std.log.Field.Str("fields", field_summary(fields))])
     }
     ..
 }

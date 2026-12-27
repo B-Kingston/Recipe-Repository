@@ -1,5 +1,5 @@
 /// The accounts feature: setup, sign-in, sign-out, account creation/switching, password
-/// change and account deletion, ported from `src/auth.rs`.
+/// change and account deletion.
 namespace accounts
 
 priv const ACCOUNTS: u32 = 10
@@ -22,7 +22,7 @@ const MIN_PASSWORD_CHARS: u64 = 8u64
 const MAX_PASSWORD_CHARS: u64 = 1024u64
 const MAX_USERNAME_CHARS: u64 = 40u64
 
-/// Rules for a password being set (Rust `check_new_password`).
+/// Rules for a password being set.
 pub fn check_new_password(password: str, confirm: str, blank_message: str) fails { web.Error } {
     if trim(password) == "" { fail web.Error.BadRequest(blank_message.clone()) }
     if password != confirm { fail web.Error.BadRequest("Passwords do not match.") }
@@ -58,7 +58,7 @@ priv fn store_account(name: str, password_hash: str, first: bool) -> str needs {
     id
 }
 
-/// A new account's username, trimmed and checked (Rust `check_new_username`).
+/// A new account's username, trimmed and checked.
 pub fn check_new_username(username: str) -> str fails { web.Error } {
     let name: str = trim(username)
     if name == "" { fail web.Error.BadRequest("Username is required.") }
@@ -77,21 +77,6 @@ priv fn redirect_with(location: str, cookies: Vec<str>) -> server.Reply {
     let res: http.Response = http.Response.empty(303u16).with_header("Location", location)
     for cookie in cookies { res = res.with_added_header("Set-Cookie", cookie) }
     server.Reply.Response(move res)
-}
-
-priv fn two_cookies(first: str, second: str) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(2u64)
-    out.push(first.clone())
-    out.push(second.clone())
-    out
-}
-
-priv fn three_cookies(first: str, second: str, third: str) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(3u64)
-    out.push(first.clone())
-    out.push(second.clone())
-    out.push(third.clone())
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -185,8 +170,7 @@ priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pag
     let username: str = trim(username_field)
     let user_key: LimitKey = username_key(username)
     let address_key: LimitKey = key(.LoginAddress, call.ctx.client_address())
-    let keys: Vec<LimitKey> = two_keys(address_key, user_key)
-    match RateLimits.attempt(keys) {
+    match RateLimits.attempt([address_key.clone(), user_key.clone()]) {
         .Err(wait) => {
             let message: str = "Too many sign-in attempts. ${try_again(wait)}"
             std.Log.warn("Sign-in attempts limited", [std.log.Field.Str("address", address_key.key.clone())])
@@ -237,14 +221,7 @@ priv fn login(call: web.Call) -> server.Reply needs { Passwords, RateLimits, pag
         false
     }
     let destination: str = if onboarding { "/onboarding" } else { next }
-    redirect_with(destination, two_cookies(session_cookie_text, accounts_cookie_text))
-}
-
-priv fn two_keys(first: LimitKey, second: LimitKey) -> Vec<LimitKey> {
-    let out: Vec<LimitKey> = Vec.with_capacity(2u64)
-    out.push(first.clone())
-    out.push(second.clone())
-    out
+    redirect_with(destination, [session_cookie_text, accounts_cookie_text])
 }
 
 priv fn logout(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens, std.sys.Clock } fails { web.Error } {
@@ -263,10 +240,10 @@ priv fn logout(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens, s
         let next: str = others[0u64].clone()
         let rest: Vec<str> = others[1u64..others.len()].to_vec()
         let (session_cookie_text, accounts_cookie_text): (str, str) = browser_cookies(next, rest)
-        return redirect_with("/", two_cookies(session_cookie_text, accounts_cookie_text))
+        return redirect_with("/", [session_cookie_text, accounts_cookie_text])
     }
     let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
-    redirect_with("/login", two_cookies(session_cookie_text, accounts_cookie_text))
+    redirect_with("/login", [session_cookie_text, accounts_cookie_text])
 }
 
 priv fn logout_all(call: web.Call) -> server.Reply needs { sql.Db, web.LiveTokens, DeviceSessions, std.sys.Clock } fails { web.Error } {
@@ -282,7 +259,7 @@ priv fn logout_all(call: web.Call) -> server.Reply needs { sql.Db, web.LiveToken
         let _ = db_ok("revoking devices", try { DeviceSessions.revoke_devices(s.user_id)? })?
     }
     let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
-    redirect_with("/login", two_cookies(session_cookie_text, accounts_cookie_text))
+    redirect_with("/login", [session_cookie_text, accounts_cookie_text])
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +323,7 @@ priv fn create_account(call: web.Call) -> server.Reply needs { Passwords, RateLi
     match move created {
         .Ok(user_id) => {
             let (session_cookie_text, accounts_cookie_text): (str, str) = sign_in_browser(call.ctx, user_id)?
-            redirect_with("/", two_cookies(session_cookie_text, accounts_cookie_text))
+            redirect_with("/", [session_cookie_text, accounts_cookie_text])
         },
         .Err(web.Error.BadRequest(message)) => new_account_again(call, 200u16, message, trim(username))?,
         .Err(e) => fail e,
@@ -369,7 +346,7 @@ priv fn switch_account(call: web.Call) -> server.Reply needs { sql.Db, std.sys.C
         if s.token != found.token { others.push(s.token.clone()) }
     }
     let (session_cookie_text, accounts_cookie_text): (str, str) = browser_cookies(found.token, others)
-    redirect_with("/", two_cookies(session_cookie_text, accounts_cookie_text))
+    redirect_with("/", [session_cookie_text, accounts_cookie_text])
 }
 
 // ---------------------------------------------------------------------------
@@ -426,11 +403,7 @@ priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLi
         .Err(secure.CryptoError.Busy) => return busy_reply(),
         .Err(_) => fail web.Error.Internal("password hashing failed"),
     }
-    let token: str = new_token()?
-    let now: std.time.Timestamp = std.sys.Clock.wall()
-    let now_text: str = base.stamp_of(now)
-    let expires_text: str = base.stamp_of(std.time.Timestamp { ns: add_days_ns(now.ns, SESSION_DAYS) })
-    let new_hash: str = token_hash(token)
+    let row: NewSession = new_session()?
     let old_hashes: Vec<str> = []
     let device_hashes: Vec<str> = []
     let tx_result: Result<bool, sql.Error> = try {
@@ -446,7 +419,7 @@ priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLi
                     for hash in devices_now { device_hashes.push(hash.clone()) }
                     let _ = sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(user_id.clone())])?
                     let _ = sql.exec("DELETE FROM email_tokens WHERE user_id = ?1 AND purpose = 'reset'", [sql.text(user_id.clone())])?
-                    let _ = insert_session(new_hash.clone(), user_id.clone(), now_text.clone(), expires_text.clone())?
+                    let _ = insert_session(row.hash.clone(), user_id.clone(), row.created_at.clone(), row.expires_at.clone())?
                     true
                 }
             }
@@ -458,8 +431,8 @@ priv fn reset_password(call: web.Call) -> server.Reply needs { Passwords, RateLi
     }
     for hash in old_hashes { web.LiveTokens.remove(.Session, hash) }
     for hash in device_hashes { web.LiveTokens.remove(.Device, hash) }
-    web.LiveTokens.add_owned(.Session, new_hash, user_id)
-    redirect_with("/settings#settings-account", two_cookies(session_cookie(token), server.flash_cookie("password_changed")))
+    web.LiveTokens.add_owned(.Session, row.hash, user_id)
+    redirect_with("/settings#settings-account", [session_cookie(row.token), server.flash_cookie("password_changed")])
 }
 
 // ---------------------------------------------------------------------------
@@ -497,10 +470,10 @@ priv fn delete_account(call: web.Call) -> server.Reply needs { sql.Db, GroupLeav
         let next: str = others[0u64].clone()
         let rest: Vec<str> = others[1u64..others.len()].to_vec()
         let (session_cookie_text, accounts_cookie_text): (str, str) = browser_cookies(next, rest)
-        return redirect_with("/", three_cookies(session_cookie_text, accounts_cookie_text, flash))
+        return redirect_with("/", [session_cookie_text, accounts_cookie_text, flash])
     }
     let (session_cookie_text, accounts_cookie_text): (str, str) = cleared_cookies()
-    redirect_with("/login", three_cookies(session_cookie_text, accounts_cookie_text, flash))
+    redirect_with("/login", [session_cookie_text, accounts_cookie_text, flash])
 }
 
 // ---------------------------------------------------------------------------

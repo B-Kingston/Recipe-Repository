@@ -233,26 +233,33 @@ pub fn reconcile_backups(dir: str) -> BackupOutcome needs { std.sys.Fs, proc.Run
         _ => .Failed("backup comparison failed with unknown exit status"),
     }
 }
-/// Whether `source` has user tables and is missing any embedded migration version in `versions_csv`.
-pub fn backup_pending(source: str, versions_csv: str) -> Result<bool, str> needs { std.sys.Fs, proc.Runner } {
-    let args: Vec<str> = ["pending", source.clone(), versions_csv.clone()]
-    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database migration check")
-    let out: proc.RunOutcome = match outcome {
+/// What the helper printed for a yes/no or number question, or why it did not answer. `what`
+/// names the question in the error.
+priv fn script_report(args: Vec<str>, label: str, what: str) -> Result<str, str> needs { std.sys.Fs, proc.Runner } {
+    let out: proc.RunOutcome = match run_backup_script(args, label) {
         .Ok(v) => move v,
         .Err(e) => return .Err { error: move e },
     }
     if out.timed_out || out.cancelled || out.truncated {
-        return .Err { error: "migration pending helper did not finish" }
+        return .Err { error: "$what helper did not finish" }
     }
-    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
     match out.status {
-        .Code { code: 0 } => if text == "yes" { .Ok { value: true } } else if text == "no" { .Ok { value: false } } else { .Err { error: "unexpected migration pending report" } },
+        .Code { code: 0 } => .Ok { value: std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of())) },
         .Code { code } => {
             let detail: str = output_detail(out)
-            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "migration pending check failed (exit $code)" } }
+            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "$what check failed (exit $code)" } }
         }
-        .Signal { number } => .Err { error: "migration pending check was killed by signal $number" },
-        _ => .Err { error: "migration pending check failed" },
+        .Signal { number } => .Err { error: "$what check was killed by signal $number" },
+        _ => .Err { error: "$what check failed" },
+    }
+}
+
+/// Whether `source` has user tables and is missing any embedded migration version in `versions_csv`.
+pub fn backup_pending(source: str, versions_csv: str) -> Result<bool, str> needs { std.sys.Fs, proc.Runner } {
+    let args: Vec<str> = ["pending", source.clone(), versions_csv.clone()]
+    match script_report(args, "database migration check", "migration pending") {
+        .Ok(text) => if text == "yes" { .Ok { value: true } } else if text == "no" { .Ok { value: false } } else { .Err { error: "unexpected migration pending report" } },
+        .Err(e) => .Err { error: move e },
     }
 }
 
@@ -272,46 +279,18 @@ priv fn parse_script_uint(text: str, what: str) -> Result<u64, str> {
 /// (zero when the newest is older, in the future, or there is no backup yet).
 pub fn backup_delay_seconds(dir: str, seconds: u64) -> Result<u64, str> needs { std.sys.Fs, proc.Runner } {
     let args: Vec<str> = ["delay", dir.clone(), "${seconds}"]
-    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup schedule")
-    let out: proc.RunOutcome = match outcome {
-        .Ok(v) => move v,
-        .Err(e) => return .Err { error: move e },
-    }
-    if out.timed_out || out.cancelled || out.truncated {
-        return .Err { error: "backup schedule helper did not finish" }
-    }
-    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
-    match out.status {
-        .Code { code: 0 } => parse_script_uint(text, "backup schedule"),
-        .Code { code } => {
-            let detail: str = output_detail(out)
-            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "backup schedule check failed (exit $code)" } }
-        }
-        .Signal { number } => .Err { error: "backup schedule check was killed by signal $number" },
-        _ => .Err { error: "backup schedule check failed" },
+    match script_report(args, "database backup schedule", "backup schedule") {
+        .Ok(text) => parse_script_uint(text, "backup schedule"),
+        .Err(e) => .Err { error: move e },
     }
 }
 
 /// The counter in the newest backup's name (0 when the folder has no backup yet).
 pub fn backup_newest_counter(dir: str) -> Result<u64, str> needs { std.sys.Fs, proc.Runner } {
     let args: Vec<str> = ["newest", dir.clone()]
-    let outcome: Result<proc.RunOutcome, str> = run_backup_script(args, "database backup counter")
-    let out: proc.RunOutcome = match outcome {
-        .Ok(v) => move v,
-        .Err(e) => return .Err { error: move e },
-    }
-    if out.timed_out || out.cancelled || out.truncated {
-        return .Err { error: "backup counter helper did not finish" }
-    }
-    let text: str = std.text.trim(std.text.from_utf8_lossy(out.stdout.view_of()))
-    match out.status {
-        .Code { code: 0 } => parse_script_uint(text, "backup counter"),
-        .Code { code } => {
-            let detail: str = output_detail(out)
-            if detail.len() > 0u64 { .Err { error: move detail } } else { .Err { error: "backup counter check failed (exit $code)" } }
-        }
-        .Signal { number } => .Err { error: "backup counter check was killed by signal $number" },
-        _ => .Err { error: "backup counter check failed" },
+    match script_report(args, "database backup counter", "backup counter") {
+        .Ok(text) => parse_script_uint(text, "backup counter"),
+        .Err(e) => .Err { error: move e },
     }
 }
 

@@ -36,15 +36,6 @@ pub layer OnboardingCheck.Missing: OnboardingCheck {
     fn ready() -> bool { false }
     fn needs_onboarding(_user_id: str) -> bool fails { sql.Error } { fail sql.Error.Internal }
 }
-pub layer OnboardingCheck.Settings: OnboardingCheck needs { sqlite.Db } {
-    fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
-    fn needs_onboarding(user_id: str) -> bool fails { sql.Error } {
-        provide { sqlite.SqlDb } {
-        settings.needs_ai_onboarding(user_id)?
-
-        }}
-}
-
 /// `sync::revoke_devices`: deletes the account's device tokens and pairing codes, and removes
 /// device-token hashes from the live-token filter.
 pub shareable service DeviceSessions {

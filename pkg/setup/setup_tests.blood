@@ -208,7 +208,20 @@ priv fn other_user_endpoint(id: str, user_id: str) needs { sql.Db } fails { sql.
     ()
 }
 
-// src/tests/settings.rs: settings_belong_to_each_user
+/// Empty Devices block.
+priv layer DevicesPanel.None: DevicesPanel {
+    fn ready() -> bool { false }
+    fn panel(_user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
+        let notice: str = if flash == "device_removed" { "Device removed." } else { "" }
+        views.DevicesPanel {
+            devices: [],
+            pairing: extras.pairing.clone(),
+            notice,
+            error: extras.error.clone(),
+        }
+    }
+}
+
 test "settings_belong_to_each_user" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -230,7 +243,6 @@ test "settings_belong_to_each_user" {
     }
 }
 
-// src/tests/settings.rs: the_media_cleaner_follows_the_ai_provider_until_one_is_chosen
 test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -253,7 +265,6 @@ test "the_media_cleaner_follows_the_ai_provider_until_one_is_chosen" {
     }
 }
 
-// src/tests/settings.rs: the_media_cleaner_rejects_unknown_and_foreign_providers
 test "the_media_cleaner_rejects_unknown_and_foreign_providers" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -274,7 +285,6 @@ test "the_media_cleaner_rejects_unknown_and_foreign_providers" {
     }
 }
 
-// src/tests/settings.rs: deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider
 test "deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -293,7 +303,6 @@ test "deleting_the_cleaners_endpoint_returns_it_to_the_ai_provider" {
     }
 }
 
-// src/tests/settings.rs: saving_an_endpoint_switches_the_provider
 test "saving_an_endpoint_switches_the_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -311,7 +320,6 @@ test "saving_an_endpoint_switches_the_provider" {
     }
 }
 
-// src/tests/settings.rs: saving_an_endpoint_stores_its_model_only_from_its_own_field
 test "saving_an_endpoint_stores_its_model_only_from_its_own_field" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -334,7 +342,6 @@ test "saving_an_endpoint_stores_its_model_only_from_its_own_field" {
     }
 }
 
-// src/tests/settings.rs: switching_back_to_codex_keeps_the_endpoint_row
 test "switching_back_to_codex_keeps_the_endpoint_row" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -355,7 +362,6 @@ test "switching_back_to_codex_keeps_the_endpoint_row" {
     }
 }
 
-// src/tests/settings.rs: unknown_or_foreign_provider_is_rejected
 test "unknown_or_foreign_provider_is_rejected" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -376,7 +382,6 @@ test "unknown_or_foreign_provider_is_rejected" {
     }
 }
 
-// src/tests/settings.rs: adding_a_named_provider_needs_only_its_key_and_makes_it_active
 test "adding_a_named_provider_needs_only_its_key_and_makes_it_active" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -397,7 +402,6 @@ test "adding_a_named_provider_needs_only_its_key_and_makes_it_active" {
     }
 }
 
-// src/tests/settings.rs: adding_native_providers_stores_their_base_url_and_numbers_repeats
 test "adding_native_providers_stores_their_base_url_and_numbers_repeats" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -417,7 +421,6 @@ test "adding_native_providers_stores_their_base_url_and_numbers_repeats" {
     }
 }
 
-// src/tests/settings.rs: adding_a_custom_server_takes_its_url_and_model_and_allows_no_key
 test "adding_a_custom_server_takes_its_url_and_model_and_allows_no_key" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -437,7 +440,6 @@ test "adding_a_custom_server_takes_its_url_and_model_and_allows_no_key" {
     }
 }
 
-// src/tests/settings.rs: adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls
 test "adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -470,7 +472,6 @@ test "adding_a_provider_rejects_unknown_choices_missing_keys_and_bad_urls" {
     }
 }
 
-// src/tests/settings.rs: a_custom_anthropic_server_is_listed_without_web_research
 test "a_custom_anthropic_server_is_listed_without_web_research" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -509,7 +510,6 @@ test "deleting an endpoint clears both cached model catalogues" {
     }
 }
 
-// src/tests/settings.rs: deleting_the_active_endpoint_falls_back_to_codex
 test "deleting_the_active_endpoint_falls_back_to_codex" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -528,7 +528,6 @@ test "deleting_the_active_endpoint_falls_back_to_codex" {
     }
 }
 
-// src/tests/settings.rs: deleting_an_inactive_endpoint_keeps_the_provider
 test "deleting_an_inactive_endpoint_keeps_the_provider" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -547,7 +546,6 @@ test "deleting_an_inactive_endpoint_keeps_the_provider" {
     }
 }
 
-// src/tests/settings.rs: deleting_another_users_endpoint_does_nothing
 test "deleting_another_users_endpoint_does_nothing" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -566,7 +564,6 @@ test "deleting_another_users_endpoint_does_nothing" {
     }
 }
 
-// src/tests/settings.rs: reasoning_effort_persists_in_endpoint_mode
 test "reasoning_effort_persists_in_endpoint_mode" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -583,7 +580,6 @@ test "reasoning_effort_persists_in_endpoint_mode" {
     }
 }
 
-// src/tests/settings.rs: blank_effort_defaults_to_low
 test "blank_effort_defaults_to_low" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -600,7 +596,6 @@ test "blank_effort_defaults_to_low" {
     }
 }
 
-// src/tests/settings.rs: unsupported_effort_is_rejected
 test "unsupported_effort_is_rejected" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -618,7 +613,6 @@ test "unsupported_effort_is_rejected" {
     }
 }
 
-// src/tests/settings.rs: the_cleaner_model_is_a_select_that_keeps_the_saved_model
 test "the_cleaner_model_is_a_select_that_keeps_the_saved_model" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -660,7 +654,6 @@ test "settings without an AI provider needs a key before listing cleaner models"
     }
 }
 
-// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed
 test "a_search_key_is_saved_masked_replaced_and_removed" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -698,7 +691,6 @@ test "a_search_key_is_saved_masked_replaced_and_removed" {
     }
 }
 
-// src/tests/settings.rs: a_group_member_generates_with_shared_ai_logins_until_connecting_their_own
 test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -710,13 +702,13 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
         let _ = sqlite.migrate_embedded()?
         seed_user("u1", "alice")?
         seed_user("u2", "bob")?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         add_group("g1", ["u1", "u2"])?
         grant_ai("g1", "u1", "u2")?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-oat-x", "")?
         set_setting("u1", "ai_provider", "alice-ep")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         assert api_ready("u2")
         let body: str = settings_body("u2")
         assert body.contains("alice's AI logins")
@@ -729,11 +721,11 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
         assert own.contains("Shared with chosen group members.")
         seed_endpoint("bob-ep", "u2", "OpenAI", "openai", "https://api.openai.com/v1", "sk-b", "")?
         set_setting("u2", "ai_provider", "bob-ep")?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         assert !settings_body("u2").contains("alice's AI logins")
         assert setting_of("u1", "ai_provider")? == .Some("alice-ep")
         assert_flash(send(req_post("/settings/endpoints/bob-ep/delete", "u2", "")), "/settings#settings-ai", "provider_removed")
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
     }
 }
 
@@ -753,34 +745,33 @@ test "group changes and revoked grants take effect immediately while a model cac
         seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-key", "")?
         set_setting("u1", "ai_provider", "alice-ep")?
         ModelStore.store_at("alice-ep", ["cached-model"], 1u64)
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         let shared: str = settings_body("u2")
         assert shared.contains("alice's AI logins") && shared.contains("Claude · claude-sonnet-5-5")
         // Revoking the grant is read from the database at once, despite the warm cache.
         settings.set_ai_grants("g1", "u1", [])?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         let after_revoke: str = settings_body("u2")
         assert !after_revoke.contains("alice's AI logins")
         let models: http.TestRes = send(req_get("/settings/models?provider=alice-ep", "u2"))
         assert models.status == 400u16
         // Restore the grant, then have the granter leave the group: grants vanish at once.
         grant_ai("g1", "u1", "u2")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         let left: Result<(), sql.Error> = try {
             sql.tx_write(|mut tx: sql.Tx| -> () {
                 provide { sql.InTx(tx.id()) } { groups.leave_group_in_tx("u1")? }
             })?
         }
         match left { .Ok(_) => (), .Err(e) => fail base.db_error("leaving group", e) }
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         assert !settings_body("u2").contains("alice's AI logins")
         // The endpoint still exists and its owner keeps the valid catalogue.
         assert ModelStore.cached("alice-ep") == ["cached-model"]
-        assert api_account("u1")? == "u1"
+        assert settings.ai_account("u1")? == "u1"
     }
 }
 
-// src/tests/settings.rs: members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override
 test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they_override" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -815,7 +806,6 @@ test "members_using_shared_ai_logins_follow_the_sharers_search_engine_until_they
     }
 }
 
-// src/tests/settings.rs: a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts
 test "a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -848,7 +838,6 @@ test "a_rejected_endpoint_key_is_flagged_on_its_row_and_for_sharing_accounts" {
     }
 }
 
-// src/tests/settings.rs: login_checks_flash_their_outcome_in_the_ai_block
 test "login_checks_flash_their_outcome_in_the_ai_block" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -859,15 +848,8 @@ test "login_checks_flash_their_outcome_in_the_ai_block" {
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("u1", "alice")?
-        for pair in [
-            (LoginCheck.Works, "endpoint_key_works"),
-            (LoginCheck.Refused, "endpoint_key_works"),
-            (LoginCheck.Unverified, "endpoint_key_works"),
-            (LoginCheck.Failed, "endpoint_key_works"),
-        ] {
-            let check: LoginCheck = pair.0
-            let r: server.Reply = login_check_redirect(check, pair.1)
-            match r {
+        for check in [LoginCheck.Works, LoginCheck.Refused, LoginCheck.Unverified, LoginCheck.Failed] {
+            match login_check_redirect(check) {
                 .Response(res) => assert res.status == 303u16,
                 .Sse { .. } => assert false,
             }
@@ -884,7 +866,6 @@ test "login_checks_flash_their_outcome_in_the_ai_block" {
     }
 }
 
-// src/tests/settings.rs: checking_an_unknown_login_is_not_found
 test "checking_an_unknown_login_is_not_found" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -908,7 +889,6 @@ test "checking_an_unknown_login_is_not_found" {
     }
 }
 
-// src/tests/settings.rs: a_search_key_is_saved_masked_replaced_and_removed (shared part)
 test "an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_form" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -935,7 +915,6 @@ test "an_account_sharing_ai_logins_sees_the_shared_search_key_but_not_its_form" 
     }
 }
 
-// src/tests/settings.rs: a stored subscription today shows an API-key notice and keeps its credential
 test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -964,7 +943,7 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
         // The stored credential is still in the database after viewing the page.
         let stored: Option<str> = sql.scalar_opt<str>("SELECT credential_json FROM pi_credentials WHERE user_id='u1' AND provider='anthropic'", [])?
         assert stored == .Some(credential)
-        assert !needs_ai_onboarding("u1")?
+        assert !settings.needs_ai_onboarding("u1")?
         assert setting_of("u1", "ai_onboarding")? is .None
         assert !api_ready("u1")
         // Saved subscription settings cannot be chosen again; the credential stays.
@@ -974,7 +953,6 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
     }
 }
 
-// src/tests/settings.rs: settings_models (API-key endpoints only)
 test "settings_models lists an endpoint catalogue and rejects unknown providers" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1004,7 +982,6 @@ test "settings_models lists an endpoint catalogue and rejects unknown providers"
     }
 }
 
-// src/tests/settings.rs: unknown_or_foreign_provider_is_rejected (model endpoint ownership)
 test "a_foreign_endpoint_cannot_be_checked_or_listed" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1022,7 +999,6 @@ test "a_foreign_endpoint_cannot_be_checked_or_listed" {
     }
 }
 
-// src/tests/onboarding.rs: api_key_onboarding_connects_provider_and_returns_to_success
 test "api_key_onboarding_connects_provider_and_returns_to_success" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1068,7 +1044,6 @@ test "api_key_onboarding_connects_provider_and_returns_to_success" {
     }
 }
 
-// src/tests/onboarding.rs: api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely
 test "api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1100,7 +1075,6 @@ test "api_key_onboarding_accepts_custom_servers_and_rechecks_errors_safely" {
     }
 }
 
-// src/tests/onboarding.rs: htmx_api_key_connect_returns_whole_page_with_flash
 test "htmx_api_key_connect_returns_whole_page_with_flash" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1122,7 +1096,6 @@ test "htmx_api_key_connect_returns_whole_page_with_flash" {
     }
 }
 
-// src/tests/onboarding.rs: onboarding_mutations_refuse_cross_origin_and_stay_account_scoped
 test "onboarding_mutations_refuse_cross_origin_and_stay_account_scoped" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1150,7 +1123,6 @@ test "onboarding_mutations_refuse_cross_origin_and_stay_account_scoped" {
     }
 }
 
-// src/tests/onboarding.rs: completing_and_restarting_the_guide_from_settings
 test "completing_and_restarting_the_guide_from_settings" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1162,10 +1134,10 @@ test "completing_and_restarting_the_guide_from_settings" {
         let _ = sqlite.migrate_embedded()?
         seed_user("alice-id", "alice")?
         assert setting_of("alice-id", "ai_onboarding")? is .None
-        assert needs_ai_onboarding("alice-id")?
+        assert settings.needs_ai_onboarding("alice-id")?
         assert_flash(send(req_post("/onboarding/complete", "alice-id", "")), "/", "onboarding_completed")
         assert setting_of("alice-id", "ai_onboarding")? == .Some("completed")
-        assert !needs_ai_onboarding("alice-id")?
+        assert !settings.needs_ai_onboarding("alice-id")?
         let html: str = settings_body("alice-id")
         let ai_block: u64 = find_or_zero(html, "id=\"settings-ai\"")
         let restart: u64 = find_or_zero(html, "action=\"/settings/onboarding/restart\"")
@@ -1173,18 +1145,17 @@ test "completing_and_restarting_the_guide_from_settings" {
         assert html.contains("Open AI setup guide")
         assert_flash(send(req_post("/settings/onboarding/restart", "alice-id", "")), "/onboarding", "onboarding_restarted")
         assert settings.ai_onboarding_state("alice-id")? is .None
-        assert needs_ai_onboarding("alice-id")?
+        assert settings.needs_ai_onboarding("alice-id")?
         let guide: str = text_of(send(req_get_flash("/onboarding", "alice-id", "onboarding_restarted")))
         assert guide.contains("Let&#39;s get your AI connected. Choose a provider below.")
         // A configured API endpoint is never blocked by the guide.
         seed_endpoint("ep", "alice-id", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
         set_setting("alice-id", "ai_provider", "ep")?
-        assert !needs_ai_onboarding("alice-id")?
+        assert !settings.needs_ai_onboarding("alice-id")?
         assert settings_body("alice-id").contains("Reopen AI setup guide")
     }
 }
 
-// src/tests/onboarding.rs: skipping_sticks_per_account_and_opens_the_library_with_a_notice
 test "skipping_sticks_per_account_and_opens_the_library_with_a_notice" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1199,8 +1170,8 @@ test "skipping_sticks_per_account_and_opens_the_library_with_a_notice" {
         assert_flash(send(req_post("/onboarding/skip", "alice-id", "")), "/", "onboarding_skipped")
         assert setting_of("alice-id", "ai_onboarding")? == .Some("skipped")
         assert setting_of("bob-id", "ai_onboarding")? is .None
-        assert !needs_ai_onboarding("alice-id")?
-        assert needs_ai_onboarding("bob-id")?
+        assert !settings.needs_ai_onboarding("alice-id")?
+        assert settings.needs_ai_onboarding("bob-id")?
         let page: str = text_of(send(req_get("/onboarding", "alice-id")))
         assert page.contains("Your provider is ready to cook") || page.contains("Let’s connect your AI")
     }
@@ -1327,7 +1298,7 @@ priv layer FixedClockAt(ns: u64): std.sys.Clock {
     fn sleep(_d: std.time.Duration) { () }
 }
 
-// Audit breaks 7-10, 30: each Settings handler saves its own key and the page reflects it.
+// Each Settings handler saves its own key and the page reflects it.
 test "settings switches measurements and page reflect what was saved" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1362,7 +1333,7 @@ test "settings switches measurements and page reflect what was saved" {
     }
 }
 
-// Audit breaks 1 and 3: bad endpoint specs are refused before any setting is written.
+// Bad endpoint specs are refused before any setting is written.
 test "update settings rejects non-preset endpoint specs and saves nothing" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1385,7 +1356,7 @@ test "update settings rejects non-preset endpoint specs and saves nothing" {
     }
 }
 
-// Audit break 28: the group member picked in ai_source serves the account.
+// The group member picked in ai_source serves the account.
 test "api account honors the picked ai source" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1405,15 +1376,15 @@ test "api account honors the picked ai source" {
         set_setting("u3", "ai_provider", "b-ep")?
         grant_ai("g1", "u1", "u2")?
         grant_ai("g1", "u3", "u2")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         set_setting("u2", "ai_source", "u3")?
-        assert api_account("u2")? == "u3"
+        assert settings.ai_account("u2")? == "u3"
         set_setting("u2", "ai_source", "missing")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
     }
 }
 
-// Audit breaks 26 and 27: model discovery keeps a non-empty cache on an empty reply,
+// Model discovery keeps a non-empty cache on an empty reply,
 // and a cached catalogue expires after 15 minutes.
 test "model cache keeps nonempty entries and expires after fifteen minutes" {
     provide {
@@ -1441,7 +1412,7 @@ test "model cache keeps nonempty entries and expires after fifteen minutes" {
     }
 }
 
-// F3: repeated form fields are refused by every settings and onboarding form.
+// Repeated form fields are refused by every settings and onboarding form.
 test "repeated form fields are refused with 422" {
     provide {
         std.sys.SystemFs, std.Log.Null, std.sys.Clock.Fixed, std.sys.Random.Live, sqlite.Memory,
@@ -1480,5 +1451,20 @@ test "repeated form fields are refused with 422" {
         assert setting_of("u1", "search_engine")? is .None
         assert settings.list_endpoints("u1")?.len() == 0u64
         assert settings.web_search_key("u1")? is .None
+    }
+}
+
+test "the real onboarding check follows the settings tables" {
+    provide {
+        std.sys.Clock.Live, std.sys.SystemFs, sqlite.Memory, OnboardingCheck.ApiKey,
+    } {
+        let _ = sqlite.migrate_embedded()?
+        let _ = accounts.insert_user("u1", "alice", "hash", base.stamp(), false)?
+        assert accounts.OnboardingCheck.needs_onboarding("u1")?
+        let _ = sql.exec(
+            "INSERT INTO pi_credentials(user_id,provider,credential_json,updated_at) VALUES('u1','openai-codex','{}',?1)",
+            [sql.text(base.stamp())],
+        )?
+        assert !accounts.OnboardingCheck.needs_onboarding("u1")?
     }
 }

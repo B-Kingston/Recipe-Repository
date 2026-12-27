@@ -1,7 +1,7 @@
 /// Rendering service and the shared page pieces (account menu, error page).
 namespace pages
 
-/// The Rust `ERROR_PAGE_FALLBACK`: used only when the error page itself cannot be rendered.
+/// Used only when the error page itself cannot be rendered.
 pub const ERROR_PAGE_FALLBACK: str = "<!doctype html><title>Recipe Repository</title><p>Something went wrong. <a href=\"/\">Back to library</a></p>"
 
 /// Converts the request's account menu into the view model `base.html` reads.
@@ -66,7 +66,7 @@ priv fn fallback(status: u16) -> http.Response {
 }
 
 /// Default when no renderer was provided: every typed render fails as an
-/// internal error, and the error page uses Rust's fallback text.
+/// internal error, and the error page uses [[ERROR_PAGE_FALLBACK]].
 pub layer Pages.Unavailable: Pages {
 
     fn recipe(_call: web.Call, move view: views.RecipeView, _status: u16) -> server.Reply fails { web.Error } { fail web.Error.Internal("pages renderer is not provided") }
@@ -474,7 +474,7 @@ pub layer Pages.Pool(max_slots: u64): Pages {
     }
 }
 
-/// `web.ErrorPage` over the [[Pages]] service: the Rust error page with the account menu,
+/// `web.ErrorPage` over the [[Pages]] service: the error page with the account menu,
 /// or [[ERROR_PAGE_FALLBACK]] when the page cannot be rendered.
 pub layer Pages.ErrorPage: web.ErrorPage needs { Pages } {
     fn render(call: web.Call, err: web.Error) -> http.Response { Pages.error(call, err) }

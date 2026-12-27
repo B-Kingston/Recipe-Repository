@@ -26,9 +26,9 @@ pub enum LoginCheck {
     Failed,
 }
 
-pub fn login_check_redirect(check: LoginCheck, works: str) -> server.Reply {
+pub fn login_check_redirect(check: LoginCheck) -> server.Reply {
     let key: str = match check {
-        .Works => works.clone(),
+        .Works => "endpoint_key_works",
         .Refused => "login_refused",
         .Unverified => "endpoint_key_unverified",
         .Failed => "login_check_failed",
@@ -222,7 +222,7 @@ fn delete_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock
     server.flash_redirect("/settings#settings-ai", "provider_removed")
 }
 
-fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, web.Jobs, std.Log } fails { web.Error } {
+fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, web.Jobs } fails { web.Error } {
     let id: str = call.param("id")?
     let user_id: str = call.session.user_id.clone()
     let endpoint_opt: Option<settings.Endpoint> = db_ok("loading endpoint", try { settings.find_endpoint(user_id, id)? })?
@@ -237,7 +237,7 @@ fn check_endpoint(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock,
         .Refused => { let _ = mark_endpoint_login(endpoint.id, true)? },
         _ => (),
     }
-    login_check_redirect(check, "endpoint_key_works")
+    login_check_redirect(check)
 }
 
 fn settings_models(call: web.Call) -> server.Reply needs { sql.Db, std.sys.Clock, EndpointModels, ModelStore, web.Jobs, std.Log } fails { web.Error } {

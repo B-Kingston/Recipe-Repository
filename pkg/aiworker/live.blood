@@ -62,10 +62,10 @@ priv struct CleanPrepared {
 
 /// The account whose AI setup `user_id` uses, and its chosen endpoint.
 priv fn resolve_endpoint(user_id: str) -> (str, settings.Endpoint) needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(user_id)? } catch { e => fail base.db_error("resolving the AI account", e) }
+    let ai_user: str = try { settings.ai_account(user_id)? } catch { e => fail base.db_error("resolving the AI account", e) }
     let provider: str = try { settings.ai_provider(ai_user)? } catch { e => fail base.db_error("reading the AI provider", e) }
     if setup.is_subscription_provider(provider) { fail web.Error.AiNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail base.db_error("checking the AI provider", e) }
+    let configured: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => fail base.db_error("checking the AI provider", e) }
     if !configured { fail web.Error.AiNotConfigured }
     let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail base.db_error("reading an AI endpoint", e) }
     match found {
@@ -146,14 +146,14 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
 }
 
 priv fn prepare_clean(input: CleanInput, timeouts: Timeouts) -> CleanPrepared needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail base.db_error("resolving the AI account", e) }
+    let ai_user: str = try { settings.ai_account(input.user_id)? } catch { e => fail base.db_error("resolving the AI account", e) }
     let chosen: Option<str> = try { settings.media_cleaner_setting(ai_user)? } catch { e => fail base.db_error("reading the cleaner provider", e) }
     let provider: str = match chosen {
         .Some(p) => p,
         .None => try { settings.ai_provider(ai_user)? } catch { e => fail base.db_error("reading the AI provider", e) },
     }
     if setup.is_subscription_provider(provider) { fail web.Error.MediaCleanerNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail base.db_error("checking the cleaner provider", e) }
+    let configured: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => fail base.db_error("checking the cleaner provider", e) }
     if !configured { fail web.Error.MediaCleanerNotConfigured }
     let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail base.db_error("reading a cleaner endpoint", e) }
     let ep: settings.Endpoint = match found {
@@ -259,7 +259,7 @@ priv fn retry_or_fail(info: CallInfo, e: llm.Error, attempt: u64, elapsed_ms: u6
         ])
         set_login_refused(info, true)?
         let login: settings.Login = settings.Login.Endpoint { id: info.endpoint.id.clone() }
-        fail web.Error.AiLoginRefused(settings.login_refused_message(login, info.endpoint.name))
+        fail web.Error.AiLoginRefused(settings.login_refused_message(info.endpoint.name))
     }
     if e.kind is .PrivateAddress {
         std.Log.error("AI worker failed", [

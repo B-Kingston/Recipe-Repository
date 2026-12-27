@@ -1,5 +1,5 @@
 /// SQL accessors for accounts' own tables (`users`, `sessions`) and the delete-account
-/// transaction (which clears every per-account table, as `src/auth.rs::delete_user` does).
+/// transaction (which clears every per-account table).
 namespace accounts
 
 @derive(sql.Row)
@@ -111,13 +111,6 @@ pub fn update_session_expiry(token_hash: str, expires_at: str) -> i64 needs { sq
     sql.exec("UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2", [sql.text(expires_at), sql.text(token_hash)])?
 }
 
-pub fn all_session_hashes() -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions", [])?
-    let out: Vec<str> = Vec.with_capacity(rows.len())
-    for r in rows { out.push(r.token_hash.clone()) }
-    out
-}
-
 pub fn session_hashes_for_user(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let rows: Vec<HashRow> = sql.query_as<HashRow>("SELECT token_hash FROM sessions WHERE user_id = ?1", [sql.text(user_id)])?
     let out: Vec<str> = Vec.with_capacity(rows.len())
@@ -136,11 +129,7 @@ pub fn delete_expired_sessions(now: str) -> i64 needs { sql.Db } fails { sql.Err
     sql.exec("DELETE FROM sessions WHERE expires_at <= ?1", [sql.text(now)])?
 }
 
-pub fn delete_sessions_for_user(user_id: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.exec("DELETE FROM sessions WHERE user_id = ?1", [sql.text(user_id)])?
-}
-
-/// Users in `ids`, ordered by `username COLLATE NOCASE, username` (Rust `load_account_menu`).
+/// Users in `ids`, ordered by `username COLLATE NOCASE, username`.
 pub fn users_for_menu(ids: Vec<str>) -> Vec<UserNameRow> needs { sql.Db } fails { sql.Error } {
     if ids.len() == 0u64 { return [] }
     let placeholders: str = ""
@@ -167,7 +156,7 @@ pub struct DeletedAccount {
     pub device_hashes: Vec<str>,
 }
 
-/// Rust `auth.rs::delete_user`, in one `BEGIN IMMEDIATE` transaction over every per-account
+/// Deletes the account in one `BEGIN IMMEDIATE` transaction over every per-account
 /// table. `GroupLeave.leave_group_in` and `DeviceSessions.revoke_devices_in` run inside the
 /// same transaction through `sql.InTx`; the removed session and device hashes are read under
 /// that write lock so none inserted just before the commit is left live.

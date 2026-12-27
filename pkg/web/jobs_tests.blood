@@ -46,13 +46,13 @@ priv layer StageWork: JobWork needs { JobWork, Jobs, Stage } {
     fn run(job: Job) -> JobState {
         match job.kind {
             "ai" => {
-                let got: Option<str> = with_slot<str>(job.id, Slot.Ai(job.payload.clone()), || -> str {
-                    Stage.enter(job.id)
-                    Stage.hold(job.id)
-                    Stage.leave(job.id)
-                    "answer"
-                })
-                match got { .Some(text) => JobState.Done(text), .None => JobState.Failed("not started") }
+                let slot: Slot = Slot.Ai(job.payload.clone())
+                if !Jobs.enter(job.id, slot) { return JobState.Failed("not started") }
+                defer Jobs.leave(job.id, slot)
+                Stage.enter(job.id)
+                Stage.hold(job.id)
+                Stage.leave(job.id)
+                JobState.Done("answer")
             },
             "loop" => {
                 Stage.enter(job.id)

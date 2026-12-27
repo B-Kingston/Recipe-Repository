@@ -43,7 +43,7 @@ pub struct CachedModels {
     pub refreshed_ns: u64,
 }
 
-/// In-memory last discovered model catalogue per source, as Rust's `AppState.model_catalogue`.
+/// In-memory last discovered model catalogue per source.
 pub shareable service ModelStore {
     /// The last stored catalogue, fresh or stale; empty when none was stored.
     fn cached(key: str) -> Vec<str>;
@@ -55,6 +55,19 @@ pub shareable service ModelStore {
 }
 
 pub const MODEL_CATALOGUE_TTL_NS: u64 = 900_000_000_000u64;
+
+priv fn put_models(entries: std.sync.Mutex<Vec<CachedModels>>, key: str, models: Vec<str>, refreshed_ns: u64) {
+    std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
+        for i in 0u64..xs.len() {
+            if xs[i].key == key {
+                xs[i].models = models.clone()
+                xs[i].refreshed_ns = refreshed_ns
+                return
+            }
+        }
+        xs.push(CachedModels { key: key.clone(), models: models.clone(), refreshed_ns })
+    })
+}
 
 pub layer ModelStore.Memory: ModelStore needs { std.sys.Clock } {
     let entries: std.sync.Mutex<Vec<CachedModels>> = std.sync.Mutex.new<Vec<CachedModels>>([])
@@ -83,32 +96,9 @@ pub layer ModelStore.Memory: ModelStore needs { std.sys.Clock } {
         })
     }
 
-    fn store(key: str, models: Vec<str>) {
-        let refreshed_ns: u64 = std.sys.Clock.now()
-        std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
-            for i in 0u64..xs.len() {
-                if xs[i].key == key {
-                    xs[i].models = models.clone()
-                    xs[i].refreshed_ns = refreshed_ns
-                    return
-                }
-            }
-            xs.push(CachedModels { key: key.clone(), models: models.clone(), refreshed_ns })
-        })
-    }
+    fn store(key: str, models: Vec<str>) { put_models(entries, key, models, std.sys.Clock.now()) }
 
-    fn store_at(key: str, models: Vec<str>, refreshed_ns: u64) {
-        std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
-            for i in 0u64..xs.len() {
-                if xs[i].key == key {
-                    xs[i].models = models.clone()
-                    xs[i].refreshed_ns = refreshed_ns
-                    return
-                }
-            }
-            xs.push(CachedModels { key: key.clone(), models: models.clone(), refreshed_ns })
-        })
-    }
+    fn store_at(key: str, models: Vec<str>, refreshed_ns: u64) { put_models(entries, key, models, refreshed_ns) }
 
     fn forget(key: str) {
         std.sync.Mutex.with<Vec<CachedModels>, ()>(entries, |mut xs: Vec<CachedModels>| -> () {
@@ -140,20 +130,6 @@ pub layer DevicesPanel.Unavailable: DevicesPanel {
     /// Production refuses to start while this layer is installed.
     fn panel(_user_id: str, _flash: str, _extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
         views.DevicesPanel { devices: [], pairing: .None, notice: "", error: "" }
-    }
-}
-
-/// Empty Devices block, for tests only (and for pages that have no sync package yet).
-pub layer DevicesPanel.None: DevicesPanel {
-    fn ready() -> bool { false }
-    fn panel(_user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
-        let notice: str = if flash == "device_removed" { "Device removed." } else { "" }
-        views.DevicesPanel {
-            devices: [],
-            pairing: extras.pairing.clone(),
-            notice,
-            error: extras.error.clone(),
-        }
     }
 }
 

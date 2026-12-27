@@ -1,4 +1,4 @@
-/// Site routes and display mode, ported from `src/display.rs` and `src/main.rs`'s web router.
+/// Site routes and display mode.
 namespace site
 
 priv const SITE: u32 = 14
@@ -25,7 +25,7 @@ pub enum DisplayMode {
     Eink,
 }
 
-/// Rust `DisplayMode::parse`: only the three exact words count.
+/// Only the three exact words count.
 pub fn parse_mode(value: str) -> Option<DisplayMode> {
     match value {
         "auto" => .Some(.Auto),
@@ -237,7 +237,7 @@ priv fn raw_header_value(headers: str, name: str) -> Option<str> {
 }
 
 /// Bare media type without a `; charset=...` parameter. `http.serve_file` adds UTF-8 charset to
-/// `text/*`; Rust's tower-http `ServeDir` sends the bare `mime_guess` type.
+/// `text/*`; `/static` answers with the bare type.
 priv fn bare_content_type(kind: str) -> str {
     let kb: [u8] = kind
     let semi: u64 = std.bytes.find_byte(kb, 0u64, kb.len, ';')
@@ -245,7 +245,7 @@ priv fn bare_content_type(kind: str) -> str {
     head.trim()
 }
 
-/// `GET /static`/`GET /static/*path` matching Rust's `ServeDir::new("static")`: bare MIME type,
+/// `GET /static`/`GET /static/*path`: bare MIME type,
 /// `accept-ranges`, `last-modified` from the real file mtime, no `etag`, no
 /// `x-content-type-options`, and a bare `304` for a matching `If-Modified-Since`.
 pub fn serve_static(ctx: server.Ctx, root: str, mount: str) -> http.Response needs { std.sys.Fs, std.os.Libc } {
@@ -284,8 +284,8 @@ pub fn serve_static(ctx: server.Ctx, root: str, mount: str) -> http.Response nee
 
 /// The site feature: `/healthz`, `/healthz/backup`, `/static`, `/display.css`,
 /// `/settings/display`.
-/// `static_root` is the folder mounted at `/static` (the app passes `"static"`, as Rust's
-/// `ServeDir::new("static")` does; tests pass the checkout's `static` folder).
+/// `static_root` is the folder mounted at `/static` (the app passes `"static"`;
+/// tests pass the checkout's `static` folder).
 pub layer Site(static_root: str): web.Feature needs { web.Feature, pages.Pages, std.sys.Fs, std.os.Libc, HealthDetail } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         web.fast_get(mut b, "/healthz", web.id(SITE, R_HEALTH, .Public))?

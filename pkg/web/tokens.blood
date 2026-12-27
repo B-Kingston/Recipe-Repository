@@ -35,178 +35,111 @@ priv struct LiveWatch {
     priv conn: http.ConnId,
 }
 
-pub layer LiveTokens.Memory: LiveTokens {
-    let sessions: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
-    let devices: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
-    let session_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
-    let device_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
-    let watches: std.sync.Mutex<Map<u64, LiveWatch>> = std.sync.Mutex.new<Map<u64, LiveWatch>>(Map.new<u64, LiveWatch>())
+priv struct Tokens {
+    /// Token key to the account that holds it, if known.
+    priv live: Map<str, Option<str>>,
+    priv watches: Map<u64, LiveWatch>,
+}
 
-    fn add(kind: TokenKind, hash: str) {
-        match kind {
-            .Session => std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
-            .Device => std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
-        }
-    }
-    fn add_owned(kind: TokenKind, hash: str, owner: str) {
-        match kind {
-            .Session => {
-                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
-            },
-            .Device => {
-                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
-            },
-        }
-    }
-    fn set_owner(kind: TokenKind, hash: str, owner: str) {
-        match kind {
-            .Session => {
-                let live: bool = std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
-                if live { std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
-            },
-            .Device => {
-                let live: bool = std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
-                if live { std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
-            },
-        }
-    }
-    fn owner(kind: TokenKind, hash: str) -> Option<str> {
-        match kind {
-            .Session => std.sync.Mutex.with<Map<str, str>, Option<str>>(session_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
-            .Device => std.sync.Mutex.with<Map<str, str>, Option<str>>(device_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
-        }
-    }
-    fn remove(kind: TokenKind, hash: str) {
-        match kind {
-            .Session => {
-                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
-            },
-            .Device => {
-                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
-            },
-        }
-        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
-            let keys: Vec<u64> = w.keys_view().to_vec()
-            for key in keys {
-                match w.get_cloned(key) {
-                    .Some(item) => if item.kind == kind && item.hash == hash { let _ = w.remove(key) },
-                    .None => (),
-                }
+priv fn token_key(kind: TokenKind, hash: str) -> str {
+    match kind { .Session => "s$hash", .Device => "d$hash" }
+}
+
+priv fn no_tokens() -> std.sync.Mutex<Tokens> {
+    std.sync.Mutex.new<Tokens>(Tokens { live: Map.new<str, Option<str>>(), watches: Map.new<u64, LiveWatch>() })
+}
+
+priv fn tokens_add(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str) {
+    std.sync.Mutex.with<Tokens, ()>(tokens, |mut t: Tokens| {
+        let key: str = token_key(kind, hash)
+        if !t.live.contains(key) { let _ = t.live.insert(key, Option.None) }
+    })
+}
+
+priv fn tokens_add_owned(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str, owner: str) {
+    std.sync.Mutex.with<Tokens, ()>(tokens, |mut t: Tokens| {
+        let _ = t.live.insert(token_key(kind, hash), Option.Some(owner.clone()))
+    })
+}
+
+priv fn tokens_set_owner(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str, owner: str) {
+    std.sync.Mutex.with<Tokens, ()>(tokens, |mut t: Tokens| {
+        let key: str = token_key(kind, hash)
+        if t.live.contains(key) { let _ = t.live.insert(key, Option.Some(owner.clone())) }
+    })
+}
+
+priv fn tokens_owner(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str) -> Option<str> {
+    std.sync.Mutex.with<Tokens, Option<str>>(tokens, |mut t: Tokens| -> Option<str> {
+        t.live.get_cloned(token_key(kind, hash)) ?? Option.None
+    })
+}
+
+priv fn tokens_has(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str) -> bool {
+    std.sync.Mutex.with<Tokens, bool>(tokens, |mut t: Tokens| -> bool { t.live.contains(token_key(kind, hash)) })
+}
+
+/// Forgets the token and answers the streams it had opened.
+priv fn tokens_remove(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str) -> Vec<http.ConnId> {
+    std.sync.Mutex.with<Tokens, Vec<http.ConnId>>(tokens, |mut t: Tokens| -> Vec<http.ConnId> {
+        let _ = t.live.remove(token_key(kind, hash))
+        let closing: Vec<http.ConnId> = []
+        let keys: Vec<u64> = t.watches.keys_view().to_vec()
+        for key in keys {
+            match t.watches.get_cloned(key) {
+                .Some(item) => if item.kind == kind && item.hash == hash {
+                    let _ = t.watches.remove(key)
+                    closing.push(item.conn)
+                },
+                .None => (),
             }
-        })
-    }
-    fn has(kind: TokenKind, hash: str) -> bool {
-        match kind {
-            .Session => std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash) }),
-            .Device => std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash) }),
         }
-    }
-    fn watch(kind: TokenKind, hash: str, conn: http.ConnId) {
-        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
-            let _ = w.insert(conn.raw(), LiveWatch { kind, hash: hash.clone(), conn })
-        })
-    }
-    fn unwatch(conn: http.ConnId) {
-        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| { let _ = w.remove(conn.raw()) })
-    }
+        closing
+    })
+}
+
+priv fn tokens_watch(tokens: std.sync.Mutex<Tokens>, kind: TokenKind, hash: str, conn: http.ConnId) {
+    std.sync.Mutex.with<Tokens, ()>(tokens, |mut t: Tokens| {
+        let _ = t.watches.insert(conn.raw(), LiveWatch { kind, hash: hash.clone(), conn })
+    })
+}
+
+priv fn tokens_unwatch(tokens: std.sync.Mutex<Tokens>, conn: http.ConnId) {
+    std.sync.Mutex.with<Tokens, ()>(tokens, |mut t: Tokens| { let _ = t.watches.remove(conn.raw()) })
+}
+
+pub layer LiveTokens.Memory: LiveTokens {
+    let tokens: std.sync.Mutex<Tokens> = no_tokens()
+
+    fn add(kind: TokenKind, hash: str) { tokens_add(tokens, kind, hash) }
+    fn add_owned(kind: TokenKind, hash: str, owner: str) { tokens_add_owned(tokens, kind, hash, owner) }
+    fn set_owner(kind: TokenKind, hash: str, owner: str) { tokens_set_owner(tokens, kind, hash, owner) }
+    fn owner(kind: TokenKind, hash: str) -> Option<str> { tokens_owner(tokens, kind, hash) }
+    fn has(kind: TokenKind, hash: str) -> bool { tokens_has(tokens, kind, hash) }
+    fn watch(kind: TokenKind, hash: str, conn: http.ConnId) { tokens_watch(tokens, kind, hash, conn) }
+    fn unwatch(conn: http.ConnId) { tokens_unwatch(tokens, conn) }
+    fn remove(kind: TokenKind, hash: str) { let _ = tokens_remove(tokens, kind, hash) }
 }
 
 /// Production LiveTokens layer that also closes an open SSE stream when its token is revoked.
 pub layer LiveTokens.Hub(handle: http.ServerHandle): LiveTokens needs { http.SseHub, server.Peers } {
-    let sessions: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
-    let devices: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
-    let session_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
-    let device_owners: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>())
-    let watches: std.sync.Mutex<Map<u64, LiveWatch>> = std.sync.Mutex.new<Map<u64, LiveWatch>>(Map.new<u64, LiveWatch>())
+    let tokens: std.sync.Mutex<Tokens> = no_tokens()
 
-    fn add(kind: TokenKind, hash: str) {
-        match kind {
-            .Session => std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
-            .Device => std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) }),
-        }
-    }
-    fn add_owned(kind: TokenKind, hash: str, owner: str) {
-        match kind {
-            .Session => {
-                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
-            },
-            .Device => {
-                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.insert(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) })
-            },
-        }
-    }
-    fn set_owner(kind: TokenKind, hash: str, owner: str) {
-        match kind {
-            .Session => {
-                let live: bool = std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
-                if live { std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
-            },
-            .Device => {
-                let live: bool = std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash.clone()) })
-                if live { std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.insert(hash.clone(), owner.clone()) }) }
-            },
-        }
-    }
-    fn owner(kind: TokenKind, hash: str) -> Option<str> {
-        match kind {
-            .Session => std.sync.Mutex.with<Map<str, str>, Option<str>>(session_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
-            .Device => std.sync.Mutex.with<Map<str, str>, Option<str>>(device_owners, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(hash.clone()) }),
-        }
-    }
+    fn add(kind: TokenKind, hash: str) { tokens_add(tokens, kind, hash) }
+    fn add_owned(kind: TokenKind, hash: str, owner: str) { tokens_add_owned(tokens, kind, hash, owner) }
+    fn set_owner(kind: TokenKind, hash: str, owner: str) { tokens_set_owner(tokens, kind, hash, owner) }
+    fn owner(kind: TokenKind, hash: str) -> Option<str> { tokens_owner(tokens, kind, hash) }
+    fn has(kind: TokenKind, hash: str) -> bool { tokens_has(tokens, kind, hash) }
+    fn watch(kind: TokenKind, hash: str, conn: http.ConnId) { tokens_watch(tokens, kind, hash, conn) }
+    fn unwatch(conn: http.ConnId) { tokens_unwatch(tokens, conn) }
     fn remove(kind: TokenKind, hash: str) {
-        match kind {
-            .Session => {
-                std.sync.Mutex.with<Set<str>, ()>(sessions, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(session_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
-            },
-            .Device => {
-                std.sync.Mutex.with<Set<str>, ()>(devices, |mut s: Set<str>| { let _ = s.remove(hash.clone()) })
-                std.sync.Mutex.with<Map<str, str>, ()>(device_owners, |mut m: Map<str, str>| { let _ = m.remove(hash.clone()) })
-            },
+        let closing: Vec<http.ConnId> = tokens_remove(tokens, kind, hash)
+        if closing.len() == 0u64 { return }
+        for conn in closing {
+            http.SseHub.unsubscribe_all(conn)
+            server.Peers.shutdown_token(conn.raw())
         }
-        let closing: Vec<http.ConnId> = []
-        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
-            let keys: Vec<u64> = w.keys_view().to_vec()
-            for key in keys {
-                match w.get_cloned(key) {
-                    .Some(item) => {
-                        if item.kind == kind && item.hash == hash {
-                            let _ = w.remove(key)
-                            closing.push(item.conn)
-                        }
-                    },
-                    .None => (),
-                }
-            }
-        })
-        if closing.len() > 0u64 {
-            for i in 0..closing.len() {
-                let conn: http.ConnId = closing[i]
-                http.SseHub.unsubscribe_all(conn)
-                server.Peers.shutdown_token(conn.raw())
-            }
-            handle.wake()
-        }
-    }
-    fn has(kind: TokenKind, hash: str) -> bool {
-        match kind {
-            .Session => std.sync.Mutex.with<Set<str>, bool>(sessions, |mut s: Set<str>| -> bool { s.contains(hash) }),
-            .Device => std.sync.Mutex.with<Set<str>, bool>(devices, |mut s: Set<str>| -> bool { s.contains(hash) }),
-        }
-    }
-    fn watch(kind: TokenKind, hash: str, conn: http.ConnId) {
-        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| {
-            let _ = w.insert(conn.raw(), LiveWatch { kind, hash: hash.clone(), conn })
-        })
-    }
-    fn unwatch(conn: http.ConnId) {
-        std.sync.Mutex.with<Map<u64, LiveWatch>, ()>(watches, |mut w: Map<u64, LiveWatch>| { let _ = w.remove(conn.raw()) })
+        handle.wake()
     }
 }
 
@@ -228,7 +161,9 @@ pub fn bearer_token(header: str) -> Option<str> {
     if token.len() == 0u64 { .None } else { .Some(token) }
 }
 
-/// The account id of the live token the request presents, or `None` when it has no net.
+/// The account id of the live token the request presents for its access level (any session of the
+/// browser: `recipe_session`, or one of the 7 in `recipe_accounts`; the device token on `/v1`), or
+/// `None` when it presents none. Routes before sign-in carry none.
 /// Empty text means a live token registered without an owner (tests only).
 priv fn live_owner(req: http.Request, access: Access) -> Option<str> needs { LiveTokens } {
     match access {
@@ -260,15 +195,5 @@ priv fn live_owner(req: http.Request, access: Access) -> Option<str> needs { Liv
             }
             Option.None
         },
-    }
-}
-
-/// Whether the request presents a live token for its access level: any session of the browser
-/// (`recipe_session`, or one of the 7 in `recipe_accounts`), or the device token on `/v1`.
-priv fn presents_token(req: http.Request, access: Access) -> bool needs { LiveTokens } {
-    match access {
-        // Routes before sign-in carry no token before their small body is read.
-        .Public | .RawOpen => false,
-        .Raw | .Session => live_owner(req, access).is_some(),
     }
 }

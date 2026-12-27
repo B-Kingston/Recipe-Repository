@@ -10,7 +10,6 @@ priv layer FixedEnv(move value: Option<str>): std.sys.Env {
     fn hostname() -> str { "" }
 }
 
-/// From `src/tests/config.rs`: env_bool_reads_the_usual_spellings_and_keeps_the_default_otherwise.
 test "env_bool reads the usual spellings and keeps the default otherwise" {
     let name: str = "KINDLE_RECIPES_TEST_BOOL"
     for off in ["false", "0", "no", "off", " OFF ", "False"] {
@@ -281,9 +280,9 @@ priv fn bind_probe_server() -> (http.WorkerPool, http.BoundServer, http.ServerHa
 }
 
 priv fn run_probe(cfg: base.Config, move reqs: Vec<http.TestReq>) -> WiredOutcome needs {
-    std.Log, std.sys.Stdio, sql.Db, sqlite.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.Log, sql.Db, sqlite.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.os.Libc,
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals,
-    proc.Runner, proc.Observer, BackupState, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
+    proc.Runner, proc.Observer, site.HealthDetail, std.sys.TlsRoots, std.sys.Dns,
     std.sys.Process, std.sys.ProcSys,
 } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let (pool, srv, handle): (http.WorkerPool, http.BoundServer, http.ServerHandle) = bind_probe_server()?

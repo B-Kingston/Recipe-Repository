@@ -13,7 +13,6 @@ pub const ANTHROPIC_SPEC: str = "anthropic";
 /// A custom server speaking OpenAI Chat Completions, run through pi-ai.
 pub const OPENAI_COMPATIBLE_SPEC: str = "openai-compatible";
 
-pub const DEFAULT_MODEL: str = "gpt-6-luna";
 pub const DEFAULT_CLAUDE_MODEL: str = "claude-sonnet-5-5";
 pub const DEFAULT_OPENAI_MODEL: str = "gpt-5.6-luna";
 pub const DEFAULT_ANTHROPIC_MODEL: str = "claude-sonnet-5-5";
@@ -145,13 +144,9 @@ impl std.Show for WebSearchKey {
     }
 }
 
-/// A login the worker signs in with: one user's subscription credential or an endpoint's API key.
+/// The login the worker signs in with: an endpoint's API key.
 @derive(Eq)
 pub enum Login {
-    Subscription {
-        user_id: str
-        pi_provider: str
-    }
     Endpoint {
         id: str
     }
@@ -283,15 +278,7 @@ pub fn measurement_rule(system: str) -> Option<str> {
     }
 }
 
-/// The name Settings shows for a subscription's pi provider id.
-pub fn subscription_name(pi_provider: str) -> str {
-    if pi_provider == CLAUDE_PI_PROVIDER { "Claude" } else { "ChatGPT (Codex)" }
-}
-
-/// What a user is told when a provider refuses a login.
-pub fn login_refused_message(login: Login, name: str) -> str {
-    match login {
-        .Subscription { .. } => "Your $name sign-in has expired or was revoked. Reconnect $name in Settings, then try again.",
-        .Endpoint { .. } => "$name rejected its API key. Remove it in Settings and add it again with a working key, then try again.",
-    }
+/// What a user is told when a provider refuses their key.
+pub fn login_refused_message(name: str) -> str {
+    "$name rejected its API key. Remove it in Settings and add it again with a working key, then try again."
 }

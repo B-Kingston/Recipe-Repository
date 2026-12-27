@@ -15,7 +15,7 @@ pub layer OnboardingCheck.ApiKey: accounts.OnboardingCheck needs { sqlite.Db } {
     fn ready() -> bool { provide { sqlite.SqlDb } { true  }}
     fn needs_onboarding(user_id: str) -> bool fails { sql.Error } {
         provide { sqlite.SqlDb } {
-        needs_ai_onboarding(user_id)?
+        settings.needs_ai_onboarding(user_id)?
 
         }}
 }
