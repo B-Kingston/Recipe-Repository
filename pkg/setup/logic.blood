@@ -21,21 +21,6 @@ pub fn is_subscription_provider(provider: str) -> bool {
     provider == settings.PROVIDER_CODEX || provider == settings.PROVIDER_CLAUDE
 }
 
-/// Whether a provider value can run with an API key (one definition in `pkg/settings`).
-pub fn provider_configured_key(user_id: str, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
-    settings.provider_configured(user_id, provider)?
-}
-
-/// Whether the account has its own API-key setup.
-pub fn own_api_configured(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    settings.own_ai_configured(user_id)?
-}
-
-/// The account whose API-key setup serves `user_id`.
-pub fn api_account(user_id: str) -> str needs { sql.Db } fails { sql.Error } {
-    settings.ai_account(user_id)?
-}
-
 /// Whether an account's API-key setup is ready to generate.
 pub fn api_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
     match (try { settings.ai_ready(user_id)? }) {
@@ -45,11 +30,6 @@ pub fn api_ready(user_id: str) -> bool needs { sql.Db, std.Log } {
             false
         },
     }
-}
-
-/// Whether an account should be sent to the guided AI setup.
-pub fn needs_ai_onboarding(user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    settings.needs_ai_onboarding(user_id)?
 }
 
 /// The `ai_provider` value's summary as Settings/onboarding show it: label and model.

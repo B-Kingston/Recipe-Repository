@@ -208,6 +208,20 @@ priv fn other_user_endpoint(id: str, user_id: str) needs { sql.Db } fails { sql.
     ()
 }
 
+/// Empty Devices block.
+priv layer DevicesPanel.None: DevicesPanel {
+    fn ready() -> bool { false }
+    fn panel(_user_id: str, flash: str, extras: DeviceExtras) -> views.DevicesPanel fails { web.Error } {
+        let notice: str = if flash == "device_removed" { "Device removed." } else { "" }
+        views.DevicesPanel {
+            devices: [],
+            pairing: extras.pairing.clone(),
+            notice,
+            error: extras.error.clone(),
+        }
+    }
+}
+
 // src/tests/settings.rs: settings_belong_to_each_user
 test "settings_belong_to_each_user" {
     provide {
@@ -710,13 +724,13 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
         let _ = sqlite.migrate_embedded()?
         seed_user("u1", "alice")?
         seed_user("u2", "bob")?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         add_group("g1", ["u1", "u2"])?
         grant_ai("g1", "u1", "u2")?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-oat-x", "")?
         set_setting("u1", "ai_provider", "alice-ep")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         assert api_ready("u2")
         let body: str = settings_body("u2")
         assert body.contains("alice's AI logins")
@@ -729,11 +743,11 @@ test "a_group_member_generates_with_shared_ai_logins_until_connecting_their_own"
         assert own.contains("Shared with chosen group members.")
         seed_endpoint("bob-ep", "u2", "OpenAI", "openai", "https://api.openai.com/v1", "sk-b", "")?
         set_setting("u2", "ai_provider", "bob-ep")?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         assert !settings_body("u2").contains("alice's AI logins")
         assert setting_of("u1", "ai_provider")? == .Some("alice-ep")
         assert_flash(send(req_post("/settings/endpoints/bob-ep/delete", "u2", "")), "/settings#settings-ai", "provider_removed")
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
     }
 }
 
@@ -753,30 +767,30 @@ test "group changes and revoked grants take effect immediately while a model cac
         seed_endpoint("alice-ep", "u1", "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-key", "")?
         set_setting("u1", "ai_provider", "alice-ep")?
         ModelStore.store_at("alice-ep", ["cached-model"], 1u64)
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         let shared: str = settings_body("u2")
         assert shared.contains("alice's AI logins") && shared.contains("Claude · claude-sonnet-5-5")
         // Revoking the grant is read from the database at once, despite the warm cache.
         settings.set_ai_grants("g1", "u1", [])?
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         let after_revoke: str = settings_body("u2")
         assert !after_revoke.contains("alice's AI logins")
         let models: http.TestRes = send(req_get("/settings/models?provider=alice-ep", "u2"))
         assert models.status == 400u16
         // Restore the grant, then have the granter leave the group: grants vanish at once.
         grant_ai("g1", "u1", "u2")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         let left: Result<(), sql.Error> = try {
             sql.tx_write(|mut tx: sql.Tx| -> () {
                 provide { sql.InTx(tx.id()) } { groups.leave_group_in_tx("u1")? }
             })?
         }
         match left { .Ok(_) => (), .Err(e) => fail base.db_error("leaving group", e) }
-        assert api_account("u2")? == "u2"
+        assert settings.ai_account("u2")? == "u2"
         assert !settings_body("u2").contains("alice's AI logins")
         // The endpoint still exists and its owner keeps the valid catalogue.
         assert ModelStore.cached("alice-ep") == ["cached-model"]
-        assert api_account("u1")? == "u1"
+        assert settings.ai_account("u1")? == "u1"
     }
 }
 
@@ -859,15 +873,8 @@ test "login_checks_flash_their_outcome_in_the_ai_block" {
     } {
         let _ = sqlite.migrate_embedded()?
         seed_user("u1", "alice")?
-        for pair in [
-            (LoginCheck.Works, "endpoint_key_works"),
-            (LoginCheck.Refused, "endpoint_key_works"),
-            (LoginCheck.Unverified, "endpoint_key_works"),
-            (LoginCheck.Failed, "endpoint_key_works"),
-        ] {
-            let check: LoginCheck = pair.0
-            let r: server.Reply = login_check_redirect(check, pair.1)
-            match r {
+        for check in [LoginCheck.Works, LoginCheck.Refused, LoginCheck.Unverified, LoginCheck.Failed] {
+            match login_check_redirect(check) {
                 .Response(res) => assert res.status == 303u16,
                 .Sse { .. } => assert false,
             }
@@ -964,7 +971,7 @@ test "subscription_account_shows_api_key_notice_and_credential_stays_untouched" 
         // The stored credential is still in the database after viewing the page.
         let stored: Option<str> = sql.scalar_opt<str>("SELECT credential_json FROM pi_credentials WHERE user_id='u1' AND provider='anthropic'", [])?
         assert stored == .Some(credential)
-        assert !needs_ai_onboarding("u1")?
+        assert !settings.needs_ai_onboarding("u1")?
         assert setting_of("u1", "ai_onboarding")? is .None
         assert !api_ready("u1")
         // Saved subscription settings cannot be chosen again; the credential stays.
@@ -1162,10 +1169,10 @@ test "completing_and_restarting_the_guide_from_settings" {
         let _ = sqlite.migrate_embedded()?
         seed_user("alice-id", "alice")?
         assert setting_of("alice-id", "ai_onboarding")? is .None
-        assert needs_ai_onboarding("alice-id")?
+        assert settings.needs_ai_onboarding("alice-id")?
         assert_flash(send(req_post("/onboarding/complete", "alice-id", "")), "/", "onboarding_completed")
         assert setting_of("alice-id", "ai_onboarding")? == .Some("completed")
-        assert !needs_ai_onboarding("alice-id")?
+        assert !settings.needs_ai_onboarding("alice-id")?
         let html: str = settings_body("alice-id")
         let ai_block: u64 = find_or_zero(html, "id=\"settings-ai\"")
         let restart: u64 = find_or_zero(html, "action=\"/settings/onboarding/restart\"")
@@ -1173,13 +1180,13 @@ test "completing_and_restarting_the_guide_from_settings" {
         assert html.contains("Open AI setup guide")
         assert_flash(send(req_post("/settings/onboarding/restart", "alice-id", "")), "/onboarding", "onboarding_restarted")
         assert settings.ai_onboarding_state("alice-id")? is .None
-        assert needs_ai_onboarding("alice-id")?
+        assert settings.needs_ai_onboarding("alice-id")?
         let guide: str = text_of(send(req_get_flash("/onboarding", "alice-id", "onboarding_restarted")))
         assert guide.contains("Let&#39;s get your AI connected. Choose a provider below.")
         // A configured API endpoint is never blocked by the guide.
         seed_endpoint("ep", "alice-id", "OpenAI", "openai", "https://api.openai.com/v1", "sk-1", "")?
         set_setting("alice-id", "ai_provider", "ep")?
-        assert !needs_ai_onboarding("alice-id")?
+        assert !settings.needs_ai_onboarding("alice-id")?
         assert settings_body("alice-id").contains("Reopen AI setup guide")
     }
 }
@@ -1199,8 +1206,8 @@ test "skipping_sticks_per_account_and_opens_the_library_with_a_notice" {
         assert_flash(send(req_post("/onboarding/skip", "alice-id", "")), "/", "onboarding_skipped")
         assert setting_of("alice-id", "ai_onboarding")? == .Some("skipped")
         assert setting_of("bob-id", "ai_onboarding")? is .None
-        assert !needs_ai_onboarding("alice-id")?
-        assert needs_ai_onboarding("bob-id")?
+        assert !settings.needs_ai_onboarding("alice-id")?
+        assert settings.needs_ai_onboarding("bob-id")?
         let page: str = text_of(send(req_get("/onboarding", "alice-id")))
         assert page.contains("Your provider is ready to cook") || page.contains("Let’s connect your AI")
     }
@@ -1405,11 +1412,11 @@ test "api account honors the picked ai source" {
         set_setting("u3", "ai_provider", "b-ep")?
         grant_ai("g1", "u1", "u2")?
         grant_ai("g1", "u3", "u2")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
         set_setting("u2", "ai_source", "u3")?
-        assert api_account("u2")? == "u3"
+        assert settings.ai_account("u2")? == "u3"
         set_setting("u2", "ai_source", "missing")?
-        assert api_account("u2")? == "u1"
+        assert settings.ai_account("u2")? == "u1"
     }
 }
 

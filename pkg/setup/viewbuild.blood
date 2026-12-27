@@ -7,7 +7,7 @@ pub fn settings_view(
     extras: views.GroupExtras,
 ) -> views.SettingsView needs { sql.Db, std.sys.Clock, base.Settings, ModelStore, DevicesPanel, std.Log } fails { web.Error } {
     let cfg: base.Config = base.Settings.config()
-    let ai_user: str = db_ok("reading the AI account", try { api_account(user_id)? })?
+    let ai_user: str = db_ok("reading the AI account", try { settings.ai_account(user_id)? })?
     let uses_shared_ai: bool = ai_user != user_id
     let shared_ai_owner: str = if uses_shared_ai {
         let loaded: Result<Option<str>, sql.Error> = try { accounts.username_of(ai_user)? }
@@ -90,18 +90,11 @@ pub fn settings_view(
         "provider_saved" => "Settings saved.",
         "provider_added" => "Provider added.",
         "provider_removed" => "Provider removed.",
-        "disconnected" => "Subscription disconnected.",
-        "claude_connected" => "Claude connected.",
-        "codex_connected" => "ChatGPT (Codex) connected.",
-        "codex_login_works" => "ChatGPT (Codex) sign-in works.",
-        "claude_login_works" => "Claude sign-in works.",
         "endpoint_key_works" => "The API key works.",
         "endpoint_key_unverified" => "The server answered; the key itself could not be checked.",
         _ => "",
     }
     let ai_error: str = match flash {
-        "claude_code_missing" => "Paste the code Claude showed you.",
-        "claude_expired" => "This sign-in expired. Start the authorisation again.",
         "login_refused" => "The API key was refused.",
         "login_check_failed" => "That sign-in could not be checked right now. It may still work; check again later.",
         _ => "",
@@ -188,7 +181,7 @@ pub fn onboarding_view(
     let provider: str = db_ok("reading the AI provider", try { settings.ai_provider(user_id)? })?
     let endpoints: Vec<settings.Endpoint> = db_ok("loading endpoints", try { settings.list_endpoints(user_id)? })?
     let ai_ready: bool = api_ready(user_id)
-    let ai_user: str = db_ok("reading the AI account", try { api_account(user_id)? })?
+    let ai_user: str = db_ok("reading the AI account", try { settings.ai_account(user_id)? })?
     let shared_ai_owner: str = if ai_user != user_id {
         let loaded: Result<Option<str>, sql.Error> = try { accounts.username_of(ai_user)? }
         match loaded {

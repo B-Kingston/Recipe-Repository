@@ -74,10 +74,10 @@ priv struct CleanPrepared {
 }
 
 priv fn resolve_endpoint(user_id: str) -> settings.Endpoint needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let ai_user: str = try { settings.ai_account(user_id)? } catch { e => fail db_web("resolving the AI account", e) }
     let provider: str = try { settings.ai_provider(ai_user)? } catch { e => fail db_web("reading the AI provider", e) }
     if setup.is_subscription_provider(provider) { fail web.Error.AiNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail db_web("checking the AI provider", e) }
+    let configured: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => fail db_web("checking the AI provider", e) }
     if !configured { fail web.Error.AiNotConfigured }
     let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail db_web("reading an AI endpoint", e) }
     match found {
@@ -88,7 +88,7 @@ priv fn resolve_endpoint(user_id: str) -> settings.Endpoint needs { sql.Db } fai
 
 priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePrepared needs { sql.Db, base.Settings } fails { web.Error } {
     let ep: settings.Endpoint = resolve_endpoint(input.user_id)?
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let ai_user: str = try { settings.ai_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
     let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
     let system: str = try { settings.measurement_system(input.user_id)? } catch { e => fail db_web("reading the measurement system", e) }
     let units: Option<str> = settings.measurement_rule(system)
@@ -117,7 +117,7 @@ priv fn prepare_generate(input: GenerateInput, timeouts: Timeouts) -> GeneratePr
 
 priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs { sql.Db, base.Settings } fails { web.Error } {
     let ep: settings.Endpoint = resolve_endpoint(input.user_id)?
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let ai_user: str = try { settings.ai_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
     let effort: str = try { settings.selected_effort(ai_user, settings.DEFAULT_REASONING_EFFORT.clone())? } catch { e => fail db_web("reading the reasoning effort", e) }
     let stored_key: Option<settings.WebSearchKey> = try { settings.web_search_key(ai_user)? } catch { e => fail db_web("reading the search key", e) }
     let search_key: Option<aiwire.SearchKey> = match stored_key.clone() {
@@ -165,14 +165,14 @@ priv fn prepare_chat(input: ChatInput, timeouts: Timeouts) -> ChatPrepared needs
 }
 
 priv fn prepare_clean(input: CleanInput, timeouts: Timeouts) -> CleanPrepared needs { sql.Db } fails { web.Error } {
-    let ai_user: str = try { setup.api_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
+    let ai_user: str = try { settings.ai_account(input.user_id)? } catch { e => fail db_web("resolving the AI account", e) }
     let chosen: Option<str> = try { settings.media_cleaner_setting(ai_user)? } catch { e => fail db_web("reading the cleaner provider", e) }
     let provider: str = match chosen {
         .Some(p) => p,
         .None => try { settings.ai_provider(ai_user)? } catch { e => fail db_web("reading the AI provider", e) },
     }
     if setup.is_subscription_provider(provider) { fail web.Error.MediaCleanerNotConfigured }
-    let configured: bool = try { setup.provider_configured_key(ai_user, provider)? } catch { e => fail db_web("checking the cleaner provider", e) }
+    let configured: bool = try { settings.provider_configured(ai_user, provider)? } catch { e => fail db_web("checking the cleaner provider", e) }
     if !configured { fail web.Error.MediaCleanerNotConfigured }
     let found: Option<settings.Endpoint> = try { settings.find_endpoint(ai_user, provider)? } catch { e => fail db_web("reading a cleaner endpoint", e) }
     let ep: settings.Endpoint = match found {
